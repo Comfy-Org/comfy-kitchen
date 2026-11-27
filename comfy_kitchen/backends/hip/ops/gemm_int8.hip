@@ -418,24 +418,28 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
         : B + static_cast<int64_t>(min(n0 + sr, N - 1)) * K + skc * 16;
     const int s_off = sr * BK + ((skc ^ ((sr >> 2) & 3)) << 4);
     const uint32_t lds_lo = (sr >> 1) & 1 ? 8u : 0u, lds_hi = 8u - lds_lo;
-    uint4 ra, rb;
-    // The loads are inline asm so the compiler cannot wait for them early; the
-    // store consumes their registers inside the same asm as the s_wait_loadcnt.
-    auto gload = [](const uint8_t* p) {
-        uint4 v;
-        asm volatile("global_load_b128 %0, %1, off" : "=v"(v) : "v"(p) : "memory");
-        return v;
-    };
-    auto issue_a = [&](int kb) { ra = gload(a_src + (kb / 128) * (128 * 128) + (kb % 128)); };
-    auto issue_b = [&](int kb) { rb = gload(b_src + (BT ? kb * BN : kb)); };
-    // CNT = number of younger loads that may still be in flight.
-    auto gstore = [lds_lo, lds_hi](auto cnt, uint8_t* dst, const uint4& v) {
+    using StageRegs = unsigned int __attribute__((ext_vector_type(4)));
+    StageRegs ra, rb;
+    // Ordinary loads, so the compiler tracks them and waits before the first read
+    // of their registers. With the loads as inline asm the compiler took their
+    // outputs as ready at once and, at the live/dead split and the loop edge,
+    // copied them into the loop's staging registers ahead of the asm
+    // s_wait_loadcnt: the LDS tile then got the bytes of an older K-block
+    // (gfx1201, ROCm 7.x clang). The wait it now inserts at each store keeps the
+    // one-younger-load overlap the asm counted by hand.
+    auto gload = [](StageRegs& v, const uint8_t* p) { v = *reinterpret_cast<const StageRegs*>(p); };
+    auto issue_a = [&](int kb) { gload(ra, a_src + (kb / 128) * (128 * 128) + (kb % 128)); };
+    auto issue_b = [&](int kb) { gload(rb, b_src + (BT ? kb * BN : kb)); };
+    // CNT = number of younger loads that may still be in flight (now the
+    // compiler's count; kept so the call sites still document the overlap).
+    auto gstore = [lds_lo, lds_hi](auto, uint8_t* dst, const StageRegs& v) {
+        using HalfRegs = unsigned int __attribute__((ext_vector_type(2)));
         const uint32_t base = static_cast<uint32_t>(reinterpret_cast<size_t>(dst));
         const uint32_t a_lo = base + lds_lo, a_hi = base + lds_hi;
-        const uint2 lo = make_uint2(v.x, v.y), hi = make_uint2(v.z, v.w);
-        asm volatile("s_wait_loadcnt %4\n\tds_store_b64 %0, %2\n\tds_store_b64 %1, %3"
+        const HalfRegs lo = v.xy, hi = v.zw;
+        asm volatile("ds_store_b64 %0, %2\n\tds_store_b64 %1, %3"
                      :
-                     : "v"(a_lo), "v"(a_hi), "v"(lo), "v"(hi), "i"(decltype(cnt)::value)
+                     : "v"(a_lo), "v"(a_hi), "v"(lo), "v"(hi)
                      : "memory");
     };
     auto store_a = [&](auto cnt, int buf) { gstore(cnt, As(buf) + s_off, ra); };
@@ -518,10 +522,6 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
         }
     };
     if (live) kloop(std::true_type{}); else kloop(std::false_type{});
-    // The stale tail refills are still in flight and the compiler believes their
-    // registers are free: drain them while they are pinned as asm inputs.
-    asm volatile("s_wait_loadcnt 0x0" ::"v"(ra.x), "v"(ra.y), "v"(ra.z), "v"(ra.w),
-                 "v"(rb.x), "v"(rb.y), "v"(rb.z), "v"(rb.w) : "memory");
 
     float col_scale[TN], col_bias[TN];
     const int col_lane = acc_col(lane);
