@@ -618,7 +618,9 @@ def int8_attention(
     softmax-invariant and uses one int32 of temporary storage per batch/KV-head.
     Softmax score, maximum, exponential, denominator, reciprocal, and V-scale
     arithmetic is FP32. This path does not allocate FP8 tensors or execute FP8
-    MMA instructions.
+    MMA instructions, except on HIP gfx12 (RDNA4) for unmasked head dimensions up
+    to 128 with a positive scale, where P and V run as FP8 e4m3 on the native FP8
+    WMMA into an FP32 accumulator.
     """
     if attn_mask is None:
         return torch.ops.comfy_kitchen.int8_attention(

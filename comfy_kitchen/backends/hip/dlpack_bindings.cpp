@@ -111,6 +111,11 @@ void launch_sage_quant_qk_int8(const void*, void*, void*, const void*, void*, vo
                                const SageDenseMask16*);
 void launch_sage_quant_v_int8(const void*, void*, void*, int, int, int, int, int, int64_t, int64_t,
                               int64_t, int, hipStream_t);
+void launch_sage_quant_v_fp8(const void*, void*, void*, int, int, int, int, int, int64_t, int64_t,
+                             int64_t, int, hipStream_t);
+void launch_sage_fp8pv_attn(const void*, const void*, const void*, void*, const void*, const void*,
+                            const void*, int, int, int, int, int, int, int, float, int,
+                            hipStream_t);
 void launch_sage_prepare_key_mask(const void*, float*, int, int, int, int64_t, int64_t,
                                   int64_t, int, int, hipStream_t);
 void launch_sage_prepare_dense_mask(const void*, void*, int, int, int, int, int64_t, int64_t,
@@ -1835,7 +1840,7 @@ static void sage_quantize(const nb::ndarray<>& q, const nb::ndarray<>& k, const 
                           const nb::ndarray<>& v_int8, const nb::ndarray<>& v_scale,
                           const nb::ndarray<>& anchor_indices, int input_dtype_code, int cta_k,
                           hipStream_t stream, const char* fn,
-                          const SageDenseMask16* dense_mask = nullptr) {
+                          const SageDenseMask16* dense_mask = nullptr, bool fp8_v = false) {
     const int batch = static_cast<int>(q.shape(0));
     const int q_heads = static_cast<int>(q.shape(1));
     const int qo_len = static_cast<int>(q.shape(2));
@@ -1871,9 +1876,10 @@ static void sage_quantize(const nb::ndarray<>& q, const nb::ndarray<>& k, const 
                               k.stride(1), k.stride(2), input_dtype_code,
                               sage_rotation(kv_len, head_dim), stream, dense_mask);
 
-    launch_sage_quant_v_int8(v.data(), v_int8.data(), v_scale.data(), batch, kv_heads, kv_len,
-                             head_dim, padded_k, v.stride(0), v.stride(1), v.stride(2),
-                             input_dtype_code, stream);
+    // The FP8 path reuses the int8 buffer: same shape, e4m3 bytes.
+    (fp8_v ? launch_sage_quant_v_fp8 : launch_sage_quant_v_int8)(
+        v.data(), v_int8.data(), v_scale.data(), batch, kv_heads, kv_len, head_dim, padded_k,
+        v.stride(0), v.stride(1), v.stride(2), input_dtype_code, stream);
 }
 
 static int sage_prepared_mask_width(int kv_len) {
@@ -2010,13 +2016,8 @@ void sage_prepare_dense_mask(nb::ndarray<> mask, nb::ndarray<> packed, uintptr_t
     check_hip_launch();
 }
 
-static void sage_attend(const nb::ndarray<>& q_int8, const nb::ndarray<>& k_int8,
-                        const nb::ndarray<>& v_int8, const nb::ndarray<>& o,
-                        const nb::ndarray<>& q_scale, const nb::ndarray<>& k_scale,
-                        const nb::ndarray<>& v_scale, const OptArray& attn_mask, int batch,
-                        int q_heads, int kv_heads, int qo_len, int kv_len, int head_dim,
-                        int cta_k, float sm_scale, int output_dtype_code, hipStream_t stream,
-                        const char* fn) {
+static void sage_check_output(const nb::ndarray<>& o, int batch, int q_heads, int qo_len,
+                              int head_dim, int output_dtype_code, const char* fn) {
     if (output_dtype_code != 1 && output_dtype_code != 2) {
         throw std::runtime_error(std::string(fn) + ": output dtype must be float16 or bfloat16");
     }
@@ -2031,6 +2032,16 @@ static void sage_attend(const nb::ndarray<>& q_int8, const nb::ndarray<>& k_int8
         throw std::runtime_error(std::string(fn) + ": o must be [B, H_q, Lq, D]");
     }
     require_packed_contiguous(o, fn, "o");
+}
+
+static void sage_attend(const nb::ndarray<>& q_int8, const nb::ndarray<>& k_int8,
+                        const nb::ndarray<>& v_int8, const nb::ndarray<>& o,
+                        const nb::ndarray<>& q_scale, const nb::ndarray<>& k_scale,
+                        const nb::ndarray<>& v_scale, const OptArray& attn_mask, int batch,
+                        int q_heads, int kv_heads, int qo_len, int kv_len, int head_dim,
+                        int cta_k, float sm_scale, int output_dtype_code, hipStream_t stream,
+                        const char* fn) {
+    sage_check_output(o, batch, q_heads, qo_len, head_dim, output_dtype_code, fn);
 
     const void* mask_ptr = nullptr;
     int64_t mask_stride_b, mask_stride_h, mask_stride_q, mask_stride_k;
@@ -2123,6 +2134,37 @@ void sage_sdpa(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> 
     sage_attend(q_int8, k_int8, v_int8, o, q_scale, k_scale, v_scale, attn_mask, batch, q_heads,
                 kv_heads, qo_len, kv_len, head_dim, cta_k, sm_scale, output_dtype_code, stream,
                 kFn);
+}
+
+// gfx12 INT8 QK / FP8 PV attention, head_dim 128, no mask (sage_attention/fp8pv_attn.hip).
+// Same scratch buffers as sage_sdpa; v_int8 receives e4m3 bytes. The caller selects the
+// architecture: on any other target the kernels compile to nothing.
+void sage_sdpa_fp8pv(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> o,
+                     nb::ndarray<> q_int8, nb::ndarray<> q_scale, nb::ndarray<> k_int8,
+                     nb::ndarray<> k_scale, nb::ndarray<> v_int8, nb::ndarray<> v_scale,
+                     nb::ndarray<> anchor_indices, float sm_scale, int input_dtype_code,
+                     int output_dtype_code, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sage_sdpa_fp8pv";
+    sage_check_shapes(q, k, v, kFn);
+    const int batch = static_cast<int>(q.shape(0));
+    const int q_heads = static_cast<int>(q.shape(1));
+    const int qo_len = static_cast<int>(q.shape(2));
+    const int head_dim = static_cast<int>(q.shape(3));
+    const int kv_heads = static_cast<int>(k.shape(1));
+    const int kv_len = static_cast<int>(k.shape(2));
+    if (head_dim != 128) {
+        throw std::runtime_error(std::string(kFn) + ": head_dim must be 128");
+    }
+    const auto stream = reinterpret_cast<hipStream_t>(stream_ptr);
+    sage_quantize(q, k, v, q_int8, q_scale, k_int8, k_scale, v_int8, v_scale, anchor_indices,
+                  input_dtype_code, kSageCtaK, stream, kFn, nullptr, true);
+    check_hip_launch();
+    sage_check_output(o, batch, q_heads, qo_len, head_dim, output_dtype_code, kFn);
+    launch_sage_fp8pv_attn(q_int8.data(), k_int8.data(), v_int8.data(), o.data(), q_scale.data(),
+                           k_scale.data(), v_scale.data(), batch, qo_len, kv_len,
+                           sage_padded_q(qo_len), sage_padded_k(kv_len, kSageCtaK), q_heads,
+                           kv_heads, sm_scale, output_dtype_code, stream);
+    check_hip_launch();
 }
 
 // Quantization half of the split API. Deliberately the same launches with the
@@ -3487,6 +3529,11 @@ NB_MODULE(_C, m) {
           nb::arg("cta_k"), nb::arg("input_dtype_code"), nb::arg("output_dtype_code"),
           nb::arg("stream_ptr"), nb::arg("attn_mask") = nb::none(),
           nb::arg("raw_dense_mask") = nb::none());
+    m.def("sage_sdpa_fp8pv", &sage_sdpa_fp8pv, nb::arg("q"), nb::arg("k"), nb::arg("v"),
+          nb::arg("o"), nb::arg("q_int8"), nb::arg("q_scale"), nb::arg("k_int8"),
+          nb::arg("k_scale"), nb::arg("v_int8"), nb::arg("v_scale"), nb::arg("anchor_indices"),
+          nb::arg("sm_scale"), nb::arg("input_dtype_code"), nb::arg("output_dtype_code"),
+          nb::arg("stream_ptr"));
     m.def("sage_sdpa_quantize", &sage_sdpa_quantize, nb::arg("q"), nb::arg("k"), nb::arg("v"),
           nb::arg("q_int8"), nb::arg("q_scale"), nb::arg("k_int8"), nb::arg("k_scale"),
           nb::arg("v_int8"), nb::arg("v_scale"), nb::arg("anchor_indices"), nb::arg("cta_k"),

@@ -33,6 +33,31 @@ def _nrmse(actual, expected):
     return (error / magnitude).item()
 
 
+def _fp8pv_selected(head_dim=128):
+    """Whether unmasked attention at this head dimension takes the gfx12 FP8 PV kernel."""
+    hip = sage_attention_module._hip_backend
+    return (
+        hip is not None
+        and torch.cuda.is_available()
+        and 64 < head_dim <= 128
+        and hip._gfx_arch() in hip._ARCH_WMMA_GFX12
+    )
+
+
+def _nrmse_limit(head_dim=128, fp8pv=True):
+    # e4m3 P and V keep 3 mantissa bits, so iid inputs land near 0.037 where INT8 V
+    # gives 0.025.
+    return 0.045 if fp8pv and _fp8pv_selected(head_dim) else 0.03
+
+
+@pytest.fixture
+def int8_pv_path(monkeypatch):
+    """Force the INT8 PV route; the split quantize/attend API only implements that one."""
+    hip = sage_attention_module._hip_backend
+    if hip is not None:
+        monkeypatch.setattr(hip, "_sage_use_fp8pv", lambda *args, **kwargs: False)
+
+
 def test_int8_attention_availability_is_bool():
     assert isinstance(ck.int8_attention_is_available(), bool)
 
@@ -128,7 +153,7 @@ def test_int8_attention_matches_sdpa(dtype, head_dim):
     assert actual.shape == expected.shape
     assert actual.dtype == dtype
     assert torch.isfinite(actual).all()
-    assert _nrmse(actual, expected) < 0.03
+    assert _nrmse(actual, expected) < _nrmse_limit(head_dim)
 
 
 @pytest.mark.parametrize(
@@ -159,12 +184,12 @@ def test_int8_attention_gqa_and_unequal_lengths():
     )
 
     assert actual.shape == (1, 16, 191, 128)
-    assert _nrmse(actual, expected) < 0.03
+    assert _nrmse(actual, expected) < _nrmse_limit()
 
 
 @requires_int8_attention
 @pytest.mark.parametrize("masked", [False, True])
-def test_int8_attention_batch_two_direct_and_prequantized(masked):
+def test_int8_attention_batch_two_direct_and_prequantized(masked, int8_pv_path):
     q, k, v = _qkv(2, 8, 2, 193, 257, 128)
     mask = None
     if masked:
@@ -308,7 +333,7 @@ def test_int8_attention_stabilizes_large_common_key_component():
     actual = ck.int8_attention(q, k, v)
 
     assert torch.isfinite(actual).all()
-    assert _nrmse(actual, expected) < 0.03
+    assert _nrmse(actual, expected) < _nrmse_limit()
 
 
 @requires_int8_attention
@@ -347,7 +372,7 @@ def test_int8_attention_stabilization_is_deterministic():
         {"q_length": 257, "kv_length": 257, "head_dim": 256},
     ],
 )
-def test_prequantized_attention_is_bitwise_identical_to_fused(configuration):
+def test_prequantized_attention_is_bitwise_identical_to_fused(configuration, int8_pv_path):
     torch.manual_seed(123)
     q, k, v = _qkv(
         1,
@@ -385,7 +410,7 @@ def test_prequantized_masked_attention_is_bitwise_identical_to_fused():
 
 
 @requires_int8_attention
-def test_prequantized_attention_releases_float_inputs_before_execution():
+def test_prequantized_attention_releases_float_inputs_before_execution(int8_pv_path):
     q, k, v = _qkv(1, 8, 2, 513, 769, 128)
     expected = ck.int8_attention(q, k, v)
     input_references = tuple(weakref.ref(tensor) for tensor in (q, k, v))
@@ -451,7 +476,7 @@ def test_rotation_handles_outliers():
 
     actual = ck.int8_attention(q, k, v)
 
-    assert _nrmse(actual, expected) < 0.03
+    assert _nrmse(actual, expected) < _nrmse_limit()
 
 
 @requires_int8_attention
@@ -463,7 +488,7 @@ def test_int8_attention_long_sequence_and_partial_tile(scale):
     expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=scale)
 
     assert torch.isfinite(actual).all()
-    assert _nrmse(actual, expected) < 0.03
+    assert _nrmse(actual, expected) < _nrmse_limit(fp8pv=scale is None)
 
 
 @requires_int8_attention
@@ -1167,3 +1192,159 @@ def test_int8_decode_graph_growing_prefix_and_rollback(seq, circular):
         assert _nrmse(out, expected) < 0.025
         torch.testing.assert_close(lse, scores.logsumexp(-1), rtol=0, atol=0.04)
         previous = n
+
+
+# --- gfx12 INT8 QK / FP8 PV kernel -----------------------------------------
+
+requires_gfx12 = pytest.mark.skipif(
+    not (_CUDA_READY and _fp8pv_selected()),
+    reason="requires a gfx12 HIP device",
+)
+
+
+def _sdpa_fp32(q, k, v, scale=None):
+    groups = q.shape[1] // k.shape[1]
+    return torch.nn.functional.scaled_dot_product_attention(
+        q.float(),
+        k.float().repeat_interleave(groups, dim=1),
+        v.float().repeat_interleave(groups, dim=1),
+        scale=scale,
+    )
+
+
+def _spy_sdpa_routes(monkeypatch):
+    hip = sage_attention_module._hip_backend
+    calls = {"int8": 0, "fp8pv": 0}
+
+    def wrap(name, key):
+        real = getattr(hip._C, name)
+
+        def spy(*args, **kwargs):
+            calls[key] += 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(hip._C, name, spy)
+
+    wrap("sage_sdpa", "int8")
+    wrap("sage_sdpa_fp8pv", "fp8pv")
+    return calls
+
+
+@requires_gfx12
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    ("batch", "q_heads", "kv_heads", "q_length", "kv_length"),
+    [
+        (1, 4, 4, 512, 512),
+        (1, 4, 4, 513, 1536),  # one row past a 512-row block
+        (2, 8, 4, 129, 257),  # batch two, GQA 2:1
+        (1, 8, 4, 1000, 777),  # Lq != Lk, tails on both
+        (2, 2, 2, 100, 37),
+        (1, 2, 1, 33, 31),  # key tile shorter than 32
+        (1, 2, 2, 640, 65),
+        (1, 2, 2, 1, 129),
+        (1, 4, 2, 1025, 4097),
+    ],
+)
+def test_fp8pv_matches_fp32_sdpa(batch, q_heads, kv_heads, q_length, kv_length, dtype, monkeypatch):
+    torch.manual_seed(5)
+    calls = _spy_sdpa_routes(monkeypatch)
+    q, k, v = _qkv(batch, q_heads, kv_heads, q_length, kv_length, 128, dtype)
+    q = q * 2
+    k = k * 2
+
+    actual = ck.int8_attention(q, k, v)
+    expected = _sdpa_fp32(q, k, v)
+
+    assert calls == {"int8": 0, "fp8pv": 1}
+    assert actual.shape == expected.shape
+    assert actual.dtype == dtype
+    assert torch.isfinite(actual).all()
+    cosine = torch.nn.functional.cosine_similarity(
+        actual.float().flatten(), expected.flatten(), dim=0
+    )
+    assert _nrmse(actual, expected) < 0.05
+    assert cosine.item() > 0.998
+
+
+@requires_gfx12
+def test_fp8pv_is_deterministic_and_handles_padded_head_dim(monkeypatch):
+    calls = _spy_sdpa_routes(monkeypatch)
+    q, k, v = _qkv(1, 4, 2, 300, 301, 96)  # 96 pads to the 128-wide kernel
+
+    first = ck.int8_attention(q, k, v)
+    second = ck.int8_attention(q, k, v)
+
+    assert calls == {"int8": 0, "fp8pv": 2}
+    assert torch.equal(first, second)
+    assert _nrmse(first, _sdpa_fp32(q, k, v)) < 0.05
+
+
+@requires_gfx12
+def test_fp8pv_zero_values_and_large_dynamic_range():
+    q, k, v = _qkv(1, 2, 2, 130, 200, 128)
+    v[..., :8] = 0  # channels with absmax == 0 must not produce NaN
+    k[..., 150:, :] *= 30  # a few dominant keys force large running-max corrections
+
+    actual = ck.int8_attention(q, k, v)
+
+    assert torch.isfinite(actual).all()
+    assert actual[..., :8].abs().max().item() == 0
+    assert _nrmse(actual, _sdpa_fp32(q, k, v)) < 0.06
+
+
+@pytest.mark.skipif(not _CUDA_READY or not torch.version.hip, reason="requires HIP int8 attention")
+@pytest.mark.parametrize(
+    ("head_dim", "masked", "scale", "arch", "expect_fp8pv"),
+    [
+        (128, False, None, None, True),
+        (96, False, None, None, True),
+        (64, False, None, None, False),
+        (256, False, None, None, False),
+        (128, True, None, None, False),
+        (128, False, -0.1, None, False),
+        (128, False, None, "gfx1100", False),
+        (128, False, None, "gfx1151", False),
+        (128, False, None, "gfx1030", False),
+    ],
+)
+def test_fp8pv_routing_leaves_other_cases_on_int8_path(
+    head_dim, masked, scale, arch, expect_fp8pv, monkeypatch
+):
+    hip = sage_attention_module._hip_backend
+    if expect_fp8pv and not _fp8pv_selected():
+        pytest.skip("requires a gfx12 HIP device")
+    if arch is not None:
+        monkeypatch.setattr(hip, "_gfx_arch", lambda device=None: arch)
+    calls = _spy_sdpa_routes(monkeypatch)
+    q, k, v = _qkv(1, 4, 4, 130, 130, head_dim)
+    mask = torch.zeros(1, 1, 1, 130, device="cuda", dtype=torch.bfloat16) if masked else None
+
+    ck.int8_attention(q, k, v, scale=scale, attn_mask=mask)
+
+    assert calls == {"int8": int(not expect_fp8pv), "fp8pv": int(expect_fp8pv)}
+
+
+@pytest.mark.parametrize(
+    ("arch", "expected"),
+    [
+        ("gfx1200", True),
+        ("gfx1201", True),
+        ("gfx1100", False),
+        ("gfx1151", False),
+        ("gfx1030", False),
+        (None, False),
+    ],
+)
+def test_fp8pv_predicate_by_architecture(arch, expected, monkeypatch):
+    hip = sage_attention_module._hip_backend
+    if hip is None:
+        pytest.skip("requires the HIP backend")
+    monkeypatch.setattr(hip, "_gfx_arch", lambda device=None: arch)
+    q = torch.empty(1, 1, 4, 128)
+
+    assert hip._sage_use_fp8pv(q, None, 0.088) is expected
+    assert not hip._sage_use_fp8pv(q, torch.empty(1), 0.088)
+    assert not hip._sage_use_fp8pv(q, None, -0.088)
+    assert not hip._sage_use_fp8pv(q, None, 0.0)
+    assert not hip._sage_use_fp8pv(torch.empty(1, 1, 4, 64), None, 0.088)

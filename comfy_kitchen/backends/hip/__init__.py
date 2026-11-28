@@ -4238,6 +4238,20 @@ def _sage_dense_mask_buffer(attn_mask: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _sage_use_fp8pv(
+    q: torch.Tensor, attn_mask: torch.Tensor | None, attention_scale: float
+) -> bool:
+    """gfx12 has FP8 WMMA with an FP32 accumulator, which the INT8 PV product
+    lacks. The kernel covers head_dim 128 without a mask; the maximum is taken
+    before scaling, so the softmax scale must be positive."""
+    return (
+        attn_mask is None
+        and q.shape[-1] == 128
+        and attention_scale > 0
+        and _gfx_arch(q.device) in _ARCH_WMMA_GFX12
+    )
+
+
 def sage_int8_sdpa(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -4256,6 +4270,25 @@ def sage_int8_sdpa(
 
     cta_k = _sage_cta_k(head_dim, k.shape[2], attn_mask is not None)
     buffers, anchor_indices = _sage_buffers(q, k, cta_k)
+    if _sage_use_fp8pv(q, attn_mask, attention_scale):
+        _C.sage_sdpa_fp8pv(
+            _dl(q),
+            _dl(k),
+            _dl(v),
+            _dl(output),
+            _dl(buffers["q_int8"]),
+            _dl(buffers["q_scale"]),
+            _dl(buffers["k_int8"]),
+            _dl(buffers["k_scale"]),
+            _dl(buffers["v_int8"]),
+            _dl(buffers["v_scale"]),
+            _dl(anchor_indices),
+            float(attention_scale),
+            DTYPE_TO_CODE[q.dtype],
+            DTYPE_TO_CODE[output_dtype],
+            _stream(q),
+        )
+        return output
     raw_dense_mask = None
     if head_dim <= 128 and _sage_can_fuse_dense_mask(attn_mask):
         raw_dense_mask = attn_mask

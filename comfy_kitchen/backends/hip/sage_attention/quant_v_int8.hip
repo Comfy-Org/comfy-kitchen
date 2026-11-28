@@ -12,6 +12,9 @@
 //
 // One block per (b, h, d_tile) of 8 channels. Pass 1 reduces the per-channel
 // absmax along N with 4x unrolled vector loads, pass 2 quantizes.
+//
+// With Fp8 the same pass writes e4m3 for the gfx12 FP8 PV kernel
+// (fp8pv_attn.hip): the scale is absmax / 448 and the layout is unchanged.
 #include <hip/hip_runtime.h>
 
 #include <stdexcept>
@@ -23,6 +26,18 @@ namespace comfy::hip_backend::sage {
 namespace {
 
 constexpr int kDTile = 8;
+constexpr float kFp8E4m3Max = 448.0f;
+
+// Round to nearest e4m3, returned as the raw byte. Only gfx12 has the converter;
+// the other targets never launch the Fp8 instantiation.
+__forceinline__ __device__ int8_t float_to_fp8_e4m3(float x) {
+#if defined(COMFY_MMA_GFX12)
+    return static_cast<int8_t>(__builtin_amdgcn_cvt_pk_fp8_f32(x, 0.0f, 0, false));
+#else
+    (void)x;
+    return 0;
+#endif
+}
 
 // Eight adjacent channels: 32 bytes for fp32, 16 for the 16-bit types.
 template <typename T>
@@ -46,7 +61,7 @@ __forceinline__ __device__ void load8(const T* p, float* out) {
     }
 }
 
-template <typename T, int Threads, bool Paged = false>
+template <typename T, int Threads, bool Paged = false, bool Fp8 = false>
 __global__ __launch_bounds__(Threads) void quant_v_int8_kernel(
     const T* __restrict__ v, int8_t* __restrict__ out, float* __restrict__ scale_out, int N,
     int padded_N, int H, int D, int64_t stride_b, int64_t stride_h, int64_t stride_n,
@@ -120,7 +135,7 @@ __global__ __launch_bounds__(Threads) void quant_v_int8_kernel(
         float val = 0.0f;
 #pragma unroll
         for (int w = 0; w < kWaves; ++w) val = fmaxf(val, wave_max[threadIdx.x][w]);
-        const float sc = fmaxf(val * (1.0f / kInt8Max), 1e-12f);
+        const float sc = fmaxf(val * (1.0f / (Fp8 ? kFp8E4m3Max : kInt8Max)), 1e-12f);
         scale_out[(static_cast<int64_t>(b) * H + h) * D + d0 + threadIdx.x] = sc;
         inv_scale_shared[threadIdx.x] = 1.0f / sc;
     }
@@ -138,7 +153,8 @@ __global__ __launch_bounds__(Threads) void quant_v_int8_kernel(
         load8<T>(base + static_cast<int64_t>(src) * stride_n, t);
 #pragma unroll
         for (int i = 0; i < kDTile; ++i) {
-            out[(out_row + i) * padded_N + src] = float_to_int8_rn(t[i] * inv_scale[i]);
+            out[(out_row + i) * padded_N + src] = Fp8 ? float_to_fp8_e4m3(t[i] * inv_scale[i])
+                                                       : float_to_int8_rn(t[i] * inv_scale[i]);
         }
     }
 
@@ -150,16 +166,16 @@ __global__ __launch_bounds__(Threads) void quant_v_int8_kernel(
     }
 }
 
-template <typename T>
+template <typename T, bool Fp8>
 void launch_typed(const void* v, void* out, void* scale, int B, int H, int N, int D, int padded_N,
                   int64_t stride_b, int64_t stride_h, int64_t stride_n, hipStream_t stream) {
     const int blocks = B * H * (D / kDTile);
     if (N <= 256) {
-        quant_v_int8_kernel<T, 128><<<blocks, 128, 0, stream>>>(
+        quant_v_int8_kernel<T, 128, false, Fp8><<<blocks, 128, 0, stream>>>(
             static_cast<const T*>(v), static_cast<int8_t*>(out), static_cast<float*>(scale), N,
             padded_N, H, D, stride_b, stride_h, stride_n);
     } else {
-        quant_v_int8_kernel<T, 512><<<blocks, 512, 0, stream>>>(
+        quant_v_int8_kernel<T, 512, false, Fp8><<<blocks, 512, 0, stream>>>(
             static_cast<const T*>(v), static_cast<int8_t*>(out), static_cast<float*>(scale), N,
             padded_N, H, D, stride_b, stride_h, stride_n);
     }
@@ -170,10 +186,10 @@ void launch_typed(const void* v, void* out, void* scale, int B, int H, int N, in
 
 using namespace comfy::hip_backend::sage;
 
-extern "C" void launch_sage_quant_v_int8(const void* v, void* out, void* scale, int B, int H,
-                                         int N, int D, int padded_N, int64_t stride_b,
-                                         int64_t stride_h, int64_t stride_n, int input_dtype_code,
-                                         hipStream_t stream) {
+template <bool Fp8>
+static void launch_quant_v(const void* v, void* out, void* scale, int B, int H, int N, int D,
+                           int padded_N, int64_t stride_b, int64_t stride_h, int64_t stride_n,
+                           int input_dtype_code, hipStream_t stream) {
     // The kernel loads V 16 bytes at a time, so the base pointer and every row
     // offset it can form have to be 16-byte aligned. An extent of one forms no
     // offset, and PyTorch rewrites such a stride to 1 on the way through DLPack
@@ -201,15 +217,15 @@ extern "C" void launch_sage_quant_v_int8(const void* v, void* out, void* scale, 
 
     switch (input_dtype_code) {
         case 0:
-            launch_typed<float>(v, out, scale, B, H, N, D, padded_N, stride_b, stride_h, stride_n,
+            launch_typed<float, Fp8>(v, out, scale, B, H, N, D, padded_N, stride_b, stride_h, stride_n,
                                 stream);
             break;
         case 1:
-            launch_typed<__half>(v, out, scale, B, H, N, D, padded_N, stride_b, stride_h, stride_n,
+            launch_typed<__half, Fp8>(v, out, scale, B, H, N, D, padded_N, stride_b, stride_h, stride_n,
                                  stream);
             break;
         case 2:
-            launch_typed<__bf16>(v, out, scale, B, H, N, D, padded_N, stride_b, stride_h, stride_n,
+            launch_typed<__bf16, Fp8>(v, out, scale, B, H, N, D, padded_N, stride_b, stride_h, stride_n,
                                  stream);
             break;
         default:
@@ -222,6 +238,22 @@ extern "C" void launch_sage_quant_v_int8(const void* v, void* out, void* scale, 
         throw std::runtime_error(std::string("sage int8 V quantize kernel launch failed: ") +
                                  hipGetErrorString(error));
     }
+}
+
+extern "C" void launch_sage_quant_v_int8(const void* v, void* out, void* scale, int B, int H,
+                                         int N, int D, int padded_N, int64_t stride_b,
+                                         int64_t stride_h, int64_t stride_n, int input_dtype_code,
+                                         hipStream_t stream) {
+    launch_quant_v<false>(v, out, scale, B, H, N, D, padded_N, stride_b, stride_h, stride_n,
+                          input_dtype_code, stream);
+}
+
+extern "C" void launch_sage_quant_v_fp8(const void* v, void* out, void* scale, int B, int H,
+                                        int N, int D, int padded_N, int64_t stride_b,
+                                        int64_t stride_h, int64_t stride_n, int input_dtype_code,
+                                        hipStream_t stream) {
+    launch_quant_v<true>(v, out, scale, B, H, N, D, padded_N, stride_b, stride_h, stride_n,
+                         input_dtype_code, stream);
 }
 
 extern "C" void launch_int8_decode_quant_v(
