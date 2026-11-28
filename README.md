@@ -65,16 +65,20 @@ corresponding operator is available.
 
 ## Huawei Ascend backend
 
-Ascend `convrot_w4a4_linear` requires `npu_quant_matmul`, not RotateQuant.
-It preserves the caller's FP32/FP16/BF16 precision during rotation and signed
-INT4 quantization. Activation codes stay in INT8 storage without an intermediate
-pack/unpack; packed weights are unpacked to INT8 for NPU INT32 accumulation.
-The result is then cast and scaled in eager's order. This is not a zero-copy
-packed A4W4 kernel: unpacking has a memory/runtime cost. It avoids silently
-rounding FP32 inputs to BF16 or narrowing FP32/BF16 results through FP16.
-It retains eager's intermediate arithmetic, including FP16 range limitations;
-it does not promise higher precision than the reference. Unsupported calls
-continue to use the existing eager fallback.
+Ascend `convrot_w4a4_linear` rotates FP32, FP16 and BF16 activations in their input dtype.
+On Atlas A2/A3, the optional AscendC extension packs the scaled activations and reads the
+signed-nibble weights directly in a transposed Cube matmul. It returns the INT32 dot before
+the cast, row scale, column scale and optional bias. Weight mutations are visible on the next
+call. The packed route handles K divisible by 64 and N divisible by 16 within its indexing
+limits. Other supported shapes and installations use the existing INT8-container matmul.
+
+To build the extension in a matching PyTorch/torch-npu environment, source the CANN toolkit
+environment and build from this checkout. The tested Atlas A3 stack used CANN 9.0,
+torch 2.7.1 and torch-npu 2.7.1.post4.
+
+```bash
+COMFY_KITCHEN_BUILD_ASCEND=1 python -m pip install --no-build-isolation .
+```
 
 The optional `ascend` backend uses torch-npu operators on Huawei Ascend NPU
 hardware. It is registered only when torch-npu and an Ascend device are
