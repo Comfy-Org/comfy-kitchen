@@ -1892,6 +1892,36 @@ void sol_attn_core_py(
         (int)token_aug, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
+extern "C" cudaError_t launch_fp32_rms_norm(const void*, const float*, void*, int, int, int,
+                                            int, int, float, cudaStream_t);
+
+void fp32_rms_norm(nb::ndarray<nb::device::cuda, nb::ndim<3>> x,
+                   nb::ndarray<nb::device::cuda, float, nb::ndim<1>, nb::c_contig> weight,
+                   nb::ndarray<nb::device::cuda, nb::ndim<3>, nb::c_contig> out,
+                   float eps, uintptr_t stream_ptr) {
+    const size_t h = x.shape(0), l = x.shape(1), d = x.shape(2);
+    if ((d != 128 && d != 6144) || !h || !l || h > INT32_MAX / d / l ||
+        x.stride(2) != 1 || x.dtype().lanes != 1 || map_dtype_to_code(x.dtype()) != 1 || x.dtype() != out.dtype() ||
+        weight.shape(0) != d || out.shape(0) != h || out.shape(1) != l || out.shape(2) != d ||
+        x.device_id() != weight.device_id() || x.device_id() != out.device_id() ||
+        (reinterpret_cast<uintptr_t>(x.data()) | reinterpret_cast<uintptr_t>(out.data())) % 8) {
+        throw std::invalid_argument("fp32_rms_norm: incompatible inputs or output");
+    }
+    int strides[2] = {};
+    int64_t last_offset = d - 1;
+    for (int i = 0; i < 2; ++i) {
+        if (x.shape(i) == 1) continue;
+        const auto stride = x.stride(i);
+        if (stride < 0 || stride % 4 || stride > (INT32_MAX - last_offset) / int64_t(x.shape(i) - 1))
+            throw std::invalid_argument("fp32_rms_norm: unsupported row stride");
+        last_offset += stride * (x.shape(i) - 1);
+        strides[i] = static_cast<int>(stride);
+    }
+    cudaError_t status = launch_fp32_rms_norm(x.data(), weight.data(), out.data(), h, l, d,
+                                              strides[0], strides[1], eps, reinterpret_cast<cudaStream_t>(stream_ptr));
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
 // Nanobind wrapper for fused AdaLN (LayerNorm statistics)
 void adaln(
     nb::ndarray<nb::device::cuda> x,
@@ -5530,6 +5560,10 @@ NB_MODULE(_C, m) {
           nb::arg("eps"),
           nb::arg("dtype_code"),
           nb::arg("stream_ptr"));
+
+    m.def("fp32_rms_norm", &fp32_rms_norm,
+          nb::arg("x").noconvert(), nb::arg("weight").noconvert(), nb::arg("out").noconvert(),
+          nb::arg("eps"), nb::arg("stream_ptr"));
 
     m.def("rms_adaln", &rms_adaln,
           "Fused AdaLN: rmsnorm(x) * (1 + scale) + shift",
