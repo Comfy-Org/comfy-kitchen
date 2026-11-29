@@ -1194,16 +1194,17 @@ class TestNVFP4LinearOperations:
         assert torch.allclose(result, expected, rtol=0.3, atol=0.3)
 
     def test_nvfp4_linear_with_unpadded_out_features_does_not_raise(self):
-        """An out_features that is not a multiple of 16 must fall back, not raise.
+        """An out_features that is not a multiple of 16 must not raise.
 
         The weight is stored padded, so the kernel's N is the padded row count while
-        nn.Linear's bias has the unpadded length. The handler used to validate the
-        bias against the unpadded N -- which is the right check -- and then hand the
-        short tensor to a kernel that indexes the padded N. _bias_operand raises
-        ValueError on that, and ValueError was not in the handler's except clause,
-        so the exception escaped instead of falling back. Popping the handler out of
-        the dispatch table made the same call return the dequantized answer, which is
-        what made it a regression rather than a gap.
+        nn.Linear's bias has the unpadded length. A handler must either zero-extend
+        the bias for the fused kernel or fall back before the kernel indexes it.
+        The handler used to validate the bias against the unpadded N -- which is the
+        right check -- and then hand the short tensor to a kernel that indexes the
+        padded N. _bias_operand raises ValueError on that, and ValueError was not in
+        the handler's except clause, so the exception escaped instead of falling
+        back. Popping the handler out of the dispatch table made the same call return
+        the dequantized answer, which is what made it a regression rather than a gap.
 
         Also covers the sibling gap the same review found: neither the mm nor the
         linear handler checked the SECOND operand's rank, so a 1-D one reached a
@@ -1278,6 +1279,54 @@ class TestNVFP4LinearOperations:
             # Anything else is the fallback path's own complaint, which is the point:
             # the rank is not representable in this layout and dequantize says so.
             pass
+
+    def test_nvfp4_compiled_linear_with_bias_avoids_dequantization(self, monkeypatch):
+        if not TensorCoreNVFP4Layout.supports_fast_matmul():
+            pytest.skip("NVFP4 matmul requires Blackwell")
+        x = QuantizedTensor.from_float(torch.randn(32, 64, device="cuda", dtype=torch.bfloat16),
+                                       "TensorCoreNVFP4Layout")
+        w = QuantizedTensor.from_float(torch.randn(128, 64, device="cuda", dtype=torch.bfloat16),
+                                       "TensorCoreNVFP4Layout")
+        bias = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+        expected = comfy_kitchen.scaled_mm_nvfp4(
+            x._qdata, w._qdata, x._params.scale, w._params.scale,
+            x._params.block_scale, w._params.block_scale, bias=bias,
+        )
+
+        def fail_dequantize(self):
+            pytest.fail("Compiled NVFP4 linear fell back to dequantization")
+
+        monkeypatch.setattr(QuantizedTensor, "dequantize", fail_dequantize)
+        compiled = torch.compile(torch.nn.functional.linear, fullgraph=True)
+        torch.testing.assert_close(compiled(x, w, bias), expected, rtol=0, atol=0)
+
+    def test_nvfp4_compiled_linear_with_unpadded_out_features_stays_fused(self, monkeypatch):
+        from comfy_kitchen.backends import hip as hip_backend
+
+        if not getattr(torch.version, "hip", None) or not hip_backend._is_small_igpu():
+            pytest.skip("HIP iGPU NVFP4 fused path required")
+
+        in_features, out_features = 128, 20
+        x = torch.randn(4, in_features, device="cuda", dtype=torch.bfloat16) * 0.5
+        w = torch.randn(out_features, in_features, device="cuda", dtype=torch.bfloat16) * 0.5
+        bias = torch.randn(out_features, device="cuda", dtype=torch.bfloat16)
+        qt_x = QuantizedTensor.from_float(x, "TensorCoreNVFP4Layout")
+        qt_w = QuantizedTensor.from_float(w, "TensorCoreNVFP4Layout")
+        padded_bias = torch.nn.functional.pad(bias, (0, qt_w._qdata.shape[0] - out_features))
+        expected = comfy_kitchen.scaled_mm_nvfp4(
+            qt_x._qdata, qt_w._qdata, qt_x._params.scale, qt_w._params.scale,
+            qt_x._params.block_scale, qt_w._params.block_scale, bias=padded_bias,
+            out_dtype=torch.bfloat16,
+        )[:4, :out_features]
+
+        def fail_dequantize(self):
+            pytest.fail("Compiled NVFP4 linear fell back to dequantization")
+
+        monkeypatch.setattr(QuantizedTensor, "dequantize", fail_dequantize)
+        compiled = torch.compile(torch.nn.functional.linear, fullgraph=True)
+        result = compiled(qt_x, qt_w, bias)
+        assert result.shape == expected.shape
+        torch.testing.assert_close(result, expected, rtol=0.3, atol=0.3)
 
     def test_nvfp4_linear_output_dtype(self):
         """Test that NVFP4 linear output has correct dtype."""

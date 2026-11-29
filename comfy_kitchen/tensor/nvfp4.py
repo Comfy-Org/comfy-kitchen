@@ -267,83 +267,79 @@ def _handle_nvfp4_mm(qt, args, kwargs):
 
 @register_layout_op(torch.ops.aten.addmm.default, TensorCoreNVFP4Layout)
 def _handle_nvfp4_addmm(qt, args, kwargs):
-    """NVFP4 addmm: output = bias + input @ weight, the form linear takes.
+    """Fuse the default addmm form of linear when the native bias is safe."""
+    bias, a, b = args
+    if (
+        not kwargs
+        and all(isinstance(t, QuantizedTensor) and t._layout_cls == "TensorCoreNVFP4Layout" for t in (a, b))
+        and not isinstance(bias, QuantizedTensor)
+        and a.ndim == b.ndim == 2
+        and not a._params.transposed and b._params.transposed
+        and a.shape[1] == b.shape[0]
+        and bias.ndim == 1 and bias.is_contiguous()
+        and bias.device == a.device == b.device
+        and bias.dtype == a.dtype == b.dtype
+        and bias.dtype in (torch.float16, torch.bfloat16)
+        # cuBLAS consumes the physical output width, including padding.
+        and bias.shape[0] == b.shape[1] == b._qdata.shape[0]
+    ):
+        try:
+            result = ck.scaled_mm_nvfp4(
+                a._qdata, b._qdata,
+                tensor_scale_a=a._params.scale,
+                tensor_scale_b=b._params.scale,
+                block_scale_a=a._params.block_scale,
+                block_scale_b=b._params.block_scale,
+                bias=bias, out_dtype=a.dtype,
+            )
+            return _slice_to_original_shape(result, a.shape[0], b.shape[1])
+        except (RuntimeError, TypeError):
+            pass
+    return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
 
-    This is not an extra entry point so much as the one that runs. `F.linear` on
-    a 2D input with a bias does not dispatch to `aten.linear`: ATen folds it into
-    `addmm` whenever it can, so every biased `nn.Linear` -- which is every
-    Linear in the model being benchmarked -- arrives here and never reaches
-    _handle_nvfp4_linear. Without this handler the NVFP4 fast path is
-    unreachable in practice, not merely unused.
 
-    mat2 is the already-transposed weight, as in _handle_nvfp4_mm, and the
-    kernel's ``a @ b.T`` is what that means.
-    """
-    bias, mat1, mat2 = args[0], args[1], args[2]
+# HIP kernels derive N from the padded weight rows, so on the small iGPU a bias sized
+# to the logical out_features is zero-extended to stay fused. Everything else,
+# including other AMD parts, uses the shared handler above.
+if getattr(torch.version, "hip", None) is not None:
 
-    # Every fallback carries kwargs through. This op's scale arguments are not in
-    # them, but beta/alpha and out_dtype are, and dropping them changes the result
-    # rather than just its spelling.
-    def fallback():
-        return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
+    @register_layout_op(torch.ops.aten.addmm.default, TensorCoreNVFP4Layout)
+    def _handle_nvfp4_addmm_hip(qt, args, kwargs):
+        bias, a, b = args
+        if (
+            isinstance(a, QuantizedTensor) and isinstance(b, QuantizedTensor)
+            and a._layout_cls == "TensorCoreNVFP4Layout" == b._layout_cls
+            and isinstance(bias, torch.Tensor) and not isinstance(bias, QuantizedTensor)
+            and a.ndim == b.ndim == 2 and bias.ndim == 1
+            and bias.is_contiguous() and bias.device == a.device == b.device
+            and bias.numel() == b.shape[1] != b._qdata.shape[0]
+            and not kwargs
+            and not a._params.transposed and b._params.transposed
+            and a.shape[1] == b.shape[0]
+            and bias.dtype == a.dtype == b.dtype
+            and bias.dtype in (torch.float16, torch.bfloat16)
+            and nvfp4_mm_has_fast_path(a._qdata.device.type)
+        ):
+            from ..backends.hip import _is_small_igpu
 
-    if not (isinstance(mat1, QuantizedTensor) and isinstance(mat2, QuantizedTensor)):
-        return fallback()
-    # Both operands. Checking only mat1 left a 1-D mat2 to reach `mat2.shape[1]`,
-    # which is an IndexError -- and eager's answer there is a RuntimeError saying
-    # "Expected 2D tensor", so the caller sees the wrong exception type from the
-    # wrong library.
-    if mat1._qdata.dim() != 2 or mat2._qdata.dim() != 2:
-        return fallback()
-
-    # beta/alpha have no place in a scaled GEMM: the kernel applies exactly one
-    # product scale and adds the bias once. A broadcast addend rather than a
-    # per-column bias is the same kind of request -- the epilogue takes a 1D
-    # bias of length N -- and both fall back.
-    if kwargs.get("beta", 1) != 1 or kwargs.get("alpha", 1) != 1:
-        return fallback()
-    if not (isinstance(bias, torch.Tensor) and bias.dim() == 1):
-        return fallback()
-
-    # See _handle_nvfp4_mm: the gate has to be a Python decision dynamo can
-    # trace, not a caught exception.
-    if not nvfp4_mm_has_fast_path(mat1._qdata.device.type):
-        logger.debug("NVFP4 addmm: no fused scaled GEMM here, falling back to dequantize")
-        return fallback()
-
-    if getattr(mat1._params, "transposed", False) or not getattr(mat2._params, "transposed", False):
-        logger.debug("NVFP4 addmm: unsupported transpose configuration, falling back to dequantize")
-        return fallback()
-
-    input_qdata, scale_a, block_scale_a = TensorCoreNVFP4Layout.get_plain_tensors(mat1)
-    weight_qdata, scale_b, block_scale_b = TensorCoreNVFP4Layout.get_plain_tensors(mat2)
-    out_dtype = kwargs.get("out_dtype", mat1._params.orig_dtype)
-
-    # mat2.shape[1] is the unpadded N; the kernel indexes the padded one. As in
-    # _handle_nvfp4_linear, `bias` stays the caller's for every fallback and
-    # `kernel_bias` is the only thing the kernel sees -- otherwise a bias-free addmm
-    # reads as an unusable bias and silently loses the fused path.
-    kernel_bias = _bias_for_kernel(bias, mat2.shape[1], weight_qdata.shape[0])
-    if bias is not None and kernel_bias is None:
-        return fallback()
-
-    try:
-        result = ck.scaled_mm_nvfp4(
-            input_qdata,
-            weight_qdata,
-            tensor_scale_a=scale_a,
-            tensor_scale_b=scale_b,
-            block_scale_a=block_scale_a,
-            block_scale_b=block_scale_b,
-            bias=kernel_bias,
-            out_dtype=out_dtype,
-        )
-        return _slice_to_original_shape(
-            result, mat1._params.orig_shape[0], mat2._params.orig_shape[1]
-        )
-    except (RuntimeError, TypeError) as e:
-        logger.warning(f"NVFP4 addmm failed: {e}, falling back to dequantization")
-        return fallback()
+            if not _is_small_igpu(a._qdata.device):
+                return _handle_nvfp4_addmm(qt, args, kwargs)
+            kernel_bias = _bias_for_kernel(bias, b.shape[1], b._qdata.shape[0])
+            try:
+                result = ck.scaled_mm_nvfp4(
+                    a._qdata, b._qdata,
+                    tensor_scale_a=a._params.scale,
+                    tensor_scale_b=b._params.scale,
+                    block_scale_a=a._params.block_scale,
+                    block_scale_b=b._params.block_scale,
+                    bias=kernel_bias, out_dtype=a.dtype,
+                )
+                return _slice_to_original_shape(
+                    result, a._params.orig_shape[0], b._params.orig_shape[1]
+                )
+            except (RuntimeError, TypeError):
+                pass
+        return _handle_nvfp4_addmm(qt, args, kwargs)
 
 
 @register_layout_op(torch.ops.aten.linear.default, TensorCoreNVFP4Layout)
