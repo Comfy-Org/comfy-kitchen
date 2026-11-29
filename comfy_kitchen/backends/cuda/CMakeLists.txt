@@ -150,6 +150,7 @@ set(CUDA_SOURCES
     ops/w4a8_gemm.cu
     ops/memmove.cu
     ops/adaln.cu
+    ops/fp32_rms_norm.cu
     ops/flash_decode.cu
     ops/gated_delta.cu
     ops/delaunay3d.cu
