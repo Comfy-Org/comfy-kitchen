@@ -181,6 +181,24 @@ class TestDequantizePerTensorFP8:
             assert result.dtype == output_dtype
             assert result.device == x_fp8.device
 
+    @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+    @pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+    @pytest.mark.parametrize("output_dtype", [torch.float16, torch.bfloat16, torch.float32])
+    def test_dequantize_fp8_mps_matches_cpu(self, fp8_dtype, output_dtype):
+        x = torch.arange(256, dtype=torch.uint8).view(fp8_dtype).reshape(16, 16)
+        scale = torch.tensor([0.37])
+
+        with ck.use_backend("eager"):
+            ref = ck.dequantize_per_tensor_fp8(x, scale, output_type=output_dtype)
+            result = ck.dequantize_per_tensor_fp8(
+                x.to("mps"), scale.to("mps"), output_type=output_dtype
+            )
+
+        assert result.device.type == "mps"
+        assert result.dtype == output_dtype
+        assert torch.equal(result.cpu().isnan(), ref.isnan())
+        assert torch.equal(result.cpu().nan_to_num(), ref.nan_to_num())
+
 
 # =============================================================================
 # NVFP4 Quantization Tests
