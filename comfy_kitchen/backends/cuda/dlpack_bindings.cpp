@@ -3738,11 +3738,11 @@ bool w4a8_codebook_mma_linear(
     const int64_t in_width = comfy::input_act_width(static_cast<int>(act_code));
     const int64_t N = s_channel.size();
     const int input_dtype_code = map_dtype_to_code(input.dtype());
-    if (M > 8 || convrot_group_size <= 0 || K % convrot_group_size != 0
+    if (M > 16 || convrot_group_size <= 0 || K % convrot_group_size != 0
             || input.shape(0) != M || input.shape(1) != K * in_width
             || xs.shape(0) != M || xs.shape(1) != 1
             || N % 16 != 0 || K % G != 0)
-        throw std::runtime_error("w4a8_codebook_mma_linear shape mismatch or M > 8");
+        throw std::runtime_error("w4a8_codebook_mma_linear shape mismatch or M > 16");
     // record stream size implies the code width: 224-byte records at 3 bits, 288 at 4, 352 at 5, 416 at 6
     const int64_t bits = w4a8_mma_bits_from_size(static_cast<int64_t>(weight.size()), N, K);
     if (bits == 0)

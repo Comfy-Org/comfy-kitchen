@@ -2705,11 +2705,11 @@ def w4a8_packed_linear(
     k = x.shape[-1] // _input_act_width(input_act)
     fuse_act = (
         input_act is not None
-        and x.numel() <= 8 * x.shape[-1]
+        and x.numel() <= 16 * x.shape[-1]
         and _w4a8_cluster_quantizer_ok(k, input_act, x.device)
     ) or (
         input_act is not None
-        and x.numel() > 8 * x.shape[-1]
+        and x.numel() > 16 * x.shape[-1]
         and _w4a8_chunked_act_fusable(x, input_act, convrot_groupsize)
     )
     if input_act is not None and not fuse_act:
@@ -2730,7 +2730,7 @@ def w4a8_packed_linear(
     x_2d = x.reshape(-1, x.shape[-1]).contiguous()
     m = x_2d.shape[0]
     if residual is not None and not (
-        m <= 8 and residual.numel() == m * n and residual_scale.numel() == n
+        m <= 16 and residual.numel() == m * n and residual_scale.numel() == n
     ):
         return _apply_residual(
             w4a8_packed_linear(
@@ -2744,7 +2744,7 @@ def w4a8_packed_linear(
     xq = torch.empty(m, k, dtype=torch.int8, device=x.device)
     xs = torch.empty(m, 1, dtype=torch.float32, device=x.device)
     out = torch.empty(m, n, dtype=out_dtype, device=x.device)
-    if m <= 8:
+    if m <= 16:
         stream_codebook = None
         # A captured call retains tensor addresses. copy_ updates codebook in
         # place and rebinds decode_lut, so graph replays must read codebook.
