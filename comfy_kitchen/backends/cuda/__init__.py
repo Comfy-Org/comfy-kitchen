@@ -2590,6 +2590,7 @@ def w4a8_int8_linear(
     if (
         _W4A8_CHUNKED
         and m <= 8
+        and _w4a8_fused_quant_fits(x_2d, k)
         and correction is None
         and s_rel.dtype == torch.float8_e4m3fn
         and group_size >= 16
@@ -2806,6 +2807,13 @@ def _w4a8_chunked_act_fusable(x: torch.Tensor, input_act: str | None, convrot_gr
     return _w4a8_fast_act_ok(x, x.numel() // x.shape[-1], x.shape[-1] // _input_act_width(input_act), convrot_groupsize)
 
 
+def _w4a8_fused_quant_fits(x, k):
+    if x.shape[0] <= 8 and k <= 24576:
+        return True
+    shared_bytes = (k + (2048 if k > 5120 else 512)) * 4
+    return shared_bytes < _max_dynamic_shared_memory_per_block(x)
+
+
 def _w4a8_linear_chunked(
     x_2d, qdata, s_rel, s_channel, codebook, bias_arg, xq, xs, out,
     convrot_groupsize, group_size, mma_packed,
@@ -2833,6 +2841,8 @@ def _w4a8_linear_chunked(
         xq, xs = quantize_int8_rowwise_convrot64(
             x_2d, convrot_groupsize, input_act=input_act,
             input_act_weight=input_act_weight, input_act_eps=input_act_eps)
+    elif not _w4a8_fused_quant_fits(x_2d, k):
+        xq, xs = quantize_int8_convrot_staged(x_2d, convrot_groupsize)
     elif hasattr(_C, "w4a8_codebook_linear_chunked"):
         used = _C.w4a8_codebook_linear_chunked(
             _wrap_for_dlpack(x_2d),
