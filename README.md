@@ -72,14 +72,6 @@ the cast, row scale, column scale and optional bias. Weight mutations are visibl
 call. The packed route handles K divisible by 64 and N divisible by 16 within its indexing
 limits. Other supported shapes and installations use the existing INT8-container matmul.
 
-To build the extension in a matching PyTorch/torch-npu environment, source the CANN toolkit
-environment and build from this checkout. The tested Atlas A3 stack used CANN 9.0,
-torch 2.7.1 and torch-npu 2.7.1.post4.
-
-```bash
-COMFY_KITCHEN_BUILD_ASCEND=1 python -m pip install --no-build-isolation .
-```
-
 The optional `ascend` backend uses torch-npu operators on Huawei Ascend NPU
 hardware. It is registered only when torch-npu and an Ascend device are
 available, so comfy-kitchen keeps importing normally on CPU, CUDA, HIP, and XPU
