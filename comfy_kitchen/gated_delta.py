@@ -15,8 +15,8 @@ _MAX_STEPS = 8
 # budget, so the shmem check alone waves V100 through to a rejected launch.
 _NATIVE_MINIMUM_CAPABILITY = (7, 5)
 _device_optin: dict[int, int] = {}
-SLOT_MAX = 8  # token slots per deferred side buffer; verify steps run S <= SLOT_MAX tokens
-CTL_INTS = 2 + 3 * SLOT_MAX  # ctl = {pending, parity, slot[8], parent[8], prog[8]}
+SLOT_MAX = 8 if _hip_backend is not None else 16
+CTL_INTS = 2 + 3 * SLOT_MAX  # ctl = {pending, parity, slot[], parent[], prog[]}
 
 
 def _fused_shmem_bytes(key_head_dim: int, value_head_dim: int) -> int:
