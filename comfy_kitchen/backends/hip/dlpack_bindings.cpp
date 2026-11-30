@@ -2174,23 +2174,32 @@ void sage_sdpa_quantize(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::n
                         nb::ndarray<> q_scale, nb::ndarray<> k_int8, nb::ndarray<> k_scale,
                         nb::ndarray<> v_int8, nb::ndarray<> v_scale,
                         nb::ndarray<> anchor_indices, int cta_k, int input_dtype_code,
-                        uintptr_t stream_ptr) {
+                        uintptr_t stream_ptr, bool fp8_v = false) {
     constexpr const char* kFn = "sage_sdpa_quantize";
     sage_check_shapes(q, k, v, kFn);
     sage_check_cta_k(cta_k, kFn);
+    if (fp8_v && (q.shape(3) != 128 || cta_k != kSageCtaK)) {
+        throw std::runtime_error(std::string(kFn) +
+                                 ": FP8 V is packed for the head_dim 128, cta_k 64 kernel only");
+    }
     sage_quantize(q, k, v, q_int8, q_scale, k_int8, k_scale, v_int8, v_scale, anchor_indices,
-                  input_dtype_code, cta_k, reinterpret_cast<hipStream_t>(stream_ptr), kFn);
+                  input_dtype_code, cta_k, reinterpret_cast<hipStream_t>(stream_ptr), kFn,
+                  nullptr, fp8_v);
     check_hip_launch();
 }
 
-// Attention half of the split API, over the packed layouts sage_sdpa_quantize
-// produced. No floating-point q, k or v is retained or reconstructed.
-void sage_sdpa_prequantized(nb::ndarray<> q_int8, nb::ndarray<> k_int8, nb::ndarray<> v_int8,
-                            nb::ndarray<> o, nb::ndarray<> q_scale, nb::ndarray<> k_scale,
-                            nb::ndarray<> v_scale, int cta_k, float sm_scale,
-                            int output_dtype_code, uintptr_t stream_ptr,
-                            OptArray attn_mask = std::nullopt) {
-    constexpr const char* kFn = "sage_sdpa_prequantized";
+struct SagePackedDims {
+    int batch, q_heads, kv_heads, qo_len, kv_len, head_dim;
+};
+
+static SagePackedDims sage_check_prequantized(const nb::ndarray<>& q_int8,
+                                              const nb::ndarray<>& k_int8,
+                                              const nb::ndarray<>& v_int8,
+                                              const nb::ndarray<>& o,
+                                              const nb::ndarray<>& q_scale,
+                                              const nb::ndarray<>& k_scale,
+                                              const nb::ndarray<>& v_scale, int cta_k,
+                                              const char* kFn) {
     if (q_int8.ndim() != 4 || k_int8.ndim() != 4 || o.ndim() != 4 || v_int8.ndim() != 2) {
         throw std::runtime_error(std::string(kFn) +
                                  ": q, k and o must be 4D and packed v must be 2D");
@@ -2224,10 +2233,43 @@ void sage_sdpa_prequantized(nb::ndarray<> q_int8, nb::ndarray<> k_int8, nb::ndar
                                  std::to_string(v_int8.shape(1)) + " does not match cta_k " +
                                  std::to_string(cta_k));
     }
+    return {batch, q_heads, kv_heads, qo_len, kv_len, head_dim};
+}
 
-    sage_attend(q_int8, k_int8, v_int8, o, q_scale, k_scale, v_scale, attn_mask, batch, q_heads,
-                kv_heads, qo_len, kv_len, head_dim, cta_k, sm_scale, output_dtype_code,
-                reinterpret_cast<hipStream_t>(stream_ptr), kFn);
+// Attention half of the split API, over the packed layouts sage_sdpa_quantize
+// produced. No floating-point q, k or v is retained or reconstructed.
+void sage_sdpa_prequantized(nb::ndarray<> q_int8, nb::ndarray<> k_int8, nb::ndarray<> v_int8,
+                            nb::ndarray<> o, nb::ndarray<> q_scale, nb::ndarray<> k_scale,
+                            nb::ndarray<> v_scale, int cta_k, float sm_scale,
+                            int output_dtype_code, uintptr_t stream_ptr,
+                            OptArray attn_mask = std::nullopt) {
+    constexpr const char* kFn = "sage_sdpa_prequantized";
+    const SagePackedDims d = sage_check_prequantized(q_int8, k_int8, v_int8, o, q_scale, k_scale,
+                                                     v_scale, cta_k, kFn);
+    sage_attend(q_int8, k_int8, v_int8, o, q_scale, k_scale, v_scale, attn_mask, d.batch,
+                d.q_heads, d.kv_heads, d.qo_len, d.kv_len, d.head_dim, cta_k, sm_scale,
+                output_dtype_code, reinterpret_cast<hipStream_t>(stream_ptr), kFn);
+}
+
+// FP8 PV half of the split API: v_int8 holds the e4m3 bytes sage_sdpa_quantize
+// wrote with fp8_v, so the result matches sage_sdpa_fp8pv bit for bit.
+void sage_sdpa_prequantized_fp8pv(nb::ndarray<> q_int8, nb::ndarray<> k_int8,
+                                  nb::ndarray<> v_fp8, nb::ndarray<> o, nb::ndarray<> q_scale,
+                                  nb::ndarray<> k_scale, nb::ndarray<> v_scale, float sm_scale,
+                                  int output_dtype_code, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sage_sdpa_prequantized_fp8pv";
+    const SagePackedDims d = sage_check_prequantized(q_int8, k_int8, v_fp8, o, q_scale, k_scale,
+                                                     v_scale, kSageCtaK, kFn);
+    if (d.head_dim != 128) {
+        throw std::runtime_error(std::string(kFn) + ": head_dim must be 128");
+    }
+    sage_check_output(o, d.batch, d.q_heads, d.qo_len, d.head_dim, output_dtype_code, kFn);
+    launch_sage_fp8pv_attn(q_int8.data(), k_int8.data(), v_fp8.data(), o.data(), q_scale.data(),
+                           k_scale.data(), v_scale.data(), d.batch, d.qo_len, d.kv_len,
+                           sage_padded_q(d.qo_len), sage_padded_k(d.kv_len, kSageCtaK),
+                           d.q_heads, d.kv_heads, sm_scale, output_dtype_code,
+                           reinterpret_cast<hipStream_t>(stream_ptr));
+    check_hip_launch();
 }
 
 // BF16 decode attention. Every extent below is derived from the operands rather
@@ -3537,11 +3579,15 @@ NB_MODULE(_C, m) {
     m.def("sage_sdpa_quantize", &sage_sdpa_quantize, nb::arg("q"), nb::arg("k"), nb::arg("v"),
           nb::arg("q_int8"), nb::arg("q_scale"), nb::arg("k_int8"), nb::arg("k_scale"),
           nb::arg("v_int8"), nb::arg("v_scale"), nb::arg("anchor_indices"), nb::arg("cta_k"),
-          nb::arg("input_dtype_code"), nb::arg("stream_ptr"));
+          nb::arg("input_dtype_code"), nb::arg("stream_ptr"), nb::arg("fp8_v") = false);
     m.def("sage_sdpa_prequantized", &sage_sdpa_prequantized, nb::arg("q_int8"), nb::arg("k_int8"),
           nb::arg("v_int8"), nb::arg("o"), nb::arg("q_scale"), nb::arg("k_scale"),
           nb::arg("v_scale"), nb::arg("cta_k"), nb::arg("sm_scale"),
           nb::arg("output_dtype_code"), nb::arg("stream_ptr"), nb::arg("attn_mask") = nb::none());
+    m.def("sage_sdpa_prequantized_fp8pv", &sage_sdpa_prequantized_fp8pv, nb::arg("q_int8"),
+          nb::arg("k_int8"), nb::arg("v_fp8"), nb::arg("o"), nb::arg("q_scale"),
+          nb::arg("k_scale"), nb::arg("v_scale"), nb::arg("sm_scale"),
+          nb::arg("output_dtype_code"), nb::arg("stream_ptr"));
     m.def("adaln", &adaln);
     m.def("rms_adaln", &rms_adaln);
     m.def("group_norm_silu_pad3d", &group_norm_silu_pad3d, nb::arg("x"), nb::arg("weight").none(),

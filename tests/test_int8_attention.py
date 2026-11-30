@@ -52,7 +52,7 @@ def _nrmse_limit(head_dim=128, fp8pv=True):
 
 @pytest.fixture
 def int8_pv_path(monkeypatch):
-    """Force the INT8 PV route; the split quantize/attend API only implements that one."""
+    """Force the INT8 PV route on both the fused and the split API."""
     hip = sage_attention_module._hip_backend
     if hip is not None:
         monkeypatch.setattr(hip, "_sage_use_fp8pv", lambda *args, **kwargs: False)
@@ -1230,6 +1230,24 @@ def _spy_sdpa_routes(monkeypatch):
     return calls
 
 
+def _spy_split_routes(monkeypatch):
+    hip = sage_attention_module._hip_backend
+    calls = {"int8": 0, "fp8pv": 0}
+
+    def wrap(name, key):
+        real = getattr(hip._C, name)
+
+        def spy(*args, **kwargs):
+            calls[key] += 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(hip._C, name, spy)
+
+    wrap("sage_sdpa_prequantized", "int8")
+    wrap("sage_sdpa_prequantized_fp8pv", "fp8pv")
+    return calls
+
+
 @requires_gfx12
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
@@ -1291,6 +1309,61 @@ def test_fp8pv_zero_values_and_large_dynamic_range():
     assert torch.isfinite(actual).all()
     assert actual[..., :8].abs().max().item() == 0
     assert _nrmse(actual, _sdpa_fp32(q, k, v)) < 0.06
+
+
+@requires_gfx12
+@pytest.mark.parametrize(
+    ("batch", "q_heads", "kv_heads", "q_length", "kv_length", "head_dim"),
+    [
+        (1, 4, 4, 513, 1536, 128),
+        (2, 8, 4, 1000, 777, 128),  # GQA, tails on both lengths
+        (1, 2, 1, 33, 31, 128),
+        (1, 4, 2, 300, 301, 96),  # padded to the 128-wide kernel
+    ],
+)
+def test_fp8pv_prequantized_is_bitwise_identical_to_fused(
+    batch, q_heads, kv_heads, q_length, kv_length, head_dim, monkeypatch
+):
+    torch.manual_seed(11)
+    q, k, v = _qkv(batch, q_heads, kv_heads, q_length, kv_length, head_dim)
+    expected = ck.int8_attention(q, k, v)
+    calls = _spy_split_routes(monkeypatch)
+
+    quantized = ck.prequantize_int8_attention(q, k, v)
+    del q, k, v
+    gc.collect()
+    torch.empty(64 * 1024 * 1024, dtype=torch.uint8, device="cuda").fill_(0xA5)
+    actual = ck.int8_attention_from_prequantized(quantized)
+
+    assert quantized.v.dtype == torch.float8_e4m3fn
+    assert calls == {"int8": 0, "fp8pv": 1}
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not _CUDA_READY or not torch.version.hip, reason="requires HIP int8 attention")
+@pytest.mark.parametrize(
+    ("head_dim", "masked", "scale", "expect_fp8pv"),
+    [
+        (128, False, None, True),
+        (64, False, None, False),
+        (256, False, None, False),
+        (128, True, None, False),
+        (128, False, -0.1, False),
+    ],
+)
+def test_fp8pv_split_routing_matches_fused(head_dim, masked, scale, expect_fp8pv, monkeypatch):
+    if expect_fp8pv and not _fp8pv_selected():
+        pytest.skip("requires a gfx12 HIP device")
+    calls = _spy_split_routes(monkeypatch)
+    q, k, v = _qkv(1, 4, 4, 130, 130, head_dim)
+    mask = torch.zeros(1, 1, 1, 130, device="cuda", dtype=torch.bfloat16) if masked else None
+
+    quantized = ck.prequantize_int8_attention(q, k, v, scale=scale, attn_mask=mask)
+    ck.int8_attention_from_prequantized(quantized)
+
+    fp8 = expect_fp8pv and _fp8pv_selected(head_dim)
+    assert quantized.v.dtype == (torch.float8_e4m3fn if fp8 else torch.int8)
+    assert calls == {"int8": int(not fp8), "fp8pv": int(fp8)}
 
 
 @pytest.mark.skipif(not _CUDA_READY or not torch.version.hip, reason="requires HIP int8 attention")

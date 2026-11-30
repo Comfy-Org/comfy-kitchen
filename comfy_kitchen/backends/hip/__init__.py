@@ -4322,8 +4322,10 @@ def sage_int8_quantize(
     v: torch.Tensor,
     *,
     cta_k: int = _SAGE_CTA_K,
+    fp8_v: bool = False,
 ) -> dict:
-    """Quantize q, k and v without allocating the attention output."""
+    """Quantize q, k and v without allocating the attention output. With fp8_v,
+    V is packed as e4m3 for the FP8 PV kernel and returned as float8_e4m3fn."""
     buffers, anchor_indices = _sage_buffers(q, k, cta_k)
     _C.sage_sdpa_quantize(
         _dl(q),
@@ -4339,7 +4341,10 @@ def sage_int8_quantize(
         cta_k,
         DTYPE_TO_CODE[q.dtype],
         _stream(q),
+        fp8_v,
     )
+    if fp8_v:
+        buffers["v_int8"] = buffers["v_int8"].view(torch.float8_e4m3fn)
     return buffers
 
 
@@ -4361,6 +4366,22 @@ def sage_int8_attend(
     output = torch.empty(
         batch, q_heads, q_length, head_dim, dtype=output_dtype, device=q_int8.device
     )
+    if v_int8.dtype == torch.float8_e4m3fn:
+        if attn_mask is not None:
+            raise ValueError("FP8-packed V has no masked attention kernel")
+        _C.sage_sdpa_prequantized_fp8pv(
+            _dl(q_int8),
+            _dl(k_int8),
+            _dl(v_int8.view(torch.int8)),
+            _dl(output),
+            _dl(q_scale),
+            _dl(k_scale),
+            _dl(v_scale),
+            float(attention_scale),
+            DTYPE_TO_CODE[output_dtype],
+            _stream(q_int8),
+        )
+        return output
     _C.sage_sdpa_prequantized(
         _dl(q_int8),
         _dl(k_int8),
