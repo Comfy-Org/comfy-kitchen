@@ -23,7 +23,7 @@
 namespace comfy {
 namespace {
 // Identical group ownership and arithmetic on every GPU.
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
+#ifdef COMFY_BUILD_QUANTIZERS
 template <typename Input, int V, bool Masked, bool HiFirst>
 __global__ void
 quantize_nvfp4_kernel(const Input *input, const float *global_scale,
@@ -75,6 +75,7 @@ quantize_nvfp4_kernel(const Input *input, const float *global_scale,
 }
 #endif
 
+#if !defined(COMFY_BUILD_QUANTIZERS)
 // Keep the existing four-value decode kernel on every GPU.
 constexpr unsigned int kValsPerThread = 4;
 template <
@@ -187,8 +188,10 @@ __global__ void dequantize_nvfp4_kernel(
         }
     }
 }
+#endif
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
+
+#ifdef COMFY_BUILD_QUANTIZERS
 template <typename Input, int V>
 void launch_nvfp4_quantization(const void *input, const void *global_scale,
                                void *output, void *scales, int64_t rows,
@@ -244,6 +247,7 @@ void dispatch_nvfp4_quantization(const void *input, const void *global_scale,
 }
 #endif
 
+#if !defined(COMFY_BUILD_QUANTIZERS)
 template <typename Output>
 void dispatch_nvfp4_dequantization(const void *input, const void *global_scale,
                                    const void *scales, void *output,
@@ -275,11 +279,18 @@ void dispatch_nvfp4_dequantization(const void *input, const void *global_scale,
   }
 #undef LAUNCH
 }
+#endif
+
 } // namespace
 } // namespace comfy
 
 extern "C" {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
+#ifdef COMFY_BUILD_QUANTIZERS
+cudaError_t nvfp4_quantizer_status() {
+  cudaFuncAttributes attributes{};
+  return cudaFuncGetAttributes(&attributes, comfy::quantize_nvfp4_kernel<__half, 16, false, true>);
+}
+
 void launch_quantize_nvfp4_kernel(const void *input, const void *global_scale,
                                   void *output, void *scales, int64_t rows,
                                   int64_t columns, int64_t original_rows,
@@ -300,8 +311,7 @@ void launch_quantize_nvfp4_kernel(const void *input, const void *global_scale,
   });
   CUDA_CHECK(cudaGetLastError());
 }
-#endif
-
+#else
 void launch_dequantize_nvfp4_kernel(const void *input, const void *global_scale,
                                     const void *scales, void *output,
                                     int64_t rows, int64_t columns, int dtype,
@@ -318,4 +328,6 @@ void launch_dequantize_nvfp4_kernel(const void *input, const void *global_scale,
   });
   CUDA_CHECK(cudaGetLastError());
 }
+#endif
+
 } // extern "C"

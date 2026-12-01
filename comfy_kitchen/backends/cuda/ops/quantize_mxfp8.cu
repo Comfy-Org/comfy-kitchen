@@ -19,7 +19,6 @@
 #include "utils.cuh"
 #include <stdexcept>
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
 namespace comfy {
 namespace {
 template <typename Input, int V, bool Masked>
@@ -100,6 +99,11 @@ void launch_mxfp8_quantization(const void *input, void *output, void *scales,
 } // namespace
 } // namespace comfy
 
+extern "C" cudaError_t mxfp8_quantizer_status() {
+  cudaFuncAttributes attributes{};
+  return cudaFuncGetAttributes(&attributes, comfy::quantize_mxfp8_kernel<__half, 16, false>);
+}
+
 extern "C" void launch_quantize_mxfp8_kernel(const void *input, void *output,
                                              void *scales, int64_t rows,
                                              int64_t columns,
@@ -119,4 +123,3 @@ extern "C" void launch_quantize_mxfp8_kernel(const void *input, void *output,
   });
   CUDA_CHECK(cudaGetLastError());
 }
-#endif
