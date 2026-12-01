@@ -54,6 +54,9 @@ class Int8DecodeCache:
         batch, heads, seq, dim = query.shape
         kv_heads = self.key.shape[2]
         rows = heads // kv_heads * seq
+        if rows > 64 and seq > 1:
+            chunks = [self.attend(q, length) for q in query.split(max(1, 64 // (heads // kv_heads)), dim=2)]
+            return torch.cat([out for out, _ in chunks], dim=1), torch.cat([lse for _, lse in chunks], dim=2)
         q = query.reshape(batch, kv_heads, rows, dim).contiguous()
         qi = torch.empty_like(q, dtype=torch.int8)
         qs = torch.empty((batch, kv_heads, 64), dtype=torch.float32, device=q.device)
