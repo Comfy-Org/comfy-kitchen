@@ -97,11 +97,10 @@ def test_rocm_device_with_matching_capability(monkeypatch):
 
 
 def test_writer_selection():
-    assert not _single_writer("NVIDIA RTX PRO 2000 Blackwell", 4352, 24)
-    assert _single_writer("NVIDIA RTX PRO 2000 Blackwell", 22563, 56)
-    assert not _single_writer("NVIDIA GeForce RTX 5080", 16481, 56)
-    assert not _single_writer("NVIDIA GB10", 32768, 1)
-    assert _single_writer("NVIDIA RTX PRO 6000 Blackwell", 16481, 56)
+    assert not _single_writer("NVIDIA RTX PRO 2000 Blackwell")
+    assert _single_writer("NVIDIA GeForce RTX 5080")
+    assert _single_writer("NVIDIA GB10")
+    assert _single_writer("NVIDIA RTX PRO 6000 Blackwell")
 
 
 @pytest.mark.cuda
@@ -211,11 +210,32 @@ def test_native_calls_on_separate_streams():
 def test_dynamic_compile_routes_adjacent_lengths():
     compiled = torch.compile(ck.deco_attention, fullgraph=True, dynamic=True, backend="eager")
     x = torch.randn(1, 8, 4097, 128, device="cuda", dtype=torch.bfloat16)
-    for sequence in (4096, 4097, 4096):
+    for sequence in (4096, 4097, 4095, 4096):
         q = x[:, :, :sequence]
         expected = (
-            ck.deco_attention(q, q, q)
-            if sequence == 4096
-            else functional.scaled_dot_product_attention(q, q, q)
+            functional.scaled_dot_product_attention(q, q, q)
+            if sequence < 4096
+            else ck.deco_attention(q, q, q)
         )
-        assert torch.equal(compiled(q, q, q), expected)
+        result = compiled(q, q, q)
+        if sequence >= 4096:
+            assert result.transpose(1, 2).is_contiguous()
+        assert torch.equal(result, expected)
+
+
+@pytest.mark.cuda
+@requires_deco
+@pytest.mark.parametrize(
+    ("heads", "sequence"), [(3, 4097), (3, 4225), (3, 4353), (3, 4481), (128, 4096)]
+)
+def test_runtime_geometry(heads, sequence):
+    torch.manual_seed(7)
+    q, k, v = (
+        torch.randn(1, heads, sequence, 128, dtype=torch.bfloat16, device="cuda")
+        for _ in range(3)
+    )
+    out = ck.deco_attention(q, k, v)
+    assert out.transpose(1, 2).is_contiguous()
+    ref = functional.scaled_dot_product_attention(q[:, :, ::256].float(), k.float(), v.float())
+    actual = out[:, :, ::256].float()
+    assert functional.cosine_similarity(actual.flatten(), ref.flatten(), dim=0) > 0.95

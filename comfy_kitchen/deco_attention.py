@@ -14,18 +14,10 @@ from .backends import cuda
 from .registry import registry
 
 
-# Older extensions lack the catalog for this forward signature. Keeping it in
-# Python also lets Dynamo specialize without calling nanobind while tracing.
-_ARCHITECTURES, _SHAPES = getattr(cuda._C, "deco_attention_kernels", ((), ()))
-
-
-def _has_kernel(sequence: int, heads: int) -> bool:
-    # Short-circuit on the head count before testing symbolic sequence lengths.
-    # Tuple membership creates a large compound guard in dynamic torch.compile.
-    for supported_sequence, supported_heads in _SHAPES:
-        if heads == supported_heads and sequence == supported_sequence:
-            return True
-    return False
+# Older extensions only implement exact-shape dispatch.
+_ARCHITECTURES, _MIN_SEQUENCE, _MAX_SEQUENCE, _MAX_HEADS = getattr(
+    cuda._C, "deco_attention_geometry", ((), 0, 0, 0)
+)
 
 
 def is_available(device: torch.device | str | None = None) -> bool:
@@ -40,12 +32,8 @@ def is_available(device: torch.device | str | None = None) -> bool:
     )
 
 
-def _single_writer(name: str, sequence: int, heads: int) -> bool:
-    if "RTX PRO 2000" in name:
-        return (sequence, heads) in ((8704, 24), (22563, 56), (27280, 24))
-    if "RTX 5080" in name:
-        return (sequence, heads) != (16481, 56)
-    return not ("GB10" in name and (sequence, heads) == (32768, 1))
+def _single_writer(name: str) -> bool:
+    return "RTX PRO 2000" not in name
 
 
 @cache
@@ -87,7 +75,7 @@ def _sampling_constants(sequence: int, device: torch.device, tagged: bool):
 def _launch_options(sequence, heads, device):
     return (
         cuda._C.deco_attention_workspace_size(sequence, heads, device.index),
-        _single_writer(torch.cuda.get_device_name(device), sequence, heads),
+        _single_writer(torch.cuda.get_device_name(device)),
     )
 
 
@@ -179,7 +167,8 @@ def deco_attention(
         and q.ndim == 4
         and q.shape[0] == 1
         and q.shape[-1] == 128
-        and _has_kernel(q.shape[2], q.shape[1])
+        and _MIN_SEQUENCE <= q.shape[2] <= _MAX_SEQUENCE
+        and 1 <= q.shape[1] <= _MAX_HEADS
         and q.shape == k.shape == v.shape
         and all(
             t.stride(-1) == 1

@@ -3,7 +3,6 @@
 #pragma once
 #include <cuda_runtime.h>
 #include <cstdint>
-#include <climits>
 #include <cutlass/arch/barrier.h>
 
 #include "launch.h"
@@ -14,14 +13,13 @@
 namespace comfy_deco::detail {
 // Per-thread operands mirror the warp-level MMA register fragments. All array
 // accesses in the hot loop must be statically resolved to avoid local memory.
-template <int Sequence, int Heads>
 struct Registers {
     uint32_t qa[3][4], qsf[3], Pst[12], Mlo[2];
     float O[64], anchor[2], lsum[2], thr[2];
     float c, M, vscale;
     int safe, t, par;
     int ldsm_off, ksf_lane, vsf_lane, vm_lane, vm_mh, vm_pb;
-    static constexpr int S = Sequence, H = Heads;
+    int sequence, heads;
 };
 
 constexpr int smem_mean_offset = 4 * layout::mean_offset;
@@ -93,10 +91,10 @@ __device__ __forceinline__ void release(const Ring& ring, int previous_tile, int
         }
     }
 }
-template <int Stage, bool Masked, class State>
-__device__ __forceinline__ void step(State& st, const Ring& ring, int tile, int phase) {
+template <int Stage, bool Masked>
+__device__ __forceinline__ void step(Registers& st, const Ring& ring, int tile, int phase) {
     constexpr int Prev = (Stage + 3) & 3;
-    const int valid = Masked ? 1 + (State::S - 1) % 128 : 128;
+    const int valid = Masked ? 1 + (st.sequence - 1) % 128 : 128;
     cutlass::arch::ClusterBarrier::wait(ring.barrier(full_offset, Stage), phase);
     Fragment early_q[4], early_v[4];
     const uint32_t qs = ring.addr(Stage * layout::mean_offset);
@@ -114,8 +112,8 @@ __device__ __forceinline__ void step(State& st, const Ring& ring, int tile, int 
     release<Prev>(ring, tile - 1, phase ^ (Stage == 0));
     softmax<Masked, (Stage & 1) != 0>(st, scores, valid);
 }
-template <int Stage, class State>
-__device__ __forceinline__ void finish(State& st, const Ring& ring) {
+template <int Stage>
+__device__ __forceinline__ void finish(Registers& st, const Ring& ring) {
     Fragment early_v[4];
     const uint32_t vs = ring.addr(Stage * layout::mean_offset);
     preload(st, vs + layout::value_offset, early_v);
@@ -126,16 +124,14 @@ __device__ __forceinline__ void finish(State& st, const Ring& ring) {
     if (threadIdx.x < 128) cutlass::arch::NamedBarrier::arrive(64, ring.post_id);
 }
 
-template <int Sequence, int Heads, bool SingleWriter>
+template <int TailStage, bool SingleWriter>
 __global__ __launch_bounds__(256, 1) void deco_fp4_core(
     const unsigned char* __restrict__ q, const unsigned char* __restrict__ sf,
     const float* __restrict__ score_scale, const float* __restrict__ vscale,
     const unsigned char* __restrict__ image, uint16_t* __restrict__ out,
-    unsigned char* __restrict__ scratch, int full, int split) {
-    constexpr int tile_count = (Sequence + 127) / 128;
-    constexpr int key_midpoint = 4 * ((tile_count + 4) / 8);
-    static_assert(tile_count >= 24 && Sequence <= INT_MAX - 127 && Heads > 0);
-    static_assert(int64_t(2) * Heads * tile_count <= INT_MAX);
+    unsigned char* __restrict__ scratch, int sequence, int heads, int full, int split) {
+    const int tile_count = (sequence + 127) / 128;
+    const int key_midpoint = 4 * ((tile_count + 4) / 8);
     extern __shared__ __align__(1024) unsigned char smem[];
     const int block = blockIdx.x;
     const int part = block < full ? 0 : 1 + ((block - full) & 1);
@@ -165,8 +161,10 @@ __global__ __launch_bounds__(256, 1) void deco_fp4_core(
         fill<2, true>(ring, first + 2);
         fill<3, true>(ring, first + 3);
     }
-    Registers<Sequence, Heads> st;
-    load_query(st, q, sf, Sequence, Heads, qt, head);
+    Registers st;
+    st.sequence = sequence;
+    st.heads = heads;
+    load_query(st, q, sf, sequence, heads, qt, head);
     st.par = (threadIdx.x & 1);
     st.c = *score_scale;
     st.M = make_subnormal_scale(st.c);
@@ -191,68 +189,37 @@ __global__ __launch_bounds__(256, 1) void deco_fp4_core(
         cutlass::arch::NamedBarrier::arrive(64, ring.post_id);
         softmax<false, false>(st, scores, 128);
     }
-    if constexpr (Sequence == 16481 && Heads == 56) {
-        int tile = first + 1, ph = 0;
-// All plan lengths leave three or four iterations after the last
-// complete four-stage cycle. Reuse the same three instruction blocks.
+    // The left split always ends on stage 3 with a full tile. The
+    // other ranges share one final stage, selected from the tile count.
+    const bool masked_tail = end == tile_count && sequence % 128 != 0;
+    const auto run = [&](auto stage, int tile, int parity) {
+        constexpr int Stage = decltype(stage)::value;
+        const bool last = tile + 1 == end;
+        if constexpr (Stage == TailStage) {
+            if (last && masked_tail) {
+                step<Stage, true>(st, ring, tile, parity);
+                finish<Stage>(st, ring);
+                return true;
+            }
+        }
+        step<Stage, false>(st, ring, tile, parity);
+        if constexpr (Stage == TailStage || Stage == 3) {
+            if (last) {
+                finish<Stage>(st, ring);
+                return true;
+            }
+        }
+        return false;
+    };
 #pragma unroll 1
-        for (;; tile += 4, ph ^= 1) {
-            step<1, false>(st, ring, tile, ph);
-            step<2, false>(st, ring, tile + 1, ph);
-            step<3, false>(st, ring, tile + 2, ph);
-            if (tile + 4 >= end) break;
-            step<0, false>(st, ring, tile + 3, ph ^ 1);
-        }
-        if (end & 1) {
-            step<0, true>(st, ring, tile + 3, ph ^ 1);
-            finish<0>(st, ring);
-        } else {
-            finish<3>(st, ring);
-        }
-    } else {
-        constexpr bool partial_tail = (Sequence % 128) != 0;
-// The full sequence and the right split share their final tile. The
-// left split always ends on stage 3 and uses all 128 keys in that tile.
-#pragma unroll 1
-        for (int tile = first + 1, phase = 0;; tile += 4, phase ^= 1) {
-            if constexpr (tile_count % 4 == 2) {
-                if (tile + 1 == end) {
-                    step<1, partial_tail>(st, ring, tile, phase);
-                    finish<1>(st, ring);
-                    break;
-                }
-            }
-            step<1, false>(st, ring, tile, phase);
-            if constexpr (tile_count % 4 == 3) {
-                if (tile + 2 == end) {
-                    step<2, partial_tail>(st, ring, tile + 1, phase);
-                    finish<2>(st, ring);
-                    break;
-                }
-            }
-            step<2, false>(st, ring, tile + 1, phase);
-            if constexpr (tile_count % 4 == 0 && partial_tail) {
-                if (tile + 3 == tile_count) {
-                    step<3, true>(st, ring, tile + 2, phase);
-                    finish<3>(st, ring);
-                    break;
-                }
-            }
-            step<3, false>(st, ring, tile + 2, phase);
-            if (tile + 3 == end) {
-                finish<3>(st, ring);
-                break;
-            }
-            if constexpr (tile_count % 4 == 1) {
-                if (tile + 4 == end) {
-                    step<0, partial_tail>(st, ring, tile + 3, phase ^ 1);
-                    finish<0>(st, ring);
-                    break;
-                }
-            }
-            step<0, false>(st, ring, tile + 3, phase ^ 1);
-        }
+    for (int tile = first + 1, phase = 0;; tile += 4, phase ^= 1) {
+        if (run(cute::Int<1>{}, tile, phase) ||
+            run(cute::Int<2>{}, tile + 1, phase) ||
+            run(cute::Int<3>{}, tile + 2, phase) ||
+            run(cute::Int<0>{}, tile + 3, phase ^ 1))
+            break;
     }
+
     const int row_g = qt * 128 + warp * 16 + ((threadIdx.x & 31) >> 2);
     if (part == 0) {
         store_final<SingleWriter>(st, out, row_g, head);
@@ -262,28 +229,22 @@ __global__ __launch_bounds__(256, 1) void deco_fp4_core(
     }
 }
 
-template <int Sequence, int Heads, bool SingleWriter>
-cudaError_t launch_policy(const CoreArguments& args, int sms, cudaStream_t stream) {
-    constexpr int units = ((Sequence + 127) / 128) * Heads;
+template <int TailStage, bool SingleWriter>
+cudaError_t launch_policy(const CoreArguments& args, int sequence, int heads, int sms, cudaStream_t stream) {
+    const int units = ((sequence + 127) / 128) * heads;
     const int split = units % sms;
     const int full = units - split;
 
-    auto err = cudaFuncSetAttribute(deco_fp4_core<Sequence, Heads, SingleWriter>,
+    auto err = cudaFuncSetAttribute(deco_fp4_core<TailStage, SingleWriter>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
     if (err != cudaSuccess) return err;
-    deco_fp4_core<Sequence, Heads, SingleWriter>
+    deco_fp4_core<TailStage, SingleWriter>
         <<<full + 2 * split, layout::threads, shared_bytes, stream>>>(
             static_cast<const unsigned char*>(args.q4), static_cast<const unsigned char*>(args.q_sf),
             static_cast<const float*>(args.score_scale), static_cast<const float*>(args.v4_scale),
             static_cast<const unsigned char*>(args.image), static_cast<uint16_t*>(args.out),
-            static_cast<unsigned char*>(args.scratch), full, split);
+            static_cast<unsigned char*>(args.scratch), sequence, heads, full, split);
     return cudaGetLastError();
-}
-
-template <int Sequence, int Heads>
-cudaError_t launch_shape(const CoreArguments& args, int sms, bool single_writer, cudaStream_t stream) {
-    return single_writer ? launch_policy<Sequence, Heads, true>(args, sms, stream)
-                         : launch_policy<Sequence, Heads, false>(args, sms, stream);
 }
 
 } // namespace comfy_deco::detail

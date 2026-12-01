@@ -258,11 +258,11 @@ __device__ __forceinline__ void store_final(State& st, uint16_t* out, int row_g,
         const float inv = st.vscale * soft_rcp(soft_total(st, rr));
         if constexpr (SingleWriter) {
             // Exchange neighboring words so each warp store fills entire sectors.
-            const unsigned valid = __ballot_sync(0xffffffffu, row < st.S);
-            if (row >= st.S) continue;
+            const unsigned valid = __ballot_sync(0xffffffffu, row < st.sequence);
+            if (row >= st.sequence) continue;
             const int source = st.t & ~1;
             const int parity = st.t & 1;
-            const int64_t row_word = (int64_t(row) * st.H + head) * 64;
+            const int64_t row_word = (int64_t(row) * st.heads + head) * 64;
             uint32_t* dst = reinterpret_cast<uint32_t*>(out) + row_word + source + 4 * parity;
 #pragma unroll
             for (int j = 0; j < 16; j += 2) {
@@ -275,8 +275,8 @@ __device__ __forceinline__ void store_final(State& st, uint16_t* out, int row_g,
                 *reinterpret_cast<uint2*>(dst + 4 * j) =
                     parity ? make_uint2(peer, b) : make_uint2(a, peer);
             }
-        } else if (row < st.S) {
-            uint32_t* dst = reinterpret_cast<uint32_t*>(out) + (int64_t(row) * st.H + head) * 64 + st.t;
+        } else if (row < st.sequence) {
+            uint32_t* dst = reinterpret_cast<uint32_t*>(out) + (int64_t(row) * st.heads + head) * 64 + st.t;
 #pragma unroll
             for (int jc = 0; jc < 16; jc++)
                 dst[4 * jc] = comfy::pack_bf2(st.O[4 * jc + 2 * rr] * inv, st.O[4 * jc + 2 * rr + 1] * inv);
@@ -378,9 +378,9 @@ __device__ __forceinline__ void store_partial(State& st, uint16_t* out, int row_
                 x[e] = (o1 * f1[rr] + o2 * f2[rr]) * inv[rr];
             }
             int row = row_g + 8 * rr;
-            if (row < st.S) {
+            if (row < st.sequence) {
                 uint32_t* dst =
-                    reinterpret_cast<uint32_t*>(out) + (int64_t(row) * st.H + head) * 64 + st.t;
+                    reinterpret_cast<uint32_t*>(out) + (int64_t(row) * st.heads + head) * 64 + st.t;
                 dst[4 * j] = comfy::pack_bf2(x[0], x[1]);
             }
         }

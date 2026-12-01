@@ -34,7 +34,8 @@ bool aligned(const void* data, size_t bytes) {
 
 size_t workspace_size(int sequence, int heads, int device) {
     const auto props = properties(device);
-    if (!comfy_deco::lookup_kernel(sequence, heads, 10 * props.major + props.minor)) return 0;
+    if (!comfy_deco::arch_supported(10 * props.major + props.minor) ||
+        !comfy_deco::detail::shape_supported(sequence, heads)) return 0;
     return comfy_deco::prep_layout(sequence, heads, props.multiProcessorCount).bytes;
 }
 
@@ -45,8 +46,9 @@ void forward(CudaArray<AttentionShape> q, CudaArray<AttentionShape> k, CudaArray
     int device;
     check(cudaGetDevice(&device));
     const auto props = properties(device);
-    const auto kernel = comfy_deco::lookup_kernel(q.shape(2), q.shape(1), 10 * props.major + props.minor);
-    if (!kernel) throw std::invalid_argument("No DeCo kernel for this device and shape");
+    if (!comfy_deco::arch_supported(10 * props.major + props.minor) ||
+        !comfy_deco::detail::shape_supported(q.shape(2), q.shape(1)))
+        throw std::invalid_argument("No DeCo kernel for this device and shape");
     const int heads = static_cast<int>(q.shape(1)), sequence = static_cast<int>(q.shape(2));
     for (const auto& input : {q, k, v}) {
         if (input.device_id() != device || input.dtype() != bf16 || input.shape(1) != q.shape(1) ||
@@ -85,16 +87,18 @@ void forward(CudaArray<AttentionShape> q, CudaArray<AttentionShape> k, CudaArray
     check(comfy_deco::prepare(w, q.data(), k.data(), v.data(), rows, rotation.data(), p, sequence, heads, sms,
                               q.stride(2) * 2, q.stride(1) * 2, k.stride(2) * 2, k.stride(1) * 2,
                               v.stride(2) * 2, v.stride(1) * 2, stream));
-    check(kernel({p + w.q4, p + w.q_sf, p + w.score_scale, p + w.v4_scale, p + w.img,
-                  out.data(), p + w.split}, sms, single_writer, stream));
+    check(comfy_deco::detail::launch(
+        {p + w.q4, p + w.q_sf, p + w.score_scale, p + w.v4_scale, p + w.img, out.data(), p + w.split},
+        sequence, heads, sms, single_writer, stream));
 }
 } // namespace
 
 void register_deco_attention(nb::module_& m) {
-    nb::list shapes, architectures;
-    for (const auto& shape : comfy_deco::shapes) shapes.append(nb::make_tuple(shape.sequence, shape.heads));
+    nb::list architectures;
     for (int cc : comfy_deco::compiled_architectures) architectures.append(nb::make_tuple(cc / 10, cc % 10));
-    m.attr("deco_attention_kernels") = nb::make_tuple(nb::tuple(architectures), nb::tuple(shapes));
+    m.attr("deco_attention_geometry") = nb::make_tuple(
+        nb::tuple(architectures), comfy_deco::detail::min_sequence, comfy_deco::detail::max_sequence,
+        comfy_deco::detail::max_heads);
     m.def("deco_attention_workspace_size", &workspace_size);
     m.def("deco_attention_forward", &forward, nb::arg("q"), nb::arg("k"), nb::arg("v"),
           nb::arg("table"), nb::arg("rotation"), nb::arg("out"), nb::arg("workspace"),

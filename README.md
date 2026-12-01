@@ -68,8 +68,10 @@ corresponding operator is available.
 
 `comfy_kitchen.deco_attention(q, k, v)` runs rank-32 NVFP4 attention on SM120
 and SM121 for batch-one dense BF16 inference with 128 channels per head.
-Other shapes and SDPA modes use PyTorch. Check native device support with
-`comfy_kitchen.deco_attention_is_available(device)`. [Supported BHND shapes](comfy_kitchen/backends/cuda/deco_attention/core_shapes.inc)
+The native path accepts 4,096 to 131,072 tokens and 1 to 128 heads, with
+sequence length and head count selected at runtime. Other shapes and SDPA modes
+use PyTorch. Check native device support with
+`comfy_kitchen.deco_attention_is_available(device)`.
 
 Optional integer `token_tags` of shape `[N]` or `[1,N]` balance compensation
 samples between image/video (zero) and other modalities (positive). Negative
