@@ -2540,12 +2540,15 @@ def fp16_conv3d(
 ) -> torch.Tensor:
     """FP16 conv3d with fused bias/residual, channels_last_3d in and out; torch's
     conv when the kernel declines the shape."""
+    bias = None if bias is None else bias.to(device=x.device)
+    residual = None if residual is None else residual.to(device=x.device)
+    if weight.shape[2:] == (1, 1, 1) and tuple(stride) == (1, 1, 1):
+        out = torch.nn.functional.linear(
+            x.movedim(1, -1), weight.flatten(1), bias).movedim(-1, 1)
+        return out if residual is None else out.add_(residual)
     out = _wmma_fp16_conv3d(x, weight, bias, residual, stride)
     if out is not None:
         return out
-    # the kernel path takes bias and residual from any device, so the fallback must too
-    bias = None if bias is None else bias.to(device=x.device)
-    residual = None if residual is None else residual.to(device=x.device)
     out = torch.nn.functional.conv3d(x, weight, bias, stride=stride).contiguous(
         memory_format=torch.channels_last_3d)
     return out if residual is None else out + residual
@@ -2560,7 +2563,8 @@ def fp16_conv3d_out(
     out: torch.Tensor,
 ) -> None:
     """fp16_conv3d into ``out``; computed then copied when the kernel cannot index ``out``."""
-    if _wmma_fp16_conv3d(x, weight, bias, residual, stride, out=out) is not None:
+    if (not (weight.shape[2:] == (1, 1, 1) and tuple(stride) == (1, 1, 1))
+            and _wmma_fp16_conv3d(x, weight, bias, residual, stride, out=out) is not None):
         return
     out.copy_(fp16_conv3d(x, weight, bias, residual, stride))
 
