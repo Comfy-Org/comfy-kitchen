@@ -96,9 +96,9 @@ void forward(CudaArray<AttentionShape> q, CudaArray<AttentionShape> k, CudaArray
 void register_deco_attention(nb::module_& m) {
     nb::list architectures;
     for (int cc : comfy_deco::compiled_architectures) architectures.append(nb::make_tuple(cc / 10, cc % 10));
-    m.attr("deco_attention_geometry") = nb::make_tuple(
+    m.attr("deco_attention_shape_limits") = nb::make_tuple(
         nb::tuple(architectures), comfy_deco::detail::min_sequence, comfy_deco::detail::max_sequence,
-        comfy_deco::detail::max_heads);
+        comfy_deco::detail::max_head_tiles);
     m.def("deco_attention_workspace_size", &workspace_size);
     m.def("deco_attention_forward", &forward, nb::arg("q"), nb::arg("k"), nb::arg("v"),
           nb::arg("table"), nb::arg("rotation"), nb::arg("out"), nb::arg("workspace"),

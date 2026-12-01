@@ -226,16 +226,24 @@ def test_dynamic_compile_routes_adjacent_lengths():
 @pytest.mark.cuda
 @requires_deco
 @pytest.mark.parametrize(
-    ("heads", "sequence"), [(3, 4097), (3, 4225), (3, 4353), (3, 4481), (128, 4096)]
+    ("heads", "sequence"),
+    [(3, 4097), (3, 4225), (3, 4353), (3, 4481), (129, 4096), (1, 131073)],
 )
-def test_runtime_geometry(heads, sequence):
+def test_runtime_geometry(heads, sequence, monkeypatch):
     torch.manual_seed(7)
     q, k, v = (
         torch.randn(1, heads, sequence, 128, dtype=torch.bfloat16, device="cuda")
         for _ in range(3)
     )
-    out = ck.deco_attention(q, k, v)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            functional, "scaled_dot_product_attention", lambda *args, **kwargs: pytest.fail(
+                "expected native DeCo attention"
+            )
+        )
+        out = ck.deco_attention(q, k, v)
     assert out.transpose(1, 2).is_contiguous()
-    ref = functional.scaled_dot_product_attention(q[:, :, ::256].float(), k.float(), v.float())
-    actual = out[:, :, ::256].float()
+    stride = sequence // 16
+    ref = functional.scaled_dot_product_attention(q[:, :, ::stride].float(), k.float(), v.float())
+    actual = out[:, :, ::stride].float()
     assert functional.cosine_similarity(actual.flatten(), ref.flatten(), dim=0) > 0.95

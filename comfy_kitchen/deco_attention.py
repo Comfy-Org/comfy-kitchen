@@ -14,9 +14,9 @@ from .backends import cuda
 from .registry import registry
 
 
-# Older extensions only implement exact-shape dispatch.
-_ARCHITECTURES, _MIN_SEQUENCE, _MAX_SEQUENCE, _MAX_HEADS = getattr(
-    cuda._C, "deco_attention_geometry", ((), 0, 0, 0)
+# Stale extensions may use different geometry guards.
+_ARCHITECTURES, _MIN_SEQUENCE, _MAX_SEQUENCE, _MAX_HEAD_TILES = getattr(
+    cuda._C, "deco_attention_shape_limits", ((), 0, 0, 0)
 )
 
 
@@ -168,7 +168,8 @@ def deco_attention(
         and q.shape[0] == 1
         and q.shape[-1] == 128
         and _MIN_SEQUENCE <= q.shape[2] <= _MAX_SEQUENCE
-        and 1 <= q.shape[1] <= _MAX_HEADS
+        and q.shape[1] > 0
+        and q.shape[1] * ((q.shape[2] + 127) // 128) <= _MAX_HEAD_TILES
         and q.shape == k.shape == v.shape
         and all(
             t.stride(-1) == 1

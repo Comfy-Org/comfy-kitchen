@@ -409,7 +409,7 @@ __global__ __launch_bounds__(512,1) void basis_kernel(PrepGeometry shape, InputV
     }
     #pragma unroll
     for (int e=0;e<8;++e)
-        reinterpret_cast<bf16*>(out.ut)[(blockIdx.x*32+8*rg+e)*128+d]=__float2bfloat16_rn(prod(sums[e],0.08838834764831844055f));
+        reinterpret_cast<bf16*>(out.ut)[(size_t(blockIdx.x)*32+8*rg+e)*128+d]=__float2bfloat16_rn(prod(sums[e],0.08838834764831844055f));
 }
 } // namespace
 

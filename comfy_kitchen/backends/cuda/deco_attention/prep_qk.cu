@@ -250,7 +250,7 @@ __device__ __forceinline__ void process_head(PrepGeometry shape, InputView src, 
     for (int idx = tid; idx < 512; idx += threads) {
         int row=idx>>4, col=(idx&15)*8;
         *reinterpret_cast<uint4*>(&basis[row][col]) =
-            *reinterpret_cast<const uint4*>(ut + head*4096 + row*128 + col);
+            *reinterpret_cast<const uint4*>(ut + size_t(head)*4096 + row*128 + col);
     }
     __syncthreads();
     float groups[3] = {};
@@ -387,7 +387,7 @@ __global__ void encode_scales(PrepGeometry shape, PrepBuffers out) {
     for (int j=0;j<3;++j) side[j] = __shfl_sync(~0u,f,j);
     const int units = shape.heads*shape.tiles;
     for (int tile=blockIdx.x; tile<units; tile+=gridDim.x) {
-        U8* dst=key ? out.image+size_t(tile)*layout::tile_bytes+layout::key_scale_offset : out.q_sf+tile*layout::query_scale_bytes;
+        U8* dst=key ? out.image+size_t(tile)*layout::tile_bytes+layout::key_scale_offset : out.q_sf+size_t(tile)*layout::query_scale_bytes;
         const int chunk=threadIdx.x;
         const float db=chunk<128 ? side[0] : side[1];
         const float dc=chunk<128 ? side[0] : side[2];

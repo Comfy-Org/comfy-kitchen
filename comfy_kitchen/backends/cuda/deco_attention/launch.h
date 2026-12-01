@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <cuda_runtime_api.h>
+#include <climits>
 #include <cstddef>
 
 namespace comfy_deco::detail {
@@ -20,13 +21,15 @@ struct CoreArguments {
 cudaError_t launch(const CoreArguments& args, int sequence, int heads, int sms,
                    bool single_writer, cudaStream_t stream);
 
-// Keep the existing sequence range and bound runtime work sizing.
+// Route short calls to SDPA. Keep row indices safe when rounding up a
+// 256-thread tag block, and reserve room for two records or CTAs per head-tile.
 inline constexpr int min_sequence = 4096;
-inline constexpr int max_sequence = 131072;
-inline constexpr int max_heads = 128;
+inline constexpr int max_sequence = INT_MAX - 255;
+inline constexpr int max_head_tiles = INT_MAX / 2;
 
 inline bool shape_supported(std::size_t sequence, std::size_t heads) {
-    return sequence >= min_sequence && sequence <= max_sequence && heads > 0 && heads <= max_heads;
+    return sequence >= min_sequence && sequence <= max_sequence && heads > 0 &&
+           heads <= max_head_tiles / ((sequence + 127) / 128);
 }
 
 } // namespace comfy_deco::detail

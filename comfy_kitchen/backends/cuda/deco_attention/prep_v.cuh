@@ -125,7 +125,7 @@ __device__ __forceinline__ float pack_warp_group(PrepGeometry shape, InputView v
         // global atomic reduction. A negative final shift takes the BF16 path.
         const bool use_headroom = exact > minimum && isfinite(exact) && exact <= 0x1p126f;
         const float scale = use_headroom ? 2.f * exact : exact;
-        if (lane==0) chosen[unit*8+group]=scale;
+        if (lane==0) chosen[size_t(unit)*8+group]=scale;
         inv=math::ptx_rcp(scale);
     }
     auto* dst=img+size_t(unit)*layout::tile_bytes;
@@ -260,7 +260,7 @@ __device__ __forceinline__ void finish_grouped_tile(PrepGeometry shape, InputVie
                                                       const float* chosen, const float* scale, int unit) {
     int group=threadIdx.x>>5;
     float global=*scale;
-    float local=chosen[unit*8+group];
+    float local=chosen[size_t(unit)*8+group];
     if (local==global || renormalize_lane(img,unit,shape.tiles,group,local,global)) return;
     float inv=math::ptx_rcp(global);
     if(unit%shape.tiles==shape.tiles-1) pack_warp_group<true,false>(shape,v,img,nullptr,unit,inv,nullptr);
