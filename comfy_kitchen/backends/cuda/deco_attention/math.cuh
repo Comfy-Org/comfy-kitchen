@@ -110,7 +110,7 @@ __device__ __forceinline__ void qk(State const& s, unsigned tile, float (&score)
     cute::for_each(cute::make_seq<3>{}, [&](auto k) {
         cute::for_each(cute::make_seq<8>{}, [&](auto i) {
             Fragment b;
-            if constexpr (k == 0 && i < 4)
+            if constexpr (decltype(k)::value == 0 && decltype(i)::value < 4)
                 b = early[i];
             else
                 b = load_matrix(tile + k * layout::fragment_bytes + i * 256 + s.ldsm_off);
@@ -143,7 +143,7 @@ __device__ __forceinline__ void pv(State& s, unsigned tile, const Fragment (&ear
     cute::for_each(cute::make_seq<2>{}, [&](auto k) {
         cute::for_each(cute::make_seq<8>{}, [&](auto i) {
             Fragment b;
-            if constexpr (k == 0 && i < 4)
+            if constexpr (decltype(k)::value == 0 && decltype(i)::value < 4)
                 b = early[i];
             else
                 b = load_matrix(tile + layout::value_offset + k * layout::fragment_bytes + i * 256 +
