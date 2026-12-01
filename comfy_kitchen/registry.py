@@ -174,11 +174,18 @@ class BackendRegistry:
         if constraints.excluded_compute_capabilities:
             # Exclusions apply to the input GPU, never to CPU tensors or a
             # different CUDA device that happens to be current.
-            capability = next((
-                torch.cuda.get_device_capability(value.device)
+            device = next((
+                value.device
                 for value in kwargs.values()
                 if isinstance(value, torch.Tensor) and value.device.type == "cuda"
             ), None)
+            capability = None
+            if device is not None:
+                capability = torch.cuda.get_device_capability(device)
+            elif backend_name == "cuda" and not any(
+                isinstance(value, torch.Tensor) for value in kwargs.values()
+            ):
+                capability = self._compute_capability
         else:
             capability = self._compute_capability
         return validate_function_call(

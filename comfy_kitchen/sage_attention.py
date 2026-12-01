@@ -156,8 +156,6 @@ def _validate_inputs(
     k: torch.Tensor,
     v: torch.Tensor,
     attn_mask: torch.Tensor | None,
-    *,
-    prequantize_only: bool = False,
 ) -> torch.Tensor | None:
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise ValueError("q, k, and v must have shape [batch, heads, sequence, head_dim]")
@@ -169,11 +167,7 @@ def _validate_inputs(
         )
     if not q.is_cuda or q.device != k.device or q.device != v.device:
         raise ValueError("q, k, and v must be on the same CUDA device")
-    available = is_available(q.device)
-    if prequantize_only and _hip_backend is None:
-        available = (_cuda_backend._EXT_AVAILABLE
-                     and torch.cuda.get_device_capability(q.device) >= _NATIVE_MINIMUM_CAPABILITY)
-    if not available:
+    if not is_available(q.device):
         raise RuntimeError(
             "INT8 attention requires the comfy-kitchen CUDA extension on SM75+ excluding SM103, "
             "or the HIP extension on an AMD device with matrix cores (RDNA3 or newer)"
@@ -348,7 +342,7 @@ def prequantize_int8_attention(
     remains the lower-overhead single-call path when early Q/K/V release is not
     needed.
     """
-    attn_mask = _validate_inputs(q, k, v, attn_mask, prequantize_only=True)
+    attn_mask = _validate_inputs(q, k, v, attn_mask)
 
     original_head_dim = q.shape[-1]
     input_dtype = q.dtype
