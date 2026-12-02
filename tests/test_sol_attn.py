@@ -506,6 +506,23 @@ def test_chunked_producer_fp16_chunks():
     assert torch.equal(got, ref.half())
 
 
+def test_chunked_producer_takes_misaligned_statistics():
+    """The producer reads the norm weights and kmean as vectors, so views that
+    start off a 16-byte boundary must give the same result as aligned copies."""
+    c = _chunked_case(seed=11, rot=64, v_scale=0.02)
+    t, h = c["t"], c["h"]
+    ref, km, vs = backend.sol_attn_chunked(c["chunks"], t, h, c["freqs"], c["norm"], tau=1.4)
+    ref, _, _ = backend.sol_attn_chunked(c["chunks"], t, h, c["freqs"], c["norm"],
+                                         kmean=km, vscale=vs, tau=1.4)
+    km_view = torch.empty(km.numel() + 1, device="cuda")[1:].view_as(km).copy_(km)
+    norm_views = tuple(torch.empty(HD + 1, device="cuda", dtype=w.dtype)[1:].copy_(w)
+                       for w in c["norm"])
+    assert km_view.data_ptr() % 16 and all(w.data_ptr() % 16 for w in norm_views)
+    got, _, _ = backend.sol_attn_chunked(c["chunks"], t, h, c["freqs"], norm_views,
+                                         kmean=km_view, vscale=vs, tau=1.4)
+    assert torch.equal(got, ref)
+
+
 def test_exact_branch_quantization_error():
     """Full-range per-block P quantization: with every block routed the exact
     branch must sit well under the ~2%% relL2 of the running-max scheme."""
