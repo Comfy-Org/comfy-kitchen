@@ -196,9 +196,6 @@ def window_attention(
     axes = {}
 
     def axis(q0, q1, size, window):
-        # q1 must be part of the key: on a square input (same size on both axes)
-        # unequal tile lengths collide without it and the x axis reuses the y
-        # axis's key range and visibility mask
         key = (q0, q1, size, window)
         if key not in axes:
             axes[key] = _axis_keys(q0, q1, size, window, clamp, q.device)
