@@ -103,11 +103,13 @@ __global__ __launch_bounds__(kAdaLNThreads) void adaln_kernel(
     }
 }
 
-// Vectorized half/bf16 path for D % 8 == 0 and D <= 8 * kAdaLNVecThreads * VPT: each
+// Vectorized half/bf16 path for D % 8 == 0 and D <= 8 * THREADS * VPT: each
 // thread holds VPT 16-byte chunks of the row in registers, so x is read once, and the
 // reductions run over the wave with shuffles. Same math and rounding as adaln_kernel;
 // only the order of the fp32 sums differs.
+// 128 threads cover D <= 4096; 256 threads extend the fast path to D <= 8192 (e.g. Krea2 D=6144).
 constexpr int kAdaLNVecThreads = 128;
+constexpr int kAdaLNVecWideThreads = 256;
 
 template <typename T>
 __forceinline__ __device__ float to_float(T v);
@@ -142,23 +144,25 @@ __forceinline__ __device__ void load8_code(const void* p, int64_t i, int code, f
     }
 }
 
+template <int THREADS>
 __forceinline__ __device__ float block_sum_vec(float v, float* red) {
     for (int off = warpSize / 2; off > 0; off >>= 1) v += __shfl_xor(v, off);
     const int wave = threadIdx.x / warpSize;
     if (threadIdx.x % warpSize == 0) red[wave] = v;
     __syncthreads();
     float total = 0.0f;
-    for (int w = 0; w < kAdaLNVecThreads / warpSize; ++w) total += red[w];
-    __syncthreads();  // red is reused by the next reduction
+    for (int w = 0; w < THREADS / warpSize; ++w) total += red[w];
     return total;
 }
 
-template <typename T, bool SubtractMean, int VPT>
-__global__ __launch_bounds__(kAdaLNVecThreads) void adaln_vec_kernel(
+template <typename T, bool SubtractMean, int THREADS, int VPT>
+__global__ __launch_bounds__(THREADS) void adaln_vec_kernel(
     const T* x, const void* __restrict__ scale, const void* __restrict__ shift, T* out,
     int D, int scale_group, int shift_group, float eps, int scale_code, int shift_code) {
 
-    __shared__ float red[kAdaLNVecThreads / 32];
+    // Separate reduction slots for mean and variance remove the trailing barrier after every reduction.
+    constexpr int kMaxWaves = THREADS / 32;
+    __shared__ float red[(SubtractMean ? 2 : 1) * kMaxWaves];
 
     const int row = blockIdx.x;
     const int t = threadIdx.x;
@@ -171,7 +175,7 @@ __global__ __launch_bounds__(kAdaLNVecThreads) void adaln_vec_kernel(
     float v[VPT][8];
 #pragma unroll
     for (int j = 0; j < VPT; ++j) {
-        const int c = t + j * kAdaLNVecThreads;
+        const int c = t + j * THREADS;
         if (c < nvec) {
             load8<T>(x, xbase + c * 8, v[j]);
         } else {
@@ -187,13 +191,13 @@ __global__ __launch_bounds__(kAdaLNVecThreads) void adaln_vec_kernel(
         for (int j = 0; j < VPT; ++j)
 #pragma unroll
             for (int e = 0; e < 8; ++e) sum += v[j][e];
-        mean = block_sum_vec(sum, red) * inv_d;
+        mean = block_sum_vec<THREADS>(sum, red) * inv_d;
     }
 
     float sq = 0.0f;
 #pragma unroll
     for (int j = 0; j < VPT; ++j) {
-        if (t + j * kAdaLNVecThreads < nvec) {
+        if (t + j * THREADS < nvec) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const float d = v[j][e] - mean;
@@ -201,11 +205,17 @@ __global__ __launch_bounds__(kAdaLNVecThreads) void adaln_vec_kernel(
             }
         }
     }
-    const float rstd = rsqrtf(block_sum_vec(sq, red) * inv_d + eps);
+    float sq_sum;
+    if constexpr (SubtractMean) {
+        sq_sum = block_sum_vec<THREADS>(sq, red + kMaxWaves);
+    } else {
+        sq_sum = block_sum_vec<THREADS>(sq, red);
+    }
+    const float rstd = rsqrtf(sq_sum * inv_d + eps);
 
 #pragma unroll
     for (int j = 0; j < VPT; ++j) {
-        const int c = t + j * kAdaLNVecThreads;
+        const int c = t + j * THREADS;
         if (c >= nvec) continue;
         float s[8], h[8];
         load8_code(scale, sbase + c * 8, scale_code, s);
@@ -245,19 +255,28 @@ extern "C" void launch_adaln_kernel(
     // 16-byte rows: D % 8 == 0 keeps every row, scale and shift chunk aligned once the
     // base pointers are.
     const auto aligned16 = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
-    const int vpt = (D / 8 + kAdaLNVecThreads - 1) / kAdaLNVecThreads;
-    if ((code == 1 || code == 2) && D % 8 == 0 && vpt <= 4 && aligned16(x) && aligned16(out) &&
-        aligned16(scale) && aligned16(shift)) {
-#define CK_ADALN_VEC(T, MEAN, VPT)                                                           \
-    adaln_vec_kernel<T, MEAN, VPT><<<N, kAdaLNVecThreads, 0, stream>>>(                      \
+    if ((code == 1 || code == 2) && D % 8 == 0 && D <= 8 * kAdaLNVecWideThreads * 4 &&
+        aligned16(x) && aligned16(out) && aligned16(scale) && aligned16(shift)) {
+#define CK_ADALN_VEC(T, MEAN, THR, VPT)                                                      \
+    adaln_vec_kernel<T, MEAN, THR, VPT><<<N, THR, 0, stream>>>(                              \
         static_cast<const T*>(x), scale, shift, static_cast<T*>(out), D, scale_group,        \
         shift_group, eps, scale_code, shift_code)
-#define CK_ADALN_VEC_VPT(T, MEAN)                \
-    switch (vpt) {                               \
-        case 1: CK_ADALN_VEC(T, MEAN, 1); break; \
-        case 2: CK_ADALN_VEC(T, MEAN, 2); break; \
-        case 3: CK_ADALN_VEC(T, MEAN, 3); break; \
-        default: CK_ADALN_VEC(T, MEAN, 4); break; \
+#define CK_ADALN_VEC_VPT(T, MEAN)                                                    \
+    if (D <= 8 * kAdaLNVecThreads * 4) {                                             \
+        const int vpt = (D / 8 + kAdaLNVecThreads - 1) / kAdaLNVecThreads;           \
+        switch (vpt) {                                                               \
+            case 1: CK_ADALN_VEC(T, MEAN, kAdaLNVecThreads, 1); break;               \
+            case 2: CK_ADALN_VEC(T, MEAN, kAdaLNVecThreads, 2); break;               \
+            case 3: CK_ADALN_VEC(T, MEAN, kAdaLNVecThreads, 3); break;               \
+            default: CK_ADALN_VEC(T, MEAN, kAdaLNVecThreads, 4); break;              \
+        }                                                                            \
+    } else {                                                                         \
+        const int vpt = (D / 8 + kAdaLNVecWideThreads - 1) / kAdaLNVecWideThreads;   \
+        if (vpt <= 3) {                                                              \
+            CK_ADALN_VEC(T, MEAN, kAdaLNVecWideThreads, 3);                          \
+        } else {                                                                     \
+            CK_ADALN_VEC(T, MEAN, kAdaLNVecWideThreads, 4);                          \
+        }                                                                            \
     }
 #define CK_ADALN_VEC_T(T)                   \
     if (subtract_mean) {                    \
