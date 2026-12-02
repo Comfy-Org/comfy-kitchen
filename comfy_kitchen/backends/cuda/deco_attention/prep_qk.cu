@@ -99,7 +99,8 @@ __device__ __forceinline__ void store_staged(PrepGeometry shape, WarpStage &stag
     // when bit 11 is set and 4 otherwise. If any scale in this warp
     // segment is outside the interval, retain every upper nibble.
     auto& packed = reinterpret_cast<ScaleSidePlane*>(prov)[(key ? shape.heads * shape.tiles : 0) + tile_id];
-    auto* final_scales = key ? img+size_t(tile_id)*layout::tile_bytes+layout::key_scale_offset : qsf+tile_id*layout::query_scale_bytes;
+    auto* final_scales = key ? img+size_t(tile_id)*layout::tile_bytes+layout::key_scale_offset
+                             : qsf+size_t(tile_id)*layout::query_scale_bytes;
     #pragma unroll
     for (int segment = 0; segment < 2; ++segment) {
         const int i = lane + 32 * segment;

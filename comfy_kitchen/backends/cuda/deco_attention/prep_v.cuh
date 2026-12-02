@@ -103,8 +103,23 @@ __device__ __forceinline__ float pack_warp_group(PrepGeometry shape, InputView v
     const float divisor = float(max(count, 1));
     #pragma unroll
     for(int p=0;p<2;++p) {
-        uint32_t bf=comfy::pack_bf2(__fdiv_rn(sums[2*p], divisor), __fdiv_rn(sums[2*p+1], divisor));
-        float m0=low_bf16(bf), m1=high_bf16(bf);
+        float m0 = __fdiv_rn(sums[2*p], divisor);
+        float m1 = __fdiv_rn(sums[2*p+1], divisor);
+        const bool overflow0 = !isfinite(m0), overflow1 = !isfinite(m1);
+        if (overflow0 || overflow1) {
+            // Scaling by the group size bounds every partial sum of finite BF16 values.
+            float scaled0 = 0.f, scaled1 = 0.f;
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                scaled0 = __fadd_rn(scaled0, __fmul_rn(low_bf16(values[p][k]), 0x1p-4f));
+                scaled1 = __fadd_rn(scaled1, __fmul_rn(high_bf16(values[p][k]), 0x1p-4f));
+            }
+            if (overflow0) m0 = __fdiv_rn(scaled0, divisor * 0x1p-4f);
+            if (overflow1) m1 = __fdiv_rn(scaled1, divisor * 0x1p-4f);
+        }
+        uint32_t bf = comfy::pack_bf2(m0, m1);
+        m0 = low_bf16(bf);
+        m1 = high_bf16(bf);
         mean[2*p]=m0;
         mean[2*p+1]=m1;
         float d0=fmaxf(0.f,fmaxf(low_bf16(mx[p])-m0,m0-low_bf16(mn[p])));

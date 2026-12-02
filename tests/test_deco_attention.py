@@ -207,6 +207,16 @@ def test_native_calls_on_separate_streams():
 
 @pytest.mark.cuda
 @requires_deco
+def test_v_mean_remains_finite():
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    q = torch.randn(1, 3, 4103, 128, dtype=torch.bfloat16, device="cuda", generator=generator)
+    v = torch.full_like(q, 2.0**125)
+    v[..., 1::2] *= -1
+    torch.testing.assert_close(ck.deco_attention(q, q, v), v, rtol=torch.finfo(v.dtype).eps, atol=0)
+
+
+@pytest.mark.cuda
+@requires_deco
 def test_dynamic_compile_routes_adjacent_lengths():
     compiled = torch.compile(ck.deco_attention, fullgraph=True, dynamic=True, backend="eager")
     x = torch.randn(1, 8, 4097, 128, device="cuda", dtype=torch.bfloat16)
