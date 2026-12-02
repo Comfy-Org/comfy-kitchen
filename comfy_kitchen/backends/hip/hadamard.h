@@ -315,24 +315,41 @@ __forceinline__ __device__ float load_input_act(
     }
 }
 
-__forceinline__ __device__ void load_input_act4_bf16(
-    const void* x, int64_t in_row, int col, float& o0, float& o1, float& o2, float& o3) {
-    const __bf16* row = static_cast<const __bf16*>(x) + in_row + col;
-    const uint64_t pack = *reinterpret_cast<const uint64_t*>(row);
-    __bf16 elems[4];
-    __builtin_memcpy(elems, &pack, sizeof(pack));
-    o0 = static_cast<float>(elems[0]);
-    o1 = static_cast<float>(elems[1]);
-    o2 = static_cast<float>(elems[2]);
-    o3 = static_cast<float>(elems[3]);
+template <typename T>
+__forceinline__ __device__ float convrot_16bit_to_f32(T v) {
+    if constexpr (std::is_same_v<T, __half>) {
+        return __half2float(v);
+    } else {
+        return static_cast<float>(v);
+    }
 }
 
-__forceinline__ __device__ void load_input_swiglu4_bf16(
+template <typename T>
+__forceinline__ __device__ void load_input_act4_16bit(
+    const void* x, int64_t in_row, int col, float& o0, float& o1, float& o2, float& o3) {
+    const T* row = static_cast<const T*>(x) + in_row + col;
+    if ((reinterpret_cast<std::uintptr_t>(row) & 7u) == 0) {
+        const uint64_t pack = *reinterpret_cast<const uint64_t*>(row);
+        T elems[4];
+        __builtin_memcpy(elems, &pack, sizeof(pack));
+        o0 = convrot_16bit_to_f32(elems[0]);
+        o1 = convrot_16bit_to_f32(elems[1]);
+        o2 = convrot_16bit_to_f32(elems[2]);
+        o3 = convrot_16bit_to_f32(elems[3]);
+    } else {
+        o0 = convrot_16bit_to_f32(row[0]);
+        o1 = convrot_16bit_to_f32(row[1]);
+        o2 = convrot_16bit_to_f32(row[2]);
+        o3 = convrot_16bit_to_f32(row[3]);
+    }
+}
+
+template <typename T>
+__forceinline__ __device__ void load_input_swiglu4_16bit(
     const void* x, int64_t in_row, int col, int K,
     float& o0, float& o1, float& o2, float& o3) {
 
-    const __bf16* row =
-        static_cast<const __bf16*>(x) + in_row + col;
+    const T* row = static_cast<const T*>(x) + in_row + col;
 
     float g0, g1, g2, g3;
     float u0, u1, u2, u3;
@@ -341,37 +358,35 @@ __forceinline__ __device__ void load_input_swiglu4_bf16(
     const std::uintptr_t up_addr = reinterpret_cast<std::uintptr_t>(row + K);
 
     if (((gate_addr | up_addr) & 7u) == 0) {
-        const uint64_t gate_pack =
-            *reinterpret_cast<const uint64_t*>(row);
-        const uint64_t up_pack =
-            *reinterpret_cast<const uint64_t*>(row + K);
+        const uint64_t gate_pack = *reinterpret_cast<const uint64_t*>(row);
+        const uint64_t up_pack = *reinterpret_cast<const uint64_t*>(row + K);
 
-        __bf16 gate[4], up[4];
+        T gate[4], up[4];
         __builtin_memcpy(gate, &gate_pack, sizeof(gate_pack));
         __builtin_memcpy(up, &up_pack, sizeof(up_pack));
 
-        g0 = static_cast<float>(gate[0]);
-        g1 = static_cast<float>(gate[1]);
-        g2 = static_cast<float>(gate[2]);
-        g3 = static_cast<float>(gate[3]);
+        g0 = convrot_16bit_to_f32(gate[0]);
+        g1 = convrot_16bit_to_f32(gate[1]);
+        g2 = convrot_16bit_to_f32(gate[2]);
+        g3 = convrot_16bit_to_f32(gate[3]);
 
-        u0 = static_cast<float>(up[0]);
-        u1 = static_cast<float>(up[1]);
-        u2 = static_cast<float>(up[2]);
-        u3 = static_cast<float>(up[3]);
+        u0 = convrot_16bit_to_f32(up[0]);
+        u1 = convrot_16bit_to_f32(up[1]);
+        u2 = convrot_16bit_to_f32(up[2]);
+        u3 = convrot_16bit_to_f32(up[3]);
     } else {
-        // DLPack/direct-binding callers may supply a contiguous BF16 view whose
+        // DLPack/direct-binding callers may supply a contiguous 16-bit view whose
         // logical data pointer is only 2-byte aligned. Keep those accesses
         // alignment-safe without penalizing the normal packed path.
-        g0 = static_cast<float>(row[0]);
-        g1 = static_cast<float>(row[1]);
-        g2 = static_cast<float>(row[2]);
-        g3 = static_cast<float>(row[3]);
+        g0 = convrot_16bit_to_f32(row[0]);
+        g1 = convrot_16bit_to_f32(row[1]);
+        g2 = convrot_16bit_to_f32(row[2]);
+        g3 = convrot_16bit_to_f32(row[3]);
 
-        u0 = static_cast<float>(row[K + 0]);
-        u1 = static_cast<float>(row[K + 1]);
-        u2 = static_cast<float>(row[K + 2]);
-        u3 = static_cast<float>(row[K + 3]);
+        u0 = convrot_16bit_to_f32(row[K + 0]);
+        u1 = convrot_16bit_to_f32(row[K + 1]);
+        u2 = convrot_16bit_to_f32(row[K + 2]);
+        u3 = convrot_16bit_to_f32(row[K + 3]);
     }
 
     // Exactly the same SwiGLU formula as load_input_act<kActSwiGLU>.
@@ -381,32 +396,33 @@ __forceinline__ __device__ void load_input_swiglu4_bf16(
     o3 = (g3 / (1.0f + expf(-g3))) * u3;
 }
 
-// [hidden | gate] counterpart of load_input_swiglu4_bf16: two 8-byte loads instead of
+// [hidden | gate] counterpart of load_input_swiglu4_16bit: two 8-byte loads instead of
 // eight dtype-dispatched scalar ones, with the same per-element math.
-__forceinline__ __device__ void load_input_situ4_bf16(
+template <typename T>
+__forceinline__ __device__ void load_input_situ4_16bit(
     const void* x, int64_t in_row, int col, int K,
     float& o0, float& o1, float& o2, float& o3) {
 
-    const __bf16* row = static_cast<const __bf16*>(x) + in_row + col;
+    const T* row = static_cast<const T*>(x) + in_row + col;
     float h[4], g[4];
     const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(row) |
                                 reinterpret_cast<std::uintptr_t>(row + K);
     if ((addr & 7u) == 0) {
         const uint64_t hidden_pack = *reinterpret_cast<const uint64_t*>(row);
         const uint64_t gate_pack = *reinterpret_cast<const uint64_t*>(row + K);
-        __bf16 hp[4], gp[4];
+        T hp[4], gp[4];
         __builtin_memcpy(hp, &hidden_pack, sizeof(hidden_pack));
         __builtin_memcpy(gp, &gate_pack, sizeof(gate_pack));
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            h[j] = static_cast<float>(hp[j]);
-            g[j] = static_cast<float>(gp[j]);
+            h[j] = convrot_16bit_to_f32(hp[j]);
+            g[j] = convrot_16bit_to_f32(gp[j]);
         }
     } else {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            h[j] = static_cast<float>(row[j]);
-            g[j] = static_cast<float>(row[K + j]);
+            h[j] = convrot_16bit_to_f32(row[j]);
+            g[j] = convrot_16bit_to_f32(row[K + j]);
         }
     }
     o0 = situ_value(h[0], g[0]);
@@ -598,15 +614,8 @@ __global__ __launch_bounds__(GROUPS_PER_BLOCK* 64) void convrot_rotate_groups64_
     float xv2 = 0.0f;
     float xv3 = 0.0f;
     if (active) {
-        if constexpr (ACT == kActNone) {
-            if (in_dtype == 2) {
-                load_input_act4_bf16(x, in_row_offset, col, xv0, xv1, xv2, xv3);
-            } else {
-                xv0 = load_input_act<ACT>(x, in_row_offset, col, K, in_dtype);
-                xv1 = load_input_act<ACT>(x, in_row_offset, col + 1, K, in_dtype);
-                xv2 = load_input_act<ACT>(x, in_row_offset, col + 2, K, in_dtype);
-                xv3 = load_input_act<ACT>(x, in_row_offset, col + 3, K, in_dtype);
-            }
+        if constexpr (ACT == kActNone && sizeof(RowT) == 2) {
+            load_input_act4_16bit<RowT>(x, in_row_offset, col, xv0, xv1, xv2, xv3);
         } else {
             xv0 = load_input_act<ACT>(x, in_row_offset, col, K, in_dtype);
             xv1 = load_input_act<ACT>(x, in_row_offset, col + 1, K, in_dtype);
@@ -815,8 +824,8 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
                 xv2 = load_row_value(xr[col + 2]) * rstd * load_row_value(wr[col + 2]);
                 xv3 = load_row_value(xr[col + 3]) * rstd * load_row_value(wr[col + 3]);
             } else if constexpr (ACT == kActNone) {
-                if (in_dtype == 2) {
-                    load_input_act4_bf16(x, in_row_offset, col, xv0, xv1, xv2, xv3);
+                if constexpr (sizeof(RowT) == 2) {
+                    load_input_act4_16bit<RowT>(x, in_row_offset, col, xv0, xv1, xv2, xv3);
                 } else {
                     xv0 = load_input_act<ACT>(x, in_row_offset, col, K, in_dtype);
                     xv1 = load_input_act<ACT>(x, in_row_offset, col + 1, K, in_dtype);
@@ -824,19 +833,10 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
                     xv3 = load_input_act<ACT>(x, in_row_offset, col + 3, K, in_dtype);
                 }
             } else {
-                if constexpr (ACT == kActSwiGLU) {
-                    if constexpr (std::is_same_v<RowT, __bf16>) {
-                        load_input_swiglu4_bf16(
-                            x, in_row_offset, col, K,
-                            xv0, xv1, xv2, xv3);
-                    } else {
-                        xv0 = load_input_act<ACT>(x, in_row_offset, col, K, in_dtype);
-                        xv1 = load_input_act<ACT>(x, in_row_offset, col + 1, K, in_dtype);
-                        xv2 = load_input_act<ACT>(x, in_row_offset, col + 2, K, in_dtype);
-                        xv3 = load_input_act<ACT>(x, in_row_offset, col + 3, K, in_dtype);
-                    }
-                } else if constexpr (ACT == kActSiTU && std::is_same_v<RowT, __bf16>) {
-                    load_input_situ4_bf16(x, in_row_offset, col, K, xv0, xv1, xv2, xv3);
+                if constexpr (ACT == kActSwiGLU && sizeof(RowT) == 2) {
+                    load_input_swiglu4_16bit<RowT>(x, in_row_offset, col, K, xv0, xv1, xv2, xv3);
+                } else if constexpr (ACT == kActSiTU && sizeof(RowT) == 2) {
+                    load_input_situ4_16bit<RowT>(x, in_row_offset, col, K, xv0, xv1, xv2, xv3);
                 } else {
                     xv0 = load_input_act<ACT>(x, in_row_offset, col, K, in_dtype);
                     xv1 = load_input_act<ACT>(x, in_row_offset, col + 1, K, in_dtype);
