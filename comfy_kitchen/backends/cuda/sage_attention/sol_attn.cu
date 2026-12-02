@@ -188,9 +188,11 @@ void check_launch(const char* op) {
 
 // route + exact over a populated workspace. The launch check covers every
 // stage launched before it; without it a rejected launch leaves route's
-// handover values in `out`.
+// handover values in `out`. route == 0: the caller already wrote the routed
+// lists (idx, cnt) and their handover states (oPart, mPart, lPart) into the
+// workspace, and exact walks those.
 void run_route_exact(const Plan& p, char* w, void* out,
-                     const void* blen, int tail,
+                     const void* blen, int tail, int route,
                      int batch, int seq_len, int key_len, int num_heads,
                      int sink_start, int sink_end, int sink_q_start, int sink_q_end,
                      int q_offset, float scale_log2, int elem, int n_tok, cudaStream_t stream,
@@ -226,7 +228,8 @@ void run_route_exact(const Plan& p, char* w, void* out,
                                   sink_start, sink_end, stream);
     }
     // with token routing (or the summary tail) route also flags the unrouted blocks
-    launch_sol_route(w + p.cen8, w + p.cens, w + p.kciP, w + p.kcs, w + p.vcT, w + p.vsc,
+    if (route)
+        launch_sol_route(w + p.cen8, w + p.cens, w + p.kciP, w + p.kcs, w + p.vcT, w + p.vsc,
                      thr, w + p.idx, w + p.cnt, w + p.oPart, w + p.mPart, w + p.lPart,
                      n_tok ? w + p.tokRef : nullptr, n_tok || summary ? w + p.tokBits : nullptr,
                      blen, tail, batch, key_len, num_heads, p.NTB, p.NPAD, p.NQ,
@@ -391,7 +394,7 @@ extern "C" void launch_sol_attn_core(
                       w + p.cen8, w + p.cens, kmean_next, blen,
                       batch, seq_len, num_heads, p.NTB, p.NPAD, p.NQ,
                       tau, scale_log2, stream);
-    run_route_exact(p, w, out, blen, tail, batch, seq_len, seq_len, num_heads,
+    run_route_exact(p, w, out, blen, tail, 1, batch, seq_len, seq_len, num_heads,
                     sink_start, sink_end, sink_q_start, sink_q_end, 0, scale_log2,
                     sol::SOL_BF16, n_tok, stream, order, true, topk_count);
     cudaMemcpyAsync(vamax_out, w + p.statsV, stats_bytes, cudaMemcpyDeviceToDevice, stream);
@@ -401,7 +404,7 @@ extern "C" void launch_sol_attn(
     const void* q, const void* k, const void* v, void* out, void* workspace,
     int batch, int seq_len, int key_len, int num_heads, int head_dim, int elem,
     float tau, float scale, const void* key_bias,
-    const void* blen, int tail,
+    const void* blen, int tail, int route,
     int sink_start, int sink_end, int sink_q_start, int sink_q_end, int q_offset,
     int64_t qs_b, int64_t qs_t, int64_t qs_h,
     int64_t ks_b, int64_t ks_t, int64_t ks_h,
@@ -412,6 +415,8 @@ extern "C" void launch_sol_attn(
 {
     if (head_dim != HD)
         throw std::runtime_error("sol_attn supports head_dim 128, got " + std::to_string(head_dim));
+    if (!route && (n_tok || topk_count >= 0 || tail == 2))
+        throw std::runtime_error("sol_attn: caller-written routed lists take no token routing, top-k or per-row tail");
     validate_shape(batch, seq_len, key_len, num_heads);
     validate_token_aug(n_tok);
 
@@ -427,7 +432,7 @@ extern "C" void launch_sol_attn(
                           tau, scale_log2, elem, stream);
     launch_sol_vtranspose(v, w + p.vsc, w + p.vTi, n_tok ? w + p.vRow : nullptr, batch, key_len, p.Tp, num_heads,
                           vs_b, vs_t, vs_h, elem, stream, order);
-    run_route_exact(p, w, out, blen, tail, batch, seq_len, key_len, num_heads,
+    run_route_exact(p, w, out, blen, tail, route, batch, seq_len, key_len, num_heads,
                     sink_start, sink_end, sink_q_start, sink_q_end, q_offset, scale_log2, elem, n_tok, stream,
                     order, false, topk_count);
 }

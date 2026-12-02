@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -340,6 +341,35 @@ def sol_attn_no_row_order_call_rule(kwargs):
     """For a ``sol_attn`` backend without row orders (``key_order_from``)."""
     if kwargs.get("key_order_from") is not None:
         return ValidationResult.fail("key_order_from", "row orders need the CUDA backend")
+    return ValidationResult.ok()
+
+
+def vsa2_attn_common_call_rule(kwargs):
+    """Shared ``vsa2_attn`` validation: q, k, v and gate share one ``(B, S, H, 128)`` shape whose S is the
+    128-row block layout of ``thw`` and ``text_len`` (see backends/eager/vsa2_attn.py)."""
+    thw, text_len = kwargs.get("thw"), kwargs.get("text_len")
+    if thw is not None and (len(thw) != 3 or any(int(n) <= 0 for n in thw)):
+        return ValidationResult.fail("thw", f"must be three positive latent extents in tokens, got {list(thw)}")
+    if text_len is not None and text_len < 0:
+        return ValidationResult.fail("text_len", f"must be non-negative, got {text_len}")
+    q = kwargs.get("q")
+    if q is not None:
+        if q.dim() != 4 or q.shape[-1] != 128:
+            return ValidationResult.fail("q", f"must be (B, S, H, 128), got {tuple(q.shape)}")
+        for name in ("k", "v", "gate"):
+            other = kwargs.get(name)
+            if other is None:
+                continue
+            if tuple(other.shape) != tuple(q.shape) or other.dtype != q.dtype or other.device != q.device:
+                return ValidationResult.fail(
+                    name, f"must match q ({tuple(q.shape)} {q.dtype} on {q.device}), "
+                          f"got {tuple(other.shape)} {other.dtype} on {other.device}")
+        if thw is not None and text_len is not None:
+            blocks = math.ceil(text_len / 128) + math.prod(math.ceil(int(n) / b) for n, b in zip(thw, (4, 4, 8), strict=True))
+            if q.shape[1] != blocks * 128:
+                return ValidationResult.fail(
+                    "q", f"holds {q.shape[1]} rows; text {text_len} and latent {list(thw)} lay out {blocks} blocks "
+                         f"of 128 rows")
     return ValidationResult.ok()
 
 

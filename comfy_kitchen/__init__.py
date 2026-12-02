@@ -98,6 +98,7 @@ __all__ = [
     "sol_attn",
     "sol_attn_chunked",
     "sol_attn_is_available",
+    "vsa2_attn",
     # Quantization / dequantization
     "quantize_per_tensor_fp8",
     "dequantize_per_tensor_fp8",
@@ -266,6 +267,37 @@ def sol_attn(
         int(q_offset),
         None if key_order_from is None else int(key_order_from),
     )
+
+
+def vsa2_attn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor | None,
+    thw: list[int],
+    text_len: int,
+    topk: int,
+    scale: float | None = None,
+) -> torch.Tensor:
+    """VSA2 sparse attention (Zhang et al., ICML 2026) over a joint [text; video] sequence, as FastVideo's
+    VSA-H3 ``vsa2`` variant runs it.
+
+    Args:
+        q, k, v, gate: ``(B, S, H, 128)`` in VSA2's block layout: ceil(text_len / 128) blocks of 128 text rows
+            (the last one padded at its end), then the ``thw`` video latent in 4 x 4 x 8 tiles from its origin, in
+            raster order of the tile grid, each tile's tokens first (raster order of the tile), then padding.
+            Padding rows must be zero; their output rows are unspecified. ``gate`` is the per-row gate of the
+            coarse branch (a layer's ``to_gate_compress``), read on the video rows only; None drops that branch.
+        thw: the latent's extent in tokens.
+        text_len: the text tokens.
+        topk: tiles a query tile keeps on average: per head the top ``N_v * topk`` tile pairs of the router are
+            attended exactly, plus every tile with itself; ``N_v`` or more keeps them all.
+        scale: score scale; None means ``head_dim ** -0.5``.
+
+    The fused backend's fine branch runs on Sol-Attn's INT8 exact stage; the eager backend is the full-precision
+    definition (see backends/eager/vsa2_attn.py).
+    """
+    return torch.ops.comfy_kitchen.vsa2_attn(q, k, v, gate, [int(x) for x in thw], int(text_len), int(topk), scale)
 
 
 def memmove(dst: torch.Tensor, src: torch.Tensor):

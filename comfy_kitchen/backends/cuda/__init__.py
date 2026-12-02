@@ -44,6 +44,7 @@ __all__ = [
     "sol_attn",
     "sol_attn_chunked",
     "sol_key_order",
+    "vsa2_attn",
     "adaln",
     "fp16_conv3d",
     "fp16_conv3d_out",
@@ -208,6 +209,19 @@ from comfy_kitchen.backends.eager.sol_attn import (  # noqa: E402
     add_coarse_,
     coarse_output,
 )
+from comfy_kitchen.backends.eager.vsa2_attn import (  # noqa: E402
+    add_gated_coarse_ as vsa2_add_gated_coarse_,
+)
+from comfy_kitchen.backends.eager.vsa2_attn import (  # noqa: E402
+    block_keep as vsa2_block_keep,
+)
+from comfy_kitchen.backends.eager.vsa2_attn import (  # noqa: E402
+    coarse_branch as vsa2_coarse_branch,
+)
+from comfy_kitchen.backends.eager.vsa2_attn import layout as vsa2_layout  # noqa: E402
+from comfy_kitchen.backends.eager.vsa2_attn import (  # noqa: E402
+    top_pairs as vsa2_top_pairs,
+)
 from comfy_kitchen.backends.eager.svdquant import (  # noqa: E402
     _INT4_GROUP_SIZE,
     _unpack_int4_row_major,
@@ -234,6 +248,7 @@ from comfy_kitchen.constraints import (  # noqa: E402
     ValidationResult,
     na3d_common_call_rule,
     sol_attn_common_call_rule,
+    vsa2_attn_common_call_rule,
     window_attention_common_call_rule,
     with_out_param,
     with_w4a8_packed_storage,
@@ -3335,6 +3350,88 @@ def _key_order_from_carriers(ws, staging, p, kmean, t, h, start):
     return order.view(1, h, t)
 
 
+_SOL_NEG = -3.0e38   # sol_layout.cuh NEG: the empty online-softmax state
+_VSA2_LIST_HEADS = 8   # (batch, head) rows per slice of the routed-list sort
+
+
+def _write_routed_lists(workspace, p, keep, half_counts):
+    """Fill sol's routed lists from a 128-row block selection: per (batch, head, 64-row query block) the live
+    64-row key blocks of the 128-row blocks it keeps, ascending, each starting from an empty softmax state.
+    ``keep`` is ``[B, H, N, N]`` bool, ``half_counts`` the live rows of each 64-row block."""
+    b, h, n, _ = keep.shape
+    bh, nq = b * h, p["NQ"]
+    if nq != 2 * n or p["NTB"] != nq or nq > 32767:
+        raise ValueError(f"vsa2_attn: {n} blocks of 128 rows do not fit sol's {nq} query blocks")
+    live = half_counts > 0
+    idx = workspace[p["idx"]:p["idx"] + bh * nq * nq * 2].view(torch.int16).view(bh, nq, nq)
+    cnt = workspace[p["cnt"]:p["cnt"] + bh * nq * 4].view(torch.int32).view(bh, nq)
+    keep = keep.reshape(bh, n, n)
+    for a in range(0, bh, _VSA2_LIST_HEADS):
+        k64 = keep[a:a + _VSA2_LIST_HEADS].repeat_interleave(2, 1).repeat_interleave(2, 2) & live
+        cnt[a:a + _VSA2_LIST_HEADS] = k64.sum(-1, dtype=torch.int32)
+        idx[a:a + _VSA2_LIST_HEADS] = k64.to(torch.uint8).argsort(dim=-1, descending=True, stable=True)
+    workspace[p["oPart"]:p["oPart"] + bh * nq * _SOL_HD * 2].zero_()
+    workspace[p["mPart"]:p["mPart"] + bh * nq * 4].view(torch.float32).fill_(_SOL_NEG)
+    workspace[p["lPart"]:p["lPart"] + bh * nq * 4].zero_()
+
+
+def _vsa2_router_scores(q, k, lay, scale):
+    """The eager ``router_scores`` from the router kernel: fp16 window means, fp32 softmax. q, k contiguous."""
+    batch, _, h, d = q.shape
+    means = torch.empty(2, batch * h, lay.video_tiles * 16, d, dtype=torch.float16, device=q.device)
+    scores = torch.empty(batch, h, lay.video_tiles, lay.video_tiles, dtype=torch.float32, device=q.device)
+    _C.vsa2_router(
+        _wrap_for_dlpack(q), _wrap_for_dlpack(k),
+        _wrap_for_dlpack(lay.window_order), _wrap_for_dlpack(lay.window_start), _wrap_for_dlpack(lay.window_mask),
+        _wrap_for_dlpack(means), _wrap_for_dlpack(scores), lay.prefix_blocks * 128, float(scale),
+        torch.cuda.current_stream(q.device).cuda_stream,
+    )
+    return scores
+
+
+def vsa2_attn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor | None,
+    thw: list[int],
+    text_len: int,
+    topk: int,
+    scale: float | None = None,
+) -> torch.Tensor:
+    """VSA2 (see backends/eager/vsa2_attn.py): the router's scores in one kernel (window means, then the window
+    softmax pooled to tile pairs without storing it), the fine branch on sol's preprocess and exact stages, which walk
+    the router's lists instead of routing, and the eager coarse branch."""
+    batch, s, h, d = q.shape
+    lay = vsa2_layout(tuple(int(x) for x in thw), int(text_len), q.device)
+    if scale is None:
+        scale = d ** -0.5
+    q, k, v = (x.contiguous() for x in (q, k, v))
+    keep = vsa2_block_keep(vsa2_top_pairs(_vsa2_router_scores(q, k, lay, scale), topk), lay)
+    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    p = _C.sol_attn_plan(batch, s, h)
+    workspace = torch.empty(p["total"], dtype=torch.uint8, device=q.device)
+    _write_routed_lists(workspace, p, keep, lay.half_counts)
+    del keep
+    _C.sol_attn(
+        _wrap_for_dlpack(q),
+        _wrap_for_dlpack(k),
+        _wrap_for_dlpack(v),
+        _wrap_for_dlpack(out),
+        _wrap_for_dlpack(workspace),
+        batch, s, h, d,
+        1.0, float(scale),
+        0, 0, 0, 0,
+        torch.cuda.current_stream(q.device).cuda_stream,
+        block_len=_wrap_for_dlpack(lay.half_counts.to(torch.int32)),
+        tail=0, route=False,
+    )
+    del workspace
+    if gate is not None:
+        vsa2_add_gated_coarse_(out, gate, vsa2_coarse_branch(q, k, v, lay, scale), lay)
+    return out
+
+
 def sol_attn_chunked(
     qkv_chunks,
     t: int,
@@ -4853,6 +4950,18 @@ def _build_constraints() -> dict:
             default_devices=cuda_devices,
             min_compute_capability=(8, 0),
             call_rules=(sol_attn_common_call_rule,),
+        ),
+        "vsa2_attn": FunctionConstraints(
+            params={
+                name: ParamConstraint(
+                    dtypes=frozenset({torch.bfloat16, torch.float16}),
+                    shape_rules=(ExactDims(4),),
+                )
+                for name in ("q", "k", "v")
+            },
+            default_devices=cuda_devices,
+            min_compute_capability=(8, 0),
+            call_rules=(vsa2_attn_common_call_rule,),
         ),
         "na3d": FunctionConstraints(
             params={
