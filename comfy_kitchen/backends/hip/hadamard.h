@@ -319,7 +319,8 @@ __forceinline__ __device__ void load_input_act4_bf16(
     const void* x, int64_t in_row, int col, float& o0, float& o1, float& o2, float& o3) {
     const __bf16* row = static_cast<const __bf16*>(x) + in_row + col;
     const uint64_t pack = *reinterpret_cast<const uint64_t*>(row);
-    const __bf16* elems = reinterpret_cast<const __bf16*>(&pack);
+    __bf16 elems[4];
+    __builtin_memcpy(elems, &pack, sizeof(pack));
     o0 = static_cast<float>(elems[0]);
     o1 = static_cast<float>(elems[1]);
     o2 = static_cast<float>(elems[2]);
@@ -345,10 +346,9 @@ __forceinline__ __device__ void load_input_swiglu4_bf16(
         const uint64_t up_pack =
             *reinterpret_cast<const uint64_t*>(row + K);
 
-        const __bf16* gate =
-            reinterpret_cast<const __bf16*>(&gate_pack);
-        const __bf16* up =
-            reinterpret_cast<const __bf16*>(&up_pack);
+        __bf16 gate[4], up[4];
+        __builtin_memcpy(gate, &gate_pack, sizeof(gate_pack));
+        __builtin_memcpy(up, &up_pack, sizeof(up_pack));
 
         g0 = static_cast<float>(gate[0]);
         g1 = static_cast<float>(gate[1]);
@@ -394,8 +394,9 @@ __forceinline__ __device__ void load_input_situ4_bf16(
     if ((addr & 7u) == 0) {
         const uint64_t hidden_pack = *reinterpret_cast<const uint64_t*>(row);
         const uint64_t gate_pack = *reinterpret_cast<const uint64_t*>(row + K);
-        const __bf16* hp = reinterpret_cast<const __bf16*>(&hidden_pack);
-        const __bf16* gp = reinterpret_cast<const __bf16*>(&gate_pack);
+        __bf16 hp[4], gp[4];
+        __builtin_memcpy(hp, &hidden_pack, sizeof(hidden_pack));
+        __builtin_memcpy(gp, &gate_pack, sizeof(gate_pack));
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             h[j] = static_cast<float>(hp[j]);
@@ -650,6 +651,46 @@ __forceinline__ __device__ float convrot_int8_inverse_scale(float rowmax) {
     return inv;
 }
 
+template <typename RowT, int BLOCK_THREADS, bool TILED_QOUT>
+__forceinline__ __device__ void convrot_quant_store_row(
+    const RowT* __restrict__ row_buf, int8_t* __restrict__ qout,
+    int row, int K, float inv, int tid) {
+    // On >=256-thread blocks (K=6144/7168/8192), 64-bit LDS loads + 32-bit int8 stores
+    // cut store transactions by 4x (-2% to -6.6% on RDNA4). On 128/192-thread blocks
+    // (K=3072/5376), the scalar loop avoids 2-way LDS bank conflicts and keeps higher
+    // occupancy.
+    if constexpr (BLOCK_THREADS >= 256) {
+        for (int col = tid * 4; col < K; col += BLOCK_THREADS * 4) {
+            RowT rv[4];
+            if constexpr (sizeof(RowT) == 2) {
+                const uint64_t pack = *reinterpret_cast<const uint64_t*>(row_buf + col);
+                __builtin_memcpy(rv, &pack, sizeof(pack));
+            } else {
+                const float4 pack = *reinterpret_cast<const float4*>(row_buf + col);
+                __builtin_memcpy(rv, &pack, sizeof(pack));
+            }
+            int8_t vals[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float v = load_row_value<RowT>(rv[j]);
+                int q = static_cast<int>(rintf(v * inv));
+                q = q < -127 ? -127 : (q > 127 ? 127 : q);
+                vals[j] = static_cast<int8_t>(q);
+            }
+            uint32_t qpack;
+            __builtin_memcpy(&qpack, vals, sizeof(qpack));
+            *reinterpret_cast<uint32_t*>(qout + int8_quant_index<TILED_QOUT>(row, col, K)) = qpack;
+        }
+    } else {
+        for (int col = tid; col < K; col += BLOCK_THREADS) {
+            const float v = load_row_value<RowT>(row_buf[col]);
+            int q = static_cast<int>(rintf(v * inv));
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            qout[int8_quant_index<TILED_QOUT>(row, col, K)] = static_cast<int8_t>(q);
+        }
+    }
+}
+
 // Global spill pass 2: fold per-group absmax into the row scale, then quantize the
 // rotated row already in global memory (pass 1 is convrot_rotate_groups64_amax_kernel).
 template <typename RowT, int BLOCK_THREADS, bool TILED_QOUT>
@@ -678,12 +719,8 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_from_partials_ker
         scaleout[row] = scale;
     }
 
-    for (int col = tid; col < K; col += BLOCK_THREADS) {
-        const float v = load_row_value<RowT>(rotated[row_offset + col]);
-        int q = static_cast<int>(rintf(v * inv));
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        qout[int8_quant_index<TILED_QOUT>(row, col, K)] = static_cast<int8_t>(q);
-    }
+    convrot_quant_store_row<RowT, BLOCK_THREADS, TILED_QOUT>(
+        rotated + row_offset, qout, row, K, inv, tid);
 }
 
 template <typename RowT, int ACT, bool TILED_QOUT = false>
@@ -996,12 +1033,8 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
         scaleout[row] = scale;
     }
 
-    for (int col = tid; col < K; col += BLOCK_THREADS) {
-        const float v = load_row_value(row_buf[col]);
-        int q = static_cast<int>(rintf(v * inv));
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        qout[int8_quant_index<TILED_QOUT>(row, col, K)] = static_cast<int8_t>(q);
-    }
+    convrot_quant_store_row<RowT, BLOCK_THREADS, TILED_QOUT>(
+        row_buf, qout, row, K, inv, tid);
 }
 
 template <typename RowT, int ACT, int BLOCK_THREADS, bool TILED_QOUT>
