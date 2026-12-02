@@ -269,6 +269,23 @@ def test_int8_convrot_linear_is_row_independent(hip, input_act, k, out_dtype, wi
 
 
 @needs_wmma
+@pytest.mark.parametrize("input_act", [None, "gelu_tanh", "swiglu"])
+@pytest.mark.parametrize("k", [2560, 3072, 5376, 6144, 8192])
+def test_convrot_int8_quant_is_row_independent(hip, input_act, k):
+    # Below M=1024 the fused producer quantizes a bf16 row, from 1024 the transposed
+    # one does. Both must round every butterfly alike.
+    skip_unless_gfx12_wmma()
+    torch.manual_seed(414)
+    width = k * (2 if input_act == "swiglu" else 1)
+    x = (torch.randn(1153, width, device=DEV) *
+         torch.logspace(-3, 3, width, device=DEV)).bfloat16()
+    q, scale = hip._rotate_quant_int8(x, 256, input_act)
+    q_short, scale_short = hip._rotate_quant_int8(x[:1023].contiguous(), 256, input_act)
+    assert torch.equal(q[:1023], q_short)
+    assert torch.equal(scale[:1023], scale_short)
+
+
+@needs_wmma
 def test_gfx12_modulated_qkv_is_exact(hip):
     skip_unless_gfx12_wmma()
 
