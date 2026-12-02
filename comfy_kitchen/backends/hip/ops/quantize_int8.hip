@@ -42,6 +42,82 @@ __forceinline__ __device__ int8_t quant_round(float v, float inv) {
     return static_cast<int8_t>(q);
 }
 
+// Vectorized single-pass rowwise INT8 quantizer for bf16/fp16 when K % 8 == 0 and
+// K <= 8 * THREADS * VPT. Reads x once into registers via 16-byte loads, reduces
+// absmax with wave shuffles (identical to the scalar LDS tree since fmaxf is
+// associative), and writes 8 int8 values per 64-bit store.
+template <typename T>
+__forceinline__ __device__ float quant_to_float(T v);
+template <>
+__forceinline__ __device__ float quant_to_float<__half>(__half v) {
+    return __half2float(v);
+}
+template <>
+__forceinline__ __device__ float quant_to_float<__bf16>(__bf16 v) {
+    return static_cast<float>(v);
+}
+
+template <typename T, bool TILED_QOUT, int THREADS, int VPT>
+__global__ __launch_bounds__(THREADS) void quantize_int8_rowwise_vec_kernel(
+    const T* __restrict__ x, int8_t* __restrict__ q, float* __restrict__ scales, int K) {
+
+    constexpr int kWarps = THREADS / 32;
+    __shared__ float warp_max[kWarps];
+
+    const int row = blockIdx.x;
+    const int t = threadIdx.x;
+    const int nvec = K / 8;
+    const int64_t xbase = static_cast<int64_t>(row) * K;
+
+    float v[VPT][8];
+    float lmax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < VPT; ++j) {
+        const int c = t + j * THREADS;
+        if (c < nvec) {
+            const uint4 pack = *reinterpret_cast<const uint4*>(x + xbase + c * 8);
+            T e[8];
+            __builtin_memcpy(e, &pack, sizeof(pack));
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[j][i] = quant_to_float<T>(e[i]);
+                lmax = fmaxf(lmax, fabsf(v[j][i]));
+            }
+        }
+    }
+
+#pragma unroll
+    for (int off = warpSize / 2; off > 0; off >>= 1) {
+        lmax = fmaxf(lmax, __shfl_xor(lmax, off));
+    }
+    const int wave = t / warpSize;
+    if (t % warpSize == 0) warp_max[wave] = lmax;
+    __syncthreads();
+    float rowmax = 0.0f;
+#pragma unroll
+    for (int w = 0; w < THREADS / warpSize; ++w) {
+        rowmax = fmaxf(rowmax, warp_max[w]);
+    }
+
+    const float scale = fmaxf(rowmax / kInt8Max, 1e-30f);
+    if (t == 0) scales[row] = scale;
+    const float inv = 1.0f / scale;
+
+#pragma unroll
+    for (int j = 0; j < VPT; ++j) {
+        const int c = t + j * THREADS;
+        if (c >= nvec) continue;
+        int8_t out8[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            out8[i] = quant_round(v[j][i], inv);
+        }
+        uint2 pack;
+        __builtin_memcpy(&pack, out8, sizeof(pack));
+        *reinterpret_cast<uint2*>(q + int8_quant_index<TILED_QOUT>(row, c * 8, K)) = pack;
+    }
+}
+
 // One block per row: block-reduce the row absmax, then quantize the row.
 template <bool TILED_QOUT>
 __global__ __launch_bounds__(256) void quantize_int8_rowwise_kernel(
@@ -278,6 +354,49 @@ extern "C" void launch_quantize_int8_rowwise_kernel(
     if (M == 0) {
         return;  // a zero-block launch is hipErrorInvalidConfiguration
     }
+
+    const auto aligned = [](const void* p, uintptr_t a) {
+        return reinterpret_cast<uintptr_t>(p) % a == 0;
+    };
+    if ((in_code == 1 || in_code == 2) && K > 0 && K % 8 == 0 && K <= 8192 &&
+        aligned(x, 16) && aligned(q, 8)) {
+#define CK_Q8_VEC(T, TILED, THR, VPT)                                                       \
+    quantize_int8_rowwise_vec_kernel<T, TILED, THR, VPT><<<M, THR, 0, stream>>>(            \
+        static_cast<const T*>(x), static_cast<int8_t*>(q), static_cast<float*>(scales), K)
+#define CK_Q8_VEC_VPT(T, TILED)                                            \
+    if (K <= 4096) {                                                       \
+        const int vpt = (K / 8 + 127) / 128;                               \
+        switch (vpt) {                                                     \
+            case 1: CK_Q8_VEC(T, TILED, 128, 1); break;                    \
+            case 2: CK_Q8_VEC(T, TILED, 128, 2); break;                    \
+            case 3: CK_Q8_VEC(T, TILED, 128, 3); break;                    \
+            default: CK_Q8_VEC(T, TILED, 128, 4); break;                   \
+        }                                                                  \
+    } else {                                                               \
+        const int vpt = (K / 8 + 255) / 256;                               \
+        if (vpt <= 3) {                                                    \
+            CK_Q8_VEC(T, TILED, 256, 3);                                   \
+        } else {                                                           \
+            CK_Q8_VEC(T, TILED, 256, 4);                                   \
+        }                                                                  \
+    }
+#define CK_Q8_VEC_TILED(T)             \
+    if (tiled_output) {                \
+        CK_Q8_VEC_VPT(T, true);        \
+    } else {                           \
+        CK_Q8_VEC_VPT(T, false);       \
+    }
+        if (in_code == 1) {
+            CK_Q8_VEC_TILED(__half);
+        } else {
+            CK_Q8_VEC_TILED(__bf16);
+        }
+#undef CK_Q8_VEC_TILED
+#undef CK_Q8_VEC_VPT
+#undef CK_Q8_VEC
+        return;
+    }
+
     if (tiled_output) {
         quantize_int8_rowwise_kernel<true><<<M, 256, 0, stream>>>(
             x, in_code, static_cast<int8_t*>(q), static_cast<float*>(scales), M, K);
