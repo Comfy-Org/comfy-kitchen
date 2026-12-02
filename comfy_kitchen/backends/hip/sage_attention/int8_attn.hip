@@ -69,12 +69,13 @@ constexpr float kSoftmaxHeadroom = 8.0f;
 // 16 queries per wave at every head_dim. The CUDA launcher widens D64 to 32 to
 // halve its shared-memory traffic; here the output accumulator is transposed, so
 // a wider query tile grows the live FP32 set instead and spills on both families.
-template <int HD, MaskMode kMask = MaskMode::kNone, bool Paged = false>
+template <int HD, MaskMode kMask = MaskMode::kNone, bool Paged = false, int BlockQOverride = 0>
 struct Shape {
     static constexpr bool kWideDense = kMask == MaskMode::kPreparedDense ||
         kMask == MaskMode::kPreparedDenseBool || kMask == MaskMode::kPreparedDenseBF16 ||
         kMask == MaskMode::kPreparedDenseF16;
-    static constexpr int kBlockQ = Paged ? 64 : (kWideDense && HD <= 128 ? 256 : kCtaQ);
+    static constexpr int kBlockQ = BlockQOverride > 0 ? BlockQOverride :
+        (Paged ? 64 : (kWideDense && HD <= 128 ? 256 : kCtaQ));
     static constexpr int kWarpQ = 16;
     static constexpr int kWaves = kBlockQ / kWarpQ;
     static constexpr int kThreads = kWaves * 32;
@@ -284,8 +285,9 @@ __forceinline__ __device__ float bool_mask_bias(uint32_t keep_bits, int bit) {
     return __uint_as_float(static_cast<uint32_t>(dropped) & 0xff800000u);
 }
 
-template <int HD, int CTA_K, MaskMode kMask, typename OutT, bool Paged = false>
-__global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn_kernel(
+template <int HD, int CTA_K, MaskMode kMask, typename OutT, bool Paged = false,
+          bool SwizzleLds = false, int BlockQOverride = 0, bool DoubleBuf = false>
+__global__ __launch_bounds__((Shape<HD, kMask, Paged, BlockQOverride>::kThreads)) void int8_attn_kernel(
     const int8_t* __restrict__ q, const int8_t* __restrict__ k, const int8_t* __restrict__ v,
     OutT* __restrict__ o, const float* __restrict__ q_scale, const float* __restrict__ k_scale,
     const float* __restrict__ v_scale, const void* __restrict__ mask, int64_t mask_stride_b,
@@ -314,12 +316,16 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
         o += out_slab * qo_len * HD;
         lse += out_slab * qo_len;
     }
-    using S = Shape<HD, kMask, Paged>;
+    using S = Shape<HD, kMask, Paged, BlockQOverride>;
     constexpr int QT = S::kQueryTiles;
     constexpr int KT = CTA_K / 16;
     constexpr int DT = S::kDimTiles;
-    constexpr int kStrideK = HD + kLdsPad;
-    constexpr int kStrideV = CTA_K + kLdsPad;
+    static_assert(!SwizzleLds || (HD == 128 && CTA_K == 64), "the swizzle is laid out for HD=128, CTA_K=64");
+    constexpr int kStrideK = SwizzleLds ? HD : (HD + kLdsPad);
+    constexpr int kStrideV = SwizzleLds ? CTA_K : (CTA_K + kLdsPad);
+    constexpr int kBufs = DoubleBuf ? 2 : 1;
+    constexpr int kKTileBytes = CTA_K * kStrideK;
+    constexpr int kVTileBytes = HD * kStrideV;
     constexpr bool kPreparedKey = kMask == MaskMode::kPreparedKey;
     constexpr bool kPreparedDenseBool = kMask == MaskMode::kPreparedDenseBool;
     constexpr bool kPreparedDenseBF16 = kMask == MaskMode::kPreparedDenseBF16 || kMask == MaskMode::kPreparedDenseBF16Short;
@@ -348,8 +354,8 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
     // Materialize the shared MMA initializer once, outside the key loop.
     if constexpr (kBiasPV) asm volatile("" : "+v"(bias_acc));
 
-    __shared__ __attribute__((aligned(16))) int8_t smem_k[CTA_K * kStrideK];
-    __shared__ __attribute__((aligned(16))) int8_t smem_v[HD * kStrideV];
+    __shared__ __attribute__((aligned(16))) int8_t smem_k[kBufs * kKTileBytes];
+    __shared__ __attribute__((aligned(16))) int8_t smem_v[kBufs * kVTileBytes];
     __shared__ __attribute__((aligned(16))) float smem_mask[kDirectKey ? kMaxDirectKeyLength : 1];
     __shared__ int smem_mask_valid[kDirectKey ? kMaxDirectKeyLength / 32 : 1];
 
@@ -496,70 +502,128 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
     constexpr int kUnitsV = CTA_K / 16;
     int bias_iters = 0;
 
-    // `boundary` is a compile-time tag, so the interior instance carries no mask
-    // test and no per-key bounds check at all.
-    auto run_iter = [&](auto boundary_tag, int iter) {
-        constexpr bool kBoundary = decltype(boundary_tag)::value;
-        const int kb0 = iter * CTA_K;
+    constexpr int kKUnits = CTA_K * kUnitsK;
+    constexpr int kVUnits = HD * kUnitsV;
+    constexpr int kKTrips = (kKUnits + S::kThreads - 1) / S::kThreads;
+    constexpr int kVTrips = (kVUnits + S::kThreads - 1) / S::kThreads;
 
-        __barrier(__CLK_LOCAL_MEM_FENCE);
-        // The copies count trips from zero rather than striding idx up to the
-        // end: with `idx = tid; idx < n; idx += kThreads` the compiler cannot
-        // tell every trip runs, guards each load with its own exec branch and
-        // waits for it before the next, so the tile's loads never overlap.
-        constexpr int kKUnits = CTA_K * kUnitsK;
-        constexpr int kVUnits = HD * kUnitsV;
-        // K tile: [key][d]. Load 16 bytes at a time, then split the LDS stores:
-        // gfx12's row padding guarantees only eight-byte alignment. A row past
-        // the end is zeroed; its score is masked below. A thread's rows are a
-        // fixed stride apart, so one base pointer serves every trip.
+    // Helpers for SwizzleLds (HD=128, CTA_K=64) and optional DoubleBuf.
+    auto load_kv_regs = [&](auto boundary_tag, int kb0, uint4 k_reg[kKTrips], uint4 v_reg[kVTrips]) {
+        constexpr bool kBoundary = decltype(boundary_tag)::value;
         static_assert(S::kThreads % kUnitsK == 0);
         const int8_t* k_src = k_head + static_cast<int64_t>(kb0 + tid / kUnitsK) * HD +
                               (tid % kUnitsK) * 16;
 #pragma unroll
-        for (int i = 0; i < (kKUnits + S::kThreads - 1) / S::kThreads; ++i) {
+        for (int i = 0; i < kKTrips; ++i) {
+            const int idx = tid + i * S::kThreads;
+            if constexpr (kKUnits % S::kThreads != 0) {
+                if (idx >= kKUnits) break;
+            }
+            const int row = idx / kUnitsK;
+            uint4 val = {0u, 0u, 0u, 0u};
+            if (!kBoundary || kb0 + row < kv_len) {
+                val = *reinterpret_cast<const uint4*>(k_src + i * (S::kThreads / kUnitsK) * HD);
+            }
+            k_reg[i] = val;
+        }
+        static_assert(S::kThreads % kUnitsV == 0);
+        const int8_t* v_src = v_head + static_cast<int64_t>(tid / kUnitsV) * v_stride_d +
+                              kb0 + (tid % kUnitsV) * 16;
+        const int64_t v_step = static_cast<int64_t>(S::kThreads / kUnitsV) * v_stride_d;
+#pragma unroll
+        for (int i = 0; i < kVTrips; ++i) {
+            const int idx = tid + i * S::kThreads;
+            if constexpr (kVUnits % S::kThreads != 0) {
+                if (idx >= kVUnits) break;
+            }
+            const int unit = idx % kUnitsV;
+            uint4 val = {0u, 0u, 0u, 0u};
+            if (!kBoundary || kb0 + unit * 16 < v_stride_d) {
+                val = *reinterpret_cast<const uint4*>(v_src + i * v_step);
+            }
+            v_reg[i] = val;
+        }
+    };
+
+    auto store_kv_lds = [&](int buf, const uint4 k_reg[kKTrips], const uint4 v_reg[kVTrips]) {
+        int8_t* sk = smem_k + (DoubleBuf ? buf * kKTileBytes : 0);
+        int8_t* sv_base = smem_v + (DoubleBuf ? buf * kVTileBytes : 0);
+#pragma unroll
+        for (int i = 0; i < kKTrips; ++i) {
             const int idx = tid + i * S::kThreads;
             if constexpr (kKUnits % S::kThreads != 0) {
                 if (idx >= kKUnits) break;
             }
             const int row = idx / kUnitsK;
             const int unit = idx % kUnitsK;
-            uint4 val = {0u, 0u, 0u, 0u};
-            if (!kBoundary || kb0 + row < kv_len) {
-                val = *reinterpret_cast<const uint4*>(k_src + i * (S::kThreads / kUnitsK) * HD);
+            const uint4 val = k_reg[i];
+            if constexpr (SwizzleLds && HD == 128) {
+                const int u_swiz = unit ^ ((row & 15) >> 1);
+                const uint4 sv = (row & 1) ? uint4{val.z, val.w, val.x, val.y} : val;
+                *reinterpret_cast<uint4*>(sk + row * kStrideK + u_swiz * 16) = sv;
+            } else {
+                *reinterpret_cast<uint2*>(sk + row * kStrideK + unit * 16) = uint2{val.x, val.y};
+                *reinterpret_cast<uint2*>(sk + row * kStrideK + unit * 16 + 8) = uint2{val.z, val.w};
             }
-            *reinterpret_cast<uint2*>(smem_k + row * kStrideK + unit * 16) = uint2{val.x, val.y};
-            *reinterpret_cast<uint2*>(smem_k + row * kStrideK + unit * 16 + 8) = uint2{val.z, val.w};
         }
-        // V tile: [d][key], already transposed and zero padded by the quantizer,
-        // so a whole CTA_K tile is always in bounds.
-        static_assert(S::kThreads % kUnitsV == 0);
-        const int8_t* v_src = v_head + static_cast<int64_t>(tid / kUnitsV) * v_stride_d +
-                              kb0 + (tid % kUnitsV) * 16;
-        const int64_t v_step = static_cast<int64_t>(S::kThreads / kUnitsV) * v_stride_d;
 #pragma unroll
-        for (int i = 0; i < (kVUnits + S::kThreads - 1) / S::kThreads; ++i) {
+        for (int i = 0; i < kVTrips; ++i) {
             const int idx = tid + i * S::kThreads;
             if constexpr (kVUnits % S::kThreads != 0) {
                 if (idx >= kVUnits) break;
             }
             const int row = idx / kUnitsV;
             const int unit = idx % kUnitsV;
-            const uint4 val = *reinterpret_cast<const uint4*>(v_src + i * v_step);
-            *reinterpret_cast<uint2*>(smem_v + row * kStrideV + unit * 16) = uint2{val.x, val.y};
-            *reinterpret_cast<uint2*>(smem_v + row * kStrideV + unit * 16 + 8) = uint2{val.z, val.w};
+            const uint4 val = v_reg[i];
+            if constexpr (SwizzleLds) {
+                const int u_swiz = unit ^ ((row >> 2) & 3);
+                const uint4 sv = (row & 2) ? uint4{val.z, val.w, val.x, val.y} : val;
+                *reinterpret_cast<uint4*>(sv_base + row * kStrideV + u_swiz * 16) = sv;
+            } else {
+                *reinterpret_cast<uint2*>(sv_base + row * kStrideV + unit * 16) = uint2{val.x, val.y};
+                *reinterpret_cast<uint2*>(sv_base + row * kStrideV + unit * 16 + 8) = uint2{val.z, val.w};
+            }
         }
-        __barrier(__CLK_LOCAL_MEM_FENCE);
+    };
+
+    // `boundary` is a compile-time tag, so the interior instance carries no mask
+    // test and no per-key bounds check at all.
+    auto run_iter = [&](auto boundary_tag, int iter, int cur_buf = 0, bool prefetch_next = false) {
+        constexpr bool kBoundary = decltype(boundary_tag)::value;
+        const int kb0 = iter * CTA_K;
+        uint4 next_k[DoubleBuf ? kKTrips : 1];
+        uint4 next_v[DoubleBuf ? kVTrips : 1];
+
+        if constexpr (!DoubleBuf) {
+            __barrier(__CLK_LOCAL_MEM_FENCE);
+            uint4 k_reg[kKTrips], v_reg[kVTrips];
+            load_kv_regs(boundary_tag, kb0, k_reg, v_reg);
+            store_kv_lds(0, k_reg, v_reg);
+            __barrier(__CLK_LOCAL_MEM_FENCE);
+        } else {
+            if (prefetch_next) {
+                load_kv_regs(std::false_type{}, (iter + 1) * CTA_K, next_k, next_v);
+            }
+        }
+        const int8_t* sk_cur = smem_k + (DoubleBuf ? cur_buf * kKTileBytes : 0);
+        const int8_t* sv_cur = smem_v + (DoubleBuf ? cur_buf * kVTileBytes : 0);
+        const bool wave_active = (!DoubleBuf) || (block_q + wave * S::kWarpQ < qo_len);
 
         float key_scale[KT];
+        if (wave_active) {
 #pragma unroll
-        for (int fk = 0; fk < KT; ++fk) {
-            key_scale[fk] =
-                k_scale[(static_cast<int64_t>(batch) * (num_qo_heads / num_kv_groups) + kv_head) *
-                            k_groups_per_head +
-                        iter * KT + fk];
+            for (int fk = 0; fk < KT; ++fk) {
+                const int kg = kBoundary ? imin(iter * KT + fk, k_groups_per_head - 1) : (iter * KT + fk);
+                key_scale[fk] =
+                    k_scale[(static_cast<int64_t>(batch) * (num_qo_heads / num_kv_groups) + kv_head) *
+                                k_groups_per_head + kg];
+            }
         }
 
+        typename MmaInt8::Frag p_frag_saved[QT][DoubleBuf ? KT : 1];
+        float tile_scale_saved[QT];
+
+        if (wave_active) {
 #pragma unroll
         for (int fq = 0; fq < QT; ++fq) {
             typename MmaInt8::Acc s_acc[KT];
@@ -571,9 +635,15 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
                     const typename MmaInt8::Frag qf =
                         kCacheQ ? q_frag[fq][kCacheQ ? dt : 0]
                                 : MmaInt8::load_aligned(q_rows[fq], 0, dt * 16, 0, lane);
-                    s_acc[fk] = MmaInt8::mma(
-                        MmaInt8::load_aligned(smem_k, fk * 16 + r, dt * 16, kStrideK, lane), qf,
-                        s_acc[fk]);
+                    typename MmaInt8::Frag kf;
+                    if constexpr (SwizzleLds && HD == 128) {
+                        const int row = fk * 16 + r;
+                        const int chunk8 = (dt * 2 + (lane >> 4)) ^ r;
+                        kf = *reinterpret_cast<const v2i*>(sk_cur + row * kStrideK + chunk8 * 8);
+                    } else {
+                        kf = MmaInt8::load_aligned(sk_cur, fk * 16 + r, dt * 16, kStrideK, lane);
+                    }
+                    s_acc[fk] = MmaInt8::mma(kf, qf, s_acc[fk]);
                 }
                 // Allow two independent matrix accumulators to overlap, while
                 // limiting the number of live K fragments and their registers.
@@ -814,6 +884,11 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
 #endif
             d_run[fq] += tile_sum * tile_scale;
 
+            if constexpr (DoubleBuf) {
+                tile_scale_saved[fq] = tile_scale;
+#pragma unroll
+                for (int fk = 0; fk < KT; ++fk) p_frag_saved[fq][fk] = p_frag[fk];
+            } else {
             // The INT32 partial covers one CTA_K tile, which is what keeps the
             // running output in FP32 without a second accumulator set per tile.
 #pragma unroll
@@ -821,9 +896,15 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
                 typename MmaInt8::Acc partial = kBiasPV ? bias_acc : MmaInt8::zero();
 #pragma unroll
                 for (int fk = 0; fk < KT; ++fk) {
-                    partial = MmaInt8::mma_ub(
-                        MmaInt8::load_aligned(smem_v, dt * 16 + r, fk * 16, kStrideV, lane), p_frag[fk],
-                        partial);
+                    typename MmaInt8::Frag vf;
+                    if constexpr (SwizzleLds) {
+                        const int row = dt * 16 + r;
+                        const int chunk8 = (fk * 2 + (lane >> 4)) ^ (r >> 1);
+                        vf = *reinterpret_cast<const v2i*>(sv_cur + row * kStrideV + chunk8 * 8);
+                    } else {
+                        vf = MmaInt8::load_aligned(sv_cur, dt * 16 + r, fk * 16, kStrideV, lane);
+                    }
+                    partial = MmaInt8::mma_ub(vf, p_frag[fk], partial);
                 }
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
@@ -847,6 +928,50 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
                     o_bias[fq] = 0.0f;
                 }
             }
+            }
+        }
+        } // if (wave_active)
+
+        if constexpr (DoubleBuf) {
+            if (prefetch_next) {
+                store_kv_lds(cur_buf ^ 1, next_k, next_v);
+            }
+            if (wave_active) {
+#pragma unroll
+                for (int fq = 0; fq < QT; ++fq) {
+                    const float tile_scale = tile_scale_saved[fq];
+#pragma unroll
+                    for (int dt = 0; dt < DT; ++dt) {
+                        typename MmaInt8::Acc partial = kBiasPV ? bias_acc : MmaInt8::zero();
+#pragma unroll
+                        for (int fk = 0; fk < KT; ++fk) {
+                            const int row = dt * 16 + r;
+                            const int chunk8 = (fk * 2 + (lane >> 4)) ^ (r >> 1);
+                            const typename MmaInt8::Frag vf =
+                                *reinterpret_cast<const v2i*>(sv_cur + row * kStrideV + chunk8 * 8);
+                            partial = MmaInt8::mma_ub(vf, p_frag_saved[fq][fk], partial);
+                        }
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const float value = kBiasPV ? __int_as_float(partial[e])
+                                                       : static_cast<float>(partial[e]);
+                            o_val[fq][dt][e] = fmaf(value, tile_scale, o_val[fq][dt][e]);
+                        }
+                        if ((dt + 1) % 2 == 0) __builtin_amdgcn_sched_barrier(0);
+                    }
+                    if constexpr (kBiasPV) {
+                        o_bias[fq] = fmaf(kFloatBias, tile_scale, o_bias[fq]);
+                        if ((iter & 7) == 7) {
+#pragma unroll
+                            for (int dt = 0; dt < DT; ++dt) {
+#pragma unroll
+                                for (int e = 0; e < 8; ++e) o_val[fq][dt][e] -= o_bias[fq];
+                            }
+                            o_bias[fq] = 0.0f;
+                        }
+                    }
+                }
+            }
         }
     };
 
@@ -860,6 +985,26 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
             const uint32_t bits = __float_as_uint(key_mask[num_iters * CTA_K + iter]);
             if (bits == 0xff800000u) continue;
             run_iter(std::true_type{}, iter);
+        }
+    } else if constexpr (DoubleBuf) {
+        uint4 k_reg[kKTrips], v_reg[kVTrips];
+        int iter = 0;
+        if (interior_iters > 0) {
+            load_kv_regs(std::false_type{}, 0, k_reg, v_reg);
+            store_kv_lds(0, k_reg, v_reg);
+            __barrier(__CLK_LOCAL_MEM_FENCE);
+            for (; iter < interior_iters; ++iter) {
+                const bool has_next = (iter + 1) < interior_iters;
+                run_iter(std::false_type{}, iter, iter & 1, has_next);
+                if (has_next) __barrier(__CLK_LOCAL_MEM_FENCE);
+            }
+        }
+        for (; iter < num_iters; ++iter) {
+            __barrier(__CLK_LOCAL_MEM_FENCE);
+            load_kv_regs(std::true_type{}, iter * CTA_K, k_reg, v_reg);
+            store_kv_lds(0, k_reg, v_reg);
+            __barrier(__CLK_LOCAL_MEM_FENCE);
+            run_iter(std::true_type{}, iter, 0, false);
         }
     } else {
         int iter = 0;
@@ -916,6 +1061,24 @@ void launch_one(const int8_t* q, const int8_t* k, const int8_t* v, OutT* o, cons
                 int64_t v_stride_b, int64_t v_stride_h, int64_t v_stride_d, int64_t o_stride_b,
                 int64_t o_stride_h, int64_t o_stride_n, float sm_scale, hipStream_t stream) {
 
+    if constexpr (HD == 128 && CTA_K == 64 && kMask == MaskMode::kNone) {
+        // BlockQ=256 (16 waves per block) with a 32 KiB unpadded, XOR-swizzled, double-buffered
+        // LDS tile halves the K/V global and LDS traffic and needs one barrier per K tile. Used
+        // only when 256-row blocks add no tail Q block and still fill the GPU (>= 256 blocks,
+        // 8 per WGP); the result is bit-identical to the 128-row kernel.
+        const int blocks256 = div_ceil_host(qo_len, 256);
+        const int blocks128 = div_ceil_host(qo_len, 128);
+        if (kv_len >= 2048 && blocks256 * 2 == blocks128 &&
+            static_cast<int64_t>(blocks256) * num_qo_heads * batch >= 256) {
+            const dim3 g256(blocks256, num_qo_heads, batch);
+            int8_attn_kernel<128, 64, MaskMode::kNone, OutT, false, true, 256, true><<<g256, 512, 0, stream>>>(
+                q, k, v, o, q_scale, k_scale, v_scale, mask, mask_stride_b, mask_stride_h, mask_stride_q,
+                mask_stride_k, mask_dtype_code, qo_len, kv_len, qo_len_padded, k_groups_per_head,
+                num_kv_groups, q_stride_b, q_stride_h, k_stride_b, k_stride_h, v_stride_b, v_stride_h,
+                v_stride_d, o_stride_b, o_stride_h, o_stride_n, sm_scale);
+            return;
+        }
+    }
     const dim3 grid(div_ceil_host(qo_len, Shape<HD, kMask>::kBlockQ), num_qo_heads, batch);
     int8_attn_kernel<HD, CTA_K, kMask, OutT><<<grid, Shape<HD, kMask>::kThreads, 0, stream>>>(
         q, k, v, o, q_scale, k_scale, v_scale, mask, mask_stride_b, mask_stride_h, mask_stride_q,
