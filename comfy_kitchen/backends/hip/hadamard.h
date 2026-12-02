@@ -512,6 +512,37 @@ __forceinline__ __device__ float block_reduce_sum(float v, float* warp_smem, flo
     return *block_smem;
 }
 
+// One radix-4 Hadamard butterfly in a fixed FP32 association. Producers that can
+// serve the same row (fused below M=1024, transposed above) must round alike, or a
+// row's INT8 output depends on M. FIRST is the stage fed by the fused activation.
+template <int ACT, bool FIRST>
+__forceinline__ __device__ void convrot_h4_ordered(
+    float x0, float x1, float x2, float x3,
+    float& y0, float& y1, float& y2, float& y3) {
+    #pragma clang fp reassociate(off)
+    #pragma clang fp contract(off)
+    if constexpr (FIRST && ACT != kActNone) {
+        y0 = (x2 - x3) + (x0 + x1);
+        y1 = (x3 - x2) + (x0 + x1);
+        y2 = ((x2 + x3) - x1) + x0;
+        y3 = ((x2 + x3) + x1) - x0;
+    } else {
+        y0 = ((x1 + x0) + x2) - x3;
+        y1 = ((x1 + x0) - x2) + x3;
+        if constexpr (FIRST) {
+            y2 = ((x3 + x2) + x0) - x1;
+            y3 = ((x3 + x2) - x0) + x1;
+        } else {
+            y2 = (x0 - x1) + (x3 + x2);
+            y3 = (x1 - x0) + (x3 + x2);
+        }
+    }
+    y0 *= 0.5f;
+    y1 *= 0.5f;
+    y2 *= 0.5f;
+    y3 *= 0.5f;
+}
+
 template <int S>
 __forceinline__ __device__ void convrot_fht_stage64(
     const float* __restrict__ src, float* __restrict__ dst, int lane) {
@@ -845,21 +876,9 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
                 }
             }
         }
-        // Prevent fast-math reassociation across SwiGLU -> Hadamard boundary.
-        __asm__ __volatile__(
-            "" :
-            "+v"(xv0), "+v"(xv1), "+v"(xv2), "+v"(xv3));
-
-        // First radix-4 result remains in registers.
-        float a0 = 0.5f * (xv0 + xv1 + xv2 - xv3);
-        float a1 = 0.5f * (xv0 + xv1 - xv2 + xv3);
-        float a2 = 0.5f * (xv0 - xv1 + xv2 + xv3);
-        float a3 = 0.5f * (-xv0 + xv1 + xv2 + xv3);
-
-        // Preserve the old LDS store/load arithmetic boundary.
-        __asm__ __volatile__(
-            "" :
-            "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3));
+        // S=1, S=4 and S=16 stay in registers.
+        float a0, a1, a2, a3;
+        convrot_h4_ordered<ACT, true>(xv0, xv1, xv2, xv3, a0, a1, a2, a3);
 
         // 4x4 register transpose inside each 4-lane subgroup.
         //
@@ -901,22 +920,8 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
             x3 = b3;
         }
 
-        // Match the former S=4 LDS-load boundary under -ffast-math.
-        __asm__ __volatile__(
-            "" :
-            "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3));
-
-        // Keep the exact original S=4 arithmetic, but keep its outputs
-        // in registers instead of round-tripping through LDS.
-        float c0 = 0.5f * (x0 + x1 + x2 - x3);
-        float c1 = 0.5f * (x0 + x1 - x2 + x3);
-        float c2 = 0.5f * (x0 - x1 + x2 + x3);
-        float c3 = 0.5f * (-x0 + x1 + x2 + x3);
-
-        // Preserve the former S=4 LDS store/load compiler boundary.
-        __asm__ __volatile__(
-            "" :
-            "+v"(c0), "+v"(c1), "+v"(c2), "+v"(c3));
+        float c0, c1, c2, c3;
+        convrot_h4_ordered<ACT, false>(x0, x1, x2, x3, c0, c1, c2, c3);
 
         // S=16 needs a second 4x4 transpose.
         // This time the four producer lanes are spaced 4 lanes apart:
@@ -960,52 +965,9 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
             u3 = d3;
         }
 
-        // Match the former S=16 LDS-load arithmetic boundary.
-        __asm__ __volatile__(
-            "" :
-            "+v"(u0), "+v"(u1), "+v"(u2), "+v"(u3));
-
-        const int s16_base =
-            (lane % 16) + (lane / 16) * 64;
-
-        // Force the original left-to-right FP operation order.
-        // Empty +v asm barriers prevent -ffast-math reassociation
-        // inside each H4 expression without changing the data path.
-
-        float s16_t00 = u0 + u1;
-        __asm__ __volatile__("" : "+v"(s16_t00));
-        float s16_t01 = s16_t00 + u2;
-
-        float s16_t02 = s16_t01 - u3;
-
-        float s16_y0 = 0.5f * s16_t02;
-
-        float s16_t10 = u0 + u1;
-        __asm__ __volatile__("" : "+v"(s16_t10));
-        float s16_t11 = s16_t10 - u2;
-        __asm__ __volatile__("" : "+v"(s16_t11));
-
-        float s16_t12 = s16_t11 + u3;
-
-        float s16_y1 = 0.5f * s16_t12;
-
-        float s16_t20 = u0 - u1;
-        __asm__ __volatile__("" : "+v"(s16_t20));
-        float s16_t21 = s16_t20 + u2;
-
-        float s16_t22 = s16_t21 + u3;
-
-        float s16_y2 = 0.5f * s16_t22;
-
-        float s16_t30 = -u0;
-        __asm__ __volatile__("" : "+v"(s16_t30));
-        float s16_t31 = s16_t30 + u1;
-        __asm__ __volatile__("" : "+v"(s16_t31));
-        float s16_t32 = s16_t31 + u2;
-
-        float s16_t33 = s16_t32 + u3;
-
-        float s16_y3 = 0.5f * s16_t33;
+        const int s16_base = (lane % 16) + (lane / 16) * 64;
+        float s16_y0, s16_y1, s16_y2, s16_y3;
+        convrot_h4_ordered<ACT, false>(u0, u1, u2, u3, s16_y0, s16_y1, s16_y2, s16_y3);
 
         buf1[s16_base]      = s16_y0;
         buf1[s16_base + 16] = s16_y1;
@@ -1608,28 +1570,9 @@ inline bool convrot_512x2_supported(int K) {
 template <int ACT, bool FIRST = false>
 __forceinline__ __device__ float convrot_ordered_stage(
     int digit, float x0, float x1, float x2, float x3) {
-    // Preserve the generic producer's FP32 association, including its fused
-    // activation's first stage. Algebraic reassociation changes INT8 rounding.
-    #pragma clang fp reassociate(off)
-    #pragma clang fp contract(off)
     float y0, y1, y2, y3;
-    if constexpr (FIRST && ACT != kActNone) {
-        y0 = (x2 - x3) + (x0 + x1);
-        y1 = (x3 - x2) + (x0 + x1);
-        y2 = ((x2 + x3) - x1) + x0;
-        y3 = ((x2 + x3) + x1) - x0;
-    } else {
-        y0 = ((x1 + x0) + x2) - x3;
-        y1 = ((x1 + x0) - x2) + x3;
-        if constexpr (FIRST) {
-            y2 = ((x3 + x2) + x0) - x1;
-            y3 = ((x3 + x2) - x0) + x1;
-        } else {
-            y2 = (x0 - x1) + (x3 + x2);
-            y3 = (x1 - x0) + (x3 + x2);
-        }
-    }
-    return 0.5f * (digit == 0 ? y0 : digit == 1 ? y1 : digit == 2 ? y2 : y3);
+    convrot_h4_ordered<ACT, FIRST>(x0, x1, x2, x3, y0, y1, y2, y3);
+    return digit == 0 ? y0 : digit == 1 ? y1 : digit == 2 ? y2 : y3;
 }
 
 template <int SHIFT>
