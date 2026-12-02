@@ -354,14 +354,42 @@ __forceinline__ __device__ void store4(T* p, int64_t i, const float (&v)[4]) {
     *reinterpret_cast<uint2*>(p + i) = pack;
 }
 
-template <typename T, int TPR, bool SplitHalf, bool HasK>
-__global__ __launch_bounds__(kRmsRopeVecThreads) void rms_rope_vec_kernel(
-    const void* q, const void* k, const float* __restrict__ freqs,
-    const void* __restrict__ q_scale, const void* __restrict__ k_scale, T* q_out, T* k_out,
-    int64_t rows, int64_t dim1, int64_t dim2, int64_t fb, int64_t fd1, int64_t fd2,
-    int64_t sx_b, int64_t sx_d1, int64_t sx_d2, int64_t so_b, int64_t so_d1, int64_t so_d2,
-    int64_t sf_b, int64_t sf_d1, int64_t sf_d2, int s_code, float epsilon) {
+__forceinline__ __device__ void load_freq_mat(
+    const void* freqs, int64_t idx, int f_code, float (&m)[4]) {
+    if (f_code == 0) {
+        const float4 v = *reinterpret_cast<const float4*>(static_cast<const float*>(freqs) + idx);
+        m[0] = v.x;
+        m[1] = v.y;
+        m[2] = v.z;
+        m[3] = v.w;
+    } else if (f_code == 1) {
+        const uint2 pack = *reinterpret_cast<const uint2*>(static_cast<const __half*>(freqs) + idx);
+        __half e[4];
+        __builtin_memcpy(e, &pack, sizeof(pack));
+        m[0] = __half2float(e[0]);
+        m[1] = __half2float(e[1]);
+        m[2] = __half2float(e[2]);
+        m[3] = __half2float(e[3]);
+    } else {
+        const uint2 pack = *reinterpret_cast<const uint2*>(static_cast<const __bf16*>(freqs) + idx);
+        __bf16 e[4];
+        __builtin_memcpy(e, &pack, sizeof(pack));
+        m[0] = static_cast<float>(e[0]);
+        m[1] = static_cast<float>(e[1]);
+        m[2] = static_cast<float>(e[2]);
+        m[3] = static_cast<float>(e[3]);
+    }
+}
 
+template <typename T, int TPR, bool SplitHalf, bool HasK, bool PartialRot = false>
+__global__ __launch_bounds__(kRmsRopeVecThreads) void rms_rope_vec_kernel(
+    const void* q, const void* k, const void* __restrict__ freqs,
+    const void* __restrict__ q_scale, const void* __restrict__ k_scale, T* q_out, T* k_out,
+    int64_t rows, int64_t dim1, int64_t dim2, int rot_dim, int64_t fb, int64_t fd1, int64_t fd2,
+    int64_t sx_b, int64_t sx_d1, int64_t sx_d2, int64_t so_b, int64_t so_d1, int64_t so_d2,
+    int64_t sf_b, int64_t sf_d1, int64_t sf_d2, int f_code, int s_code, float epsilon) {
+
+    static_assert(!PartialRot || SplitHalf);
     constexpr int kHalf = TPR * 4;
     const int lane = threadIdx.x % TPR;
     const int64_t row =
@@ -371,31 +399,39 @@ __global__ __launch_bounds__(kRmsRopeVecThreads) void rms_rope_vec_kernel(
     const int64_t d2 = row % dim2;
     const int64_t d1 = (row / dim2) % dim1;
     const int64_t b = row / (dim2 * dim1);
-    const int64_t lane_off = SplitHalf ? (4 * lane) : (8 * lane);
-    const int64_t xa = b * sx_b + d1 * sx_d1 + d2 * sx_d2 + lane_off;
-    const int64_t oa = b * so_b + d1 * so_d1 + d2 * so_d2 + lane_off;
+    const int half_rot = PartialRot ? (rot_dim >> 1) : kHalf;
+    const int rot_lanes = half_rot >> 2;
+    const bool do_rot = PartialRot ? (lane < rot_lanes) : true;
+    const int off_a = SplitHalf
+        ? (PartialRot ? (do_rot ? (4 * lane) : (rot_dim + 8 * (lane - rot_lanes))) : (4 * lane))
+        : (8 * lane);
+    const int off_b = SplitHalf
+        ? (PartialRot ? (do_rot ? (off_a + half_rot) : (off_a + 4)) : (off_a + kHalf))
+        : (off_a + 4);
+    const int64_t x_row = b * sx_b + d1 * sx_d1 + d2 * sx_d2;
+    const int64_t o_row = b * so_b + d1 * so_d1 + d2 * so_d2;
 
     float qa[4], qb[4];
     float ka[4], kb[4];
     if constexpr (SplitHalf) {
-        load4<T>(q, xa, qa);
-        load4<T>(q, xa + kHalf, qb);
+        load4<T>(q, x_row + off_a, qa);
+        load4<T>(q, x_row + off_b, qb);
         if constexpr (HasK) {
-            load4<T>(k, xa, ka);
-            load4<T>(k, xa + kHalf, kb);
+            load4<T>(k, x_row + off_a, ka);
+            load4<T>(k, x_row + off_b, kb);
         }
     } else {
         float q0[4], q1[4];
-        load4<T>(q, xa, q0);
-        load4<T>(q, xa + 4, q1);
+        load4<T>(q, x_row + off_a, q0);
+        load4<T>(q, x_row + off_b, q1);
         qa[0] = q0[0]; qb[0] = q0[1];
         qa[1] = q0[2]; qb[1] = q0[3];
         qa[2] = q1[0]; qb[2] = q1[1];
         qa[3] = q1[2]; qb[3] = q1[3];
         if constexpr (HasK) {
             float k0[4], k1[4];
-            load4<T>(k, xa, k0);
-            load4<T>(k, xa + 4, k1);
+            load4<T>(k, x_row + off_a, k0);
+            load4<T>(k, x_row + off_b, k1);
             ka[0] = k0[0]; kb[0] = k0[1];
             ka[1] = k0[2]; kb[1] = k0[3];
             ka[2] = k1[0]; kb[2] = k1[1];
@@ -423,52 +459,69 @@ __global__ __launch_bounds__(kRmsRopeVecThreads) void rms_rope_vec_kernel(
     const float rrms_q = rsqrtf(sq_q * inv_d + epsilon);
     const float rrms_k = HasK ? rsqrtf(sq_k * inv_d + epsilon) : 0.0f;
 
-    // One float4 per pair: (f00, f01, f10, f11).
-    const float4* f = reinterpret_cast<const float4*>(
-        freqs + (fb == 1 ? 0 : b) * sf_b + (fd1 == 1 ? 0 : d1) * sf_d1 +
-        (fd2 == 1 ? 0 : d2) * sf_d2) + 4 * lane;
+    // One 2x2 matrix (4 elements) per pair: (f00, f01, f10, f11).
+    const int64_t f_base = (fb == 1 ? 0 : b) * sf_b + (fd1 == 1 ? 0 : d1) * sf_d1 +
+                           (fd2 == 1 ? 0 : d2) * sf_d2 + static_cast<int64_t>(4 * lane) * 4;
 
     // Reuse out_a/out_b between q and k to keep VGPR occupancy high; freqs is
     // broadcast across heads so the second read hits L1/scalar cache.
     float out_a[4], out_b[4];
+    if (do_rot) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const float4 fr = f[j];
-        const int ia = SplitHalf ? (4 * lane + j) : (8 * lane + 2 * j);
-        const int ib = SplitHalf ? (ia + kHalf) : (ia + 1);
-        const float na = round_to<T>(qa[j] * rrms_q * load_in(q_scale, ia, s_code));
-        const float nb = round_to<T>(qb[j] * rrms_q * load_in(q_scale, ib, s_code));
-        out_a[j] = rope_combine(fr.x, na, fr.y, nb, 0);
-        out_b[j] = rope_combine_b(fr.z, na, fr.w, nb, 0, SplitHalf);
+        for (int j = 0; j < 4; ++j) {
+            float fr[4];
+            load_freq_mat(freqs, f_base + j * 4, f_code, fr);
+            const int ia = SplitHalf ? (off_a + j) : (8 * lane + 2 * j);
+            const int ib = SplitHalf ? (off_b + j) : (ia + 1);
+            const float na = round_to<T>(qa[j] * rrms_q * load_in(q_scale, ia, s_code));
+            const float nb = round_to<T>(qb[j] * rrms_q * load_in(q_scale, ib, s_code));
+            out_a[j] = rope_combine(fr[0], na, fr[1], nb, f_code);
+            out_b[j] = rope_combine_b(fr[2], na, fr[3], nb, f_code, SplitHalf);
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out_a[j] = qa[j] * rrms_q * load_in(q_scale, off_a + j, s_code);
+            out_b[j] = qb[j] * rrms_q * load_in(q_scale, off_b + j, s_code);
+        }
     }
     if constexpr (SplitHalf) {
-        store4<T>(q_out, oa, out_a);
-        store4<T>(q_out, oa + kHalf, out_b);
+        store4<T>(q_out, o_row + off_a, out_a);
+        store4<T>(q_out, o_row + off_b, out_b);
     } else {
         const float qo0[4] = {out_a[0], out_b[0], out_a[1], out_b[1]};
         const float qo1[4] = {out_a[2], out_b[2], out_a[3], out_b[3]};
-        store4<T>(q_out, oa, qo0);
-        store4<T>(q_out, oa + 4, qo1);
+        store4<T>(q_out, o_row + off_a, qo0);
+        store4<T>(q_out, o_row + off_b, qo1);
     }
     if constexpr (HasK) {
+        if (do_rot) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float4 fr = f[j];
-            const int ia = SplitHalf ? (4 * lane + j) : (8 * lane + 2 * j);
-            const int ib = SplitHalf ? (ia + kHalf) : (ia + 1);
-            const float kna = round_to<T>(ka[j] * rrms_k * load_in(k_scale, ia, s_code));
-            const float knb = round_to<T>(kb[j] * rrms_k * load_in(k_scale, ib, s_code));
-            out_a[j] = rope_combine(fr.x, kna, fr.y, knb, 0);
-            out_b[j] = rope_combine_b(fr.z, kna, fr.w, knb, 0, SplitHalf);
+            for (int j = 0; j < 4; ++j) {
+                float fr[4];
+                load_freq_mat(freqs, f_base + j * 4, f_code, fr);
+                const int ia = SplitHalf ? (off_a + j) : (8 * lane + 2 * j);
+                const int ib = SplitHalf ? (off_b + j) : (ia + 1);
+                const float kna = round_to<T>(ka[j] * rrms_k * load_in(k_scale, ia, s_code));
+                const float knb = round_to<T>(kb[j] * rrms_k * load_in(k_scale, ib, s_code));
+                out_a[j] = rope_combine(fr[0], kna, fr[1], knb, f_code);
+                out_b[j] = rope_combine_b(fr[2], kna, fr[3], knb, f_code, SplitHalf);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                out_a[j] = ka[j] * rrms_k * load_in(k_scale, off_a + j, s_code);
+                out_b[j] = kb[j] * rrms_k * load_in(k_scale, off_b + j, s_code);
+            }
         }
         if constexpr (SplitHalf) {
-            store4<T>(k_out, oa, out_a);
-            store4<T>(k_out, oa + kHalf, out_b);
+            store4<T>(k_out, o_row + off_a, out_a);
+            store4<T>(k_out, o_row + off_b, out_b);
         } else {
             const float ko0[4] = {out_a[0], out_b[0], out_a[1], out_b[1]};
             const float ko1[4] = {out_a[2], out_b[2], out_a[3], out_b[3]};
-            store4<T>(k_out, oa, ko0);
-            store4<T>(k_out, oa + 4, ko1);
+            store4<T>(k_out, o_row + off_a, ko0);
+            store4<T>(k_out, o_row + off_b, ko1);
         }
     }
 }
@@ -508,11 +561,12 @@ extern "C" void launch_rms_rope_kernel(
     // For paired interleaved BF16 head_dim=128 with BF16 scale, the 1-wave-per-row
     // static-type kernel keeps lower VGPR pressure than holding both Q and K in
     // 16-lane vector registers; single-operand (k == nullptr, e.g. GQA) and all
-    // split-half / fp32-scale / half / HD=64,256 cases use rms_rope_vec_kernel.
+    // split-half / partial split-half / fp32-scale / half / HD=64,256 cases use
+    // rms_rope_vec_kernel.
     const bool prefer_wave32_interleaved_pair =
         static_bf16_types && head_dim == 128 && k != nullptr;
 
-    // 8-byte lane chunks of x and 16-byte freqs pairs; a stride only has to keep that
+    // 8-byte lane chunks of x and 8/16-byte freqs pairs; a stride only has to keep that
     // alignment along a dimension that is actually indexed.
     const auto stride_ok = [](int64_t size, int64_t stride, int64_t mult) {
         return size == 1 || stride % mult == 0;
@@ -520,33 +574,40 @@ extern "C" void launch_rms_rope_kernel(
     const auto aligned = [](const void* p, uintptr_t a) {
         return p == nullptr || reinterpret_cast<uintptr_t>(p) % a == 0;
     };
+    const bool partial_rot = rot < head_dim;
+    const uintptr_t freq_align = (f_code == 0) ? 16 : 8;
     if (!prefer_wave32_interleaved_pair &&
-        (x_code == 1 || x_code == 2) && f_code == 0 && rot == head_dim &&
+        (x_code == 1 || x_code == 2) && (f_code == 0 || f_code == 1 || f_code == 2) &&
+        (!partial_rot || (split_half && rot % 8 == 0)) &&
         (head_dim == 64 || head_dim == 128 || head_dim == 256) && sx_d == 1 && so_d == 1 &&
         sf_d == 4 && sf_rot == 2 && sf_pair == 1 && stride_ok(batch, sx_b, 4) &&
         stride_ok(dim1, sx_d1, 4) && stride_ok(dim2, sx_d2, 4) && stride_ok(batch, so_b, 4) &&
         stride_ok(dim1, so_d1, 4) && stride_ok(dim2, so_d2, 4) && stride_ok(fb, sf_b, 4) &&
         stride_ok(fd1, sf_d1, 4) && stride_ok(fd2, sf_d2, 4) && aligned(q, 8) && aligned(k, 8) &&
-        aligned(q_out, 8) && aligned(k_out, 8) && aligned(freqs, 16)) {
-#define CK_RMS_ROPE_VEC(T, TPR, SH, HASK)                                                      \
-    rms_rope_vec_kernel<T, TPR, SH, HASK>                                                      \
+        aligned(q_out, 8) && aligned(k_out, 8) && aligned(freqs, freq_align)) {
+#define CK_RMS_ROPE_VEC(T, TPR, SH, HASK, PARTIAL)                                             \
+    rms_rope_vec_kernel<T, TPR, SH, HASK, PARTIAL>                                             \
         <<<static_cast<unsigned int>((rows + kRmsRopeVecThreads / TPR - 1) /                   \
                                      (kRmsRopeVecThreads / TPR)),                              \
            kRmsRopeVecThreads, 0, stream>>>(                                                   \
-            q, k, static_cast<const float*>(freqs), q_scale, k_scale, static_cast<T*>(q_out),  \
-            static_cast<T*>(k_out), rows, dim1, dim2, fb, fd1, fd2, sx_b, sx_d1, sx_d2, so_b,  \
-            so_d1, so_d2, sf_b, sf_d1, sf_d2, s_code, epsilon)
-#define CK_RMS_ROPE_VEC_K(T, TPR, SH)       \
-    if (k != nullptr) {                     \
-        CK_RMS_ROPE_VEC(T, TPR, SH, true);  \
-    } else {                                \
-        CK_RMS_ROPE_VEC(T, TPR, SH, false); \
+            q, k, freqs, q_scale, k_scale, static_cast<T*>(q_out), static_cast<T*>(k_out),     \
+            rows, dim1, dim2, static_cast<int>(rot), fb, fd1, fd2, sx_b, sx_d1, sx_d2, so_b,   \
+            so_d1, so_d2, sf_b, sf_d1, sf_d2, f_code, s_code, epsilon)
+#define CK_RMS_ROPE_VEC_K(T, TPR, SH, PARTIAL)       \
+    if (k != nullptr) {                              \
+        CK_RMS_ROPE_VEC(T, TPR, SH, true, PARTIAL);  \
+    } else {                                         \
+        CK_RMS_ROPE_VEC(T, TPR, SH, false, PARTIAL); \
     }
-#define CK_RMS_ROPE_VEC_SH(T, TPR)           \
-    if (split_half) {                        \
-        CK_RMS_ROPE_VEC_K(T, TPR, true);     \
-    } else {                                 \
-        CK_RMS_ROPE_VEC_K(T, TPR, false);    \
+#define CK_RMS_ROPE_VEC_SH(T, TPR)                 \
+    if (split_half) {                              \
+        if (partial_rot) {                         \
+            CK_RMS_ROPE_VEC_K(T, TPR, true, true); \
+        } else {                                   \
+            CK_RMS_ROPE_VEC_K(T, TPR, true, false);\
+        }                                          \
+    } else {                                       \
+        CK_RMS_ROPE_VEC_K(T, TPR, false, false);   \
     }
 #define CK_RMS_ROPE_VEC_HD(T)               \
     if (head_dim == 64) {                   \
