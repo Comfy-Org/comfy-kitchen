@@ -289,7 +289,7 @@ __global__ __launch_bounds__(kInt8Threads) void gemm_int8_valu_kernel(
             const int gk = k0 + c * 16;
             int4 val = make_int4(0, 0, 0, 0);
             if (m0 + r < M && gk + 15 < K)
-                val = *reinterpret_cast<const int4*>(A + (m0 + r) * K + gk);
+                val = *reinterpret_cast<const int4*>(A + static_cast<int64_t>(m0 + r) * K + gk);
             *reinterpret_cast<int4*>(&A_buf[buf_idx][r * STRIDE + c * 16]) = val;
         }
         for (int i = tid; i < BN * VPR; i += THREADS) {
@@ -298,7 +298,7 @@ __global__ __launch_bounds__(kInt8Threads) void gemm_int8_valu_kernel(
             const int gk = k0 + c * 16;
             int4 val = make_int4(0, 0, 0, 0);
             if (n0 + r < N && gk + 15 < K)
-                val = *reinterpret_cast<const int4*>(B + (n0 + r) * K + gk);
+                val = *reinterpret_cast<const int4*>(B + static_cast<int64_t>(n0 + r) * K + gk);
             *reinterpret_cast<int4*>(&B_buf[buf_idx][(c * BN + r) * 16]) = val;
         }
     };
@@ -381,7 +381,7 @@ __global__ __launch_bounds__(kInt8Threads) void gemm_int8_valu_kernel(
         for (int ci = 0; ci < TN; ci++) {
             const int col = n0 + ocol + ci;
             if (col >= N) continue;
-            C[row * ldc + col] = static_cast<OutT>(epi(row, col, static_cast<float>(acc[ri][ci])));
+            C[static_cast<int64_t>(row) * ldc + col] = static_cast<OutT>(epi(row, col, static_cast<float>(acc[ri][ci])));
         }
     }
 }
@@ -453,7 +453,7 @@ __global__ __launch_bounds__(kInt8Threads) void gemm_int4_valu_kernel(
             const int gk = k0 / 2 + c * 16;
             int4 val = make_int4(0, 0, 0, 0);
             if (m0 + r < M && gk + 15 < K2)
-                val = *reinterpret_cast<const int4*>(A + (m0 + r) * K2 + gk);
+                val = *reinterpret_cast<const int4*>(A + static_cast<int64_t>(m0 + r) * K2 + gk);
             *reinterpret_cast<int4*>(&A_buf[buf_idx][r * STRIDE + c * 16]) = val;
         }
         for (int i = tid; i < BN * VPR; i += THREADS) {
@@ -462,7 +462,7 @@ __global__ __launch_bounds__(kInt8Threads) void gemm_int4_valu_kernel(
             const int gk = k0 / 2 + c * 16;
             int4 val = make_int4(0, 0, 0, 0);
             if (n0 + r < N && gk + 15 < K2)
-                val = *reinterpret_cast<const int4*>(B + (n0 + r) * K2 + gk);
+                val = *reinterpret_cast<const int4*>(B + static_cast<int64_t>(n0 + r) * K2 + gk);
             *reinterpret_cast<int4*>(&B_buf[buf_idx][(c * BN + r) * 16]) = val;
         }
     };
@@ -517,7 +517,7 @@ __global__ __launch_bounds__(kInt8Threads) void gemm_int4_valu_kernel(
         for (int ci = 0; ci < TN; ci++) {
             const int col = n0 + ocol + ci;
             if (col >= N) continue;
-            C[row * ldc + col] = static_cast<OutT>(epi(row, col, static_cast<float>(acc[ri][ci])));
+            C[static_cast<int64_t>(row) * ldc + col] = static_cast<OutT>(epi(row, col, static_cast<float>(acc[ri][ci])));
         }
     }
 }
@@ -626,7 +626,7 @@ __global__ __launch_bounds__(256) void gemm_fp16_valu_kernel(
             const int gk = k0 + c * 8;
             int4 val = make_int4(0, 0, 0, 0);
             if (m0 + r < M && gk + 7 < K)
-                val = *reinterpret_cast<const int4*>(A + (m0 + r) * K + gk);
+                val = *reinterpret_cast<const int4*>(A + static_cast<int64_t>(m0 + r) * K + gk);
             *reinterpret_cast<int4*>(&A_buf[buf][r * STRIDE + c * 8]) = val;
         }
         for (int i = tid; i < BN * chunks; i += THREADS) {
@@ -635,7 +635,7 @@ __global__ __launch_bounds__(256) void gemm_fp16_valu_kernel(
             const int gk = k0 + c * 8;
             int4 val = make_int4(0, 0, 0, 0);
             if (n0 + r < N && gk + 7 < K)
-                val = *reinterpret_cast<const int4*>(B + (n0 + r) * K + gk);
+                val = *reinterpret_cast<const int4*>(B + static_cast<int64_t>(n0 + r) * K + gk);
             *reinterpret_cast<int4*>(&B_buf[buf][r * STRIDE + c * 8]) = val;
         }
     };
@@ -707,7 +707,7 @@ __global__ __launch_bounds__(256) void gemm_fp16_valu_kernel(
         for (int ci = 0; ci < TN; ci++) {
             const int col = n0 + ocol + ci;
             if (col >= N) continue;
-            C[row * ldc + col] = static_cast<__half>(epi(row, col, acc[ri][ci]));
+            C[static_cast<int64_t>(row) * ldc + col] = static_cast<__half>(epi(row, col, acc[ri][ci]));
         }
     }
 }
