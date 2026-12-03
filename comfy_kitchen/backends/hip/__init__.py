@@ -5868,3 +5868,73 @@ def rdna2_attend_prequantized(quantized) -> torch.Tensor:
     return o.to(torch.float32) if quantized.input_dtype == torch.float32 else o
 
 _register()
+
+
+# ---------------------------------------------------------------------------
+# Multi-GPU: pin the operand's device around every entry point
+# ---------------------------------------------------------------------------
+# HIP kernels launched here run on the CURRENT device while the stream comes from
+# the operand's device. Only the GEMM launchers above pin the device (_device_pin);
+# every other op (dequantize, quantize, rope, attention, norms) faults the GPU when
+# its tensors live on a non-current device, e.g. a 2-GPU process with the text
+# encoder on cuda:0 and the diffusion model on cuda:1.
+# Wrap every PUBLIC function of this module (every registry op and every entry
+# point the other kitchen modules call; private helpers only run inside them) so it
+# switches to its first CUDA tensor's device when that differs from the current one.
+# Same device: an argument scan and one int compare (~2.6 us per call measured).
+# One visible device: nothing is wrapped. COMFY_KITCHEN_XDEV_PIN=0 disables it.
+# Not covered: int8_decode.py's KV-cache decode classes.
+def _xdev_first_cuda_index(args, kwargs):
+    for a in args:
+        if isinstance(a, torch.Tensor):
+            if a.is_cuda:
+                return a.device.index
+        elif hasattr(a, "__dataclass_fields__"):
+            for f in a.__dataclass_fields__:
+                v = getattr(a, f, None)
+                if isinstance(v, torch.Tensor) and v.is_cuda:
+                    return v.device.index
+    for a in kwargs.values():
+        if isinstance(a, torch.Tensor) and a.is_cuda:
+            return a.device.index
+    return None
+
+
+def _xdev_pinned(fn):
+    _get = torch._C._cuda_getDevice
+    _xchg = torch.cuda._exchange_device
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        idx = _xdev_first_cuda_index(args, kwargs)
+        if idx is None or idx == _get():
+            return fn(*args, **kwargs)
+        prev = _xchg(idx)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _xchg(prev)
+
+    wrapper._xdev_pinned = True
+    return wrapper
+
+
+def _xdev_wrap_module(ns, module_name):
+    import inspect as _inspect
+    n = 0
+    for _name, _obj in list(ns.items()):
+        if (_inspect.isfunction(_obj) and _obj.__module__ == module_name
+                and not getattr(_obj, "_xdev_pinned", False)
+                and not _name.startswith("_")):
+            ns[_name] = _xdev_pinned(_obj)
+            n += 1
+    return n
+
+
+if os.getenv("COMFY_KITCHEN_XDEV_PIN", "1") != "0" and _EXT_AVAILABLE and getattr(torch.version, "hip", None):
+    try:
+        if _device_pin_can_matter():
+            _xdev_count = _xdev_wrap_module(globals(), __name__)
+            logger.info("comfy-kitchen HIP: device pin wrapped %d functions (multi-GPU process)", _xdev_count)
+    except Exception as _e:  # never break import over this
+        logger.warning("comfy-kitchen HIP: device pin not applied: %s", _e)
