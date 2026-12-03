@@ -122,11 +122,13 @@ __forceinline__ __device__ float to_float<__bf16>(__bf16 v) {
     return static_cast<float>(v);
 }
 
+// 16-byte accesses to half/bf16 storage go through memcpy, not a uint4 lvalue, so no
+// access breaks strict aliasing; the alignment the callers already guarantee keeps them
+// single 16-byte loads and stores.
 template <typename T>
 __forceinline__ __device__ void load8(const void* p, int64_t i, float (&o)[8]) {
-    const uint4 pack = *reinterpret_cast<const uint4*>(static_cast<const T*>(p) + i);
     T e[8];
-    __builtin_memcpy(e, &pack, sizeof(pack));  // no T/uint4 type punning
+    __builtin_memcpy(e, __builtin_assume_aligned(static_cast<const T*>(p) + i, 16), sizeof(e));
 #pragma unroll
     for (int j = 0; j < 8; ++j) o[j] = to_float<T>(e[j]);
 }
@@ -230,9 +232,7 @@ __global__ __launch_bounds__(THREADS) void adaln_vec_kernel(
                 o[e] = static_cast<__bf16>(r);
             }
         }
-        uint4 pack;
-        __builtin_memcpy(&pack, o, sizeof(pack));
-        *reinterpret_cast<uint4*>(out + xbase + c * 8) = pack;
+        __builtin_memcpy(__builtin_assume_aligned(out + xbase + c * 8, 16), o, sizeof(o));
     }
 }
 

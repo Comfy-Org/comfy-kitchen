@@ -323,11 +323,13 @@ inline bool use_rms_rope_wave32_schedule() {
 // stores them, and stores no others.
 constexpr int kRmsRopeVecThreads = 256;
 
+// 8-byte accesses to half/bf16 storage go through memcpy, not a uint2 lvalue, so no
+// access breaks strict aliasing; the alignment the callers already guarantee keeps them
+// single 8-byte loads and stores.
 template <typename T>
 __forceinline__ __device__ void load4(const void* p, int64_t i, float (&o)[4]) {
-    const uint2 pack = *reinterpret_cast<const uint2*>(static_cast<const T*>(p) + i);
     T e[4];
-    __builtin_memcpy(e, &pack, sizeof(pack));  // no T/uint2 type punning
+    __builtin_memcpy(e, __builtin_assume_aligned(static_cast<const T*>(p) + i, 8), sizeof(e));
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         if constexpr (std::is_same_v<T, __half>) {
@@ -349,9 +351,7 @@ __forceinline__ __device__ void store4(T* p, int64_t i, const float (&v)[4]) {
             e[j] = static_cast<__bf16>(v[j]);
         }
     }
-    uint2 pack;
-    __builtin_memcpy(&pack, e, sizeof(pack));
-    *reinterpret_cast<uint2*>(p + i) = pack;
+    __builtin_memcpy(__builtin_assume_aligned(p + i, 8), e, sizeof(e));
 }
 
 __forceinline__ __device__ void load_freq_mat(
@@ -363,17 +363,15 @@ __forceinline__ __device__ void load_freq_mat(
         m[2] = v.z;
         m[3] = v.w;
     } else if (f_code == 1) {
-        const uint2 pack = *reinterpret_cast<const uint2*>(static_cast<const __half*>(freqs) + idx);
         __half e[4];
-        __builtin_memcpy(e, &pack, sizeof(pack));
+        __builtin_memcpy(e, __builtin_assume_aligned(static_cast<const __half*>(freqs) + idx, 8), sizeof(e));
         m[0] = __half2float(e[0]);
         m[1] = __half2float(e[1]);
         m[2] = __half2float(e[2]);
         m[3] = __half2float(e[3]);
     } else {
-        const uint2 pack = *reinterpret_cast<const uint2*>(static_cast<const __bf16*>(freqs) + idx);
         __bf16 e[4];
-        __builtin_memcpy(e, &pack, sizeof(pack));
+        __builtin_memcpy(e, __builtin_assume_aligned(static_cast<const __bf16*>(freqs) + idx, 8), sizeof(e));
         m[0] = static_cast<float>(e[0]);
         m[1] = static_cast<float>(e[1]);
         m[2] = static_cast<float>(e[2]);
