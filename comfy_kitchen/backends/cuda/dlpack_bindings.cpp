@@ -3738,11 +3738,11 @@ bool w4a8_codebook_mma_linear(
     const int64_t in_width = comfy::input_act_width(static_cast<int>(act_code));
     const int64_t N = s_channel.size();
     const int input_dtype_code = map_dtype_to_code(input.dtype());
-    if (M > 8 || convrot_group_size <= 0 || K % convrot_group_size != 0
+    if (M > 16 || convrot_group_size <= 0 || K % convrot_group_size != 0
             || input.shape(0) != M || input.shape(1) != K * in_width
             || xs.shape(0) != M || xs.shape(1) != 1
             || N % 16 != 0 || K % G != 0)
-        throw std::runtime_error("w4a8_codebook_mma_linear shape mismatch or M > 8");
+        throw std::runtime_error("w4a8_codebook_mma_linear shape mismatch or M > 16");
     // record stream size implies the code width: 224-byte records at 3 bits, 288 at 4, 352 at 5, 416 at 6
     const int64_t bits = w4a8_mma_bits_from_size(static_cast<int64_t>(weight.size()), N, K);
     if (bits == 0)
@@ -4566,7 +4566,7 @@ void flash_attention_decode_tree_merge(
     constexpr int64_t kHeadDim = 256;
     const int64_t batch = q.shape(0), heads = q.shape(1), rows = q.shape(2);
     const int64_t kv_heads = k.shape(1);
-    if (batch <= 0 || heads <= 0 || rows <= 0 || rows > 8 || kv_heads <= 0 || heads % kv_heads != 0
+    if (batch <= 0 || heads <= 0 || rows <= 0 || rows > 16 || kv_heads <= 0 || heads % kv_heads != 0
         || q.shape(3) != kHeadDim || k.shape(0) != batch || k.shape(2) != rows || k.shape(3) != kHeadDim
         || v.shape(0) != batch || v.shape(1) != kv_heads || v.shape(2) != rows || v.shape(3) != kHeadDim
         || mask.shape(0) != rows)
@@ -4688,6 +4688,8 @@ bool deltanet_conv_step(
         conv_out.data(), snaps, B, C, S, KS, dtype_code, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
+constexpr int kDeferredSlots = 16;
+
 bool gated_delta_decode_deferred(
     nb::ndarray<nb::ndim<3>, nb::device::cuda> x,              // [B, S, Hd]
     nb::ndarray<nb::ndim<2>, nb::device::cuda> w_a,            // [Hv, Hd]
@@ -4720,10 +4722,10 @@ bool gated_delta_decode_deferred(
         || z.shape(0) != B || z.shape(1) != S || z.shape(2) != Hv * DV || norm_w.shape(0) != DV
         || num_key_heads <= 0 || Hv % num_key_heads != 0 || C < 2 * key_dim + Hv * DV
         || key_dim != num_key_heads * DK
-        || qkv_buf.shape(0) != 2 || qkv_buf.shape(1) != B || qkv_buf.shape(3) != 8
-        || gates_buf.shape(0) != 2 || gates_buf.shape(1) != B || gates_buf.shape(2) != 8 || gates_buf.shape(3) != Hv || gates_buf.shape(4) != 2
-        || sumsq_buf.shape(0) != 2 || sumsq_buf.shape(1) != B || sumsq_buf.shape(2) != 8 || sumsq_buf.shape(3) != num_key_heads || sumsq_buf.shape(4) != 2
-        || ctl.shape(0) != 26)
+        || qkv_buf.shape(0) != 2 || qkv_buf.shape(1) != B || qkv_buf.shape(3) != kDeferredSlots
+        || gates_buf.shape(0) != 2 || gates_buf.shape(1) != B || gates_buf.shape(2) != kDeferredSlots || gates_buf.shape(3) != Hv || gates_buf.shape(4) != 2
+        || sumsq_buf.shape(0) != 2 || sumsq_buf.shape(1) != B || sumsq_buf.shape(2) != kDeferredSlots || sumsq_buf.shape(3) != num_key_heads || sumsq_buf.shape(4) != 2
+        || ctl.shape(0) != 2 + 3 * kDeferredSlots)
         throw std::runtime_error(std::string(who) + ": shape mismatch");
     need_contiguous(x, who, "x");
     need_contiguous(w_a, who, "w_a");
@@ -4765,9 +4767,9 @@ bool deltanet_conv_deferred(
         || (conv_b.has_value() && map_dtype_to_code(conv_b->dtype()) != dtype_code))
         throw std::runtime_error(std::string(who) + ": all tensors must share a fp32/fp16/bf16 dtype");
     if (conv_state.shape(0) != B || conv_state.shape(1) != C || L != KS - 1 || conv_w.shape(0) != C
-        || proj_buf.shape(0) != 2 || proj_buf.shape(1) != B || proj_buf.shape(2) != 8 || proj_buf.shape(3) != C
-        || qkv_buf.shape(0) != 2 || qkv_buf.shape(1) != B || qkv_buf.shape(2) != C || qkv_buf.shape(3) != 8
-        || ctl.shape(0) != 26
+        || proj_buf.shape(0) != 2 || proj_buf.shape(1) != B || proj_buf.shape(2) != kDeferredSlots || proj_buf.shape(3) != C
+        || qkv_buf.shape(0) != 2 || qkv_buf.shape(1) != B || qkv_buf.shape(2) != C || qkv_buf.shape(3) != kDeferredSlots
+        || ctl.shape(0) != 2 + 3 * kDeferredSlots
         || (conv_b.has_value() && conv_b->shape(0) != C))
         throw std::runtime_error(std::string(who) + ": shape mismatch");
     const int64_t ldp = row_stride_3d(proj, who, "proj");

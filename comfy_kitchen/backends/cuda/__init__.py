@@ -2505,6 +2505,10 @@ def pack_w4a8_mma_weight_(dest: torch.Tensor, s_rel: torch.Tensor):
     n, groups = s_rel.shape
     k = groups * 16
     bits = _mma_bits(dest.numel(), n, k)
+    if bits in (3, 4):
+        # Packing runs eagerly; build the decode table here so a first decode that
+        # lands inside CUDA graph capture does not copy it from pageable host memory.
+        _w4a8_fixed_decode_lut(dest.device, 1 << bits)
     scales = s_rel.view(torch.uint8).clone()
     scratch = torch.empty(2 * k * bits, dtype=torch.uint8, device=dest.device)
     _C.pack_w4a8_mma_inplace(
@@ -2590,6 +2594,7 @@ def w4a8_int8_linear(
     if (
         _W4A8_CHUNKED
         and m <= 8
+        and _w4a8_fused_quant_fits(x_2d, k)
         and correction is None
         and s_rel.dtype == torch.float8_e4m3fn
         and group_size >= 16
@@ -2700,11 +2705,11 @@ def w4a8_packed_linear(
     k = x.shape[-1] // _input_act_width(input_act)
     fuse_act = (
         input_act is not None
-        and x.numel() <= 8 * x.shape[-1]
+        and x.numel() <= 16 * x.shape[-1]
         and _w4a8_cluster_quantizer_ok(k, input_act, x.device)
     ) or (
         input_act is not None
-        and x.numel() > 8 * x.shape[-1]
+        and x.numel() > 16 * x.shape[-1]
         and _w4a8_chunked_act_fusable(x, input_act, convrot_groupsize)
     )
     if input_act is not None and not fuse_act:
@@ -2725,7 +2730,7 @@ def w4a8_packed_linear(
     x_2d = x.reshape(-1, x.shape[-1]).contiguous()
     m = x_2d.shape[0]
     if residual is not None and not (
-        m <= 8 and residual.numel() == m * n and residual_scale.numel() == n
+        m <= 16 and residual.numel() == m * n and residual_scale.numel() == n
     ):
         return _apply_residual(
             w4a8_packed_linear(
@@ -2739,7 +2744,7 @@ def w4a8_packed_linear(
     xq = torch.empty(m, k, dtype=torch.int8, device=x.device)
     xs = torch.empty(m, 1, dtype=torch.float32, device=x.device)
     out = torch.empty(m, n, dtype=out_dtype, device=x.device)
-    if m <= 8:
+    if m <= 16:
         stream_codebook = None
         # A captured call retains tensor addresses. copy_ updates codebook in
         # place and rebinds decode_lut, so graph replays must read codebook.
@@ -2806,6 +2811,13 @@ def _w4a8_chunked_act_fusable(x: torch.Tensor, input_act: str | None, convrot_gr
     return _w4a8_fast_act_ok(x, x.numel() // x.shape[-1], x.shape[-1] // _input_act_width(input_act), convrot_groupsize)
 
 
+def _w4a8_fused_quant_fits(x, k):
+    if x.shape[0] <= 8 and k <= 24576:
+        return True
+    shared_bytes = (k + (2048 if k > 5120 else 512)) * 4
+    return shared_bytes < _max_dynamic_shared_memory_per_block(x)
+
+
 def _w4a8_linear_chunked(
     x_2d, qdata, s_rel, s_channel, codebook, bias_arg, xq, xs, out,
     convrot_groupsize, group_size, mma_packed,
@@ -2833,6 +2845,8 @@ def _w4a8_linear_chunked(
         xq, xs = quantize_int8_rowwise_convrot64(
             x_2d, convrot_groupsize, input_act=input_act,
             input_act_weight=input_act_weight, input_act_eps=input_act_eps)
+    elif not _w4a8_fused_quant_fits(x_2d, k):
+        xq, xs = quantize_int8_convrot_staged(x_2d, convrot_groupsize)
     elif hasattr(_C, "w4a8_codebook_linear_chunked"):
         used = _C.w4a8_codebook_linear_chunked(
             _wrap_for_dlpack(x_2d),
