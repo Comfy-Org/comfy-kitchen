@@ -387,14 +387,18 @@ class TestW4A8PackedMMA:
                 scale=s_rel, s_channel=s_channel, codebook=table,
                 orig_dtype=torch.bfloat16, orig_shape=(n, k),
             )
-            storage = torch.empty(qdata.nbytes + s_rel.nbytes, dtype=torch.uint8, device="cuda")
+            storage = torch.empty(qdata.nbytes + s_rel.nbytes + table.nbytes, dtype=torch.uint8, device="cuda")
             resident_q = storage[:qdata.nbytes].view(torch.int8).view_as(qdata)
-            resident_s = storage[qdata.nbytes:].view(s_rel.dtype).view_as(s_rel)
+            resident_s = storage[qdata.nbytes:qdata.nbytes + s_rel.nbytes].view(s_rel.dtype).view_as(s_rel)
+            resident_cb = storage[-table.nbytes:].view(table.dtype).view_as(table)
             resident_q.copy_(qdata)
             resident_s.copy_(s_rel)
-            resident = QuantizedTensor(resident_q, "AsymW4A8Int8Layout", dataclasses.replace(params, scale=resident_s))
+            resident_cb.copy_(table)
+            resident = QuantizedTensor(resident_q, "AsymW4A8Int8Layout",
+                                       dataclasses.replace(params, scale=resident_s, codebook=resident_cb))
             weight = resident.optimize_for_gemv(storage)
             assert weight.params.mma_packed and tuple(weight.params.decode_lut.shape) == (256, table.numel())
+            assert weight.params.codebook is resident_cb
             weights.append(weight)
             reference = QuantizedTensor(qdata, "AsymW4A8Int8Layout", params)
             for m, x in xs.items():
