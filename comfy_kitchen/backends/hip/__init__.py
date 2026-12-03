@@ -3510,7 +3510,7 @@ def sol_attn_chunked(
         if vsc is None:
             vsc = (chunk[..., 2 * h * d:].abs().amax(-2).float().view(h, d) / 127.0).clamp_min(1e-8)
         _C.sol_producer_chunk(
-            _dl(ws), _dl(chunk.to(torch.bfloat16).contiguous()), _dl(fab), _dl(qw), _dl(kw), _dl(_aligned(km)), _dl(vsc),
+            _dl(ws), _dl(_aligned(chunk.to(torch.bfloat16).contiguous())), _dl(fab), _dl(qw), _dl(kw), _dl(_aligned(km)), _dl(vsc),
             float(rope_eps), rot, t0, chunk.shape[-2], 1, t, h, stream,
             block_len=None if block_len is None else _dl(block_len),
             token_aug=int(token_aug), split_half=bool(rope_split_half),
