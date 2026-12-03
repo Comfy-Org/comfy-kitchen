@@ -22,6 +22,7 @@ constexpr int HD = kHeadDim, BLK = kBlock;
 
 // One workgroup per (64-token block, head); q, k, v pass through one staged tile.
 // qkv row = [q | k | v], each H*HD wide.
+template <bool HasVRow>
 __global__ __launch_bounds__(HD) void sol_producer_kernel(
     const __bf16* __restrict__ qkv,  // [M, 3*H*HD], chunk at token t0
     const float* __restrict__ fab,   // [T, rot, 2] packed rope coeffs
@@ -52,65 +53,111 @@ __global__ __launch_bounds__(HD) void sol_producer_kernel(
 
     // ---------------- Q phase ----------------
     stage_tile64(sT, rows + static_cast<int64_t>(h) * HD, row_stride, len);
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     norm_rope_rows(sT, kLdTile, len, fab_t0, qw, rope_eps, rot, split_half);
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     quant_q_rows(sT, len, nrows, qi + (static_cast<size_t>(tb0) * H + h) * HD,
                  qs + static_cast<size_t>(tb0) * H + h, H);
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     const size_t qrow = static_cast<size_t>(h) * NQ + nblk;
     const float c = centroid_quant(sT, len, sred, cen8 + qrow * HD, cens + qrow);
     qmean[qrow * HD + tid] = c;
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
 
     // ---------------- K phase ----------------
     stage_tile64(sT, rows + static_cast<int64_t>(H + h) * HD, row_stride, len);
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     norm_rope_rows(sT, kLdTile, len, fab_t0, kw, rope_eps, rot, split_half);
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     {
         // block K sums (post-rope, uncentered) for the pooled tensors
         float sk = 0.f;
-        for (int t = 0; t < len; ++t) sk += static_cast<float>(sT[t * kLdTile + tid]);
+        if (len == BLK) {
+#pragma unroll 4
+            for (int t = 0; t < BLK; ++t) sk += static_cast<float>(sT[t * kLdTile + tid]);
+        } else {
+            for (int t = 0; t < len; ++t) sk += static_cast<float>(sT[t * kLdTile + tid]);
+        }
         ksum[(static_cast<size_t>(h) * NPAD + nblk) * HD + tid] = sk;
     }
     const size_t dst0 = static_cast<size_t>(h) * Tp + nblk * BLK;
     quant_k_rows(sT, len, kmean + static_cast<size_t>(h) * HD, nullptr, ki + dst0 * HD,
                  ksb + dst0);
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
 
     // ---------------- V phase ----------------
     stage_tile64(sT, rows + static_cast<int64_t>(2 * H + h) * HD, row_stride, len);
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     {
         const int d = tid;
         const float inv = 1.f / vscale[static_cast<size_t>(h) * HD + d];
         float sv = 0.f, av = 0.f;
-        // vT: raw channel rows, keys in natural order
-        __attribute__((aligned(16))) int8_t col[16];
-        const size_t vbase = (static_cast<size_t>(h) * HD + d) * Tp + nblk * BLK;
+        uint4 vq[4];
+        if (len == BLK) {
 #pragma unroll
-        for (int c0 = 0; c0 < BLK; c0 += 16) {
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const int t = c0 + j;
-                const float x = (t < len) ? static_cast<float>(sT[t * kLdTile + d]) : 0.f;
-                sv += x;
-                av = fmaxf(av, fabsf(x));
-                col[j] = q8(x, inv);
-            }
-            *reinterpret_cast<uint4*>(vT + vbase + c0) = *reinterpret_cast<const uint4*>(col);
-            // row-major copy for the gathered token tiles (token routing)
-            if (vRow) {
+            for (int c0 = 0; c0 < 4; ++c0) {
+                __attribute__((aligned(16))) int8_t col[16];
 #pragma unroll
                 for (int j = 0; j < 16; ++j) {
-                    vRow[(static_cast<size_t>(h) * Tp + nblk * BLK + c0 + j) * HD + d] = col[j];
+                    const float x = static_cast<float>(sT[(c0 * 16 + j) * kLdTile + d]);
+                    sv += x;
+                    av = fmaxf(av, fabsf(x));
+                    col[j] = q8(x, inv);
+                }
+                vq[c0] = *reinterpret_cast<const uint4*>(col);
+                if constexpr (HasVRow) {
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        vRow[(static_cast<size_t>(h) * Tp + nblk * BLK + c0 * 16 + j) * HD + d] =
+                            col[j];
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int c0 = 0; c0 < 4; ++c0) {
+                __attribute__((aligned(16))) int8_t col[16];
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const int t = c0 * 16 + j;
+                    const float x = (t < len) ? static_cast<float>(sT[t * kLdTile + d]) : 0.f;
+                    sv += x;
+                    av = fmaxf(av, fabsf(x));
+                    col[j] = q8(x, inv);
+                }
+                vq[c0] = *reinterpret_cast<const uint4*>(col);
+                if constexpr (HasVRow) {
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        vRow[(static_cast<size_t>(h) * Tp + nblk * BLK + c0 * 16 + j) * HD + d] =
+                            col[j];
+                    }
                 }
             }
         }
         vcT[(static_cast<size_t>(h) * HD + d) * NPAD + nblk] = static_cast<__bf16>(sv);
         atomicMax(reinterpret_cast<unsigned int*>(&vamax_next[static_cast<size_t>(h) * HD + d]),
                   __float_as_uint(av));
+
+        // Repack through sT so 4 adjacent lanes emit contiguous 64-byte bursts per
+        // channel into vT (4x fewer L2 write transactions than strided-by-Tp stores).
+        constexpr int kVStride = BLK + 16;  // 80B: conflict-free b128 staging, 10240B <= sizeof(sT)
+        static_assert(HD * kVStride <= BLK * kLdTile * sizeof(__bf16));
+        __barrier(__CLK_LOCAL_MEM_FENCE);
+        int8_t* sV = reinterpret_cast<int8_t*>(sT);
+#pragma unroll
+        for (int c0 = 0; c0 < 4; ++c0) {
+            *reinterpret_cast<uint4*>(sV + d * kVStride + c0 * 16) = vq[c0];
+        }
+        __barrier(__CLK_LOCAL_MEM_FENCE);
+        const int ch0 = tid >> 2, seg = tid & 3;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int ch = ch0 + i * 32;
+            const size_t voff = (static_cast<size_t>(h) * HD + ch) * Tp + nblk * BLK + seg * 16;
+            *reinterpret_cast<uint4*>(vT + voff) =
+                *reinterpret_cast<const uint4*>(sV + ch * kVStride + seg * 16);
+        }
     }
 }
 
@@ -128,14 +175,27 @@ void launch_sol_producer(const void* qkv, const void* fab, const void* qw, const
                          hipStream_t stream) {
     const int nblocks = (M + BLK - 1) / BLK;
     if (nblocks <= 0) return;
-    sol_producer_kernel<<<dim3(nblocks, H), HD, 0, stream>>>(
-        static_cast<const __bf16*>(qkv), static_cast<const float*>(fab),
-        static_cast<const __bf16*>(qw), static_cast<const __bf16*>(kw),
-        static_cast<const float*>(kmean), static_cast<const float*>(vscale),
-        static_cast<int8_t*>(qi), static_cast<float*>(qs), static_cast<int8_t*>(ki),
-        static_cast<float2*>(ksb), static_cast<int8_t*>(vT), static_cast<int8_t*>(vRow),
-        static_cast<__bf16*>(vcT),
-        static_cast<float*>(ksum), static_cast<int8_t*>(cen8), static_cast<float*>(cens),
-        static_cast<float*>(qmean), static_cast<float*>(vamax_next),
-        static_cast<const int32_t*>(blen), rope_eps, rot, split_half, t0, M, T, Tp, H, NPAD, NQ);
+    if (vRow) {
+        sol_producer_kernel<true><<<dim3(nblocks, H), HD, 0, stream>>>(
+            static_cast<const __bf16*>(qkv), static_cast<const float*>(fab),
+            static_cast<const __bf16*>(qw), static_cast<const __bf16*>(kw),
+            static_cast<const float*>(kmean), static_cast<const float*>(vscale),
+            static_cast<int8_t*>(qi), static_cast<float*>(qs), static_cast<int8_t*>(ki),
+            static_cast<float2*>(ksb), static_cast<int8_t*>(vT), static_cast<int8_t*>(vRow),
+            static_cast<__bf16*>(vcT),
+            static_cast<float*>(ksum), static_cast<int8_t*>(cen8), static_cast<float*>(cens),
+            static_cast<float*>(qmean), static_cast<float*>(vamax_next),
+            static_cast<const int32_t*>(blen), rope_eps, rot, split_half, t0, M, T, Tp, H, NPAD, NQ);
+    } else {
+        sol_producer_kernel<false><<<dim3(nblocks, H), HD, 0, stream>>>(
+            static_cast<const __bf16*>(qkv), static_cast<const float*>(fab),
+            static_cast<const __bf16*>(qw), static_cast<const __bf16*>(kw),
+            static_cast<const float*>(kmean), static_cast<const float*>(vscale),
+            static_cast<int8_t*>(qi), static_cast<float*>(qs), static_cast<int8_t*>(ki),
+            static_cast<float2*>(ksb), static_cast<int8_t*>(vT), static_cast<int8_t*>(vRow),
+            static_cast<__bf16*>(vcT),
+            static_cast<float*>(ksum), static_cast<int8_t*>(cen8), static_cast<float*>(cens),
+            static_cast<float*>(qmean), static_cast<float*>(vamax_next),
+            static_cast<const int32_t*>(blen), rope_eps, rot, split_half, t0, M, T, Tp, H, NPAD, NQ);
+    }
 }
