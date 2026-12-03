@@ -122,9 +122,9 @@ __forceinline__ __device__ float to_float<__bf16>(__bf16 v) {
     return static_cast<float>(v);
 }
 
-// 16-byte accesses to half/bf16 storage go through memcpy, not a uint4 lvalue, so no
-// access breaks strict aliasing; the alignment the callers already guarantee keeps them
-// single 16-byte loads and stores.
+// 16-byte accesses to half/bf16 and fp32 storage go through memcpy, not a uint4 or float4
+// lvalue, so no access breaks strict aliasing; the alignment the callers already guarantee
+// keeps them single 16-byte loads and stores.
 template <typename T>
 __forceinline__ __device__ void load8(const void* p, int64_t i, float (&o)[8]) {
     T e[8];
@@ -135,8 +135,10 @@ __forceinline__ __device__ void load8(const void* p, int64_t i, float (&o)[8]) {
 
 __forceinline__ __device__ void load8_code(const void* p, int64_t i, int code, float (&o)[8]) {
     if (code == 0) {
-        const float4* f = reinterpret_cast<const float4*>(static_cast<const float*>(p) + i);
-        const float4 a = f[0], b = f[1];
+        const float* f = static_cast<const float*>(p) + i;
+        float4 a, b;
+        __builtin_memcpy(&a, __builtin_assume_aligned(f, 16), sizeof(a));
+        __builtin_memcpy(&b, __builtin_assume_aligned(f + 4, 16), sizeof(b));
         o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = a.w;
         o[4] = b.x; o[5] = b.y; o[6] = b.z; o[7] = b.w;
     } else if (code == 1) {

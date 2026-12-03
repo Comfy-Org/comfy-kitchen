@@ -323,9 +323,9 @@ inline bool use_rms_rope_wave32_schedule() {
 // stores them, and stores no others.
 constexpr int kRmsRopeVecThreads = 256;
 
-// 8-byte accesses to half/bf16 storage go through memcpy, not a uint2 lvalue, so no
-// access breaks strict aliasing; the alignment the callers already guarantee keeps them
-// single 8-byte loads and stores.
+// 8-byte accesses to half/bf16 storage and 16-byte fp32 freqs reads go through memcpy, not
+// a uint2 or float4 lvalue, so no access breaks strict aliasing; the alignment the callers
+// already guarantee keeps them single 8- and 16-byte loads and stores.
 template <typename T>
 __forceinline__ __device__ void load4(const void* p, int64_t i, float (&o)[4]) {
     T e[4];
@@ -357,11 +357,7 @@ __forceinline__ __device__ void store4(T* p, int64_t i, const float (&v)[4]) {
 __forceinline__ __device__ void load_freq_mat(
     const void* freqs, int64_t idx, int f_code, float (&m)[4]) {
     if (f_code == 0) {
-        const float4 v = *reinterpret_cast<const float4*>(static_cast<const float*>(freqs) + idx);
-        m[0] = v.x;
-        m[1] = v.y;
-        m[2] = v.z;
-        m[3] = v.w;
+        __builtin_memcpy(m, __builtin_assume_aligned(static_cast<const float*>(freqs) + idx, 16), sizeof(m));
     } else if (f_code == 1) {
         __half e[4];
         __builtin_memcpy(e, __builtin_assume_aligned(static_cast<const __half*>(freqs) + idx, 8), sizeof(e));
