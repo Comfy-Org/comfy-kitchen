@@ -33,6 +33,7 @@ constexpr int kStochasticWidth = 16;
 
 namespace {
 
+#if defined(COMFY_BUILD_QUANTIZERS)
 __forceinline__ __device__ float clamp(float val, float min, float max) {
     return fminf(max, fmaxf(min, val));
 }
@@ -72,6 +73,9 @@ __global__ void quantize_fp8_tensor_kernel(
     *reinterpret_cast<float4*>(dst + idx) = f4_e4m3.f4;
 }
 
+#endif
+
+#if !defined(COMFY_BUILD_QUANTIZERS)
 template<typename InputType, typename OutputType>
 __global__ void dequantize_fp8_tensor_kernel(
     const InputType *src,
@@ -120,6 +124,9 @@ __global__ void dequantize_fp8_tensor_kernel(
     }
 }
 
+#endif
+
+#if defined(COMFY_BUILD_QUANTIZERS)
 template<typename OutputType>
 __device__ __forceinline__ unsigned stochastic_round_fp8_pair(unsigned bits, unsigned noise) {
     constexpr bool e4m3 = std::is_same_v<OutputType, __nv_fp8_e4m3>;
@@ -201,12 +208,20 @@ __global__ void stochastic_round_fp8_kernel(
     }
 }
 
+#endif
+
 } // anonymous namespace
 
 } // namespace comfy
 
 // C interface for DLPack bindings
 extern "C" {
+
+#ifdef COMFY_BUILD_QUANTIZERS
+cudaError_t fp8_quantizer_status() {
+    cudaFuncAttributes attributes{};
+    return cudaFuncGetAttributes(&attributes, comfy::quantize_fp8_tensor_kernel<float, __nv_fp8_e4m3>);
+}
 
 void launch_quantize_fp8_kernel(
     const void* input, 
@@ -249,6 +264,7 @@ void launch_quantize_fp8_kernel(
     }
 }
 
+#else
 void launch_dequantize_fp8_kernel(
     const void* input,
     void* output,
@@ -289,6 +305,9 @@ void launch_dequantize_fp8_kernel(
     }
 }
 
+#endif
+
+#ifdef COMFY_BUILD_QUANTIZERS
 void launch_stochastic_round_fp8_kernel(
     void* rng_and_output,
     const void* input,
@@ -330,5 +349,7 @@ void launch_stochastic_round_fp8_kernel(
         throw std::runtime_error(std::string("CUDA kernel launch failed: ") + cudaGetErrorString(err));
     }
 }
+
+#endif
 
 } // extern "C"

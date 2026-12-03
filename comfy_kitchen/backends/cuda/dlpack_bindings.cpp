@@ -22,6 +22,7 @@
 #include <climits>
 #include <cstring>
 #include <optional>
+#include <stdexcept>
 #include <tuple>
 
 #include "cublaslt_runtime.h"
@@ -403,6 +404,7 @@ extern "C" {
 }
 
 // Nanobind wrapper for quantize_per_tensor_fp8
+#ifdef COMFY_HAVE_FP8_QUANTIZERS
 void quantize_per_tensor_fp8(
     nb::ndarray<nb::device::cuda> input,
     nb::ndarray<nb::device::cuda> scale,
@@ -426,6 +428,7 @@ void quantize_per_tensor_fp8(
     launch_quantize_fp8_kernel(input.data(), output.data(), scale.data(), 
                               numel, input_dtype_code, output_dtype_code, stream);
 }
+#endif
 
 // Nanobind wrapper for dequantize_per_tensor_fp8
 void dequantize_per_tensor_fp8(
@@ -452,6 +455,7 @@ void dequantize_per_tensor_fp8(
                                  numel, input_dtype_code, output_dtype_code, stream);
 }
 
+#ifdef COMFY_HAVE_FP8_QUANTIZERS
 void stochastic_round_fp8(
     nb::ndarray<nb::device::cuda> rng_and_output,
     nb::ndarray<nb::device::cuda> input,
@@ -483,6 +487,7 @@ void stochastic_round_fp8(
         output_dtype_code,
         stream);
 }
+#endif
 
 // Nanobind wrapper for cublas_gemm_blockwise_fp4
 void cublas_gemm_blockwise_fp4(
@@ -545,6 +550,7 @@ void cublas_gemm_blockwise_fp4(
 }
 
 // Nanobind wrapper for quantize_nvfp4
+#ifdef COMFY_HAVE_BLOCK_QUANTIZERS
 void quantize_nvfp4(
     nb::ndarray<nb::ndim<2>, nb::device::cuda> input,
     nb::ndarray<nb::device::cuda> global_scale,
@@ -590,6 +596,7 @@ void quantize_nvfp4(
         hi_first,
         stream);
 }
+#endif
 
 // Nanobind wrapper for dequantize_nvfp4
 void dequantize_nvfp4(
@@ -624,6 +631,7 @@ void dequantize_nvfp4(
 }
 
 // Nanobind wrapper for quantize_mxfp8
+#ifdef COMFY_HAVE_BLOCK_QUANTIZERS
 void quantize_mxfp8(
     nb::ndarray<nb::ndim<2>, nb::device::cuda> input,
     nb::ndarray<nb::device::cuda> output,
@@ -663,6 +671,7 @@ void quantize_mxfp8(
         input_dtype_code,
         stream);
 }
+#endif
 
 // Nanobind wrapper for apply_rope (handles both single tensor and q/k pair)
 void apply_rope(
@@ -4787,10 +4796,39 @@ bool deltanet_conv_deferred(
 
 void register_int8_decode(nb::module_& m);
 
+#if defined(COMFY_HAVE_FP8_QUANTIZERS) || defined(COMFY_HAVE_BLOCK_QUANTIZERS)
+// Query the loaded kernel image for the current CUDA device. PTX and binary
+// compatibility are decided by CUDA, including architecture-family targets.
+static void bind_quantizer_status(nb::module_& m, const char* name, cudaError_t (*status)()) {
+    m.def(name, [status]() {
+        const auto result = status();
+        if (result == cudaSuccess)
+            return true;
+        if (result == cudaErrorInvalidDeviceFunction || result == cudaErrorNoKernelImageForDevice) {
+            cudaGetLastError();
+            return false;
+        }
+        throw std::runtime_error(cudaGetErrorString(result));
+    });
+}
+
+extern "C" cudaError_t fp8_quantizer_status();
+extern "C" cudaError_t nvfp4_quantizer_status();
+extern "C" cudaError_t mxfp8_quantizer_status();
+#endif
+
 NB_MODULE(_C, m) {
+#ifdef COMFY_HAVE_FP8_QUANTIZERS
+    bind_quantizer_status(m, "_has_fp8_quantizer_image", fp8_quantizer_status);
+#endif
+#ifdef COMFY_HAVE_BLOCK_QUANTIZERS
+    bind_quantizer_status(m, "_has_nvfp4_quantizer_image", nvfp4_quantizer_status);
+    bind_quantizer_status(m, "_has_mxfp8_quantizer_image", mxfp8_quantizer_status);
+#endif
     m.doc() = "comfy_kitchen CUDA kernels - nanobind + DLPack interface (NO PyTorch C++ dependencies)";
     register_int8_decode(m);
     
+#ifdef COMFY_HAVE_FP8_QUANTIZERS
     m.def("quantize_per_tensor_fp8", &quantize_per_tensor_fp8,
           "Quantize to FP8 using nanobind ndarrays",
           nb::arg("input"),
@@ -4800,6 +4838,7 @@ NB_MODULE(_C, m) {
           nb::arg("output_dtype_code"),
           nb::arg("numel"),
           nb::arg("stream_ptr"));
+#endif
     
     m.def("dequantize_per_tensor_fp8", &dequantize_per_tensor_fp8,
           "Dequantize from FP8 using nanobind ndarrays",
@@ -4811,6 +4850,7 @@ NB_MODULE(_C, m) {
           nb::arg("numel"),
           nb::arg("stream_ptr"));
 
+#ifdef COMFY_HAVE_FP8_QUANTIZERS
     m.def("stochastic_round_fp8", &stochastic_round_fp8,
           "Stochastically round to FP8, overwriting RNG storage with FP8 output",
           nb::arg("rng_and_output"),
@@ -4818,6 +4858,7 @@ NB_MODULE(_C, m) {
           nb::arg("output_dtype_code"),
           nb::arg("numel"),
           nb::arg("stream_ptr"));
+#endif
     
     m.def("cublas_gemm_blockwise_fp4", &cublas_gemm_blockwise_fp4,
           "cuBLAS FP4 GEMM with block-wise scaling",
@@ -5235,6 +5276,7 @@ NB_MODULE(_C, m) {
           nb::arg("epsilon"), nb::arg("stream_ptr"),
           nb::arg("split_half") = false);
 
+#ifdef COMFY_HAVE_BLOCK_QUANTIZERS
     m.def("quantize_nvfp4", &quantize_nvfp4,
           "Quantize to FP4 E2M1 with E4M3 block scales using cuBLAS tiled layout",
           nb::arg("input"),
@@ -5245,6 +5287,7 @@ NB_MODULE(_C, m) {
           nb::arg("pad_16x") = false,
           nb::arg("hi_first") = true,
           nb::arg("stream_ptr"));
+#endif
 
     m.def("dequantize_nvfp4", &dequantize_nvfp4,
           "Dequantize from FP4 E2M1 with E4M3 block scales using cuBLAS tiled layout",
@@ -5256,6 +5299,7 @@ NB_MODULE(_C, m) {
           nb::arg("hi_first") = true,
           nb::arg("stream_ptr"));
 
+#ifdef COMFY_HAVE_BLOCK_QUANTIZERS
     m.def("quantize_mxfp8", &quantize_mxfp8,
           "Quantize to FP8 E4M3 with E8M0 block scales using cuBLAS tiled layout",
           nb::arg("input"),
@@ -5263,6 +5307,7 @@ NB_MODULE(_C, m) {
           nb::arg("block_scales"),
           nb::arg("pad_32x") = false,
           nb::arg("stream_ptr"));
+#endif
 
     m.def("_quant_v_int8", &quant_v_int8,
           "Quantize V [B,H,N,D] to signed INT8 rows [B*H*D,padded_N] with per-row scale",
