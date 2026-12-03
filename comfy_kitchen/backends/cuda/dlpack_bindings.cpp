@@ -1714,6 +1714,21 @@ static void need_workspace(const nb::ndarray<nb::device::cuda>& ws, int64_t batc
     const int n = sol_attn_plan((int)batch, (int)seq_len, (int)key_len, (int)num_heads, (int)token_aug, v, 48);
     if (n > 48 || (int64_t)ws.size() < v[n - 1])   // last slot is "total"
         throw std::runtime_error(std::string(who) + ": workspace too small for this shape");
+    // The plan reports byte offsets and the Python layer slices the workspace with
+    // them, so a wider dtype reads and writes the wrong slots. The size check above
+    // bounds the allocation only for bytes; this pins the units, as the HIP bindings
+    // already do.
+    if (ws.dtype().bits != 8 || ws.dtype().code != (uint8_t)nb::dlpack::dtype_code::UInt)
+        throw std::runtime_error(std::string(who) + ": workspace must be a uint8 array");
+}
+// Sinks are [start, end) over blocks: a negative start would put extra entries in
+// every routed list, as block ids wrapped through uint16_t, and overrun the row.
+// An end past the block count is clamped by the kernels, so only the negative and
+// inverted ranges are rejected.
+static void need_sink_range(const char* who, const char* what, int64_t start, int64_t end) {
+    if (start < 0 || end < start)
+        throw std::runtime_error(std::string(who) + ": " + what
+                                 + " must be a [start, end) block range inside the sequence");
 }
 // q/k/v/out element code for launch_sol_attn: 0 = bfloat16, 1 = float16, -1 = neither
 static int sol_elem_code(const nb::ndarray<nb::device::cuda>& a) {
@@ -1792,8 +1807,17 @@ void sol_attn(
     const int64_t key_len = k.ndim() == 4 ? (int64_t)k.shape(1) : seq_len;
     // first: the plan rejects non-positive extents, which would size nothing below
     need_workspace(workspace, batch, seq_len, key_len, num_heads, token_aug, "sol_attn");
-    if (threshold && (int64_t)threshold->size() != batch * num_heads * ((seq_len + 63) / 64))
-        throw std::runtime_error("sol_attn: threshold must have B*H*ceil(T/64) elements");
+    need_sink_range("sol_attn", "sink_blocks", sink_start, sink_end);
+    need_sink_range("sol_attn", "sink_q", sink_q_start, sink_q_end);
+    if (threshold) {
+        if ((int64_t)threshold->size() != batch * num_heads * ((seq_len + 63) / 64))
+            throw std::runtime_error("sol_attn: threshold must have B*H*ceil(T/64) elements");
+        // the kernels read it as float32 and index it packed; a narrower dtype or a
+        // strided view has the right count and the wrong bytes
+        if (threshold->dtype().code != (uint8_t)nb::dlpack::dtype_code::Float || threshold->dtype().bits != 32)
+            throw std::runtime_error("sol_attn: threshold has an unsupported dtype");
+        need_contiguous(*threshold, "sol_attn", "threshold");
+    }
     if (block_len && key_len != seq_len)
         throw std::runtime_error("sol_attn: block_len needs q and k of the same length");
     if (block_len) check_block_len(*block_len, seq_len, "sol_attn");
@@ -1809,7 +1833,12 @@ void sol_attn(
     need_staging_layout(k, "sol_attn", "k");
     need_staging_layout(v, "sol_attn", "v");
     need_contiguous(out, "sol_attn", "out");
-    if (key_bias) need_elems(*key_bias, batch * key_len, "sol_attn", "key_bias");
+    if (key_bias) {
+        need_elems(*key_bias, batch * key_len, "sol_attn", "key_bias");
+        // the kernels read it as float32 (log2 units); a narrower dtype halves the bytes read
+        if (key_bias->dtype().code != (uint8_t)nb::dlpack::dtype_code::Float || key_bias->dtype().bits != 32)
+            throw std::runtime_error("sol_attn: key_bias has an unsupported dtype");
+    }
     // Explicit strides: only the last dim must be contiguous (BHND views go in as-is).
     launch_sol_attn(
         q.data(), k.data(), v.data(), out.data(), workspace.data(),
@@ -1882,7 +1911,11 @@ void sol_attn_core_py(
         throw std::runtime_error("sol_attn_core: threshold must have B*H*ceil(T/64) elements");
     if (block_len) check_block_len(*block_len, seq_len, "sol_attn_core");
     need_workspace(workspace, batch, seq_len, seq_len, num_heads, token_aug, "sol_attn_core");
+    need_sink_range("sol_attn_core", "sink_blocks", sink_start, sink_end);
+    need_sink_range("sol_attn_core", "sink_q", sink_q_start, sink_q_end);
     need_elems(out, batch * seq_len * num_heads * 128, "sol_attn_core", "out");
+    if (sol_elem_code(out) < 0)   // the core writes q's dtype; a narrower out is half the bytes written
+        throw std::runtime_error("sol_attn_core: out must be bfloat16 or float16");
     launch_sol_attn_core(
         workspace.data(), out.data(), vscale.data(), kmean_next.data(), vamax_out.data(),
         block_len ? block_len->data() : nullptr, tail ? 1 : 0,
