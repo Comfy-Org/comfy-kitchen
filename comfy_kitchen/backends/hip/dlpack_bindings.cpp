@@ -740,6 +740,13 @@ void quantize_int8_convrot(nb::ndarray<> x, nb::ndarray<> q, nb::ndarray<> scale
             throw std::runtime_error(std::string(kFn) + ": spill_rotated dtype must match x");
         }
         require_packed_contiguous(*spill_rotated, kFn, "spill_rotated");
+        // The spill quantization pass reads four elements per load: 8 bytes for 16-bit rows,
+        // 16 bytes for fp32 rows.
+        const uintptr_t spill_align = 4u * (spill_rotated->dtype().bits / 8u);
+        if (reinterpret_cast<uintptr_t>(spill_rotated->data()) % spill_align != 0) {
+            throw std::runtime_error(std::string(kFn) + ": spill_rotated must be " +
+                                     std::to_string(spill_align) + "-byte aligned");
+        }
         spill_rotated_ptr = spill_rotated->data();
     }
     if (spill_partials.has_value()) {

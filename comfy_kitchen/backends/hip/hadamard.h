@@ -13,6 +13,7 @@
 // even index), which is the layout the iu4 A-fragment consumes directly.
 #pragma once
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -92,6 +93,12 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
     if (K == kConvRotGroup256) {
         return 64;
     }
+    // RDNA4 MOSS-Image widths (attention/FFN-in 3072, SiTU FFN-down 8192): with many
+    // rows, narrower blocks keep more rows resident per CU. Short M keeps the wide block.
+    if (M >= 1024) {
+        if (K == 3072) return 128;
+        if (K == 8192) return 256;
+    }
     if (K == 2560) {
         return 640;
     }
@@ -102,6 +109,10 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
     if (K == 10240) {
         return 640;
     }
+    // RDNA4 H3 tuned fused ConvRot widths.
+    if (K == 5376) return 192;
+    if (K == 7168) return 384;
+    if (K == 14336) return 640;
     return 1024;
 }
 
@@ -135,7 +146,7 @@ inline bool convrot_fused_lds_fits(int K, int block_threads, int in_dtype) {
     const size_t need =
         (static_cast<size_t>(block_threads / 32) + 1) * sizeof(float) +
         static_cast<size_t>(K) * row_element_size +
-        static_cast<size_t>(groups_in_flight) * 2 * kConvRotGroup256 * sizeof(float);
+        static_cast<size_t>(groups_in_flight) * kConvRotGroup256 * sizeof(float);
     return need <= static_cast<size_t>(lds);
 }
 
@@ -213,10 +224,26 @@ template <typename Fn>
 inline void dispatch_convrot_fused_block_threads(int block_threads, Fn fn) {
     if (block_threads == 64) {
         fn.template operator()<64>();
+    } else if (block_threads == 128) {
+        fn.template operator()<128>();
+    } else if (block_threads == 192) {
+        fn.template operator()<192>();
+    } else if (block_threads == 256) {
+        fn.template operator()<256>();
+    } else if (block_threads == 320) {
+        fn.template operator()<320>();
+    } else if (block_threads == 384) {
+        fn.template operator()<384>();
+    } else if (block_threads == 448) {
+        fn.template operator()<448>();
     } else if (block_threads == 512) {
         fn.template operator()<512>();
+    } else if (block_threads == 576) {
+        fn.template operator()<576>();
     } else if (block_threads == 640) {
         fn.template operator()<640>();
+    } else if (block_threads == 704) {
+        fn.template operator()<704>();
     } else if (block_threads == 768) {
         fn.template operator()<768>();
     } else {
@@ -263,6 +290,13 @@ __forceinline__ __device__ float stable_tanh(float x) {
     return copysignf(-t / (t + 2.0f), x);
 }
 
+// Matches torch 4*tanh(gate/4)*sigmoid(gate) * 25*tanh(hidden/25).
+__forceinline__ __device__ float situ_value(float hidden, float gate) {
+    const float gate_cap = 4.0f * stable_tanh(gate / 4.0f);
+    const float hidden_cap = 25.0f * stable_tanh(hidden / 25.0f);
+    return gate_cap / (1.0f + expf(-gate)) * hidden_cap;
+}
+
 // One activated value: column `col` of the K-wide activated row starting at
 // `in_row`. SwiGLU and SiTU read a 2*K-wide row; every other activation reads the
 // K-wide row it writes.
@@ -275,26 +309,126 @@ __forceinline__ __device__ float load_input_act(
         const float up = load_in(x, in_row + K + col, code);
         return (gate / (1.0f + expf(-gate))) * up;
     } else if constexpr (ACT == kActSiTU) {
-        // Matches torch 4*tanh(gate/4)*sigmoid(gate) * 25*tanh(hidden/25).
-        const float hidden = load_in(x, in_row + col, code);
-        const float gate = load_in(x, in_row + K + col, code);
-        const float gate_cap = 4.0f * stable_tanh(gate / 4.0f);
-        const float hidden_cap = 25.0f * stable_tanh(hidden / 25.0f);
-        return gate_cap / (1.0f + expf(-gate)) * hidden_cap;
+        return situ_value(load_in(x, in_row + col, code), load_in(x, in_row + K + col, code));
     } else {
         return apply_input_act<ACT>(load_in(x, in_row + col, code));
     }
 }
 
-__forceinline__ __device__ void load_input_act4_bf16(
+template <typename T>
+__forceinline__ __device__ float convrot_16bit_to_f32(T v) {
+    if constexpr (std::is_same_v<T, __half>) {
+        return __half2float(v);
+    } else {
+        return static_cast<float>(v);
+    }
+}
+
+template <typename T>
+__forceinline__ __device__ void load_input_act4_16bit(
     const void* x, int64_t in_row, int col, float& o0, float& o1, float& o2, float& o3) {
-    const __bf16* row = static_cast<const __bf16*>(x) + in_row + col;
-    const uint64_t pack = *reinterpret_cast<const uint64_t*>(row);
-    const __bf16* elems = reinterpret_cast<const __bf16*>(&pack);
-    o0 = static_cast<float>(elems[0]);
-    o1 = static_cast<float>(elems[1]);
-    o2 = static_cast<float>(elems[2]);
-    o3 = static_cast<float>(elems[3]);
+    const T* row = static_cast<const T*>(x) + in_row + col;
+    if ((reinterpret_cast<std::uintptr_t>(row) & 7u) == 0) {
+        const uint64_t pack = *reinterpret_cast<const uint64_t*>(row);
+        T elems[4];
+        __builtin_memcpy(elems, &pack, sizeof(pack));
+        o0 = convrot_16bit_to_f32(elems[0]);
+        o1 = convrot_16bit_to_f32(elems[1]);
+        o2 = convrot_16bit_to_f32(elems[2]);
+        o3 = convrot_16bit_to_f32(elems[3]);
+    } else {
+        o0 = convrot_16bit_to_f32(row[0]);
+        o1 = convrot_16bit_to_f32(row[1]);
+        o2 = convrot_16bit_to_f32(row[2]);
+        o3 = convrot_16bit_to_f32(row[3]);
+    }
+}
+
+template <typename T>
+__forceinline__ __device__ void load_input_swiglu4_16bit(
+    const void* x, int64_t in_row, int col, int K,
+    float& o0, float& o1, float& o2, float& o3) {
+
+    const T* row = static_cast<const T*>(x) + in_row + col;
+
+    float g0, g1, g2, g3;
+    float u0, u1, u2, u3;
+
+    const std::uintptr_t gate_addr = reinterpret_cast<std::uintptr_t>(row);
+    const std::uintptr_t up_addr = reinterpret_cast<std::uintptr_t>(row + K);
+
+    if (((gate_addr | up_addr) & 7u) == 0) {
+        const uint64_t gate_pack = *reinterpret_cast<const uint64_t*>(row);
+        const uint64_t up_pack = *reinterpret_cast<const uint64_t*>(row + K);
+
+        T gate[4], up[4];
+        __builtin_memcpy(gate, &gate_pack, sizeof(gate_pack));
+        __builtin_memcpy(up, &up_pack, sizeof(up_pack));
+
+        g0 = convrot_16bit_to_f32(gate[0]);
+        g1 = convrot_16bit_to_f32(gate[1]);
+        g2 = convrot_16bit_to_f32(gate[2]);
+        g3 = convrot_16bit_to_f32(gate[3]);
+
+        u0 = convrot_16bit_to_f32(up[0]);
+        u1 = convrot_16bit_to_f32(up[1]);
+        u2 = convrot_16bit_to_f32(up[2]);
+        u3 = convrot_16bit_to_f32(up[3]);
+    } else {
+        // DLPack/direct-binding callers may supply a contiguous 16-bit view whose
+        // logical data pointer is only 2-byte aligned. Keep those accesses
+        // alignment-safe without penalizing the normal packed path.
+        g0 = convrot_16bit_to_f32(row[0]);
+        g1 = convrot_16bit_to_f32(row[1]);
+        g2 = convrot_16bit_to_f32(row[2]);
+        g3 = convrot_16bit_to_f32(row[3]);
+
+        u0 = convrot_16bit_to_f32(row[K + 0]);
+        u1 = convrot_16bit_to_f32(row[K + 1]);
+        u2 = convrot_16bit_to_f32(row[K + 2]);
+        u3 = convrot_16bit_to_f32(row[K + 3]);
+    }
+
+    // Exactly the same SwiGLU formula as load_input_act<kActSwiGLU>.
+    o0 = (g0 / (1.0f + expf(-g0))) * u0;
+    o1 = (g1 / (1.0f + expf(-g1))) * u1;
+    o2 = (g2 / (1.0f + expf(-g2))) * u2;
+    o3 = (g3 / (1.0f + expf(-g3))) * u3;
+}
+
+// [hidden | gate] counterpart of load_input_swiglu4_16bit: two 8-byte loads instead of
+// eight dtype-dispatched scalar ones, with the same per-element math.
+template <typename T>
+__forceinline__ __device__ void load_input_situ4_16bit(
+    const void* x, int64_t in_row, int col, int K,
+    float& o0, float& o1, float& o2, float& o3) {
+
+    const T* row = static_cast<const T*>(x) + in_row + col;
+    float h[4], g[4];
+    const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(row) |
+                                reinterpret_cast<std::uintptr_t>(row + K);
+    if ((addr & 7u) == 0) {
+        const uint64_t hidden_pack = *reinterpret_cast<const uint64_t*>(row);
+        const uint64_t gate_pack = *reinterpret_cast<const uint64_t*>(row + K);
+        T hp[4], gp[4];
+        __builtin_memcpy(hp, &hidden_pack, sizeof(hidden_pack));
+        __builtin_memcpy(gp, &gate_pack, sizeof(gate_pack));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            h[j] = convrot_16bit_to_f32(hp[j]);
+            g[j] = convrot_16bit_to_f32(gp[j]);
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            h[j] = convrot_16bit_to_f32(row[j]);
+            g[j] = convrot_16bit_to_f32(row[K + j]);
+        }
+    }
+    o0 = situ_value(h[0], g[0]);
+    o1 = situ_value(h[1], g[1]);
+    o2 = situ_value(h[2], g[2]);
+    o3 = situ_value(h[3], g[3]);
 }
 
 template <typename RowT>
@@ -376,6 +510,37 @@ __forceinline__ __device__ float block_reduce_sum(float v, float* warp_smem, flo
     }
     __syncthreads();
     return *block_smem;
+}
+
+// One radix-4 Hadamard butterfly in a fixed FP32 association. Producers that can
+// serve the same row (fused below M=1024, transposed above) must round alike, or a
+// row's INT8 output depends on M. FIRST is the stage fed by the fused activation.
+template <int ACT, bool FIRST>
+__forceinline__ __device__ void convrot_h4_ordered(
+    float x0, float x1, float x2, float x3,
+    float& y0, float& y1, float& y2, float& y3) {
+    #pragma clang fp reassociate(off)
+    #pragma clang fp contract(off)
+    if constexpr (FIRST && ACT != kActNone) {
+        y0 = (x2 - x3) + (x0 + x1);
+        y1 = (x3 - x2) + (x0 + x1);
+        y2 = ((x2 + x3) - x1) + x0;
+        y3 = ((x2 + x3) + x1) - x0;
+    } else {
+        y0 = ((x1 + x0) + x2) - x3;
+        y1 = ((x1 + x0) - x2) + x3;
+        if constexpr (FIRST) {
+            y2 = ((x3 + x2) + x0) - x1;
+            y3 = ((x3 + x2) - x0) + x1;
+        } else {
+            y2 = (x0 - x1) + (x3 + x2);
+            y3 = (x1 - x0) + (x3 + x2);
+        }
+    }
+    y0 *= 0.5f;
+    y1 *= 0.5f;
+    y2 *= 0.5f;
+    y3 *= 0.5f;
 }
 
 template <int S>
@@ -480,15 +645,8 @@ __global__ __launch_bounds__(GROUPS_PER_BLOCK* 64) void convrot_rotate_groups64_
     float xv2 = 0.0f;
     float xv3 = 0.0f;
     if (active) {
-        if constexpr (ACT == kActNone) {
-            if (in_dtype == 2) {
-                load_input_act4_bf16(x, in_row_offset, col, xv0, xv1, xv2, xv3);
-            } else {
-                xv0 = load_input_act<ACT>(x, in_row_offset, col, K, in_dtype);
-                xv1 = load_input_act<ACT>(x, in_row_offset, col + 1, K, in_dtype);
-                xv2 = load_input_act<ACT>(x, in_row_offset, col + 2, K, in_dtype);
-                xv3 = load_input_act<ACT>(x, in_row_offset, col + 3, K, in_dtype);
-            }
+        if constexpr (ACT == kActNone && sizeof(RowT) == 2) {
+            load_input_act4_16bit<RowT>(x, in_row_offset, col, xv0, xv1, xv2, xv3);
         } else {
             xv0 = load_input_act<ACT>(x, in_row_offset, col, K, in_dtype);
             xv1 = load_input_act<ACT>(x, in_row_offset, col + 1, K, in_dtype);
@@ -533,6 +691,46 @@ __forceinline__ __device__ float convrot_int8_inverse_scale(float rowmax) {
     return inv;
 }
 
+template <typename RowT, int BLOCK_THREADS, bool TILED_QOUT>
+__forceinline__ __device__ void convrot_quant_store_row(
+    const RowT* __restrict__ row_buf, int8_t* __restrict__ qout,
+    int row, int K, float inv, int tid) {
+    // On >=256-thread blocks (K=6144/7168/8192), 64-bit LDS loads + 32-bit int8 stores
+    // cut store transactions by 4x (-2% to -6.6% on RDNA4). On 128/192-thread blocks
+    // (K=3072/5376), the scalar loop avoids 2-way LDS bank conflicts and keeps higher
+    // occupancy.
+    if constexpr (BLOCK_THREADS >= 256) {
+        for (int col = tid * 4; col < K; col += BLOCK_THREADS * 4) {
+            RowT rv[4];
+            if constexpr (sizeof(RowT) == 2) {
+                const uint64_t pack = *reinterpret_cast<const uint64_t*>(row_buf + col);
+                __builtin_memcpy(rv, &pack, sizeof(pack));
+            } else {
+                const float4 pack = *reinterpret_cast<const float4*>(row_buf + col);
+                __builtin_memcpy(rv, &pack, sizeof(pack));
+            }
+            int8_t vals[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float v = load_row_value<RowT>(rv[j]);
+                int q = static_cast<int>(rintf(v * inv));
+                q = q < -127 ? -127 : (q > 127 ? 127 : q);
+                vals[j] = static_cast<int8_t>(q);
+            }
+            uint32_t qpack;
+            __builtin_memcpy(&qpack, vals, sizeof(qpack));
+            *reinterpret_cast<uint32_t*>(qout + int8_quant_index<TILED_QOUT>(row, col, K)) = qpack;
+        }
+    } else {
+        for (int col = tid; col < K; col += BLOCK_THREADS) {
+            const float v = load_row_value<RowT>(row_buf[col]);
+            int q = static_cast<int>(rintf(v * inv));
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            qout[int8_quant_index<TILED_QOUT>(row, col, K)] = static_cast<int8_t>(q);
+        }
+    }
+}
+
 // Global spill pass 2: fold per-group absmax into the row scale, then quantize the
 // rotated row already in global memory (pass 1 is convrot_rotate_groups64_amax_kernel).
 template <typename RowT, int BLOCK_THREADS, bool TILED_QOUT>
@@ -561,12 +759,8 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_from_partials_ker
         scaleout[row] = scale;
     }
 
-    for (int col = tid; col < K; col += BLOCK_THREADS) {
-        const float v = load_row_value<RowT>(rotated[row_offset + col]);
-        int q = static_cast<int>(rintf(v * inv));
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        qout[int8_quant_index<TILED_QOUT>(row, col, K)] = static_cast<int8_t>(q);
-    }
+    convrot_quant_store_row<RowT, BLOCK_THREADS, TILED_QOUT>(
+        rotated + row_offset, qout, row, K, inv, tid);
 }
 
 template <typename RowT, int ACT, bool TILED_QOUT = false>
@@ -624,8 +818,8 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
     const int64_t in_row_offset = row_offset * kInWidth;
     const int n_groups = K / kConvRotGroup256;
 
-    float* buf0 = tmp + sub * (2 * kConvRotGroup256);
-    float* buf1 = buf0 + kConvRotGroup256;
+    // S4/S16 stay in registers; only the S16->S64 handoff needs LDS.
+    float* buf1 = tmp + sub * kConvRotGroup256;
     float abs_max = 0.0f;
 
     // RmsNorm needs the row's mean square before the first group.
@@ -661,8 +855,8 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
                 xv2 = load_row_value(xr[col + 2]) * rstd * load_row_value(wr[col + 2]);
                 xv3 = load_row_value(xr[col + 3]) * rstd * load_row_value(wr[col + 3]);
             } else if constexpr (ACT == kActNone) {
-                if (in_dtype == 2) {
-                    load_input_act4_bf16(x, in_row_offset, col, xv0, xv1, xv2, xv3);
+                if constexpr (sizeof(RowT) == 2) {
+                    load_input_act4_16bit<RowT>(x, in_row_offset, col, xv0, xv1, xv2, xv3);
                 } else {
                     xv0 = load_input_act<ACT>(x, in_row_offset, col, K, in_dtype);
                     xv1 = load_input_act<ACT>(x, in_row_offset, col + 1, K, in_dtype);
@@ -670,21 +864,118 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
                     xv3 = load_input_act<ACT>(x, in_row_offset, col + 3, K, in_dtype);
                 }
             } else {
-                xv0 = load_input_act<ACT>(x, in_row_offset, col, K, in_dtype);
-                xv1 = load_input_act<ACT>(x, in_row_offset, col + 1, K, in_dtype);
-                xv2 = load_input_act<ACT>(x, in_row_offset, col + 2, K, in_dtype);
-                xv3 = load_input_act<ACT>(x, in_row_offset, col + 3, K, in_dtype);
+                if constexpr (ACT == kActSwiGLU && sizeof(RowT) == 2) {
+                    load_input_swiglu4_16bit<RowT>(x, in_row_offset, col, K, xv0, xv1, xv2, xv3);
+                } else if constexpr (ACT == kActSiTU && sizeof(RowT) == 2) {
+                    load_input_situ4_16bit<RowT>(x, in_row_offset, col, K, xv0, xv1, xv2, xv3);
+                } else {
+                    xv0 = load_input_act<ACT>(x, in_row_offset, col, K, in_dtype);
+                    xv1 = load_input_act<ACT>(x, in_row_offset, col + 1, K, in_dtype);
+                    xv2 = load_input_act<ACT>(x, in_row_offset, col + 2, K, in_dtype);
+                    xv3 = load_input_act<ACT>(x, in_row_offset, col + 3, K, in_dtype);
+                }
             }
         }
-        buf1[base] = 0.5f * (xv0 + xv1 + xv2 - xv3);
-        buf1[base + 1] = 0.5f * (xv0 + xv1 - xv2 + xv3);
-        buf1[base + 2] = 0.5f * (xv0 - xv1 + xv2 + xv3);
-        buf1[base + 3] = 0.5f * (-xv0 + xv1 + xv2 + xv3);
-        __syncthreads();
+        // S=1, S=4 and S=16 stay in registers.
+        float a0, a1, a2, a3;
+        convrot_h4_ordered<ACT, true>(xv0, xv1, xv2, xv3, a0, a1, a2, a3);
 
-        convrot_fht_stage64<4>(buf1, buf0, lane);
-        __syncthreads();
-        convrot_fht_stage64<16>(buf0, buf1, lane);
+        // 4x4 register transpose inside each 4-lane subgroup.
+        //
+        // Stage 1 swaps lane bit 0 with component bit 0.
+        const float p0 = __shfl_xor(a0, 1, 4);
+        const float p1 = __shfl_xor(a1, 1, 4);
+        const float p2 = __shfl_xor(a2, 1, 4);
+        const float p3 = __shfl_xor(a3, 1, 4);
+
+        float b0, b1, b2, b3;
+        if ((lane & 1) == 0) {
+            b0 = a0;
+            b1 = p0;
+            b2 = a2;
+            b3 = p2;
+        } else {
+            b0 = p1;
+            b1 = a1;
+            b2 = p3;
+            b3 = a3;
+        }
+
+        // Stage 2 swaps lane bit 1 with component bit 1.
+        const float q0 = __shfl_xor(b0, 2, 4);
+        const float q1 = __shfl_xor(b1, 2, 4);
+        const float q2 = __shfl_xor(b2, 2, 4);
+        const float q3 = __shfl_xor(b3, 2, 4);
+
+        float x0, x1, x2, x3;
+        if ((lane & 2) == 0) {
+            x0 = b0;
+            x1 = b1;
+            x2 = q0;
+            x3 = q1;
+        } else {
+            x0 = q2;
+            x1 = q3;
+            x2 = b2;
+            x3 = b3;
+        }
+
+        float c0, c1, c2, c3;
+        convrot_h4_ordered<ACT, false>(x0, x1, x2, x3, c0, c1, c2, c3);
+
+        // S=16 needs a second 4x4 transpose.
+        // This time the four producer lanes are spaced 4 lanes apart:
+        // r, r+4, r+8, r+12 inside each 16-lane subgroup.
+
+        const float s16_p0 = __shfl_xor(c0, 4, 16);
+        const float s16_p1 = __shfl_xor(c1, 4, 16);
+        const float s16_p2 = __shfl_xor(c2, 4, 16);
+        const float s16_p3 = __shfl_xor(c3, 4, 16);
+
+        float d0, d1, d2, d3;
+
+        if ((lane & 4) == 0) {
+            d0 = c0;
+            d1 = s16_p0;
+            d2 = c2;
+            d3 = s16_p2;
+        } else {
+            d0 = s16_p1;
+            d1 = c1;
+            d2 = s16_p3;
+            d3 = c3;
+        }
+
+        const float s16_q0 = __shfl_xor(d0, 8, 16);
+        const float s16_q1 = __shfl_xor(d1, 8, 16);
+        const float s16_q2 = __shfl_xor(d2, 8, 16);
+        const float s16_q3 = __shfl_xor(d3, 8, 16);
+
+        float u0, u1, u2, u3;
+
+        if ((lane & 8) == 0) {
+            u0 = d0;
+            u1 = d1;
+            u2 = s16_q0;
+            u3 = s16_q1;
+        } else {
+            u0 = s16_q2;
+            u1 = s16_q3;
+            u2 = d2;
+            u3 = d3;
+        }
+
+        const int s16_base = (lane % 16) + (lane / 16) * 64;
+        float s16_y0, s16_y1, s16_y2, s16_y3;
+        convrot_h4_ordered<ACT, false>(u0, u1, u2, u3, s16_y0, s16_y1, s16_y2, s16_y3);
+
+        buf1[s16_base]      = s16_y0;
+        buf1[s16_base + 16] = s16_y1;
+        buf1[s16_base + 32] = s16_y2;
+        buf1[s16_base + 48] = s16_y3;
+
+        // S=64 consumes values produced by both waves of the 64-thread
+        // subgroup, so this one must remain a full-block barrier.
         __syncthreads();
 
         if (active) {
@@ -704,12 +995,8 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
         scaleout[row] = scale;
     }
 
-    for (int col = tid; col < K; col += BLOCK_THREADS) {
-        const float v = load_row_value(row_buf[col]);
-        int q = static_cast<int>(rintf(v * inv));
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        qout[int8_quant_index<TILED_QOUT>(row, col, K)] = static_cast<int8_t>(q);
-    }
+    convrot_quant_store_row<RowT, BLOCK_THREADS, TILED_QOUT>(
+        row_buf, qout, row, K, inv, tid);
 }
 
 template <typename RowT, int ACT, int BLOCK_THREADS, bool TILED_QOUT>
@@ -719,7 +1006,7 @@ inline bool launch_convrot_quant_fused_impl(
     const int groups_in_flight = BLOCK_THREADS / 64;
     const size_t shmem =
         static_cast<size_t>(K) * sizeof(RowT) +
-        static_cast<size_t>(groups_in_flight) * 2 * kConvRotGroup256 * sizeof(float);
+        static_cast<size_t>(groups_in_flight) * kConvRotGroup256 * sizeof(float);
     auto kernel = convrot_quant_fused_kernel<RowT, BLOCK_THREADS, ACT, TILED_QOUT>;
     const hipError_t attr_err = hipFuncSetAttribute(
         reinterpret_cast<const void*>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize,
@@ -1283,28 +1570,9 @@ inline bool convrot_512x2_supported(int K) {
 template <int ACT, bool FIRST = false>
 __forceinline__ __device__ float convrot_ordered_stage(
     int digit, float x0, float x1, float x2, float x3) {
-    // Preserve the generic producer's FP32 association, including its fused
-    // activation's first stage. Algebraic reassociation changes INT8 rounding.
-    #pragma clang fp reassociate(off)
-    #pragma clang fp contract(off)
     float y0, y1, y2, y3;
-    if constexpr (FIRST && ACT != kActNone) {
-        y0 = (x2 - x3) + (x0 + x1);
-        y1 = (x3 - x2) + (x0 + x1);
-        y2 = ((x2 + x3) - x1) + x0;
-        y3 = ((x2 + x3) + x1) - x0;
-    } else {
-        y0 = ((x1 + x0) + x2) - x3;
-        y1 = ((x1 + x0) - x2) + x3;
-        if constexpr (FIRST) {
-            y2 = ((x3 + x2) + x0) - x1;
-            y3 = ((x3 + x2) - x0) + x1;
-        } else {
-            y2 = (x0 - x1) + (x3 + x2);
-            y3 = (x1 - x0) + (x3 + x2);
-        }
-    }
-    return 0.5f * (digit == 0 ? y0 : digit == 1 ? y1 : digit == 2 ? y2 : y3);
+    convrot_h4_ordered<ACT, FIRST>(x0, x1, x2, x3, y0, y1, y2, y3);
+    return digit == 0 ? y0 : digit == 1 ? y1 : digit == 2 ? y2 : y3;
 }
 
 template <int SHIFT>
