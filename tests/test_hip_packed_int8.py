@@ -39,15 +39,18 @@ def test_packed_int8_exact(m, n, dtype, bias, scale_stride):
     assert torch.equal(output[0, :16], expected.to(dtype))
 
 
-@pytest.mark.parametrize(('m', 'n', 'k'), [(4096, 4096, 3072), (4096, 8192, 4096)])
+# M = 3969 keeps the same 16 block rows as 4096, but its last block has 129 valid rows,
+# so waves past them take the staging-only (dead) path.
+@pytest.mark.parametrize(('m', 'n', 'k'), [(4096, 4096, 3072), (4096, 8192, 4096), (3969, 8192, 4096)])
 @pytest.mark.parametrize('weight_tiled', [False, True])
 def test_big_tiled_int8_matches_plain_gemm(m, n, k, weight_tiled):
     # Large enough for gemm_int8_big_tiled_kernel. Repeated because a staging race
     # shows up as a few wrong outputs that change from run to run.
     skip_unless_gfx12_wmma()
     torch.manual_seed(7)
-    a = torch.randint(-127, 128, (m, k), dtype=torch.int8, device='cuda')
+    a = torch.randint(-127, 128, ((m + 127) // 128 * 128, k), dtype=torch.int8, device='cuda')
     at = a.reshape(-1, 128, k // 128, 128).transpose(1, 2).contiguous()
+    a = a[:m].contiguous()
     b = torch.randint(-127, 128, (n, k), dtype=torch.int8, device='cuda')
     bt = b.reshape(n // 256, 256, k // 64, 64).transpose(1, 2).contiguous() if weight_tiled else b
     sa = torch.rand(m, device='cuda') * .01
