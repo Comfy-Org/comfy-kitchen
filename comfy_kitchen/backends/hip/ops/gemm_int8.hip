@@ -420,19 +420,13 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
     const uint32_t lds_lo = (sr >> 1) & 1 ? 8u : 0u, lds_hi = 8u - lds_lo;
     using StageRegs = unsigned int __attribute__((ext_vector_type(4)));
     StageRegs ra, rb;
-    // Ordinary loads, so the compiler tracks them and waits before the first read
-    // of their registers. With the loads as inline asm the compiler took their
-    // outputs as ready at once and, at the live/dead split and the loop edge,
-    // copied them into the loop's staging registers ahead of the asm
-    // s_wait_loadcnt: the LDS tile then got the bytes of an older K-block
-    // (gfx1201, ROCm 7.x clang). The wait it now inserts at each store keeps the
-    // one-younger-load overlap the asm counted by hand.
+    // Keep loads compiler-visible so waits precede any register copies.
+    // Inline-asm loads raced at loop/branch edges on gfx1201 with clang 24
+    // (ROCm 10.3 nightly 20261201).
     auto gload = [](StageRegs& v, const uint8_t* p) { v = *reinterpret_cast<const StageRegs*>(p); };
     auto issue_a = [&](int kb) { gload(ra, a_src + (kb / 128) * (128 * 128) + (kb % 128)); };
     auto issue_b = [&](int kb) { gload(rb, b_src + (BT ? kb * BN : kb)); };
-    // CNT = number of younger loads that may still be in flight (now the
-    // compiler's count; kept so the call sites still document the overlap).
-    auto gstore = [lds_lo, lds_hi](auto, uint8_t* dst, const StageRegs& v) {
+    auto gstore = [lds_lo, lds_hi](uint8_t* dst, const StageRegs& v) {
         using HalfRegs = unsigned int __attribute__((ext_vector_type(2)));
         const uint32_t base = static_cast<uint32_t>(reinterpret_cast<size_t>(dst));
         const uint32_t a_lo = base + lds_lo, a_hi = base + lds_hi;
@@ -442,8 +436,8 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
                      : "v"(a_lo), "v"(a_hi), "v"(lo), "v"(hi)
                      : "memory");
     };
-    auto store_a = [&](auto cnt, int buf) { gstore(cnt, As(buf) + s_off, ra); };
-    auto store_b = [&](auto cnt, int buf) { gstore(cnt, Bs(buf) + s_off, rb); };
+    auto store_a = [&](int buf) { gstore(As(buf) + s_off, ra); };
+    auto store_b = [&](int buf) { gstore(Bs(buf) + s_off, rb); };
     auto lds_barrier = [] {
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
         __builtin_amdgcn_s_barrier();
@@ -482,7 +476,7 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
     const int rot = !BT && K % 4096 == 0 ? (bid % 16) * (256 / BK) % nk : 0;
     auto kb_at = [&](int t) { const int s = t + rot; return (s < nk ? s : s - nk) * BK; };
     issue_a(kb_at(0)); issue_b(kb_at(0));
-    store_a(IC<1>{}, 0); store_b(IC<0>{}, 0);
+    store_a(0); store_b(0);
     issue_a(kb_at(1)); issue_b(kb_at(1));
     lds_barrier();
     if (live) {
@@ -501,9 +495,9 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
         // The scheduler would otherwise drift WMMAs across the barrier and the
         // loads; pin the step structure.
         __builtin_amdgcn_sched_barrier(0);
-        store_a(IC<1>{}, buf ^ 1);  // tile t + 1; its B load is the one younger load
+        store_a(buf ^ 1);  // tile t + 1
         issue_a(kb_issue);
-        store_b(IC<1>{}, buf ^ 1);  // ... and now the A just issued is
+        store_b(buf ^ 1);
         issue_b(kb_issue);
         if constexpr (compute) { load_step(bufc, IC<3>{}); mma_step(0); }
         __builtin_amdgcn_sched_barrier(0);
