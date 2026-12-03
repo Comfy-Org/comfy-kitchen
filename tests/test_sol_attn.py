@@ -1037,7 +1037,7 @@ def test_block_len_validation():
 # ---- k/v with their own length: keys the queries leave out (a conditioning prefix) ----
 
 needs_key_len = pytest.mark.skipif(
-    backend in (hip_backend, rdna1_backend), reason="the HIP/RDNA1 kernels take one sequence length")
+    backend is rdna1_backend, reason="the RDNA1 kernel takes one sequence length")
 
 
 # t queries against prefix + t + extra keys: a ragged prefix, a suffix
@@ -1104,7 +1104,7 @@ def test_key_length_validation():
     for bad, why in (((q[:, :0], k, v), "at least one token"), ((q, k[:, :256], v[:, :256]), "as many rows as q")):
         with pytest.raises(ValueError, match=why):
             backend.sol_attn(*bad, tau=1.4)
-    if backend in (hip_backend, rdna1_backend):
+    if backend is rdna1_backend:
         with pytest.raises(ValueError, match="as long as q"):
             backend.sol_attn(q, *longer, tau=1.4)
         return
