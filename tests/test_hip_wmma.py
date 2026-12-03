@@ -3609,6 +3609,32 @@ def test_convrot_spill_rotated_must_match_input_dtype(hip):
         )
 
 
+@pytest.mark.parametrize(("dtype", "align"), [(torch.bfloat16, 8), (torch.float16, 8), (torch.float32, 16)])
+def test_convrot_spill_rotated_must_be_aligned(hip, dtype, align):
+    """The spill quantization pass reads spill_rotated four elements per load."""
+    m, k = 2, 256
+    x = torch.randn(m, k, device=DEV, dtype=dtype)
+    q = torch.zeros(m, k, dtype=torch.int8, device=DEV)
+    scales = torch.zeros(m, dtype=torch.float32, device=DEV)
+    spill_rotated = torch.empty(m * k + 1, dtype=dtype, device=DEV)[1:]
+    spill_partials = torch.empty(m, k // 256, dtype=torch.float32, device=DEV)
+    assert spill_rotated.is_contiguous()
+    assert spill_rotated.data_ptr() % align != 0
+    with pytest.raises(RuntimeError, match=f"spill_rotated must be {align}-byte aligned"):
+        hip._C.quantize_int8_convrot(
+            hip._dl(x),
+            hip._dl(q),
+            hip._dl(scales),
+            hip._dl(spill_rotated),
+            hip._dl(spill_partials),
+            m,
+            k,
+            256,
+            0,
+            hip._stream(x),
+        )
+
+
 @pytest.mark.parametrize(
     "operand_name",
     ["x", "norm_weight", "modulation_scale", "q", "scales"],

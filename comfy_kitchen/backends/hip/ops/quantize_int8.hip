@@ -75,9 +75,10 @@ __global__ __launch_bounds__(THREADS) void quantize_int8_rowwise_vec_kernel(
     for (int j = 0; j < VPT; ++j) {
         const int c = t + j * THREADS;
         if (c < nvec) {
-            const uint4 pack = *reinterpret_cast<const uint4*>(x + xbase + c * 8);
+            // memcpy, not a uint4 lvalue, so the access keeps to strict aliasing; the
+            // launcher's alignment check keeps it a single 16-byte load.
             T e[8];
-            __builtin_memcpy(e, &pack, sizeof(pack));
+            __builtin_memcpy(e, __builtin_assume_aligned(x + xbase + c * 8, 16), sizeof(e));
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 v[j][i] = quant_to_float<T>(e[i]);
@@ -112,9 +113,8 @@ __global__ __launch_bounds__(THREADS) void quantize_int8_rowwise_vec_kernel(
         for (int i = 0; i < 8; ++i) {
             out8[i] = quant_round(v[j][i], inv);
         }
-        uint2 pack;
-        __builtin_memcpy(&pack, out8, sizeof(pack));
-        *reinterpret_cast<uint2*>(q + int8_quant_index<TILED_QOUT>(row, c * 8, K)) = pack;
+        __builtin_memcpy(__builtin_assume_aligned(q + int8_quant_index<TILED_QOUT>(row, c * 8, K), 8),
+                         out8, sizeof(out8));
     }
 }
 
