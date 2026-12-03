@@ -2606,6 +2606,15 @@ static void sol_need_staging_layout(const nb::ndarray<>& a, const char* fn, cons
     }
 }
 
+// For packed operands the kernels read as `bytes`-wide vectors from the base on.
+static void sol_need_base_align(const nb::ndarray<>& a, uintptr_t bytes, const char* fn,
+                                const char* what) {
+    if (reinterpret_cast<uintptr_t>(a.data()) % bytes != 0) {
+        throw std::runtime_error(std::string(fn) + ": " + what + " must have a " +
+                                 std::to_string(bytes) + "-byte aligned base");
+    }
+}
+
 static void sol_need_contiguous(const nb::ndarray<>& a, const char* fn, const char* what) {
     int64_t expect = 1;
     for (int i = static_cast<int>(a.ndim()) - 1; i >= 0; --i) {
@@ -2718,6 +2727,13 @@ void sol_producer_chunk_py(nb::ndarray<> workspace, nb::ndarray<> qkv, nb::ndarr
     sol_need_elems(kw, 128, 2, kFn, "kw");
     sol_need_elems(kmean, batch * num_heads * 128, 0, kFn, "kmean");
     sol_need_elems(vscale, batch * num_heads * 128, 0, kFn, "vscale");
+    // qkv rows and the RoPE coefficients are staged with 16-byte loads, kmean is read as
+    // float4 pairs and the norm weights as 8-byte packs.
+    sol_need_base_align(qkv, 16, kFn, "qkv");
+    sol_need_base_align(fab, 16, kFn, "fab");
+    sol_need_base_align(kmean, 16, kFn, "kmean");
+    sol_need_base_align(qw, 8, kFn, "qw");
+    sol_need_base_align(kw, 8, kFn, "kw");
     sol_producer_chunk(workspace.data(), qkv.data(), fab.data(), qw.data(), kw.data(),
                        kmean.data(), vscale.data(), opt_data(block_len), rope_eps,
                        static_cast<int>(rot_dim), split_half, static_cast<int>(t0),
