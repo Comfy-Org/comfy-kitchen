@@ -671,6 +671,9 @@ def test_bindings_check_buffer_sizes():
             produce(t0=t0, m=m)
 
 
+@pytest.mark.skipif(
+    backend is not hip_backend, reason="only the HIP producer binding checks base alignment"
+)
 def test_producer_binding_checks_vector_load_alignment():
     """The producer reads qkv, fab and kmean as 16-byte vectors and the norm weights
     as 8-byte packs; a contiguous view one element past an aligned base is refused."""
