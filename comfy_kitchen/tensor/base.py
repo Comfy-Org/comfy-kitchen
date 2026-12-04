@@ -205,11 +205,10 @@ def quantized_mm_has_fast_path(device_type: str) -> bool:
     Which also makes this the answer during CUDA graph capture, where the probe
     cannot run at all. That matters: capture reaches this on a part with no
     matrix cores, where the probe's answer is "no", and assuming "yes" there
-    would trace the op that does not exist into the graph. The non-HIP CUDA
-    branch below needs the same guard for the other reason -- there the probe is
-    the only source of an answer, and asking it inside a capture would either
-    record its allocations into the graph or, if the probe failed and was cached,
-    pin the whole process to the dequantize fallback.
+    would trace the op that does not exist into the graph.
+
+    On every other backend the answer is "yes", preserving upstream's behaviour:
+    the handler attempts its own path and falls back on failure.
     """
     if device_type == "cuda" and getattr(torch.version, "hip", None) is not None:
         from ..backends.hip import has_wmma
@@ -222,8 +221,8 @@ def quantized_mm_has_fast_path(device_type: str) -> bool:
             # the branch eager would have taken. See native_scaled_mm_usable.
             return False
         return native_scaled_mm_usable(device_type)
-    if device_type == "cuda" and torch.cuda.is_available():
-        return native_scaled_mm_usable(device_type)
+    # Elsewhere upstream's behaviour is preserved: the handler attempts its own
+    # path and falls back on failure.
     return True
 
 

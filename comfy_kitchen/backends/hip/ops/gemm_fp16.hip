@@ -6,7 +6,6 @@
 // The accumulators are fp32, so this is at least as accurate as the fp16-accumulate
 // contract fp16_linear promises. Returns false for shapes the caller must serve.
 #include "../epilogue.h"
-#include "../gemm_gfx10.h"
 #include "../gemm_wmma.h"
 #include "../launchers.h"
 
@@ -26,7 +25,7 @@ __forceinline__ __device__ float gemv_to_float<__half>(__half v) {
 // The WMMA path stages a 128-row tile for a single row. The weight traffic is
 // the same -- one pass over the weight either way -- but the stager's loop
 // runs over 128 rows to drop 127 of them, and the tile's shape is a poor fit
-// for one row. Measured on the 6-WGP 780M with K=4096, against the int8
+// for one row. Measured on the gfx1103 iGPU with K=4096, against the int8
 // GEMV's rate on the same bytes:
 //
 //     N=1024    17.3 GB/s    the WMMA path
@@ -77,7 +76,7 @@ __global__ __launch_bounds__(256) void gemv_fp16_kernel(
 // keeps upstream's: the vendor GEMM is preferred for shallow K and M > 8192
 // (CUDA's envelope; below the deep-K boundary where CUDA moves to stream-K, and
 // past M=8192 the vendor GEMM wins). On the gfx1103 iGPU the vendor fp16 GEMM is
-// far slower than WMMA (measured 4.5-6 TF vs 7-10 TF on its 6 WGPs), so those
+// far slower than WMMA (measured 4.5-6 TF vs 7-10 TF), so those
 // shapes are served by WMMA instead.
 inline bool fp16_shape_served(int M, int N, int K) {
     if (K % 8 != 0 || N % 8 != 0) return false;
@@ -85,7 +84,7 @@ inline bool fp16_shape_served(int M, int N, int K) {
         // RDNA2 has no matrix cores, so this arch reaches the VALU
         // v_dot2_f32_f16 kernel instead of WMMA. That kernel is gated off.
         //
-        // Why: it is correct and slower than torch. Measured on the 6-CU gfx1035,
+        // Why: it is correct and slower than torch. Measured on gfx1035,
         // min-of-12 in one process, calling _C.fp16_gemm -- i.e.
         // launch_fp16_gemm_kernel -- with this gate temporarily lifted:
         //
@@ -132,7 +131,7 @@ inline bool fp16_shape_served(int M, int N, int K) {
 // in the vector unit rather than the matrix pipe, and it has no 128-row tile to
 // stage. Which of those matters depends on how much weight there is to read.
 //
-// Measured on the 6-WGP 780M at K=4096, the two paths interleaved in one
+// Measured on the gfx1103 iGPU at K=4096, the two paths interleaved in one
 // process (M=9 leaves the GEMV, whose cutoff is M <= 8, and takes the WMMA
 // path, so the comparison is at the same shape):
 //
@@ -174,46 +173,23 @@ extern "C" bool launch_fp16_gemm_kernel(
         return false;
     }
 
-    if (comfy_is_gfx10()) {
-        // RDNA2: VALU v_dot2_f32_f16 path. Unreachable while
-        // fp16_shape_served declines gfx10; kept so the kernel stays compiled and
-        // the fix has somewhere to land. Do not re-enable without re-measuring
-        // the large-grid boundary described in fp16_shape_served.
-        EpiFp16 epi{static_cast<const __half*>(bias), static_cast<const __half*>(rscale),
-                    static_cast<const __half*>(resid), N};
-        // These must match BM/BN/THREADS in gemm_fp16_valu_kernel. They are
-        // spelled out here rather than shared because the kernel's constants are
-        // local to its definition. If the tile is ever retuned, change both and
-        // re-verify through fp16_linear at 1792^2 and 2048^2, not just in a
-        // standalone harness: an 8x8/128x128/BK32 tile measured 19% faster and
-        // validated standalone, but was wrong in the library from 196 blocks up.
-        constexpr int BM = 64;
-        constexpr int BN = 64;
-        dim3 block(256);
-        dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
-        gemm_fp16_valu_kernel<__half><<<grid, block, 0, stream>>>(
+    EpiFp16 epi{static_cast<const __half*>(bias), static_cast<const __half*>(rscale),
+                static_cast<const __half*>(resid), N};
+    if (M <= 8 && fp16_gemv_preferred(N)) {
+        // One wave per output column. The int8 launcher has taken this path
+        // for M <= 8 since it was written; see gemv_fp16_kernel for what the
+        // WMMA path costs at one row.
+        dim3 block(kWave, 8);
+        dim3 grid((N + 7) / 8, M);
+        gemv_fp16_kernel<__half, __half><<<grid, block, 0, stream>>>(
             static_cast<const __half*>(a), static_cast<const __half*>(b),
-            epi, static_cast<__half*>(d), M, N, K, N);
-        return true;
-    } else {
-        EpiFp16 epi{static_cast<const __half*>(bias), static_cast<const __half*>(rscale),
-                    static_cast<const __half*>(resid), N};
-        if (M <= 8 && fp16_gemv_preferred(N)) {
-            // One wave per output column. The int8 launcher has taken this path
-            // for M <= 8 since it was written; see gemv_fp16_kernel for what the
-            // WMMA path costs at one row.
-            dim3 block(kWave, 8);
-            dim3 grid((N + 7) / 8, M);
-            gemv_fp16_kernel<__half, __half><<<grid, block, 0, stream>>>(
-                static_cast<const __half*>(a), static_cast<const __half*>(b),
-                static_cast<__half*>(d), M, N, K, N, epi);
-            return true;
-        }
-        launch_gemm_wmma<MmaF16, EpiFp16, __half>(
-            static_cast<const uint8_t*>(a), static_cast<const uint8_t*>(b), static_cast<__half*>(d),
-            M, N, 2 * K, N, epi, stream, GemmPolicy{true, false});
+            static_cast<__half*>(d), M, N, K, N, epi);
         return true;
     }
+    launch_gemm_wmma<MmaF16, EpiFp16, __half>(
+        static_cast<const uint8_t*>(a), static_cast<const uint8_t*>(b), static_cast<__half*>(d),
+        M, N, 2 * K, N, epi, stream, GemmPolicy{true, false});
+    return true;
 }
 
 extern "C" bool launch_bf16_gemm_kernel(
@@ -233,7 +209,7 @@ extern "C" bool launch_bf16_gemm_kernel(
     // no VALU path here. This arm used to instantiate the fp16 VALU kernel on
     // bf16 data -- "uses f16 dot product on bf16 data", as the comment said --
     // which feeds bf16 bit patterns to v_dot2_f32_f16 and returns silently wrong
-    // numbers: measured on the 6-CU gfx1035, _C.bf16_gemm returned served=true
+    // numbers: measured on gfx1035, _C.bf16_gemm returned served=true
     // with max_abs_err 169.5 on data whose absmax was 69.5. Decline instead, so
     // the caller serves the shape from torch. Nothing reaches this through the
     // public API today (hip/__init__.py only asks for a bf16 GEMM on the gfx1103

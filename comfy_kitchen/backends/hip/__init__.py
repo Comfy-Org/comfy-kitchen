@@ -147,10 +147,10 @@ _C = None
 _EXT_AVAILABLE = False
 _EXT_ERROR = None
 
-# The C entry points behind _dl and _stream, with the public Python ones as the
-# fallback. Both are per-call costs on a path that makes dozens of them: a
-# ConvRot decode calls int8_linear about 250 times per token, and each call
-# spends 62 us of CPU in the dispatch.
+# The C entry points behind _dl and _stream, used only on the small iGPU, with
+# the public Python ones as the fallback. Both are per-call costs on a path that
+# makes dozens of them: a ConvRot decode calls int8_linear about 250 times per
+# token, and each call spends 62 us of CPU in the dispatch.
 #
 #   torch._C._to_dlpack             0.4 us   against Tensor.__dlpack__'s 2.6
 #   torch._C._cuda_getCurrentRawStream 0.2 us  against current_stream()'s 3.8
@@ -159,7 +159,8 @@ _EXT_ERROR = None
 # the stream recording, it records the current stream of the tensor's device on
 # the allocator, which is the stream the kernels here launch on. Neither blocks
 # (with thirty matmuls queued both return in twenty microseconds), and the
-# recorded form is the stricter of the two.
+# recorded form is the stricter of the two. Every other architecture keeps the
+# public calls so their stream semantics are unchanged.
 _dlpack = getattr(torch._C, "_to_dlpack", None)
 _current_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
@@ -208,9 +209,10 @@ def _gfx_arch(device: torch.device | int | None = None) -> str | None:
 
 
 def _is_small_igpu(device: torch.device | int | None = None) -> bool:
-    """True on the small RDNA3 iGPU (Radeon 780M, gfx1103) whose 6-WGP tuning
-    this tree carries. dGPUs keep the upstream schedules: several block-size
-    and dispatch choices measured here are a regression on 60-96 CU parts.
+    """True on the gfx1103 iGPU, whose tuning this tree carries.
+
+    dGPUs keep the upstream schedules: several block-size and dispatch choices
+    measured here are a regression on 60-96 CU parts.
 
     Resolved for ``device`` (defaulting to the current device) and cached per
     device index (matching the C++ comfy_small_igpu), so a mixed iGPU + dGPU box
@@ -228,11 +230,9 @@ def _is_small_igpu(device: torch.device | int | None = None) -> bool:
         if index is None:
             # torch.device("cuda") means the current device, same as None -- the
             # docstring above has always said so. Returning False here instead made
-            # that a lie, and silently disabled anything gated on it: the int8
-            # attention key-tile override returned 64 even on a 780M with
-            # COMFY_SAGE_CTA_K=128 set. No existing caller was affected, because a
-            # tensor's .device always carries an index, which is why this stayed
-            # hidden.
+            # that a lie and silently disabled anything gated on it. No existing
+            # caller was affected, because a tensor's .device always carries an
+            # index, which is why this stayed hidden.
             index = torch.cuda.current_device()
     return _is_small_igpu_index(index)
 
@@ -329,8 +329,8 @@ _ARCH_VALU_GEMM = _ARCH_ELEMENTWISE_ONLY
 # architecture-independent and templates on BITS, so the whole W4A8 and W6A8
 # stack runs on RDNA2 as it stands -- it was only unreachable, which sent those
 # models to triton and made a dequantize-the-whole-weight-then-Triton-GEMM pass
-# out of a decode the HIP backend does in column chunks. Measured on the 6-CU
-# gfx1035 at the Anima W4A8 shapes: 8.85 -> 6.55 ms per (4096, 2048, 2048) call.
+# out of a decode the HIP backend does in column chunks. Measured on gfx1035 at
+# the Anima W4A8 shapes: 8.85 -> 6.55 ms per (4096, 2048, 2048) call.
 #
 # convrot_w4a4_linear is here for the same reason of arrival and not of truth:
 # it reached for MmaInt4, and MmaInt4 is a __builtin_trap() without matrix
@@ -481,10 +481,10 @@ def has_wmma() -> bool:
 
 
 def _stream(t: torch.Tensor) -> int:
-    # torch.cuda.current_stream() builds a Stream object to read one integer out
-    # of it, and that costs 3.8 us. The C entry point returns the same pointer
-    # for a fifth of that.
-    if _current_stream is not None:
+    # On the small iGPU the C entry point returns the same pointer as
+    # current_stream() for a fifth of the cost; elsewhere keep upstream's public
+    # call so the stream semantics are unchanged.
+    if _current_stream is not None and _is_small_igpu(t.device):
         return _current_stream(t.device.index)
     return torch.cuda.current_stream(t.device).cuda_stream
 
@@ -550,7 +550,7 @@ def _dl(t: torch.Tensor):
     # tensor's device on the allocator, which is the same stream the kernels
     # here launch on (_stream). Neither blocks: with thirty matmuls queued,
     # both return in twenty microseconds.
-    if _dlpack is not None:
+    if _dlpack is not None and _is_small_igpu(t.device):
         return _dlpack(t)
     return t.__dlpack__(stream=-1)
 
@@ -1368,7 +1368,7 @@ def int8_linear(
         )
 
     orig_shape = x.shape
-    x2d = x if x.dim() == 2 else x.reshape(-1, orig_shape[-1]).contiguous()
+    x2d = x.reshape(-1, orig_shape[-1]).contiguous()
     m = x2d.shape[0]
     k = k_act
     n = weight.shape[0]
@@ -3005,7 +3005,7 @@ def fp16_conv3d(
         return out
     if zero_border:
         _, _, _, r, s = weight.shape
-        x = torch.nn.functional.pad(x, (s // 2, s // 2, r // 2, r // 2, 0, 0))
+        x = torch.nn.functional.pad(x, ((s - 1) // 2, (s - 1) // 2, (r - 1) // 2, (r - 1) // 2, 0, 0))
     out = torch.nn.functional.conv3d(x, weight, bias, stride=stride).contiguous(
         memory_format=torch.channels_last_3d)
     return out if residual is None else out + residual
@@ -3039,10 +3039,11 @@ def _wants_nchw_transpose(out: torch.Tensor) -> bool:
     has it copied, and on this part that copy is the slow direction: the
     destination's inner dimension is the source's outer one, so every element
     lands in a 32-byte sector it cannot share with a neighbour. Measured on the
-    6-WWP 780M, 268 MB: 2.3 GB/s that way round against 58.7 GB/s the other
+    gfx1103 iGPU, 268 MB: 2.3 GB/s that way round against 58.7 GB/s the other
     way. The transpose kernel does it in two coalesced passes.
     """
     return (out.is_cuda
+            and _is_small_igpu(out.device)
             and out.is_contiguous()
             and not out.is_contiguous(memory_format=torch.channels_last_3d)
             and out.dtype in (torch.float16, torch.bfloat16)
@@ -3056,7 +3057,7 @@ def ndhwc_to_nchw(src: torch.Tensor, out: torch.Tensor | None = None) -> torch.T
 
     The destination's inner dimension is the source's outer one, so a plain
     copy writes one element at a time into a 32-byte sector it cannot share
-    with a neighbour. Measured on the 6-WGP 780M, 268 MB: 2.3 GB/s that way
+    with a neighbour. Measured on the gfx1103 iGPU, 268 MB: 2.3 GB/s that way
     round against 58.7 GB/s the other way. The kernel does it in two coalesced
     passes, at 49 GB/s.
 
@@ -3128,7 +3129,7 @@ def group_norm_silu_pad3d(
     # An NCDHW out cannot be written by the kernel (it writes channels_last), and a
     # plain copy into it is the slow direction on this part: the destination's inner
     # dimension is the source's outer one, so every element lands in a sector it
-    # cannot share. Measured on the 6-WGP 780M, a 268 MB copy runs at 2.3 GB/s that
+    # cannot share. Measured on the gfx1103 iGPU, a 268 MB copy runs at 2.3 GB/s that
     # way round against 58.7 GB/s the other way. The kernel's own transpose does it
     # in two coalesced passes.
     ncdhw_out = (out is not None and dst is None and _wants_nchw_transpose(out))
@@ -4461,59 +4462,18 @@ def _build_constraints(has_wmma: bool = True, has_valu_gemm: bool = False) -> di
 # Must match kCtaQ and the key tiles in sage_attention/int8_attn.hip.
 _SAGE_CTA_Q = 128
 _SAGE_CTA_K = 64
-_SAGE_LARGE_CTA_K = 128
 _SAGE_KEY_GROUP = 16
 _SAGE_HEAD_DIMS = (64, 128, 256)
 
 
 def _sage_cta_k(head_dim: int, kv_length: int, has_mask: bool,
                 device: torch.device | int | None = None) -> int:
-    """Keys per attention iteration: 64. 128 is implemented, measured, and not used.
+    """Keys per attention iteration, matching the kernel's key tile.
 
-    The kernel used to discard this outright (``(void)cta_k;`` with the launch
-    macro hardcoding 64), so the ~15% figure and the later 0.99x-1.01x A/B that
-    retired the wide tile were both reading an identical launch -- there was
-    nothing for the value to select. The argument is honoured now, and with it a
-    real choice: ``COMFY_SAGE_CTA_K=128`` picks the wide tile. That override is
-    **gfx1103-only**, which is not the same as "off by default": before the
-    argument was honoured the 128-key tile existed nowhere, so a global override
-    would hand every other architecture a schedule that has never run on it.
-
-    Measured, that choice loses. Interleaved in one process at H=48/D=128/no
-    mask, one sequence length per process: 0.997x at S=512, 1.028x at 1024,
-    1.001x at 2048, 0.986x at 3072, 0.987x at 5120, 1.003x at 8192, and at the
-    three sequence lengths Krea2 ships -- 1.009x (S=4138), 1.027x (6186),
-    1.038x (9258). Never a win, and consistently worse where this checkpoint
-    lives, by more as S grows. So 64 stays the default and this function exists
-    only to keep the two sides of the contract in step.
-
-    It stays a function because two things depend on it agreeing with the kernel:
+    Stays a function because two things depend on it agreeing with the kernel:
     the V scratch is padded to a multiple of it, and the k-scale buffer is sized
-    ``padded_k // _SAGE_KEY_GROUP``. A 128 here at D256 would pad buffers for a
-    tile the kernel never launches -- it only instantiates the wide tile up to
-    D128, 69,632 B of LDS against a 64 KB limit -- so that falls back to 64.
-
-    The kernel additionally ignores a 128 request when a mask is present: the
-    mask staging is sized for the 64-key schedule and reading it back at
-    CTA_K=128 walks off the end (7.2e-01 worst relative error against a float
-    softmax reference, where the 64-key tile gives 1.3e-02). Krea2's DiT is
-    unmasked and this only concerns the override, but the two sides have to agree
-    on *when* 128 applies as well as *whether*, or the buffer padding and the
-    launch disagree.
+    ``padded_k // _SAGE_KEY_GROUP``.
     """
-    # Module-level `os`, not a function-local import: this runs on every attention
-    # call, which is the hottest path in the quantised attention stack.
-    #
-    # **gfx1103 only**, which is a different claim from "off by default". The
-    # override exists because the 128-key tile was measured here; before this it
-    # was not instantiated on *any* target, so honouring the value unconditionally
-    # would hand every other architecture a schedule nothing has ever run on it --
-    # an env var should not be able to do that. comfy_small_igpu() resolves for
-    # the device the tensors live on, so a mixed iGPU + dGPU box answers per
-    # device rather than for whichever was current.
-    if ((not has_mask) and os.environ.get("COMFY_SAGE_CTA_K") == "128"
-            and head_dim <= 128 and _is_small_igpu(device)):
-        return _SAGE_LARGE_CTA_K
     return _SAGE_CTA_K
 
 
@@ -4831,14 +4791,10 @@ def _sage_buffers(q: torch.Tensor, k: torch.Tensor, cta_k: int):
             batch, kv_heads, padded_k // _SAGE_KEY_GROUP, dtype=torch.float32, device=device
         ),
         # V is stored transposed, [B * H * D, padded_K], with the tail zero
-        # filled (pure-int8 path). On the gfx1103 iGPU the buffer is twice the
-        # int8 width: the int8 kernels read the first padded_K columns (int8
-        # stride), while the short-key direct path writes the fp16 transposed V
-        # over the full 2*padded_K byte width. dGPUs allocate the upstream
-        # single-width buffer (no direct path there).
+        # filled. The direct path has its own allocator and uses fp16 V there.
         "v_int8": torch.empty(
             batch * kv_heads * head_dim,
-            padded_k * (2 if _is_small_igpu(q.device) else 1),
+            padded_k,
             dtype=torch.int8,
             device=device,
         ),
@@ -4974,7 +4930,7 @@ def sage_int8_sdpa(
     # Both the direct kernel (explicit o strides) and sage_attend (which reads
     # o.stride(0..2) off the tensor) accept the packing.
     #
-    # gfx1103 only (fork principle 1): the 0.65 ms figure is a 780M measurement, and
+    # gfx1103 only (fork principle 1): the 0.65 ms figure is a gfx1103 measurement, and
     # the change is not a pure win elsewhere -- it alters the contiguity of the
     # tensor returned for layout="HND", which dGPU callers may rely on. Upstream's
     # HND packing is what every other device keeps.
@@ -5049,7 +5005,7 @@ def sage_int8_quantize(
     that is what the note above is for. The returned dict stays a dict of tensors;
     it is the prequantised-buffer contract and must not gain a metadata key.
     """
-    batch, _, _, head_dim = q.shape
+    _, _, _, head_dim = q.shape
     if cta_k is None:
         cta_k = _sage_cta_k(head_dim, k.shape[2], False, q.device)
     buffers, anchor_indices = _sage_buffers(q, k, cta_k)
@@ -5067,22 +5023,6 @@ def sage_int8_quantize(
         cta_k,
         DTYPE_TO_CODE[q.dtype],
         _stream(q),
-    )
-    # _sage_buffers allocates the V scratch [B*H_kv*D, 2*padded_k] on the iGPU so
-    # _C.sage_sdpa's direct fp16 transpose has the doubled width. The V quantizer
-    # packs rows at padded_k stride, so the first B*H_kv*D*padded_k elements are
-    # the contiguous single-width int8 V that sage_attend reads with a padded_k
-    # stride. Hand that single-width view to the packed form: the prequantized
-    # contract is a padded_k-wide row, and presenting the wider scratch would make
-    # the attention kernel read the second half of one row as the next.
-    kv_heads = k.shape[1]
-    padded_k = -(-k.shape[2] // cta_k) * cta_k
-    v_rows = batch * kv_heads * head_dim
-    v_need = v_rows * padded_k
-    buffers["v_int8"] = (
-        buffers["v_int8"].reshape(-1)[:v_need].reshape(v_rows, padded_k)
-        if buffers["v_int8"].numel() > v_need
-        else buffers["v_int8"]
     )
     return buffers
 
@@ -5103,34 +5043,21 @@ def sage_int8_attend(
     """Attend over the packed layouts sage_int8_quantize produced.
 
     ``cta_k`` must equal what the quantise half used. Left at ``None`` it is read
-    back out of ``v_int8``'s row width rather than asked a second time, because the
-    two halves cannot always be asked consistently: the quantise half runs before
-    the caller has a mask, so under ``COMFY_SAGE_CTA_K=128`` it pads for 128 while
-    a masked attend wants 64 -- and the C++ side checks the row against
-    ``sage_padded_k(kv_len, cta_k)`` by equality, so guessing wrong there is a hard
-    error rather than a slow path. Deriving it makes the buffer the single source
-    of truth and every combination agree.
-
-    **The narrow tile is tried first, and that order is load-bearing.** When
-    ``kv_len`` is a multiple of 128 the two candidates pad to the *same* width, so
-    the row cannot say which one built it; asking 128 first would answer 128
-    always, and the 128-key schedule -- which is opt-in, and is not even
-    instantiated on an architecture that never asked for it -- would become the
-    default everywhere for those sequence lengths. Narrow-first pins the answer to
-    ``_SAGE_CTA_K`` whenever the two are indistinguishable, which is the upstream
-    behaviour. The cost is that the override is then a no-op for
-    ``kv_len % 128 == 0``; the buffers are byte-identical there, so nothing is lost
-    but the experiment.
+    back out of ``v_int8``'s row width rather than asked a second time, because
+    the quantise half runs before the caller has a mask and the C++ side checks
+    the row against ``sage_padded_k(kv_len, cta_k)`` by equality, so guessing
+    wrong there is a hard error rather than a slow path. Deriving it makes the
+    buffer the single source of truth and every combination agree.
     """
     batch, q_heads, q_length, head_dim = q_int8.shape
     if cta_k is None:
         kv_len = k_int8.shape[2]
         row = v_int8.shape[-1]
         cta_k = _SAGE_CTA_K
-        for candidate in (_SAGE_CTA_K, _SAGE_LARGE_CTA_K):
-            if row == -(-kv_len // candidate) * candidate:
-                cta_k = candidate
-                break
+        if row != -(-kv_len // _SAGE_CTA_K) * _SAGE_CTA_K:
+            raise ValueError(
+                f"packed V row width {row} does not match the {_SAGE_CTA_K}-key tile"
+            )
     output = torch.empty(
         batch, q_heads, q_length, head_dim, dtype=output_dtype, device=q_int8.device
     )
@@ -5210,7 +5137,6 @@ _RDNA2_SUPPORTED_HEAD_DIMS = (64, 128)
 
 _rdna2_module = None
 _rdna2_import_error: Exception | None = None
-_rdna2_arch_loaded: str | None = None
 
 
 def _rdna2_arch(device: torch.device | int | None = None) -> str | None:
@@ -5228,7 +5154,7 @@ def _rdna2_arch(device: torch.device | int | None = None) -> str | None:
 
 def _load_rdna2_module() -> None:
     """Import the compiled extension; caches success and the first failure."""
-    global _rdna2_module, _rdna2_import_error, _rdna2_arch_loaded
+    global _rdna2_module, _rdna2_import_error
     if _rdna2_module is not None or _rdna2_import_error is not None:
         return
 
@@ -5253,9 +5179,6 @@ def _load_rdna2_module() -> None:
         return
 
     _rdna2_module = _C
-    # Recorded for the message, not for the gate: _rdna2_arch_loaded names the
-    # architecture this module was loaded for, and there is only one per process.
-    _rdna2_arch_loaded = _rdna2_arch()
 
 
 def rdna2_is_available(device: torch.device | int | None = None) -> bool:
@@ -5655,25 +5578,6 @@ def rdna2_sageattn(
     # subtracts it when it gets one; nothing produces one now.
     k_mean = torch.empty(0, device=q.device, dtype=q.dtype)
 
-    # In-kernel Q quantization lets the attention kernel quantize Q itself, so Q
-    # never has to be materialized. It is off by default and the env override
-    # exists only to measure it, for two reasons.
-    #
-    # It does not agree with the prepass: the kernel scales each query row
-    # against its own amax while the prepass scales MIN_BLK_Q rows together, so
-    # the int8 differs and a prequantized snapshot -- which is packed by the
-    # prepass -- would not match the fused call it came from.
-    # test_prequantized_attention_is_bitwise_identical_to_fused pins that match.
-    # And with the output packed it measured no faster anyway (1.80 vs 1.78 ms
-    # on SDXL cross-attention at 6144x77x10x64), the Q round-trip not being what
-    # the short-KV shapes spend their time on.
-    skip_inq = bool(
-        head_dim in _RDNA2_SUPPORTED_HEAD_DIMS
-        and not is_causal
-        and kv_len <= 1024
-        and _rdna2_vector_readable(q)
-        and os.getenv("CK_GFX1035_INQ") == "1"
-    )
     if not _rdna2_vector_readable(q):
         # The quantizer reads whole 8-element packs whose offsets come from the
         # strides, so a Q whose strides are not multiples of 8 halfs (or whose
@@ -5681,28 +5585,16 @@ def rdna2_sageattn(
         # the usual [B,S,H,D].transpose(1,2) -- is read in place: on the
         # short-KV cross-attention shapes this copy was a third of the call.
         q = q.contiguous()
-    q_fp = q
-    if skip_inq and tensor_layout == "NHD":
-        # A transpose view, not as_strided with packed NHD strides: Q only has to
-        # be vector-readable to get here, which a merely strided NHD view is, and
-        # imposed strides over strided storage read the wrong elements. Same reason
-        # the V branch above tests is_contiguous() before its own as_strided.
-        q_fp = q.transpose(1, 2)
 
     # _C has no torch in it, so every buffer is built here. The quantizer always
     # writes packed [B, heads, seq, dim] whatever layout Q arrived in, which is why
     # q_int8 is HND even on the NHD path.
     kv_heads = k.size(1) if tensor_layout == "HND" else k.size(2)
-    if skip_inq:
-        # Q is quantized inside the attention kernel, so it is never materialized.
-        q_int8 = torch.empty(0, device=q.device, dtype=torch.int8)
-        q_scale = torch.empty(0, device=q.device, dtype=torch.float32)
-    else:
-        q_int8 = torch.empty(batch, q_heads, qo_len, head_dim,
-                             device=q.device, dtype=torch.int8)
-        q_scale = torch.empty(batch, q_heads,
-                              (qo_len + _RDNA2_QUANT_GROUP_Q - 1) // _RDNA2_QUANT_GROUP_Q,
-                              device=q.device, dtype=torch.float32)
+    q_int8 = torch.empty(batch, q_heads, qo_len, head_dim,
+                         device=q.device, dtype=torch.int8)
+    q_scale = torch.empty(batch, q_heads,
+                          (qo_len + _RDNA2_QUANT_GROUP_Q - 1) // _RDNA2_QUANT_GROUP_Q,
+                          device=q.device, dtype=torch.float32)
     k_int8 = torch.empty(batch, kv_heads, kv_len, head_dim,
                          device=q.device, dtype=torch.int8)
     k_scale = torch.empty(batch, kv_heads,
@@ -5711,13 +5603,13 @@ def rdna2_sageattn(
 
     ops.gfx103x_quant_qk_int8(
         q, k, k_mean, q_int8, q_scale, k_int8, k_scale,
-        layout_code, float(sm_scale), int(skip_inq), _stream(q),
+        layout_code, float(sm_scale), 0, _stream(q),
     )
     ops.gfx103x_qk_int8_sv_attn(
         q_int8, k_int8, v_for_attn, o,
         q_scale, k_scale,
         layout_code, int(is_causal), float(sm_scale),
-        q_fp if skip_inq else torch.empty(0, device=q.device, dtype=q.dtype),
+        torch.empty(0, device=q.device, dtype=q.dtype),
         mask_mode, mask_dtype, mask_buffer, _stream(q),
     )
 
@@ -5862,7 +5754,7 @@ def rdna2_attend_prequantized(quantized) -> torch.Tensor:
     output_dtype = torch.float16 if quantized.input_dtype == torch.float32 \
         else quantized.input_dtype
     o = torch.empty(batch, q_heads, q_length, head_dim, dtype=output_dtype, device=q.device)
-    # q_fp is empty: that is how the op is told Q is already packed int8.
+    # The empty fp16 argument is how the op is told Q is already packed int8.
     _rdna2_ext().gfx103x_qk_int8_sv_attn(
         q, k, quantized.v, o,
         quantized.q_scale, quantized.k_scale,

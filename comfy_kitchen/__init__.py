@@ -431,9 +431,22 @@ def fp16_conv3d(
     scattered direction.
     """
     stride = [stride] * 3 if isinstance(stride, int) else list(stride)
+    if zero_border and (weight.shape[3] % 2 == 0 or weight.shape[4] % 2 == 0):
+        raise ValueError("zero_border requires odd kernel height and width")
     if out is None:
         return torch.ops.comfy_kitchen.fp16_conv3d(x, weight, bias, residual, stride, zero_border)
-    torch.ops.comfy_kitchen.fp16_conv3d_out(x, weight, bias, residual, stride, out)
+    if zero_border:
+        # The out variant has no zero_border argument, so compute then copy. Check
+        # first: copy_ would broadcast a mismatched shape instead of failing.
+        result = torch.ops.comfy_kitchen.fp16_conv3d(
+            x, weight, bias, residual, stride, True)
+        if result.shape != out.shape or result.dtype != out.dtype or result.device != out.device:
+            raise ValueError(
+                f"fp16_conv3d: out must be {tuple(result.shape)} {result.dtype} "
+                f"on {result.device}")
+        out.copy_(result)
+    else:
+        torch.ops.comfy_kitchen.fp16_conv3d_out(x, weight, bias, residual, stride, out)
     return out
 
 

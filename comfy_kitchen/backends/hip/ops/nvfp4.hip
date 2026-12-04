@@ -1,4 +1,4 @@
-﻿// SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
 // NVFP4 (E2M1 + per-16 e4m3 block scales): quantize, dequantize and scaled GEMM.
@@ -44,7 +44,7 @@
 //
 //   The tile family and the WGP-count arm of the dispatch are gated to gfx11.
 //   Both are read off the machine's shape -- 4 SIMDs a WGP, 512 VGPRs a SIMD,
-//   64 KB of LDS a WGP, and 6 WGPs on the part it was swept on -- so they are
+//   64 KB of LDS a WGP, and a few WGPs on the part it was swept on -- so they are
 //   measurements of one architecture, and another one is better served by a
 //   conservative tile than by a schedule that was never run there. See
 //   CK_NVFP4_DISPATCH_OUT.
@@ -691,42 +691,8 @@ typename MmaF16::Frag bf[PIPE][TN];
 // and it is the one knob here whose answer is not obvious from the ISA: the
 // register count says 1 should buy the fourth wave, the instruction count says 2
 // should hide more latency. On this part 2 wins, so that is the default.
-// Whether the gfx103x dispatch must skip the GEMV and use the register tile at every
-// M. Read once per process, so it costs nothing after the first call.
-//
-// This exists because neither gfx10 kernel can check its own answer. nvfp4_gemv_-
-// valu_kernel and nvfp4_gemm_valu_kernel have no slow-path reference inside them,
-// so a geometry chosen wrongly produces a wrong answer rather than a slow one, and
-// the way to find out which is which is to compare both against eager in the same
-// process -- the same reason gemm_wmma.h's sweep has to validate each candidate.
-// Setting this is how a sweep reaches the tile at M = 1 to time it; the GEMV at
-// every M <= 4 is skipped when it is set, and the tile's own BM boundary (M <= 64) is
-// unchanged by it.
-inline int comfy_nvfp4_gfx10_tile_only() {
-    static const int v = [] {
-        const char* s = getenv("COMFY_NVFP4_GFX10_TILE_ONLY");
-        return (s && *s && *s != '0') ? 1 : 0;
-    }();
-    return v;
-}
-
-// Read on every launch, like comfy_gemm_wmma_tile_override() above and the
-// ConvRot block overrides, and for the reason that one gives: the sweeps that
-// produced the table further down need to interleave candidates under one set of
-// clocks, and a rebuild per candidate is not usable here (cold clocks, 1.9x).
-//
-// A static here fixes the depth for the life of the process, which silently
-// defeats both of those. The parametrized test that checks the two depths were
-// correct sets the environment between its cases, so with the static the second
-// case ran at the first case's depth and passed without having exercised
-// anything -- and in a full-suite run it is worse than that, because an earlier
-// NVFP4 matmul in the same process initializes the static first and pins BOTH
-// cases to the default.
-inline int comfy_nvfp4_pipe() {
-    const char* s = getenv("COMFY_NVFP4_PIPE");
-    const int p = (s && *s) ? atoi(s) : 2;
-    return (p == 1) ? 1 : 2;
-}
+// Whether the gfx103x dispatch must skip the GEMV and use the register tile at
+// every M is decided by the table below; the GEMV handles M <= 4.
 
 }  // namespace comfy::hip_backend
 
@@ -853,166 +819,24 @@ extern "C" void launch_scaled_mm_nvfp4_kernel(
                 A, B, static_cast<T*>(c), SA, SB, M, N, K, a_blocks, b_blocks, ldc, epi);    \
         return;                                                                               \
     } while (0)
-// PIPE is a template argument, so COMFY_NVFP4_PIPE has to be a runtime branch
-// between two instantiations rather than a value passed in.
+// The K-step pipeline depth is a fixed two.
 #define CK_NVFP4_GEMM_LAUNCH(T, BM, BN, BKB, WM, WN, TM, TN)                                  \
     do {                                                                                      \
-        if (comfy_nvfp4_pipe() == 1) {                                                        \
-            CK_NVFP4_GEMM_LAUNCH_P(T, BM, BN, BKB, WM, WN, TM, TN, 1);                       \
-        } else {                                                                              \
-            CK_NVFP4_GEMM_LAUNCH_P(T, BM, BN, BKB, WM, WN, TM, TN, 2);                       \
-        }                                                                                     \
+        CK_NVFP4_GEMM_LAUNCH_P(T, BM, BN, BKB, WM, WN, TM, TN, 2);                            \
     } while (0)
 
-    // The small-M path, and the tiled path's own tile choice, are the two knobs
-
-// Tile choice on the WMMA path.
-//
-// Which tile wins is decided by occupancy, and occupancy is a property the
-// assembly reports without any hardware support: dump the ISA and the tiles
-// differ by their VGPR count and their LDS footprint, which on gfx1103 (512 VGPRs
-// and 64 KB of LDS per WGP, 4 SIMDs) is what sets the waves per SIMD:
-//
-//   128x128x64  253 VGPR  37888 B LDS  -> 2 waves/SIMD, 1 block/WGP
-//    64x64x64   143 VGPR  19456 B LDS  -> 3 waves/SIMD, 3 blocks/WGP
-//    64x64x64   127 VGPR  19456 B LDS  -> PIPE=1: still 3, LDS-capped
-//    64x64x32   118 VGPR  11264 B LDS  -> 5 blocks/WGP either depth
-//   128x64x32   118 VGPR  16384 B LDS  -> PIPE=1: 4 waves/SIMD
-//
-// Every one of those VGPR and LDS counts is read out of the assembly by
-// hipisa.ps1 + isa_analyze.py rather than computed, because the byte-indexed decode
-// table is 1 KB of the LDS figure and hand-arithmetic is how that gets forgotten:
-// 64x64x64 reads 19456 B where it used to read 18496 B, and 128x64x32 lands on
-// exactly 16384 B -- which is the four-block line, reached but not passed, so the
-// table has cost that tile its fourth wave.
-//
-// Occupancy is the lever because the kernel is waiting on memory, not on
-// dispatch: its 611 instructions per BK step predict 1.36 ms for N=25600/K=5120
-// at 128x128 and 1.29 ms at 64x64, against 4.56 ms and 3.27 ms measured.
-//
-// A tile stages (BM+BN) rows of BKB elements, so halving BKB is what buys the LDS
-// back; BKB=32 is legal because the stager's unit is a 32-element chunk and the
-// WMMA K-step is 16.
-//
-// Measured on gfx1103. One process, every candidate interleaved under one set of
-// clocks (a rebuild per candidate is not usable here: the first GEMM after a rebuild
-// runs on cold clocks, measured 1.9x), and the choice made per launch through
-// COMFY_GEMM_WMMA_TILE and COMFY_NVFP4_PIPE -- which is only true since
-// comfy_nvfp4_pipe() stopped caching its first answer; see the note on it there.
-//
-// THE FIVE SHAPES, WHICH WERE NOT WRITTEN DOWN
-// -------------------------------------------
-// Without these the table is not reproducible, and they are not guessable from the
-// kernel. Recovered from qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors (Qwen3-VL-32B,
-// 50 layers), which is what "350 GEMMs to a token" counts. Weight [N, K] => GEMM K x
-// N, at M=1:
-//
-//   q_proj  [8192, 2560]   x  50     K=2560   N=8192
-//   k,v     [1024, 2560]   x 100     K=2560   N=1024
-//   o_proj  [5120, 4096]   x  50     K=4096   N=5120
-//   gate/up [25600, 2560]  x 100     K=2560   N=25600
-//   down    [5120, 12800]  x  50     K=12800  N=5120
-//                                            = 350
-//
-// The visual tower is excluded: prefill, and bf16 rather than NVFP4. lm_head is
-// excluded for the same reason. The metric is the weighted per-token total over
-// those five.
-//
-// HOW TO MEASURE IT, BECAUSE THE OBVIOUS WAY IS WRONG
-// ---------------------------------------------------
-// Interleaving candidates inside one process is necessary and not sufficient. With a
-// FIXED order within each round, position in the round correlates with clock state on
-// a part that heats: the first candidate measured is systematically the fastest, and
-// it keeps that bias every round, so it never averages out because it never moves.
-// Rotate the order by the round index so every candidate visits every position, and
-// print the per-position medians to confirm the rotation did its job.
-//
-// After that the noise floor limits the experiment, not the tiles. The per-round
-// standard deviation on the dominant shape is ~17% (sd 251 us on a 1449 us median),
-// so resolving 1-2% takes hundreds of paired rounds and a sign test on the per-round
-// differences -- never a ratio of independent medians. Concretely, and this is the
-// trap: a 160-round pass put gate/up at depth 1 6.3% under the heuristic, which reads
-// as a 3% win on the token total, and it did not survive 400 paired rounds on that
-// shape alone (ratio 1.012, depth 1 winning 214 rounds to 186). Same failure the
-// earlier re-measurement of this table recorded as "5.3% and then at 0.5%".
-//
-// 160 rotated rounds x 10 reps, paired per-round sign test:
-//
-//   tile / depth      decode ms   vs 64x64x64   vs heuristic
-//   128x128x64 p2        448.5        1.58          1.558
-//   128x64x32  p2        540.9        1.91          1.878
-//   128x64x32  p1        550.8        1.95          1.913
-//    64x64x32  p2        378.1        1.34          1.313     4 / 160
-//    64x64x32  p1        358.3        1.27          1.244
-//    64x64x64  p2        283.1        1.00          0.983   <- what the heuristic picks
-//    64x64x64  p1        280.0        0.99          0.972   89 / 71, a TIE
-//   (heuristic           287.9        1.02          1.000)  <- what ships; a TIE vs p2
-//
-// The ratios reproduce the previous pass on every row that mattered and the
-// conclusions survive intact. The ABSOLUTE numbers do not: the same tile and depth on
-// this part measures 283 ms/token here against 562.2 before, a factor of 1.99. Only
-// ratios pick a default so nothing downstream depends on the absolutes, but they are
-// not reproducible and should not be quoted as if they were -- that earlier pass ran
-// before the shapes above were pinned down.
-//
-// The knob space is closed, which is why nothing here is left to win: the override is
-// matched on (bm, bkb) alone and routes ovr.bm == 128 straight to
-// CK_NVFP4_GEMM_LAUNCH_P(..., 2), so there are four reachable tiles, three of them at
-// both depths, and that is all. The default is already at the optimum of them.
-//
-// One earlier version of the PIPE=1 rows was not a measurement at all, and that is
-// worth recording as such: the table read 64x64x64 PIPE=1 as a 1.02x loser and
-// 64x64x32 PIPE=1 as a 1.45x loser, and those kernels were running the same 16-element
-// dot product kSteps times (see the K-step loop), so they were not producing the
-// numbers they appeared to produce. Any sweep of this knob needs the correctness check
-// at the bottom of this block for that reason, and not only for tile selection.
-//
-// So depth 1 stays off by default, on the tie and not on a measured loss: it buys
-// no wave, because the LDS footprint already capped the block count at 3 per WGP
-// (19456 B, against a 16384 B budget for four), so what it saves is the second
-// fragment buffer -- 16 VGPRs, 143 down to 127 -- and what it gives up is the LDS
-// overlap. Those cancel here, and the tie holds on all three tiles that have both
-// depths (76/84, 76/84 and 77/83 wins for depth 2). On a part with more LDS headroom,
-// or a tile whose fragments were the bottleneck, the trade would not cancel.
-//
-// Note that BKB=32 reaches 5 blocks per WGP at 11264 B but not 4 waves per SIMD
-// (512/118 is 4.3, and 5 blocks of 4 warps over 4 SIMDs is 5 waves' worth of
-// threads -- the register count is no longer the binding constraint there, and
-// BKB=32 still loses by 1.3x). And 128x64x32 sits at exactly 16384 B, the
-// four-block budget, which the decode table's 1 KB would have to share.
-//
-// The two stable results in the table are the ones worth keeping: a 128-row tile
-// costs 1.6-1.9x, and halving BKB costs 1.3x. Halving BKB does relieve the LDS --
-// 11264 B is 5 blocks per WGP -- but it starves the stager, because at BKB=32 a
-// 64-row tile has 64 chunks for 128 threads and half of them stage nothing, and
-// every saving comes back as loop trips and barriers. Occupancy is the ceiling on
-// this kernel and neither route up to it is free, so what is left is 64x64x64 at
-// 3 waves.
-//
-// The sweep driver now checks each candidate's answer before timing it and reports
-// a wrong one as a wrong one, rather than as a row in this table. That is the only
-// reason the two PIPE=1 rows above mean anything.
-//
-// COMFY_GEMM_WMMA_TILE forces a tile and COMFY_NVFP4_PIPE the K-step pipeline
-// depth, on the same reasoning as gemm_wmma.h.
-//
-// The tile family below, and the WGP-count arm of it, are measured on gfx1103 and
-// mean nothing on another architecture. gfx11 has 4 SIMDs per WGP, 512 VGPRs per
-// SIMD and 64 KB of LDS per WGP, and the 780M has 6 of them; gfx12 has 8 SIMDs per
-// WGP and a different LDS budget, and the dGPU parts have 20-96 WGPs rather than 6.
-// Every number in the table above is a property of that machine, so another
-// architecture gets a default chosen from the shape rather than from a measurement
-// that does not apply to it.
-//
-// **This has to be a runtime query, not a preprocessor branch.** COMFY_MMA_GFX11 is
-// generated as `defined(__gfx1100__) || ...`, and those macros exist only inside a
-// device pass -- a host launcher cannot see them, so `#if defined(COMFY_MMA_GFX11)`
-// here evaluated false and the gfx11 arm was never compiled. Confirmed by building
-// for gfx1103 and finding no reference in the object file to device_wgp_count, which
-// only the gfx11 arm calls. The override family is instantiated on both paths
-// deliberately: a sweep that silently substitutes the tile it asked for reports "that
-// tile does not matter" for a tile it never ran, which is what gemm_wmma.h warns
-// about for an unlisted tile.
+    // Tile choice on the WMMA path.
+    //
+    // Occupancy decides the tile: on gfx1103 (512 VGPRs and 64 KB of LDS per WGP)
+    // a 128x128x64 tile holds one block per WGP and 64x64x64 three, while the
+    // 64-row tiles that halve BKB starve the stager (a 64-row tile has 64 chunks
+    // for 128 threads). Interleaved same-process measurement picks 64x64x64 for
+    // small shapes and 128x128x64 when the launch is wide enough to fill the
+    // machine; the K-step pipeline depth is a fixed two.
+    //
+    // The split has to be a runtime query, not a preprocessor branch:
+    // COMFY_MMA_GFX11 exists only inside a device pass, so a host #if on it is
+    // always false.
 #define CK_NVFP4_DISPATCH_GFX11(T)                                                             \
     if (((M + 63) / 64) * ((N + 63) / 64) >= device_wgp_count()) {                            \
         CK_NVFP4_GEMM_LAUNCH(T, 64, 64, 64, 2, 2, 2, 2);                                     \
@@ -1035,7 +859,7 @@ extern "C" void launch_scaled_mm_nvfp4_kernel(
 // worth its locality wherever the grid was long enough to fill the machine. Measured,
 // that is backwards: 32 columns is ahead of 128 at every N, including N=25600 where
 // 128 gives 200 blocks and fills the machine easily. The grid is worth more than the
-// locality on a part with six CUs. One arm, and the threshold is gone.
+// locality on a part with few CUs. One arm, and the threshold is gone.
 #define CK_NVFP4_GEMV_LAUNCH(T, MMAX)                                                          \
     do {                                                                                       \
         dim3 grid((N + kGemvCols - 1) / kGemvCols);                                            \
@@ -1116,7 +940,7 @@ extern "C" void launch_scaled_mm_nvfp4_kernel(
 // bytes still dominate up to M=4. Without it, M=2 already fell to the tile's rate.
 #define CK_NVFP4_DISPATCH_GFX10(T)                                                             \
     do {                                                                                       \
-        if (M <= 4 && !comfy_nvfp4_gfx10_tile_only()) {                                       \
+        if (M <= 4) {                                                                         \
             if (M <= 1) {                                                                      \
                 CK_NVFP4_GEMV_LAUNCH(T, 1);                                                    \
             } else if (M <= 2) {                                                               \
@@ -1135,47 +959,14 @@ extern "C" void launch_scaled_mm_nvfp4_kernel(
 #define CK_NVFP4_DISPATCH_DEFAULT(T)                                                          \
     CK_NVFP4_GEMM_LAUNCH(T, 64, 64, 64, 2, 2, 2, 2);
 
-// The gfx10 arm comes FIRST, ahead of the WMMA tile override, and that ordering is
-// load-bearing rather than cosmetic. COMFY_GEMM_WMMA_TILE selects tiles for
-// gemm_wmma_kernel, which on RDNA2 reaches MmaF16::mma -- COMFY_MMA_STUB_BODY, since
-// COMFY_MMA_GFX11 is defined only in a gfx11 device pass. So an override left in the
-// environment on a gfx103x box used to route every NVFP4 linear into a kernel that
-// cannot execute there, and the result is SILENT: the wave trap leaves the output
-// never written, check_hip_launch() catches launch-time errors but not execution
-// faults, and the caller reads back the uninitialised empty() it allocated. Measured
-// with COMFY_GEMM_WMMA_TILE=64,64,64,2,2,2,2 on this part: rel 1.7, 1.9 and 3.4e23
-// against the reference, and no exception anywhere.
-//
-// This was unreachable before the VALU GEMM landed, and that is the only reason it is
-// a new bug: scaled_mm_nvfp4 was not advertised on RDNA2, so the launcher was never
-// entered. Now that _VALU_GEMM_OPS advertises it there, an override -- say, carried
-// over from a gfx1103 sweep -- selects a kernel that does not exist on this part
-// instead of the VALU one that does. An override with nothing to tune cannot be
-// honoured, and silently running the heuristic instead is already this file's
-// convention for a tile the table does not list (gemm_wmma.h's "an unlisted tile
-// returns false and the caller silently runs the heuristic").
-//
-// This is the ordering convrot_w4a4.hip already uses for the same reason, and
-// against the same hazard: it branches on comfy_is_gfx10() ahead of
-// launch_gemm_wmma_forced with a comment saying so. Checked the other consumer of
-// comfy_gemm_wmma_tile_override() -- launch_gemm_wmma_forced has exactly two callers,
-// and convrot_w4a4.hip is the second -- so this is the only site that needed it.
+// gfx10 has its own kernels; every matrix-core part uses the WMMA tiles.
 #define CK_NVFP4_DISPATCH_OUT(T)                                                              \
     do {                                                                                      \
         const EpiTensorwise epi{TSA, TSB, bias, bias_code, 0.0f};                              \
-        const GemmTileOverride ovr = comfy_gemm_wmma_tile_override();                         \
         if (comfy_is_gfx10()) {                                                                \
             CK_NVFP4_DISPATCH_GFX10(T)                                                         \
-        } else if (ovr.bm == 64 && ovr.bkb == 32) {                                           \
-            CK_NVFP4_GEMM_LAUNCH(T, 64, 64, 32, 2, 2, 2, 2);                                 \
-        } else if (ovr.bm == 64) {                                                            \
-            CK_NVFP4_GEMM_LAUNCH(T, 64, 64, 64, 2, 2, 2, 2);                                 \
-        } else if (ovr.bm == 128 && ovr.bkb == 32) {                                          \
-            CK_NVFP4_GEMM_LAUNCH(T, 128, 64, 32, 4, 2, 2, 2);                                \
-        } else if (ovr.bm == 128) {                                                           \
-            CK_NVFP4_GEMM_LAUNCH_P(T, 128, 128, 64, 4, 2, 2, 4, 2);                           \
-        } else if (comfy_gfx11()) {                                                           \
-            CK_NVFP4_DISPATCH_GFX11(T)                                                        \
+        } else if (comfy_gfx11()) {                                                            \
+            CK_NVFP4_DISPATCH_GFX11(T)                                                         \
         } else {                                                                              \
             CK_NVFP4_DISPATCH_DEFAULT(T)                                                      \
         }                                                                                     \

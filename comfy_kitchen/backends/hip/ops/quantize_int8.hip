@@ -5,7 +5,7 @@
 //
 // Where this stands against the memory system, so nobody re-derives it.
 //
-// Measured streaming ceilings on the 6-CU gfx1035 (16 B per lane per request,
+// Measured streaming ceilings on gfx1035 (16 B per lane per request,
 // footprints past the 2 MiB L2, so DRAM not cache): read only 88.2 GB/s, copy
 // (read+write) 70.1 GB/s, write only 69.9 GB/s, triad 69.0 GB/s. An earlier note
 // in this project recorded "89.7 GB/s" as *the* ceiling -- that is the read
@@ -56,7 +56,7 @@ inline bool use_convrot_transposed_bf16(int in_code, int M, int K, int group_siz
 // fork's own fused schedule runs a 64- or 256-thread block, which is the
 // better choice while the row is short (the block then costs little LDS and
 // many of them stay resident) and the worse one once the row dominates the
-// block. The crossover on the 6-WGP 780M, one process, order-rotated, output
+// block. The crossover on the gfx1103 iGPU, one process, order-rotated, output
 // bit-identical in every case:
 //
 //   K= 5120   1.06x .. 1.22x slower with the transposed schedule
@@ -315,7 +315,7 @@ __global__ __launch_bounds__(256) void quantize_int8_rowwise_kernel_staged(
 // original walked the row with `load_in(x, base + j, in_code)`, one element per
 // thread per step, so a warp asked for 32 consecutive halves = 64 bytes, and
 // because the element count and the dtype are both runtime values the compiler
-// could not widen it. Measured on the 6-CU gfx1035 at 4096x8192, walking that
+// could not widen it. Measured on gfx1035 at 4096x8192, walking that
 // row with 16-byte loads instead is 1.75x faster end to end (2.182 -> 1.245 ms),
 // which is more than the 1.5x the traffic ratio alone would predict because the
 // scalar version also loses on coalescing.
@@ -323,7 +323,7 @@ __global__ __launch_bounds__(256) void quantize_int8_rowwise_kernel_staged(
 // The single-read "staged" idea above is deliberately NOT used here. It was
 // measured on the same part and came out 2.46x SLOWER: float vals[48] per thread
 // is far too many live registers to keep more than one block resident per CU, and
-// with only 6 CUs there is no other work to hide the lost parallelism behind. A
+// with so few CUs there is no other work to hide the lost parallelism behind. A
 // bounded window of 4 vectors per thread matched the two-read version but did not
 // beat it, so the extra register pressure and the extra code buy nothing.
 //
@@ -703,19 +703,6 @@ extern "C" void launch_quantize_int8_convrot_modulated_kernel(
 extern "C" int convrot_int8_needs_spill_host(int M, int K, int in_code) {
     using namespace comfy::hip_backend;
     return convrot_int8_needs_spill_buffers(M, K, in_code) ? 1 : 0;
-}
-
-// The block width the fused quantizer will actually launch at for (M, K, in_dtype),
-// or 0 when nothing fits in LDS and it spills. Exposed so the width the per-arch
-// table picks is observable from Python: the widths agree bit for bit, so a test
-// that only compares quantized output cannot tell a correct table from one that
-// has degenerated to the widest entry for every shape.
-extern "C" int convrot_fused_block_host(int M, int K, int in_code) {
-    using namespace comfy::hip_backend;
-    if (M <= 0 || K <= 0) {
-        return 0;
-    }
-    return convrot_pick_fused_block_threads(M, K, in_code);
 }
 
 // scratch is a 4-byte device buffer, pre-zeroed by the caller.

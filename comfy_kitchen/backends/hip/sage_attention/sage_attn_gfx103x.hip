@@ -117,11 +117,10 @@ struct AttnLaunchCtx {
     int mask_mode;
     int mask_dtype;
     // Which stage of the kernel body to drop, bit 0 QK / 1 softmax / 2 PV /
-    // 3 staging / 4 writeback. Zero on every real launch; see CK_GFX103X_DIAG in
-    // gfx103x_launch_attn.
+    // 3 staging / 4 writeback. Zero on every real launch.
     int diag;
     // Whether the QK inner loop may hoist the per-key k_scale load to once per
-    // key tile. See CK_GFX103X_KSCALE in gfx103x_launch_attn.
+    // key tile.
     int kscale_hoist;
 };
 
@@ -205,70 +204,35 @@ void launch_attn_mask(const AttnLaunchCtx& c) {
 // Resolves the runtime tile shape onto the template arguments the kernel takes.
 // Every level is a template parameter for the same reason: the mask lookup and
 // the tile geometry sit in the innermost loop, where a runtime branch would cost
-// a register and an issue slot per key. Only the mask mode, its dtype, and the
-// tuning overrides stay runtime, and those are decided once per launch.
+// a register and an issue slot per key. Only the mask mode and its dtype stay
+// runtime, and those are decided once per launch.
 template <bool CAUSAL>
-void launch_attn_cf(const AttnLaunchCtx& c, int64_t head_dim, bool inq, bool out_bf, int v10_bn,
-                    int tm) {
-    // The query tile BM is a template argument on the kernel for the same reason
-    // BN and TM are, and it is pinned at 128: every extra value in this cross
-    // product is a full set of instantiations (head dim x key tile x rows per
-    // thread x output dtype x in-kernel Q x seven mask modes x causal) and the
-    // kernel is already compiled for hundreds of them.
-    //
-    // 256 was instantiated and measured (2026-10, 6-CU gfx1035) to test the claim
-    // that the L2 absorbs a head's K/V being re-read by all 32 query tiles at
-    // BM=128 -- 1.5 MiB per head at S=4096 D=128. It is: B1 H16 S4096x4096 D128
-    // went 40.63 -> 40.31 ms and B1 H16 S4096x512 D128 5.64 -> 5.93, i.e. inside
-    // the run-to-run spread and in opposite directions. The instantiation was
-    // removed again rather than left in the tree, because a knob that measures as
-    // nothing is not worth doubling this kernel's compile time for.
-    //
-    // The tile that *is* worth its instantiations: at D128 the key tile is 16 and
-    // at D64 it is 32, with 8 rows per thread everywhere. All six combinations
-    // the kernel can be built with were swept in one process on the shapes above
-    // (CK_GFX103X_BN x CK_GFX103X_TM): the shipped pair wins both, BN=32 costs
-    // 1.47x and TM=4 1.04x at D128, and TM=2 is 1.38x.
+void launch_attn_cf(const AttnLaunchCtx& c, int64_t head_dim, bool inq, bool out_bf) {
     constexpr int BM = 128;
 
     // One macro per level of the dispatch so the template argument lists cannot
-    // drift apart between the combinations: the geometry picks the instantiation
-    // and the rows-per-thread sweep picks within it.
-#define CK_GFX103X_BY_TM(HD_, BN_)                                                            \
+    // drift apart between the combinations.
+#define CK_GFX103X_LAUNCH(HD_, BN_)                                                           \
     do {                                                                                      \
         if (out_bf) {                                                                         \
             if (inq) {                                                                        \
-                if (tm <= 2)   { launch_attn_mask<HD_, CAUSAL, BN_, BM, 2, __hip_bfloat16, true>(c);  return; } \
-                if (tm <= 4)   { launch_attn_mask<HD_, CAUSAL, BN_, BM, 4, __hip_bfloat16, true>(c);  return; } \
-                launch_attn_mask<HD_, CAUSAL, BN_, BM, 8, __hip_bfloat16, true>(c);  return;  \
+                launch_attn_mask<HD_, CAUSAL, BN_, BM, 8, __hip_bfloat16, true>(c);  return;   \
             }                                                                                 \
-            if (tm <= 2)       { launch_attn_mask<HD_, CAUSAL, BN_, BM, 2, __hip_bfloat16, false>(c); return; } \
-            if (tm <= 4)       { launch_attn_mask<HD_, CAUSAL, BN_, BM, 4, __hip_bfloat16, false>(c); return; } \
-            launch_attn_mask<HD_, CAUSAL, BN_, BM, 8, __hip_bfloat16, false>(c);      return;  \
+            launch_attn_mask<HD_, CAUSAL, BN_, BM, 8, __hip_bfloat16, false>(c);       return;  \
         }                                                                                     \
         if (inq) {                                                                            \
-            if (tm <= 2)   { launch_attn_mask<HD_, CAUSAL, BN_, BM, 2, __half, true>(c);  return; }   \
-            if (tm <= 4)   { launch_attn_mask<HD_, CAUSAL, BN_, BM, 4, __half, true>(c);  return; }   \
-            launch_attn_mask<HD_, CAUSAL, BN_, BM, 8, __half, true>(c);                  return;   \
+            launch_attn_mask<HD_, CAUSAL, BN_, BM, 8, __half, true>(c);           return;   \
         }                                                                                     \
-        if (tm <= 2)       { launch_attn_mask<HD_, CAUSAL, BN_, BM, 2, __half, false>(c); return; }    \
-        if (tm <= 4)       { launch_attn_mask<HD_, CAUSAL, BN_, BM, 4, __half, false>(c); return; }    \
-        launch_attn_mask<HD_, CAUSAL, BN_, BM, 8, __half, false>(c);                  return;    \
+        launch_attn_mask<HD_, CAUSAL, BN_, BM, 8, __half, false>(c);              return;    \
     } while (0)
 
     if (head_dim == 64) {
-        // D64 keeps the wide key tile whatever the override asks for: 16 halves
-        // the V tile here and measured slower.
-        CK_GFX103X_BY_TM(64, 32);
+        // D64 keeps the wide key tile: 16 halves the V tile and measured slower.
+        CK_GFX103X_LAUNCH(64, 32);
         return;
     }
-    // D128 tunes its key tile between 16 and 32.
-    if (v10_bn >= 32) {
-        CK_GFX103X_BY_TM(128, 32);
-        return;
-    }
-    CK_GFX103X_BY_TM(128, 16);
-#undef CK_GFX103X_BY_TM
+    CK_GFX103X_LAUNCH(128, 16);
+#undef CK_GFX103X_LAUNCH
 }
 
 __device__ __forceinline__ float to_float(const __half v) { return __half2float(v); }
@@ -655,90 +619,15 @@ void gfx103x_launch_attn(const AttnArgs& in, hipStream_t stream) {
     AttnLaunchCtx ctx{};
     ctx.ops = a;
 
-    // CK_GFX103X_BN / CK_GFX103X_TM put them back for measurement only. A
-    // rebuild-per-tile sweep cannot be trusted on this device -- the first kernel
-    // after a rebuild runs on cold clocks, measured 1.9x, which is larger than
-    // these effects -- so the sweep has to happen inside one process, which means
-    // the knob has to be read per launch. Values outside the instantiated set are
-    // ignored rather than clamped, because a sweep that silently keeps measuring
-    // the default reads exactly like "the tile does not matter".
-    constexpr int tm_default = 8;
-    int tm = tm_default;
-    if (const char* e = getenv("CK_GFX103X_TM")) {
-        const int v = atoi(e);
-        if (v == 2 || v == 4 || v == 8) tm = v;
-    }
-    int v10_bn = (in.head_dim == 64) ? 32 : 16;
-    if (const char* e = getenv("CK_GFX103X_BN")) {
-        const int v = atoi(e);
-        if (v == 16 || v == 32) v10_bn = v;
-    }
-
     // The diag bitfield drops one stage of the kernel body (bit 0 QK, 1 softmax,
     // 2 PV, 3 staging, 4 writeback). It exists in the ported kernel as a
-    // development aid and is always 0 on this path; CK_GFX103X_DIAG exposes it so
-    // the per-stage cost can be measured from outside without a rebuild.
-    // It produces wrong output by construction, so nothing may default to
-    // non-zero.
-    //
-    // What it says, on the 6-CU gfx1035 at this kernel's largest production shape
-    // (B1 H16 S4096x4096 D128, the Anima self-attention -- 31% of that model's step):
-    //
-    //   diag  dropped        ms      share
-    //   0     nothing        40.63   --
-    //   1     QK             24.71   QK     39.2%
-    //   2     softmax        40.42   softmax  0.5%
-    //   4     PV             29.92   PV     26.4%
-    //   8     K/V staging    37.80   staging  7.0%
-    //   15    everything      7.10   loop, barriers, alpha/l store, writeback 17.5%
-    //
-    // Those two shares are the reason the obvious rewrite is not the obvious win.
-    // Per thread per BN=16 key tile this kernel issues 512 v_dot4_i32_i8 for the
-    // QK and 1024 v_fdot2_f32_f16 for the PV, for the same 2048 MACs each. On
-    // this part sdot4 retires at one instruction per clock per lane and fdot2 at
-    // two (the VALU's paired FP32 pipes), so both halves already cost the same
-    // 512 cycles and neither can be shortened by moving the operands. Moving the
-    // PV to INT8 -- what the WMMA path does, and what SageAttention does on
-    // silicon with a matrix unit -- would need 512 v_dot4 at 1/clk, the same 512
-    // cycles, plus ~3x the LDS reads (four P bytes per (row, key group) instead of
-    // four halves per (row, key pair), re-read once per head-dim group) and a V
-    // quantization pass. It is strictly more work here, which is why this port
-    // keeps P in f16 and calls itself i8q_f16pv.
-    int diag = 0;
-    if (const char* e = getenv("CK_GFX103X_DIAG")) {
-        diag = atoi(e);
-    }
+    // development aid and is always 0 on this path; it produces wrong output by
+    // construction, so nothing may default to non-zero.
+    const int diag = 0;
 
-    // CK_GFX103X_KSCALE lifts the per-key k_scale load out of the QK inner loop.
-    // It is on by default: it is bit-identical, and it is faster on the shapes that
-    // carry the time at every resolution. Self-attention is ~80% of the attention an
-    // SDXL or Anima step spends (ab_knob.py, --reps 5, ~40 ms per timing window):
-    //
-    //   Anima  B1 H16 S4096x4096 D128   40.58 ->  40.25 ms   0.992x
-    //   Anima  B1 H16 S6144x6144 D128   90.91 ->  90.13 ms   0.992x
-    //   Anima  B1 H16 S9216x9216 D128  203.63 -> 201.50 ms   0.990x
-    //   SDXL   B1 H10 S4096x4096 D64    13.36 ->  13.21 ms   0.989x
-    //   SDXL   B1 H10 S6144x6144 D64    28.99 ->  28.70 ms   0.990x
-    //   SDXL   B1 H10 S9216x9216 D64    64.54 ->  64.00 ms   0.992x
-    //
-    // The cross-attention shapes (Skv = 77 and 512) do not reproduce a win: they
-    // land at 0.97x~1.02x with spreads of the same size, i.e. neutral. An earlier
-    // pass read them 3% and 13% apart; that was the measurement, not the kernel --
-    // it was giving every shape the same iteration count, so a 0.17 ms shape got a
-    // 1 ms timing window and a 200 ms shape got a 26 s one. ab_knob.py sizes the
-    // window to the shape now. Set this to 0 for the per-key address arithmetic.
-    //
-    // Read per launch rather than baked into a template argument, for the same
-    // reason as the tile knobs: the candidate has to be measurable against the
-    // incumbent in one process, because the first kernel after a rebuild runs on
-    // cold clocks by 1.9x. Only 0 and 1 mean anything; anything else is 0, since a
-    // sweep that silently keeps measuring the default reads like "the knob does
-    // nothing".
-    int kscale_hoist = 1;
-    if (const char* e = getenv("CK_GFX103X_KSCALE")) {
-        const int v = atoi(e);
-        if (v == 0) kscale_hoist = 0;
-    }
+    // The per-key k_scale load is hoisted out of the QK inner loop. It is
+    // bit-identical to loading it per key.
+    const int kscale_hoist = 1;
 
     ctx.block = dim3(128);
     ctx.grid = dim3(static_cast<unsigned>((in.qo_len + 127) / 128),
@@ -765,8 +654,8 @@ void gfx103x_launch_attn(const AttnArgs& in, hipStream_t stream) {
     // causal selects the triangular schedule. comfy_kitchen's int8 attention has
     // no causal mode, but the ported op exposes the flag, so the instantiation is
     // kept rather than dropped.
-    if (in.causal) { launch_attn_cf<true>(ctx, in.head_dim, inq, in.out_bf16 != 0, v10_bn, tm); }
-    else           { launch_attn_cf<false>(ctx, in.head_dim, inq, in.out_bf16 != 0, v10_bn, tm); }
+    if (in.causal) { launch_attn_cf<true>(ctx, in.head_dim, inq, in.out_bf16 != 0); }
+    else           { launch_attn_cf<false>(ctx, in.head_dim, inq, in.out_bf16 != 0); }
 }
 
 }  // namespace sageattn_gfx103x

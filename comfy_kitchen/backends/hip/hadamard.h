@@ -54,32 +54,21 @@ inline size_t convrot_static_lds_bytes(int block_threads) {
 
 constexpr int kConvRotGroup256 = 256;
 
-// The FHT scratch buffers are padded so the radix-4 stage's strided reads land on
-// distinct LDS banks. With a plain 256-float buffer, convrot_fht_stage64<4>'s
-// base = (lane%4) + (lane/4)*16 puts a wave's 32 lanes on only 8 banks (4-way
-// conflict, so its 8 instructions cost 32 cycles per group); stage<16> is 2-way.
-// One float of padding after every 16 elements takes stage<4> from 4-way to 2-way
-// and leaves stage<16> alone, for +6% LDS.
-//
-// Four floats would flatten every stage to a single wavefront and measured at
-// least as fast, but it grows the scratch 25% instead of 6%, which is enough to
-// change the block-width decision on the rows above 10240 (padded, K=12288 needs
-// 65668 B against a 65536 B limit). At one float no width table moves.
-//
-// **Not gated by architecture, deliberately.** The bank layout (32 banks x 4 B on
-// every GCN/RDNA part) is not part specific, and the padding only reorders LDS
-// addresses; convrot_fused_lds_fits below charges the padded size, so an
-// over-wide block degrades to a narrower one (or to the global spill) rather than
-// misbehaving.
-//
-// Measured on the 6-WGP 780M, interleaved over both .pyd builds, 31-41 rounds,
-// per-resolution per-model total quantizer time: Anima -3.7% / -4.6% / -7.4% and
-// SDXL -2.7% / -0.5% / -4.0% at 1024x1024 / 1024x1536 / 1536x1536. Bit-exact in
-// every case -- padding moves addresses, not arithmetic.
-constexpr int kConvRotFhtPadUnit = 16;
-constexpr int kConvRotFhtPadFloats = 1;
-constexpr int kConvRotGroup256Pad =
-    kConvRotGroup256 + (kConvRotGroup256 / kConvRotFhtPadUnit) * kConvRotFhtPadFloats;
+// One float of padding after every 16 group elements removes the LDS bank
+// conflicts in the FHT stages. Applied only in the gfx1103 device pass; every
+// other architecture keeps upstream's unpadded scratch.
+constexpr int kConvRotGroup256DevicePad = kConvRotGroup256 + (kConvRotGroup256 / 16);
+#if defined(COMFY_MMA_GFX1103)
+constexpr int kConvRotGroup256Pad = kConvRotGroup256DevicePad;
+#else
+constexpr int kConvRotGroup256Pad = kConvRotGroup256;
+#endif
+
+// The pad the device pass uses, as a host-side query. The host pass cannot see
+// COMFY_MMA_GFX1103, so LDS accounting has to ask which device is current.
+inline int convrot_group256_host_pad() {
+    return comfy_small_igpu() ? kConvRotGroup256DevicePad : kConvRotGroup256;
+}
 
 // convrot_quant_kernel stages the whole rotated row in dynamic LDS, preserving
 // the input dtype's rounding contract. K is therefore bounded by both the
@@ -113,59 +102,6 @@ inline int convrot_max_k(int in_dtype, int block_threads = 256) {
     return static_cast<int>((static_cast<size_t>(lds) - static_lds) / element_size);
 }
 
-// Block-thread override for the **legacy** (non-fused) ConvRot quantizer, which
-// is what INT8 G=64 and the INT4 paths use: COMFY_CONVROT_LEGACY_BLOCK=<n>.
-// Unset means "use the heuristic below".
-//
-// This exists only because that path has no width tuning worth trusting (see the
-// note at its dispatch) and a rebuild-per-width sweep cannot be trusted on this
-// device: the first GEMM after a rebuild runs on cold clocks, measured at 1.9x,
-// which is larger than the effect. Read per call so one process can interleave
-// every width under the same clocks.
-inline int comfy_convrot_legacy_block_override() {
-    const char* s = getenv("COMFY_CONVROT_LEGACY_BLOCK");
-    if (!s || !*s) return 0;
-    const int v = atoi(s);
-    return (v == 64 || v == 128 || v == 256 || v == 512 || v == 1024) ? v : 0;
-}
-
-// Same idea for the **fused** G=256 ConvRot quantizer, which is what every
-// convrot=True int8_linear with group size 256 goes through -- the activation
-// quantizer is a double-digit percentage of those calls, so its block width is
-// worth sweeping. Only the widths the fused kernel is instantiated at are
-// accepted; anything else is ignored rather than silently becoming the fallback,
-// because a sweep that keeps measuring the fallback reads exactly like "block
-// width does not matter".
-//
-// Read on every call, for the reason the legacy override above gives: a
-// rebuild-per-width sweep cannot be trusted on this device, because the first
-// GEMM after a rebuild runs on cold clocks (measured 1.9x), which is larger than
-// the effects being chased. One process can interleave every width instead.
-inline int comfy_convrot_fused_block_override() {
-    const char* s = getenv("COMFY_CONVROT_FUSED_BLOCK");
-    if (!s || !*s) return 0;
-    const int v = atoi(s);
-    return (v == 64 || v == 128 || v == 256 || v == 512 || v == 640 || v == 768 ||
-            v == 1024)
-               ? v
-               : 0;
-}
-
-// COMFY_CONVROT_PACK4_FUSED=0 forces the PACK_INT4 activation quantizer back onto
-// convrot_quant_kernel, so one process can A/B the two on the same clocks. Unset (or
-// any other value) means the fused kernel, which is the default **on the
-// architectures where that routing was measured** (gfx1103 and RDNA2); elsewhere the
-// legacy kernel is used regardless, because the block-width table the fused kernel
-// needs has no entry for those parts. Read on every launch like the block overrides
-// above. This is a measurement knob, not a user setting: it exists because a
-// rebuild-per-variant sweep cannot be trusted here (see the cold clock note above),
-// and the claim it settles -- that the two agree bit for bit -- is not something to
-// take from reading the source.
-inline bool comfy_convrot_pack4_fused() {
-    const char* s = getenv("COMFY_CONVROT_PACK4_FUSED");
-    return !(s && *s && atoi(s) == 0);
-}
-
 // Upstream's width table, kept as its own function so that the fork's table
 // below can defer to it. The fork changes the width the fused quantizer
 // launches at; it does not change which path a row takes, and that decision is
@@ -191,9 +127,6 @@ inline int convrot_quant_fused_block_threads_upstream(int M, int K) {
 }
 
 inline int convrot_quant_fused_block_threads(int M, int K) {
-    if (const int ov = comfy_convrot_fused_block_override(); ov > 0) {
-        return ov;
-    }
     if (M == 1) {
         return 512;
     }
@@ -202,7 +135,7 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
     // Hadamard groups the row has**: BLOCK_THREADS/64 subgroups each own one
     // group, so a block wider than the row's group count leaves threads idle.
     //
-    // Measured on the 6-WGP 780M, same-process interleaved (ck_tools/
+    // Measured on the gfx1103 iGPU, same-process interleaved (ck_tools/
     // ck_convrot_ab.py), M in {512, 2048, 8192, 18432}; the best block per K was
     // the same at every M:
     //
@@ -231,8 +164,8 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
         // block width, so a wide block on a short row asks for tens of kilobytes
         // to move a couple.
         //
-        // Measured on the 6-CU gfx1035, same-process interleaved over the width
-        // ladder (COMFY_CONVROT_FUSED_BLOCK), M in {512, 1024, 2048, 4096, 6144,
+        // Measured on gfx1035, same-process interleaved over the width
+        // ladder, M in {512, 1024, 2048, 4096, 6144,
         // 9216}. Best width and its gain over the dGPU heuristic:
         //
         //   K=1024  ( 4 groups)  128    1.02x-1.06x at M=1024..4096
@@ -248,10 +181,8 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
         // subgroups in flight, so it only pays once the row has four groups to
         // keep the second one busy. Wider gates measure 0.57x-0.99x.
         //
-        // Re-measure before changing this, and keep the override above: one
-        // process interleaving every width is the only way to read it here. The
-        // width changes no output bit, which
-        // tests/test_hip_convrot_quant_exact.py pins at every width.
+        // Re-measure before changing this: one process interleaving every width
+        // is the only way to read it here. The width changes no output bit.
         const int groups = K / kConvRotGroup256;
         if (K == 10240) {
             return 640;
@@ -313,7 +244,7 @@ inline bool convrot_fused_lds_fits(int K, int block_threads, int in_dtype) {
     const size_t need =
         (static_cast<size_t>(block_threads / 32) + 1) * sizeof(float) +
         static_cast<size_t>(K) * row_element_size +
-        static_cast<size_t>(groups_in_flight) * 2 * kConvRotGroup256Pad * sizeof(float);
+        static_cast<size_t>(groups_in_flight) * 2 * convrot_group256_host_pad() * sizeof(float);
     return need <= static_cast<size_t>(lds);
 }
 
@@ -349,16 +280,11 @@ inline int convrot_pick_fused_block_threads_upstream(int M, int K, int in_dtype)
 // changes which schedule a row runs on -- only how wide a block the fused one
 // gets.
 //
-// Measured on the 6-WGP 780M, the fork's widths against upstream's on the same
+// Measured on the gfx1103 iGPU, the fork's widths against upstream's on the same
 // rows, one process, interleaved and order-rotated (benchmark/
 // ab_convrot_block.py), fork/upstream: 0.26x-0.38x at K=1280-2048, 0.51x-0.65x
 // at K=5120-8192, 0.84x-0.86x at K=10240-12288, and 0.80x-0.82x at K=16384.
 inline int convrot_pick_fused_block_threads(int M, int K, int in_dtype) {
-    // The measurement knob forces the width outright, path included: that is
-    // what lets one process interleave every width against the heuristic.
-    if (const int ov = comfy_convrot_fused_block_override(); ov > 0) {
-        return ov;
-    }
     const int upstream_pick = convrot_pick_fused_block_threads_upstream(M, K, in_dtype);
     if (upstream_pick == 0) {
         return 0;
@@ -564,8 +490,8 @@ __forceinline__ __device__ void load_row4(const void* x, int64_t in_row, int col
 // registers cost more than the requests saved. On gfx1103 it is a larger win and
 // holds at every block width the production dispatch picks, which is <= 256.
 //
-// Same-process interleaved over COMFY_CONVROT_VEC_LOAD, 14 samples per arm,
-// output bit-identical in every case. On gfx1103:
+// Same-process interleaved, 14 samples per arm, output bit-identical in every
+// case. On gfx1103:
 //
 //   M= 8192 K= 2048 bf16  1.555 -> 1.154 ms  0.742x   32.4 -> 43.7 GB/s
 //   M= 8192 K= 8192 bf16  5.687 -> 4.003 ms  0.704x   35.4 -> 50.3 GB/s
@@ -588,23 +514,7 @@ __forceinline__ __device__ void load_row4(const void* x, int64_t in_row, int col
 // argument, not a different load sequence per target.
 constexpr int kConvrotVecLoadMaxBlock = 512;
 
-// Experiment knob for the schedule above: COMFY_CONVROT_VEC_LOAD=1 forces the
-// vector loads on, =0 forces them off, unset follows the gate below. Same reason
-// as the block overrides: one process has to interleave both arms, because the
-// first GEMM after a rebuild runs on cold clocks here and that alone measures
-// larger than the effect being chased.
-inline int comfy_convrot_vec_load_override() {
-    const char* s = getenv("COMFY_CONVROT_VEC_LOAD");
-    if (!s || !*s) return -1;
-    const int v = atoi(s);
-    return (v == 0 || v == 1) ? v : -1;
-}
-
 inline bool convrot_vec_load_enabled(int block_threads) {
-    const int ov = comfy_convrot_vec_load_override();
-    if (ov >= 0) {
-        return ov == 1;
-    }
     return block_threads <= kConvrotVecLoadMaxBlock &&
            (comfy_is_gfx10() || comfy_small_igpu());
 }
@@ -734,9 +644,14 @@ __forceinline__ __device__ float block_reduce_sum(float v, float* warp_smem, flo
 
 // Maps a 0..255 slot of a FHT scratch buffer to its padded LDS address. Only the
 // scratch uses this; the caller's row_buf/output stays a dense array, so the
-// quantize pass keeps reading it contiguously.
+// quantize pass keeps reading it contiguously. The padding is applied only in
+// the gfx1103 device pass, matching kConvRotGroup256Pad.
 __forceinline__ __device__ int convrot_fht_slot(int i) {
-    return i + (i / kConvRotFhtPadUnit) * kConvRotFhtPadFloats;
+#if defined(COMFY_MMA_GFX1103)
+    return i + (i / 16);
+#else
+    return i;
+#endif
 }
 
 template <int S>
@@ -812,8 +727,10 @@ __forceinline__ __device__ float finite_absmax_for_quant(float abs_max) {
 
 constexpr int kConvrotGlobalGroupsPerBlock = 4;
 constexpr int kConvrotGlobalBlockThreads = kConvrotGlobalGroupsPerBlock * 64;
-constexpr size_t kConvrotGlobalSmemBytes =
-    static_cast<size_t>(kConvrotGlobalGroupsPerBlock) * 2 * kConvRotGroup256Pad * sizeof(float);
+inline size_t convrot_global_smem_bytes() {
+    return static_cast<size_t>(kConvrotGlobalGroupsPerBlock) * 2 *
+           convrot_group256_host_pad() * sizeof(float);
+}
 
 // Large K: rotate 8 groups/block into global memory, record per-group absmax, then
 // quantize in a second kernel. Fixed 16 KiB LDS regardless of K.
@@ -944,7 +861,7 @@ inline void launch_convrot_quant_global(
         (n_groups + kConvrotGlobalGroupsPerBlock - 1) / kConvrotGlobalGroupsPerBlock;
     const dim3 rotate_grid(static_cast<unsigned int>(M), static_cast<unsigned int>(group_blocks));
     convrot_rotate_groups64_amax_kernel<kConvrotGlobalGroupsPerBlock, RowT, ACT>
-        <<<rotate_grid, kConvrotGlobalBlockThreads, kConvrotGlobalSmemBytes, stream>>>(
+        <<<rotate_grid, kConvrotGlobalBlockThreads, convrot_global_smem_bytes(), stream>>>(
             x, in_dtype, rotated, partial_absmax, K);
 
     const int quant_threads = K >= 4096 ? 512 : 256;
@@ -1153,7 +1070,7 @@ inline bool launch_convrot_quant_fused_impl(
     const int groups_in_flight = BLOCK_THREADS / 64;
     const size_t shmem =
         static_cast<size_t>(K) * sizeof(RowT) +
-        static_cast<size_t>(groups_in_flight) * 2 * kConvRotGroup256Pad * sizeof(float);
+        static_cast<size_t>(groups_in_flight) * 2 * convrot_group256_host_pad() * sizeof(float);
     auto kernel =
         convrot_quant_fused_kernel<RowT, PACK_INT4, BLOCK_THREADS, ACT, TILED_QOUT>;
     const hipError_t attr_err = hipFuncSetAttribute(
@@ -1912,22 +1829,10 @@ inline void launch_convrot_quant(
     //   plus all-zero / single-spike / 1e-30 rows, both dtypes: 2.32-2.80x, and
     //   0 of M*K/2 output bytes and 0 of M scales differ in every case.
     //
-    // **Gated to gfx1103 and RDNA2**, the two architectures whose fused block-width
-    // table exists in convrot_quant_fused_block_threads. Every number above is from
-    // the 6-WGP 780M, so gfx1035 is included on the strength of the shared table
-    // rather than on a PACK_INT4 measurement of its own. Nothing here is
-    // architecture-visible in the output -- the two kernels are bit-identical, so
-    // restricting the routing can only cost speed, never change a result.
-    //
-    // COMFY_CONVROT_PACK4_FUSED=0 puts PACK_INT4 back on the legacy kernel. The
-    // knob has to gate PACK_INT4 itself and not sit beside it in an `||`:
-    // PACK_INT4 is a compile-time constant, so `PACK_INT4 || knob` short-circuits
-    // and the knob is dead code, which makes the A/B compare the fused kernel
-    // against itself and report "bit-identical" at 1.00x.
-    const bool pack4_takes_fused =
-        comfy_small_igpu() || comfy_is_gfx10()
-        ? comfy_convrot_pack4_fused()
-        : false;
+    // PACK_INT4 takes the fused path only on the two architectures whose fused
+    // block-width table exists in convrot_quant_fused_block_threads. The kernels
+    // are bit-identical, so restricting the routing can only cost speed.
+    const bool pack4_takes_fused = comfy_small_igpu() || comfy_is_gfx10();
     if (group_size == 256 && (PACK_INT4 ? pack4_takes_fused : true)) {
         const int block_threads = convrot_pick_fused_block_threads(M, K, in_dtype);
         if (block_threads > 0) {
@@ -1963,7 +1868,7 @@ inline void launch_convrot_quant(
     // device idle, so the G=64 narrowing and the INT4 group-count split are
     // gfx1103-only.
     //
-    // On the 6-WGP 780M, G=64 at 64 threads against 256, interleaved: 1.465x at
+    // On the gfx1103 iGPU, G=64 at 64 threads against 256, interleaved: 1.465x at
     // M=8192/K=640, 1.18x at M=18432/K=1280, and a tie at K=2048. The INT4 split
     // at 256 threads up to twenty groups and 512 past it: 1.09x-1.85x over
     // upstream's width on the shapes above. The block widths change no output
@@ -1979,13 +1884,6 @@ inline void launch_convrot_quant(
         }
     } else {
         block_threads = (group_size == 256 && K >= 512) ? 1024 : 256;
-    }
-    if (const int ov = comfy_convrot_legacy_block_override(); ov > 0) {
-        // convrot_quant_kernel's per-pass loop is `for (gbase = 0; gbase < ngrp;
-        // gbase += gpw)` with gpw = BLOCK_THREADS / G, so a block narrower than G makes
-        // gpw 0 and that loop never terminates -- the sweep above hung the process on
-        // BLOCK=64 at G=256. Clamp instead of accepting, so the override cannot wedge.
-        block_threads = (ov >= group_size) ? ov : group_size;
     }
     switch (block_threads) {
         case 64:

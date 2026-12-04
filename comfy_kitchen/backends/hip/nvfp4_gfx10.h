@@ -24,7 +24,7 @@
 // v_dot2_f32_f16 at a quarter of v_dot4_i32_i8's rate and moves two MACs per
 // instruction against four, so a MAC through the fp16 form costs 8x the dot
 // instructions of the same MAC through the integer form. The end-to-end ratio the
-// two VALU tiles already measure on this 6-CU part is 5.97 against 1.96 TOPS
+// two VALU tiles already measure on this RDNA2 part is 5.97 against 1.96 TOPS
 // (gemm_gfx10.h), which is the same story told in the only units that matter.
 //
 // The integer form gives up the fold-into-the-operand trick, and with it the

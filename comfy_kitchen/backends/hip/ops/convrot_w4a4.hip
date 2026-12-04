@@ -29,29 +29,12 @@ __global__ void unpack_int4_kernel(const int8_t* __restrict__ q, int8_t* __restr
     out[2 * i + 1] = static_cast<int8_t>(hi > 7 ? hi - 16 : hi);
 }
 
-// W4A4 tile selection.
-//
-// These three tiles were never retuned on gfx1103: commit 7247847 only made the
-// choice per-device instead of per-process, and the numbers came from upstream.
-// That is exactly the state the int8 heuristic was in before ck_tools/ck_tile_ab.py,
-// and the comment in gemm_wmma.h is blunt about how that went ("three separate
-// attempts to do better all measured worse"). So these numbers are a **starting
-// point, not a tuned one** -- unlike the int8 heuristic beside them.
-//
-// The knob below is what makes a sweep possible: this launcher calls
-// gemm_wmma_kernel directly rather than going through launch_gemm_wmma, so
-// COMFY_GEMM_WMMA_TILE never reached it and every "the int8 tiles are tuned"
-// measurement said nothing about W4A4. Routing through launch_gemm_wmma_forced
-// reuses the int8 instantiations (they are the same template, only the Mma differs)
-// so a forced tile runs the same kernel the heuristic would have run.
+// W4A4 tile selection. The tiles come from upstream and are a starting point
+// rather than a tuned set.
 template <typename OutT>
 static void launch_w4a4(const uint8_t* A, const uint8_t* B, OutT* C, int M, int N, int K,
                         EpiRowwise epi, hipStream_t stream) {
     const int kbytes = K / 2;
-    if (launch_gemm_wmma_forced<MmaInt4, EpiRowwise, OutT>(A, B, C, M, N, kbytes, N, epi,
-                                                           stream)) {
-        return;
-    }
     if (M >= 512 && N >= 128 && K > N) {
         // The deep-K branch now takes BKB=128 instead of 64, and that is the whole
         // point. gfx11's MmaInt4 has **kStepBytes = 8** (gfx12's is 16), so BKB=64
@@ -64,7 +47,7 @@ static void launch_w4a4(const uint8_t* A, const uint8_t* B, OutT* C, int M, int 
         // LDS against 256x128's 24 KB, which is already over a third of this
         // part's 64 KB, so 256x128 runs few blocks per CU.
         //
-        // Measured on the 6-WGP 780M, interleaved in one process against the old
+        // Measured on the gfx1103 iGPU, interleaved in one process against the old
         // 256x128, output bit-identical in every case (6-10 samples per point):
         //
         //   M=8192  N=2048  K=2048    0.985x  <- shallow: BKB=128's coarser tail
@@ -87,7 +70,7 @@ static void launch_w4a4(const uint8_t* A, const uint8_t* B, OutT* C, int M, int 
         // midpoint of that gap and the measured crossing is there.
         //
         // **Gated to gfx1103, like the int8 arm beside it in gemm_wmma.h.** Every
-        // number above comes from one 6-WGP part, so every other architecture keeps
+        // number above comes from one gfx1103 part, so every other architecture keeps
         // upstream's 256x128x64 unchanged.
         if (comfy_small_igpu() && kbytes >= 2048) {
             constexpr int BM = 64, BN = 64, BKB = 128;

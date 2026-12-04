@@ -1465,27 +1465,16 @@ class TestNVFP4LinearOperations:
             assert nvfp4_mm_has_fast_path("cuda") is True
             assert quantized_mm_has_fast_path("cuda") is False
 
-    @pytest.mark.parametrize("pipe", ["1", "2"])
-    def test_scaled_mm_is_correct_at_both_pipeline_depths(self, pipe, monkeypatch):
-        """COMFY_NVFP4_PIPE selects the K-step pipeline depth, so both must be right.
+    def test_scaled_mm_pipeline_depth_is_correct(self):
+        """The NVFP4 GEMM's fixed two-step K pipeline must compute the matmul.
 
-        They were not. The K-step loop indexed its fragment buffer with
-        ``PIPE == 2 ? (kk & 1) : 0`` and gated the per-step LDS reload behind
-        ``PIPE == 2``, so at depth 1 the buffer kept the fragment the pre-loop load
-        had put there and every MMA in the tile ran the same 16-element dot product.
-        Relative error 2.28 at M=8/N=32/K=128, against 0.0025 at depth 2.
-
-        The tile table then reported depth 1 as a 1.02x loss -- a plausible number for
-        a kernel that was not computing a matmul. That is the shape of the hazard: a
-        tuning knob that changes the schedule can change the ANSWER, and nothing in a
-        timing sweep notices. Hence this is a correctness test over the knob.
+        At depth one the K-step loop reused a single fragment, so every MMA in the
+        tile ran the same 16-element dot product (relative error 2.28 at
+        M=8/N=32/K=128). The depth is now fixed at two; this keeps the shape that
+        exposes a reuse bug under test.
         """
         if not _nvfp4_fused_gemm_available():
             pytest.skip("no fused NVFP4 GEMM on this hardware")
-        monkeypatch.setenv("COMFY_NVFP4_PIPE", pipe)
-        # Read per launch by the launcher (getenv in nvfp4.hip's comfy_nvfp4_pipe),
-        # so no rebuild is needed -- which is what makes a tuning knob reachable from
-        # a test at all, and also what let the wrong answer into a timing sweep.
 
         import comfy_kitchen as ck
 
@@ -1500,7 +1489,7 @@ class TestNVFP4LinearOperations:
         ref = (ck.dequantize_nvfp4(qa, one, bsa, torch.float32)
                @ ck.dequantize_nvfp4(qw, one, bsw, torch.float32).T)
         rel = (got - ref).abs().max().item() / ref.abs().max().item()
-        assert rel < 0.01, f"PIPE={pipe}: relative error {rel:.4f}"
+        assert rel < 0.01, f"relative error {rel:.4f}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

@@ -205,7 +205,7 @@ constexpr int kFp16Pad = 8;
 //     (group_size_m=8) before mapping them to tiles, and this launcher uses the
 //     plain blockIdx mapping. Measured GROUP_M = 1/2/4/8/16 on every real shape:
 //     all within 3% of each other, with the winner different on each shape. The
-//     reason is occupancy: only 6 blocks are resident at a time on 6 CUs, and 6
+//     reason is occupancy: only a few blocks are resident at a time on RDNA2, and a
 //     consecutive blockIdx.x already share one A tile, so there is nothing for a
 //     band to improve. Same for 512-thread geometries (BN or BM 256), which need
 //     2 waves/SIMD's worth of block to be resident and are 1.3-1.7x slower.
@@ -563,7 +563,7 @@ __global__ __launch_bounds__(256) void gemm_fp16_valu_kernel(
     // above could not have come from a build carrying it.
     //
     // Both questions are settled, by measuring the corrected kernel directly on
-    // the 6-CU gfx1035 with the fp16_shape_served gate temporarily lifted. It is
+    // gfx1035 with the fp16_shape_served gate temporarily lifted. It is
     // correct on every shape tried -- rel err ~2.07e-04 (fp32-accumulate noise for
     // an fp16 product) and correlation 1.0000, including all five the old table
     // called WRONG, and including 676 / 784 / 841 / 729 / 5504 blocks, so no block

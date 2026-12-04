@@ -13,9 +13,9 @@
 #include <cstdint>
 #include <cstring>
 
-// True on the small RDNA3 iGPU (Radeon 780M, gfx1103) that the kernel-tuning
+// True on the small RDNA3 iGPU (gfx1103) that the kernel-tuning
 // changes in this tree were measured on. dGPUs keep the upstream defaults:
-// several block-size and dispatch choices tuned against 6 WGPs are a
+// several block-size and dispatch choices tuned against a few-WGP part are a
 // regression on 60-96 CU parts. Host-safe (no device intrinsics), so both the
 // .hip kernels and the dlpack bindings can consult it.
 //
@@ -66,7 +66,7 @@ inline bool comfy_small_igpu() {
 //
 // The family rather than gfx1103 because what a tile table reads off the
 // architecture is the WGP shape (4 SIMDs, 512 VGPRs each, 64 KB of LDS), which is
-// a property of RDNA3 and not of the 780M. Resolved for the launching device,
+// a property of RDNA3 and not of one SKU. Resolved for the launching device,
 // because a box can hold an iGPU and a dGPU at once.
 inline bool comfy_gfx11(int device) {
     constexpr int kMaxDevices = 16;

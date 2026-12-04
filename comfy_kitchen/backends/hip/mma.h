@@ -70,7 +70,7 @@ struct LdsPad16 {
     static constexpr bool kHoistEpi = false;
 };
 
-// The 16-byte pad is a schedule trade measured on the 6-WGP 780M (see
+// The 16-byte pad is a schedule trade measured on the gfx1103 iGPU (see
 // load_frag_b128_aligned), so only that device pass takes it; every other gfx11
 // target keeps upstream's 8-byte pad and the four-scalar fragment read.
 #if defined(COMFY_MMA_GFX1103)

@@ -39,7 +39,7 @@ constexpr int kDTileUpstream = 8;
 
 // The wide tile is not free: it gives B*H*(D/32) blocks instead of B*H*(D/8), so
 // it trades 4x the block count for 4x the work per block. That only pays once
-// there is enough work to keep 6 WGPs busy. Swept N in [77, 12288] at D64 (B=2,
+// there is enough work to keep the device busy. Swept N in [77, 12288] at D64 (B=2,
 // H=10) and D128 (B=2, H=16), interleaved in-process, the 32-channel tile is
 // 0.59x-0.95x (faster) from ~7M V elements up and 0.91x-1.88x (slower) below:
 //

@@ -24,7 +24,7 @@ def fp16_conv3d(
     """
     if zero_border:
         _, _, _, r, s = weight.shape
-        x = functional.pad(x, (s // 2, s // 2, r // 2, r // 2, 0, 0))
+        x = functional.pad(x, ((s - 1) // 2, (s - 1) // 2, (r - 1) // 2, (r - 1) // 2, 0, 0))
     out = functional.conv3d(x, weight, bias, stride=stride)
     out = out if residual is None else out + residual
     return out.contiguous(memory_format=torch.channels_last_3d)  # like the CUDA backend and the fake

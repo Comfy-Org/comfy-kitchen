@@ -435,7 +435,7 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
     // 12582912 + x bit for bit, and the 12582912 * tile_scale each tile contributes
     // is cancelled by o_bias every 8 tiles, which bounds how much of the mantissa
     // small outputs can lose. gfx12 has had this; gfx11 had kBiasPV hard false,
-    // and every number below was measured on the 6-WGP 780M, so only that gfx11
+    // and every number below was measured on the gfx1103 iGPU, so only that gfx11
     // device pass turns it on -- the others keep upstream's false.
     //
     // Both directions of this have been measured on gfx1103, because the obvious
@@ -908,9 +908,11 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
             typename MmaInt8::Frag p_frag[KT];
 #if defined(COMFY_MMA_GFX12)
             uint32_t tile_sum_u32 = 0;
-#else
+#elif defined(COMFY_MMA_GFX1103)
             // Integer sum of the quantized bytes, converted to float once per tile.
             uint32_t tile_sum_u8 = 0;
+#else
+            float tile_sum = 0.0f;
 #endif
 #pragma unroll
             for (int fk = 0; fk < KT; ++fk) {
@@ -922,8 +924,8 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
                 const float negative_m = -tile_m;
                 // A dropped key packs to a zero probability, whatever exp2 made of
                 // its biased score. Zero is the only safe value here: it is what
-                // keeps the key out of the PV product, and because tile_sum below
-                // sums the same bytes, out of the softmax denominator with it.
+                // keeps the key out of the PV product, and out of the softmax
+                // denominator with it.
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const float p =
@@ -947,15 +949,19 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
                     // kDroppedBias), so it quantizes to zero on its own and leaves both
                     // the PV product and tile_sum alone. That is what the sentinel buys.
                     packed[e] = prob_to_u8(p);
+#if !defined(COMFY_MMA_GFX1103)
+                    tile_sum += p;
+#endif
                     // Normalize with the same quantized probabilities the PV matmul
                     // consumes. Summing the float p instead leaves the numerator
                     // rounded to U8 and the denominator not, so even a row whose
                     // values are all equal comes out a few 1e-4 low instead of
-                    // exactly right. The bytes are summed once per tile below, in
-                    // integer.
+                    // exactly right. The bytes are summed once per tile below --
+                    // in integer on the architecture where that measured faster,
+                    // in float elsewhere, keeping upstream's behaviour there.
 #endif
                 }
-#if !defined(COMFY_MMA_GFX12)
+#if defined(COMFY_MMA_GFX1103)
                 // The same eight bytes pack_prob_frag assembles below, summed in
                 // integer rather than through float: a convert and an add per
                 // element become two integer adds and one convert per tile. Exact
@@ -983,7 +989,7 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
             }
 #if defined(COMFY_MMA_GFX12)
             const float tile_sum = static_cast<float>(tile_sum_u32);
-#else
+#elif defined(COMFY_MMA_GFX1103)
             const float tile_sum = static_cast<float>(tile_sum_u8);
 #endif
             d_run[fq] += tile_sum * tile_scale;
@@ -1171,148 +1177,59 @@ extern "C" void launch_sage_int8_attn(
     const auto* ks = static_cast<const float*>(k_scale);
     const auto* vs = static_cast<const float*>(v_scale);
 
-#define SAGE_ATTN_LAUNCH(HD, CK, MM, OUT)                                                        \
-    launch_one<HD, CK, MM, OUT>(qi, ki, vi, static_cast<OUT*>(o), qs, ks, vs, mask,              \
+    // One key tile, 64 keys. The caller's `cta_k` is a schedule hint; every
+    // instantiated tile is 64, so it is ignored.
+    (void)cta_k;
+
+#define SAGE_ATTN_LAUNCH(HD, MM, OUT)                                                            \
+    launch_one<HD, 64, MM, OUT>(qi, ki, vi, static_cast<OUT*>(o), qs, ks, vs, mask,              \
                                 mask_stride_b, mask_stride_h, mask_stride_q, mask_stride_k,      \
                                 mask_dtype_code, batch, qo_len, kv_len, qo_len_padded,           \
                                 num_qo_heads, k_groups_per_head, num_kv_groups, q_stride_b,      \
                                 q_stride_h, k_stride_b, k_stride_h, v_stride_b, v_stride_h,      \
                                 v_stride_d, o_stride_b, o_stride_h, o_stride_n, sm_scale, stream)
 
-    // Key tile width, in instantiated keys per launch. The caller's `cta_k` is
-    // honoured only where a matching tile is built, and ignored otherwise --
-    // tile size is a schedule, not a shape, so an unbuildable request must still
-    // produce a correct result rather than a failed launch.
-    //
-    // The tile is named per `switch` case rather than chosen by a runtime `if`
-    // inside SAGE_ATTN_CTA, and that is not a style preference. A runtime `if`
-    // instantiates **both** branches, so `if (ck >= 128) launch_one<256, 128,
-    // ...>` would compile -- and fail, because at D256 the two LDS tiles want
-    // 128*(256+pad) + 256*(128+pad) = 69,632 B at pad 16 against a 64 KB
-    // workgroup limit. Only D64 and D128 name a 128-key tile. 128 also sits
-    // within 16 KB of the INT32-partial bound the kernel asserts
-    // (128*128*255 = 4,177,920 against 2^22), a second reason it is a narrow
-    // door rather than a default.
-    //
-    // What the wider tile trades: the two LDS tiles go from 19,456 B to 36,864 B,
-    // so resident blocks per CU fall from 3 to 1, while the key loop per block
-    // halves -- same total work, half as many iterations, a third of the
-    // concurrency to hide them behind.
-    //
-    // **Measured: the trade loses.** `COMFY_SAGE_CTA_K=128` selects it, arms
-    // interleaved in one process at H=48/D=128/no mask, one sequence length per
-    // process (four shapes resident in one process moved a single arm by 30-42%
-    // on this part -- the shared-memory page placement, see the GEMM tile
-    // heuristic's note):
-    //
-    //   S= 512  0.997x     S=3072  0.986x
-    //   S=1024  1.028x     S=5120  0.987x
-    //   S=2048  1.001x     S=8192  1.003x
-    //   Krea2:  S=4138 1.009x, S=6186 1.027x, S=9258 1.038x
-    //
-    // Never a win, and at the three sequence lengths Krea2 actually ships it is
-    // consistently worse, by more as S grows. That is the occupancy trade being
-    // charged with interest: the loop gets shorter but there is nothing left
-    // behind it to overlap with, and a longer S means more of the run is spent
-    // in that state.
-    //
-    // This corrects the record on a claim that used to sit here. The note that
-    // 128 "is slower on RDNA, ported and measured" could not have been measured
-    // on this backend, because this file discarded the argument and hardcoded 64
-    // -- the tile was identical in both arms, which is also why the later A/B in
-    // _sage_cta_k came out 0.99x-1.01x. Both were reading a no-op. The
-    // instantiation stays, because that is what makes the number above
-    // re-checkable, and because a discarded schedule argument is how this arm
-    // went dead in the first place.
-#define SAGE_ATTN_CTA(HD, CK, MM, OUT) SAGE_ATTN_LAUNCH(HD, CK, MM, OUT)
+#define SAGE_ATTN_CTA(HD, MM, OUT) SAGE_ATTN_LAUNCH(HD, MM, OUT)
 
-#define SAGE_ATTN_OUT(HD, CK, MM)                                                                 \
+#define SAGE_ATTN_OUT(HD, MM)                                                                    \
     do {                                                                                         \
         if (output_dtype_code == 1) {                                                            \
-            SAGE_ATTN_CTA(HD, CK, MM, __half);                                                  \
+            SAGE_ATTN_CTA(HD, MM, __half);                                                       \
         } else {                                                                                 \
-            SAGE_ATTN_CTA(HD, CK, MM, __bf16);                                                  \
+            SAGE_ATTN_CTA(HD, MM, __bf16);                                                       \
         }                                                                                        \
     } while (0)
 
-#define SAGE_ATTN_MASK(HD, CK)                                                                   \
+#define SAGE_ATTN_MASK(HD)                                                                       \
     do {                                                                                         \
         if (mask != nullptr && mask_dtype_code == 8) {                                           \
-            if (qo_len <= 256) { SAGE_ATTN_OUT(HD, CK, MaskMode::kPreparedDenseBF16Short); }     \
-            else { SAGE_ATTN_OUT(HD, CK, MaskMode::kPreparedDenseBF16); }                        \
+            if (qo_len <= 256) { SAGE_ATTN_OUT(HD, MaskMode::kPreparedDenseBF16Short); }           \
+            else { SAGE_ATTN_OUT(HD, MaskMode::kPreparedDenseBF16); }                                      \
         } else if (mask != nullptr && mask_dtype_code == 9) {                                    \
-            if (qo_len <= 256) { SAGE_ATTN_OUT(HD, CK, MaskMode::kPreparedDenseF16Short); }      \
-            else { SAGE_ATTN_OUT(HD, CK, MaskMode::kPreparedDenseF16); }                         \
-        } else if (mask != nullptr && mask_dtype_code == 7) {                                    \
-            SAGE_ATTN_OUT(HD, CK, MaskMode::kPreparedDenseBool);                                \
+            if (qo_len <= 256) { SAGE_ATTN_OUT(HD, MaskMode::kPreparedDenseF16Short); }            \
+            else { SAGE_ATTN_OUT(HD, MaskMode::kPreparedDenseF16); }                                       \
+        } else if (mask != nullptr && mask_dtype_code == 7) {                                           \
+            SAGE_ATTN_OUT(HD, MaskMode::kPreparedDenseBool);                                      \
         } else if (mask != nullptr && mask_dtype_code == 5) {                                    \
-            SAGE_ATTN_OUT(HD, CK, MaskMode::kPreparedDense);                                    \
+            SAGE_ATTN_OUT(HD, MaskMode::kPreparedDense);                                          \
         } else if (mask != nullptr && mask_dtype_code == 4) {                                    \
-            SAGE_ATTN_OUT(HD, CK, MaskMode::kPreparedKey);                                      \
+            SAGE_ATTN_OUT(HD, MaskMode::kPreparedKey);                                            \
         } else if (mask != nullptr) {                                                            \
             if (HD <= 128 && (mask_stride_q == 0 || qo_len == 1) && qo_len <= 256 &&              \
                 kv_len > 64 && kv_len <= kMaxDirectKeyLength) {                                 \
-                SAGE_ATTN_OUT(HD, CK, MaskMode::kDirectKey);                                    \
+                SAGE_ATTN_OUT(HD, MaskMode::kDirectKey);                                         \
             } else {                                                                            \
-                SAGE_ATTN_OUT(HD, CK, MaskMode::kCustom);                                       \
+                SAGE_ATTN_OUT(HD, MaskMode::kCustom);                                            \
             }                                                                                   \
         } else {                                                                                 \
-            SAGE_ATTN_OUT(HD, CK, MaskMode::kNone);                                             \
+            SAGE_ATTN_OUT(HD, MaskMode::kNone);                                                  \
         }                                                                                        \
     } while (0)
 
-    // The tile width is named per case, not branched on inside SAGE_ATTN_CTA,
-    // and D256 has no 128-key instantiation to name at all.
-    //
-    // **Unmasked only.** The masked path is not merely slower at CTA_K=128, it is
-    // wrong: the mask is staged per key tile into `row_words[32 * TilesPerBlock]`
-    // and read back as `key_mask[num_iters * CTA_K + iter]`, and that staging is
-    // sized for the 64-key schedule, so doubling CTA_K walks off it. Measured
-    // against a float softmax reference at H=4/D128/S=100 with a zero bias, worst
-    // relative error 7.2e-01 against 1.3e-02 for the 64-key tile -- wrong, not
-    // imprecise. The unmasked path at the same shapes is exact against 64
-    // (identical max error 2.06e-03 at S=100 and 2.57e-03 at S=256, and the same
-    // int8 quantisation error at S=4138), so the defect is the mask staging and
-    // not the tile.
-    //
-    // That is also why the CUDA gate this mirrors was scoped to unmasked keys to
-    // begin with. Repairing the masked staging is a real change to the schedule
-    // and wants its own measurement; it is not folded into a tile that does not
-    // pay for itself in the first place.
-    //
-    // The wide branch names `kNone` directly rather than going through
-    // SAGE_ATTN_MASK. `wide` already requires mask == nullptr, and every arm of
-    // that macro tests `mask != nullptr` first, so the expansion here was
-    // identically kNone -- while still *instantiating* all ten mask modes at 128
-    // keys, for both output dtypes and both head dims: 40 kernels of which 4 can
-    // ever launch. Naming the one that runs drops 36, and the code object and the
-    // compile time with them.
-    //
-    // Worth being precise about what that does and does not buy. It is **not** a
-    // compile-time guard: `mask` is a runtime pointer, so if someone later relaxes
-    // `wide` to admit masked calls this still compiles -- and so did the version
-    // before it. In that hypothetical this names kNone and the kernel ignores the
-    // mask, where the old expansion would have named a masked variant that reads
-    // past its staging. Both are silently wrong; neither stops the build. What the
-    // change buys is size, and a reader who can see that kNone is the only thing
-    // built at 128 instead of inferring it from a macro ten branches wide.
-    const bool wide = cta_k >= 128 && mask == nullptr;
     switch (head_dim) {
-        case 64:
-            if (wide) {
-                SAGE_ATTN_OUT(64, 128, MaskMode::kNone);
-            } else {
-                SAGE_ATTN_MASK(64, 64);
-            }
-            break;
-        case 128:
-            if (wide) {
-                SAGE_ATTN_OUT(128, 128, MaskMode::kNone);
-            } else {
-                SAGE_ATTN_MASK(128, 64);
-            }
-            break;
-        case 256: SAGE_ATTN_MASK(256, 64); break;
+        case 64: SAGE_ATTN_MASK(64); break;
+        case 128: SAGE_ATTN_MASK(128); break;
+        case 256: SAGE_ATTN_MASK(256); break;
         default:
             throw std::runtime_error("sage int8 attention: unsupported head_dim " +
                                      std::to_string(head_dim));

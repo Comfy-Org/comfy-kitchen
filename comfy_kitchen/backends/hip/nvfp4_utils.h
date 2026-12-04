@@ -1,4 +1,4 @@
-﻿// SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
 // NVFP4 (E2M1) codec shared by the quantizer, the dequantizer and both scaled
@@ -15,7 +15,7 @@
 //          nvfp4_scale_offset below.
 //
 // Decoding a nibble is a table read rather than arithmetic, and that is a
-// performance decision, not a stylistic one. Measured on the 6-WGP gfx1103 this
+// performance decision, not a stylistic one. Measured on gfx1103 this
 // tree targets: ~21 VALU instructions per byte of weight are available at the
 // measured 72 GB/s streaming rate (24 SIMDs at ~2.0 GHz), and a weight byte is
 // two elements. Assembling the float from the code's bits -- sign shift, exponent
@@ -313,7 +313,7 @@ __forceinline__ __device__ void e2m1x16_to_half_scaled(const uint4 packed,
 // does two MACs per instruction against four, so one MAC through the fp16 form
 // costs 8x the dot instructions of one through the integer form. That is the same
 // ratio the measured int8 and fp16 VALU tiles show end to end (5.97 against 1.96
-// TOPS on this 6-CU part, gemm_gfx10.h).
+// TOPS on this RDNA2 part, gemm_gfx10.h).
 //
 // The scale is what the integer form gives up, and it gives it up exactly once per
 // 16-element block: the 4-element products v_dot4_i32_i8 forms never straddle a

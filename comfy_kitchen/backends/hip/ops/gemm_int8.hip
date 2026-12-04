@@ -83,7 +83,7 @@ static void launch_int8(const int8_t* A, const int8_t* B, OutT* C, int M, int N,
         //
         // One block per tile, never a persistent walk. The persistent variant
         // this replaces was 1.14x-1.80x slower on every shape measured on the
-        // 6-CU gfx1035 (256^3 .. 4096x4096x8192), because a fixed grid of
+        // gfx1035 (256^3 .. 4096x4096x8192), because a fixed grid of
         // min(tiles, wgps * blocks_per_cu) gives the hardware's own block
         // scheduler no tiles to overlap: consecutive tiles run back to back on
         // one CU with a barrier between them. Letting the scheduler stream the

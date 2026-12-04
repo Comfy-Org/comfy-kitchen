@@ -175,27 +175,22 @@ class TestQuantizedCUDAGraph:
             static_output = model(static_input)
         stream.synchronize()
 
-        # Replay on the **default** stream, not the side stream used for capture.
         # On ROCm a graph replayed from a non-default stream does not observe writes
-        # made to the captured input buffer after capture: `static_input.copy_()` lands,
-        # the tensor still holds the new data afterwards, and the output comes back
-        # bit-for-bit identical to the first replay's. So the assertion below failed
-        # for all three layouts, deterministically.
-        #
-        # This is not about the quantized ops. A bare
-        # `torch.nn.functional.linear(x, w)` with no quantization behaves the same way,
-        # and a sweep over the (capture stream, replay stream, warmup stream)
-        # combinations gives a clean split: every combination that replays on the side
-        # stream fails and every one that replays on the default stream passes
-        # (5/5 each, both with and without quantization). PyTorch's
-        # `CUDAGraph.replay` docstring does not state this requirement, so the upstream
-        # form of this test cannot pass on this runtime as written.
-        #
+        # made to the captured input buffer after capture: `static_input.copy_()`
+        # lands, the tensor still holds the new data afterwards, and the output comes
+        # back bit-for-bit identical to the first replay's. So replay on the default
+        # stream there. NVIDIA keeps upstream's side-stream replay.
         # Reproduce with benchmark_attn/verify_cudagraph_fix.py.
+        hip = getattr(torch.version, "hip", None) is not None
 
         # Get initial output
-        graph.replay()
-        torch.cuda.synchronize()
+        if hip:
+            graph.replay()
+            torch.cuda.synchronize()
+        else:
+            with torch.cuda.stream(stream):
+                graph.replay()
+            stream.synchronize()
         output1 = static_output.clone()
 
         # Update static input and replay
@@ -203,8 +198,13 @@ class TestQuantizedCUDAGraph:
         new_data = torch.randn_like(static_input) * 10.0
         static_input.copy_(new_data)
 
-        graph.replay()
-        torch.cuda.synchronize()
+        if hip:
+            graph.replay()
+            torch.cuda.synchronize()
+        else:
+            with torch.cuda.stream(stream):
+                graph.replay()
+            stream.synchronize()
         output2 = static_output.clone()
 
         # Outputs should differ since input changed
@@ -233,7 +233,8 @@ class TestQuantizedCompile:
         # Comparing a compiled FP8 output against eager at rtol=1e-3 only means
         # anything when both sides run the same scaled GEMM. See
         # _scaled_mm_available for the measurement behind this.
-        if "FP8" in model.layout_cls and not _scaled_mm_available():
+        if (getattr(torch.version, "hip", None) is not None
+                and "FP8" in model.layout_cls and not _scaled_mm_available()):
             pytest.skip("no native FP8 scaled GEMM; eager and inductor disagree "
                         "by a few bf16 ULP with no tolerance that separates it "
                         "from a real regression")

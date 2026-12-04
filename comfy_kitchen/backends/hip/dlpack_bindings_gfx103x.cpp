@@ -355,7 +355,7 @@ void gfx103x_qk_int8_sv_attn(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray
         // and the whole context dies with an illegal memory access, at a
         // synchronize the caller has no reason to connect to this call.
         //
-        // Measured on the 6-CU gfx1035: packed Q with an empty q_scale faults
+        // Measured on gfx1035: packed Q with an empty q_scale faults
         // (hipErrorIllegalAddress) while the same call with a [batch, heads, groups]
         // scale returns finite values. The rank check above cannot see this, since
         // there is no rank to be wrong on an empty buffer, and check_launch cannot

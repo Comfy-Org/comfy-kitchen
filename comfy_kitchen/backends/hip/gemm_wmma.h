@@ -391,109 +391,11 @@ TileStager<BM, BKB, kThreads, kPad, COALESCED_STAGING> sa;
 }
 
 // ---------------------------------------------------------------------------
-// Experiment knob: force a tile, bypassing the heuristic below.
-//
-// COMFY_GEMM_WMMA_TILE=BM,BN,BKB,WARPS_M,WARPS_N,TM,TN
-//
-// This exists only so one process can interleave every candidate against the
-// heuristic under the same clocks. A rebuild-per-candidate sweep cannot be
-// trusted on this device: the first GEMM after a rebuild runs on cold clocks
-// (measured 1.9x), which is larger than the effects being chased. Read on every
-// launch, like the ConvRot block overrides. Unset means the tuned heuristic.
-struct GemmTileOverride {
-    int bm, bn, bkb, wm, wn, tm, tn;
-};
-
-inline GemmTileOverride comfy_gemm_wmma_tile_override() {
-    const char* s = getenv("COMFY_GEMM_WMMA_TILE");
-    if (!s || !*s) return GemmTileOverride{0, 0, 0, 0, 0, 0, 0};
-    int v[7] = {0, 0, 0, 0, 0, 0, 0};
-    const char* p = s;
-    for (int i = 0; i < 7; ++i) {
-        char* end = nullptr;
-        v[i] = static_cast<int>(strtol(p, &end, 10));
-        if (end == p || v[i] <= 0) return GemmTileOverride{0, 0, 0, 0, 0, 0, 0};
-        p = (*end == ',') ? end + 1 : end;
-        if (*end != ',') {
-            if (i != 6) return GemmTileOverride{0, 0, 0, 0, 0, 0, 0};
-        }
-    }
-    return GemmTileOverride{v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
-}
-
-// Launch a forced tile. Only the combinations the sweep needs are instantiated;
-// **an unlisted tile returns false and the caller silently runs the heuristic**, so a
-// sweep that asks for something not instantiated measures the heuristic and reads
-// exactly like "that tile does not matter". The instantiations below are therefore
-// the list a sweep may use.
-//
-// The outcome on this part (gfx1103, one process, every candidate interleaved with
-// the heuristic, 11 production shapes): the heuristic is 0.99x-1.04x of the best
-// forced tile on every one of them, so the three failures to beat it above still
-// stand. The one real exception was 128x128x128 on 256 threads (WARPS_M=4,
-// WARPS_N=2), which measured 0.77x at K=4096 and 0.94x at K=4096/N=8192 and
-// 1.02x-1.04x on every other K -- and **no Anima or SDXL shape has K=4096**, so
-// there is nothing here to take. Two further candidates (128x256x128, and the
-// 256x128 / 256x256 tiles) showed 0.94x on one shape each and did not reproduce
-// across runs: exactly the trap the interleaved A/B exists to catch.
-template <typename Mma, typename Epi, typename OutT, typename ASrc = const uint8_t*>
-inline bool launch_gemm_wmma_forced(const ASrc& A, const uint8_t* B, OutT* C, int M, int N,
-                                    int kbytes, int ldc, Epi epi, hipStream_t stream) {
-    const GemmTileOverride o = comfy_gemm_wmma_tile_override();
-    if (o.bm == 0) return false;
-#define CK_LAUNCH_WMMA_TILE(BM, BN, BKB, WM, WN, TM, TN)                                    \
-    if (o.bm == BM && o.bn == BN && o.bkb == BKB && o.wm == WM && o.wn == WN &&            \
-        o.tm == TM && o.tn == TN) {                                                         \
-        dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);                                   \
-        gemm_wmma_kernel<Mma, Epi, OutT, BM, BN, BKB, WM, WN, TM, TN, ASrc>                 \
-            <<<grid, WM * WN * kWave, 0, stream>>>(A, B, C, M, N, kbytes, ldc, epi);       \
-        return true;                                                                       \
-    }
-    // The heuristic's own tiles, so a forced run reproduces it exactly.
-    CK_LAUNCH_WMMA_TILE(128, 128, 128, 4, 4, 2, 2)
-    CK_LAUNCH_WMMA_TILE(128, 128, 64, 4, 4, 2, 2)
-    CK_LAUNCH_WMMA_TILE(64, 64, 128, 2, 2, 2, 2)
-    CK_LAUNCH_WMMA_TILE(64, 64, 64, 2, 2, 2, 2)
-    CK_LAUNCH_WMMA_TILE(128, 128, 128, 4, 2, 2, 4)
-    CK_LAUNCH_WMMA_TILE(128, 128, 64, 4, 2, 2, 4)
-    // convrot_w4a4's own tiles. That launcher used to bypass this function and
-    // call gemm_wmma_kernel itself, so COMFY_GEMM_WMMA_TILE could not express
-    // "run W4A4 the way it ran before this change" and the A/B had no control arm.
-    // It routes through here now, so its tiles belong in the table for the same
-    // reason the six above do. Not free for the 8-bit policies -- this is a new
-    // instantiation for them -- but a tile that cannot be named cannot be tested.
-    CK_LAUNCH_WMMA_TILE(256, 128, 64, 4, 2, 4, 4)
-    // Wider / narrower tiles and shallow K-steps, the shapes the sweep asks about.
-    CK_LAUNCH_WMMA_TILE(256, 128, 128, 4, 4, 4, 2)
-    CK_LAUNCH_WMMA_TILE(256, 128, 64, 4, 4, 4, 2)
-    CK_LAUNCH_WMMA_TILE(128, 256, 128, 4, 4, 2, 4)
-    CK_LAUNCH_WMMA_TILE(128, 256, 64, 4, 4, 2, 4)
-    CK_LAUNCH_WMMA_TILE(256, 256, 64, 4, 4, 4, 4)
-    CK_LAUNCH_WMMA_TILE(64, 128, 64, 2, 4, 2, 2)
-    CK_LAUNCH_WMMA_TILE(128, 64, 64, 4, 2, 2, 2)
-    // BKB=32 needs ROWS*2 chunks to cover THREADS, so only the 128-thread tiles fit.
-    CK_LAUNCH_WMMA_TILE(64, 64, 32, 2, 2, 2, 2)
-    CK_LAUNCH_WMMA_TILE(64, 128, 32, 2, 2, 2, 4)
-    // LDS bytes per MMA: a fragment read costs one 16-byte LDS per lane, and it
-    // feeds TN (A) or TM (B) MMAs, so the ratio is 32 * (TM + TN) / (TM * TN)
-    // bytes per MMA -- 512 at TM=TN=2 and 256 at TM=TN=4. If the inner loop is
-    // LDS-bandwidth bound rather than matrix bound, TM=TN=4 at the same 128x128
-    // tile is the tile to beat the default with; these four rows are what asks
-    // the question on a 128-thread and a 256-thread grid, at both BKB values.
-    CK_LAUNCH_WMMA_TILE(128, 128, 128, 2, 2, 4, 4)
-    CK_LAUNCH_WMMA_TILE(128, 128, 64, 2, 2, 4, 4)
-    CK_LAUNCH_WMMA_TILE(128, 128, 128, 2, 4, 4, 2)
-    CK_LAUNCH_WMMA_TILE(128, 128, 64, 2, 4, 4, 2)
-#undef CK_LAUNCH_WMMA_TILE
-    return false;
-}
-
-// ---------------------------------------------------------------------------
 // Tile selection, shared by the fp8 and int8 launchers.
 // ---------------------------------------------------------------------------
 //
 // Do not retune these numbers without re-running the sweeps in ck_tools/; three
-// separate attempts to do better all measured worse on the 6-WGP 780M, and the
+// separate attempts to do better all measured worse on the gfx1103 iGPU, and the
 // kernel is at the machine's limit rather than short of one. All three used
 // ck_tools/ck_tile_ab.py, which A/Bs every candidate against this heuristic in a
 // single process with forward *and* reverse rotation (the first candidate in a
@@ -604,9 +506,6 @@ inline int resident_blocks() {
 template <typename Mma, typename Epi, typename OutT, typename ASrc = const uint8_t*>
 void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbytes,
                       int ldc, Epi epi, hipStream_t stream, GemmPolicy policy = {}) {
-    if (launch_gemm_wmma_forced<Mma, Epi, OutT, ASrc>(A, B, C, M, N, kbytes, ldc, epi, stream)) {
-        return;
-    }
     const int wgps = device_wgp_count();
     const int blocks_128 = ((M + 127) / 128) * ((N + 127) / 128);
 
@@ -616,7 +515,7 @@ void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbyte
     // The padded-area test below is **gfx1103-only**, for the same reason the tile
     // branch underneath it is: 64x64 halves the arithmetic intensity, so whether the
     // padding it saves outweighs that depends on how many workgroups there are to
-    // interleave -- and that was measured on 6, not on the 8-96 WGP parts. Keeping it
+    // interleave -- and that was measured on a few-WGP part, not on the 8-96 WGP parts. Keeping it
     // gated means every other architecture sees upstream's `M <= 64 || N <= 64`
     // unchanged, which is the only claim backed by a measurement on all of them.
     //
@@ -640,17 +539,17 @@ void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbyte
 
 
     // The gfx1103-only branch, keyed on the architecture rather than a WGP
-    // threshold: low-WGP devices (6 WGPs on a 780M, 8 on a 680M) have too few
+    // threshold: low-WGP devices (few-WGP gfx1103 parts) have too few
     // workgroup processors to interleave many small blocks, so a 16-wave
     // 512-thread block that hides WMMA latency within the block wins. Deeper K
     // amortizes the BKB=128 tile's LDS round trips; shallower K runs faster with
-    // BKB=64 on the 512-thread grid (measured on the 6-WGP 780M: the
+    // BKB=64 on the 512-thread grid (measured on the gfx1103 iGPU: the
     // Anima/SDXL K<=2048..2880 shapes prefer 128x128 BKB64 16w, while K=8192
     // (kbytes 16384) wants 128x128 BKB128 16w -- which is the split both arms
     // below make).
     //
     // Every other architecture falls through to the upstream heuristic below:
-    // the branch above was tuned against 6 WGPs and is a regression elsewhere.
+    // the branch above was tuned against a few-WGP part and is a regression elsewhere.
     //
     // Do not retune the 8-bit arm (the `kbytes >= 4096` chain below) on K alone.
     // An attempt to route int8 K in [2048, 5120] to the 64x64 BKB128 tile looked
@@ -674,7 +573,7 @@ void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbyte
             // This arm used to be written `Mma::kStepBytes >= 32`, which the host
             // pass can never satisfy (see GemmPolicy), so **it had never run**:
             // every fp16/bf16 GEMM on this iGPU went down the 8-bit arm and took
-            // the 128x128x64 grid. Measured on the 6-WGP 780M, fp16 shapes
+            // the 128x128x64 grid. Measured on the gfx1103 iGPU, fp16 shapes
             // interleaved in one process against the tile that arm would have
             // picked (128x128x64 on the 16-wave grid), 60 iterations per sample so
             // a sub-2 ms GEMM is not read off launch overhead, 11 rounds. The
@@ -713,7 +612,7 @@ void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbyte
             // two MMAs to hide behind; 4x4 gives it four, and at this depth the
             // LDS traffic is a measurable share of the loop.
             //
-            // Measured on the 6-WGP 780M, every candidate interleaved with this
+            // Measured on the gfx1103 iGPU, every candidate interleaved with this
             // heuristic in one process, output bit-identical on all 8 shapes:
             // Krea2 (int8 convrot gs=256) 0.91x-0.96x, Anima mlp1/mlp2 (K=5120)
             // 0.94x-0.95x, SDXL mlp2 (K=5120) 0.94x, and 0.907x-0.970x over
@@ -727,7 +626,7 @@ void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbyte
             // and dropping either one is how the shallow-K regression gets back in.
             //
             // **gated to gfx1103, like the whole branch.** Every number above
-            // comes from one 6-WGP part.
+            // comes from one gfx1103 part.
             //
             // Do not re-tune this on occupancy grounds: matrix density comes
             // first. Counting the innermost K loop's instructions out of

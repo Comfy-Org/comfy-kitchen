@@ -6,7 +6,7 @@
 //
 // The destination's inner dimension is the source's outer one, so a plain copy
 // writes one element at a time into a 32-byte sector it cannot share with a
-// neighbour. Measured on the 6-WGP 780M, a 268 MB copy in this direction runs
+// neighbour. Measured on the gfx1103 iGPU, a 268 MB copy in this direction runs
 // at 2.3 GB/s against 58.7 GB/s the other way round: a scattered write cannot
 // be combined, a scattered read can still fill the sector it pulled.
 //

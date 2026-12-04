@@ -883,18 +883,17 @@ def _rel_err(got, ref) -> float:
     return ((got - ref).abs().max() / ref.abs().max().clamp(min=1e-9)).item()
 
 
-def _fp16_shape_served(m, n, k) -> bool:
+def _fp16_shape_served(hip, m, n, k) -> bool:
     """Mirror fp16_shape_served() in backends/hip/ops/gemm_fp16.hip.
 
     The envelope is architecture-dependent: only the gfx1103 iGPU keeps the
     shallow-K and huge-M shapes on WMMA (the vendor GEMM loses there, measured
-    4.5-6 TF vs 7-10 TF on its 6 WGPs). Every other GPU keeps upstream's
+    4.5-6 TF vs 7-10 TF). Every other GPU keeps upstream's
     envelope and hands those shapes to the vendor GEMM.
     """
     if k % 8 != 0 or n % 8 != 0:
         return False
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if props.gcnArchName.split(":")[0] == "gfx1103":
+    if hip._is_small_igpu():
         return True
     return k > 4096 and m <= 8192
 
@@ -943,7 +942,7 @@ def test_fp16_linear_matches_fp32_reference(hip, monkeypatch, m, n, k, with_bias
     if with_residual:
         ref = r.float() + rs.float() * ref
 
-    assert calls == [_fp16_shape_served(m, n, k)]
+    assert calls == [_fp16_shape_served(hip, m, n, k)]
     assert got.dtype == torch.float16 and got.shape == (m, n)
     # fp32 accumulation: only the fp16 operands and the stored result are rounded
     assert _rel_err(got, ref) < 5e-3
@@ -1885,7 +1884,7 @@ def _assert_requant_close_up_to_eager_convrot(out, ref, w, group_size, dtype):
 
     Which side is right is not a matter of opinion, and this asserts it rather than
     assuming it: measured over 36 (dtype, group_size, shape) combinations on the
-    6-WGP 780M, the kernel's s_channel sits within **1.126e-07** of an exactly
+    gfx1103 iGPU, the kernel's s_channel sits within **1.126e-07** of an exactly
     accumulated rotation -- 89x inside rtol=1e-5 -- while against eager's own
     rotation it differs by up to **1.050e-04** on up to **3.13%** of elements. Those
     three numbers are the envelope below; the exact-rotation figure is the reason the
