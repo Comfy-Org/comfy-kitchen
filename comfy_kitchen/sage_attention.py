@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 
 import torch
@@ -716,7 +717,9 @@ def int8_attention(
 
 # Multi-GPU: same device pin as backends/hip, for the launches this module makes
 # itself (mask preparation, the sage path).
-if _hip_backend is not None and hasattr(_hip_backend, "_xdev_pinned"):
+if (os.getenv("COMFY_KITCHEN_XDEV_PIN", "1") != "0"
+        and _hip_backend is not None
+        and hasattr(_hip_backend, "_xdev_pinned")):
     try:
         if _hip_backend._device_pin_can_matter():
             for _n in ("_int8_attention_cuda", "prequantize_int8_attention",

@@ -5783,18 +5783,37 @@ _register()
 # One visible device: nothing is wrapped. COMFY_KITCHEN_XDEV_PIN=0 disables it.
 # Not covered: int8_decode.py's KV-cache decode classes.
 def _xdev_first_cuda_index(args, kwargs):
+    seen = set()
+
+    def scan(value):
+        if isinstance(value, torch.Tensor):
+            return value.device.index if value.is_cuda else None
+        if isinstance(value, (list, tuple, dict)):
+            if id(value) in seen:
+                return None
+            seen.add(id(value))
+            items = value.values() if isinstance(value, dict) else value
+            for item in items:
+                idx = scan(item)
+                if idx is not None:
+                    return idx
+            return None
+        if hasattr(value, "__dataclass_fields__") and id(value) not in seen:
+            seen.add(id(value))
+            for field in value.__dataclass_fields__:
+                idx = scan(getattr(value, field, None))
+                if idx is not None:
+                    return idx
+        return None
+
     for a in args:
-        if isinstance(a, torch.Tensor):
-            if a.is_cuda:
-                return a.device.index
-        elif hasattr(a, "__dataclass_fields__"):
-            for f in a.__dataclass_fields__:
-                v = getattr(a, f, None)
-                if isinstance(v, torch.Tensor) and v.is_cuda:
-                    return v.device.index
+        idx = scan(a)
+        if idx is not None:
+            return idx
     for a in kwargs.values():
-        if isinstance(a, torch.Tensor) and a.is_cuda:
-            return a.device.index
+        idx = scan(a)
+        if idx is not None:
+            return idx
     return None
 
 
