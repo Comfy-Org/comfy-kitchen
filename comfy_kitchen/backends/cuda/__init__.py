@@ -3200,8 +3200,8 @@ def sol_key_order(
     # [H, rows, D] views of one batch item: no [BH, T, D] copy of the keys
     head_rows = lambda x, b, step: x[b, start::step].transpose(0, 1)   # noqa: E731
     step = max(1, n // _SOL_GROUP_BASIS_ROWS)
-    w = _feature_basis(torch.cat([head_rows(q, b, step) for b in range(batch)]).float(),
-                       torch.cat([head_rows(k, b, step) for b in range(batch)]).float(), r).to(k.dtype)
+    w = _feature_basis(lambda: torch.cat([head_rows(q, b, step) for b in range(batch)]).float(),
+                       lambda: torch.cat([head_rows(k, b, step) for b in range(batch)]).float(), r).to(k.dtype)
     feat = torch.empty(bh, n + 1, r, dtype=k.dtype, device=dev)
     for b in range(batch):
         torch.bmm(head_rows(k, b, 1), w[b * h:(b + 1) * h], out=feat[b * h:(b + 1) * h, :n])
@@ -3211,19 +3211,25 @@ def sol_key_order(
     return order.view(batch, h, t)
 
 
-def _feature_basis(qs: torch.Tensor, ks: torch.Tensor, r: int) -> torch.Tensor:
+def _feature_basis(qs, ks, r: int) -> torch.Tensor:
     """``[BH, D, r]`` map from rows to grouping features: the Cholesky factor
     of the query sample's covariance times the top-r principal directions of
-    the key sample's unit features. qs, ks: ``[BH, rows, D]`` fp32."""
+    the key sample's unit features. qs, ks: callables returning their
+    ``[BH, rows, D]`` fp32 sample as a tensor of its own; each sample is built,
+    reduced in place and released before the next, so the two never coexist."""
+    qs = qs()
     d = qs.shape[-1]
-    qs = qs - qs.mean(1, keepdim=True)
+    qs -= qs.mean(1, keepdim=True)
     m2 = torch.bmm(qs.transpose(1, 2), qs) / qs.shape[1]
+    del qs
     # floor: a head with constant queries (zero covariance) gets the identity metric
     ridge = (1e-3 * m2.diagonal(dim1=1, dim2=2).mean(-1)).clamp_min(1e-12)
-    m2 = m2 + ridge[:, None, None] * torch.eye(d, device=qs.device)
+    m2 = m2 + ridge[:, None, None] * torch.eye(d, device=m2.device)
     chol = torch.linalg.cholesky_ex(m2)[0]
-    xs = torch.nn.functional.normalize(torch.bmm(ks, chol), dim=-1)
+    xs = torch.bmm(ks(), chol)
+    xs /= xs.norm(2.0, -1, keepdim=True).clamp_min(1e-12)   # unit rows
     gram = torch.bmm(xs.transpose(1, 2), xs)
+    del xs
     try:
         vec = torch.linalg.eigh(gram)[1]
     except torch.linalg.LinAlgError:   # fp32 can fail to converge when a head's keys span few directions
@@ -3255,7 +3261,9 @@ def _group_rows(feat: torch.Tensor) -> torch.Tensor:
             mean = xsm.sum(1)
             gram = torch.bmm(xsm.transpose(1, 2), xsm) - (mean[:, :, None] * mean[:, None, :]) / cnt
             dirs = torch.linalg.eigh(gram)[1][:, :, -nd:].flip(-1)
-            projs = torch.bmm(xg, dirs.to(xg.dtype)).float().mul_(_SOL_GROUP_SCORE_MAX)
+            projs = torch.bmm(xg, dirs.to(xg.dtype))
+            del xg   # gone before the scores widen to fp32
+            projs = projs.float().mul_(_SOL_GROUP_SCORE_MAX)
             projs = projs.clamp_(-_SOL_GROUP_SCORE_MAX, _SOL_GROUP_SCORE_MAX).to(torch.int16)
             score = projs[:, :, 0].masked_fill(perm.view(-1, w) == n, _SOL_GROUP_SCORE_MAX + 1)
             for j in range(1, nd):  # the children split on this node's next directions
@@ -3263,7 +3271,7 @@ def _group_rows(feat: torch.Tensor) -> torch.Tensor:
                 by_row.scatter_(1, perm, projs[:, :, j].reshape(bh, total))
                 by_row[:, n] = _SOL_GROUP_SCORE_MAX + 1                     # padding sorts last
                 carried.append(by_row)
-            del xg, xsm, gram, projs
+            del xsm, gram, projs
         else:
             score = carried.pop(0).gather(1, perm).view(-1, w)
         perm = perm.view(-1, w).gather(1, score.argsort(1)).view(bh, total)
@@ -3298,14 +3306,15 @@ def _key_order_from_carriers(ws, staging, p, kmean, t, h, start):
     qsc = ws[p["qs"]:p["qs"] + t * h * 4].view(torch.float32).view(t, h)[start:tfull:step]
     km = torch.empty_like(kmean)
     km[:, _perm_d_index(dev)] = kmean   # stored channel order
-    w = _feature_basis((q8.float() * qsc.unsqueeze(-1)).transpose(0, 1),
-                       k8[:, ::step].float() * ks[:, ::step, None] + km[:, None], r)
+    w = _feature_basis(lambda: q8.float().mul_(qsc.unsqueeze(-1)).transpose(0, 1),
+                       lambda: k8[:, ::step].float().mul_(ks[:, ::step, None]).add_(km[:, None]), r)
     # features = unit rows of (k8 ks + kmean) W in-kernel: W's columns as int8 rows + scales, kmean W as an offset
     wt = w.transpose(1, 2).contiguous()
     dsc = (wt.abs().amax(-1) / 127.0).clamp_min(1e-20)
     dir8 = torch.round(wt / dsc.unsqueeze(-1)).to(torch.int8)
     doff = torch.bmm(km.unsqueeze(1), w).squeeze(1).contiguous()
-    feat = torch.empty(h, n + 1, r, dtype=torch.bfloat16, device=dev)
+    # the feature table borrows the V^T slot, which nothing reads or writes before sol_attn_reorder
+    feat = ws[p["vTi"]:p["vTi"] + h * (n + 1) * r * 2].view(torch.bfloat16).view(h, n + 1, r)
     _C.sol_group_features(_wrap_for_dlpack(staging), _wrap_for_dlpack(dir8), _wrap_for_dlpack(dsc), _wrap_for_dlpack(doff),
                           _wrap_for_dlpack(feat), 1, t, h, start // 64, n // 64,
                           torch.cuda.current_stream(dev).cuda_stream)
