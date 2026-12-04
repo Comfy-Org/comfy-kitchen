@@ -712,3 +712,16 @@ def int8_attention(
         attn_mask,
         scale,
     )
+
+
+# Multi-GPU: same device pin as backends/hip, for the launches this module makes
+# itself (mask preparation, the sage path).
+if _hip_backend is not None and hasattr(_hip_backend, "_xdev_pinned"):
+    try:
+        if _hip_backend._device_pin_can_matter():
+            for _n in ("_int8_attention_cuda", "prequantize_int8_attention",
+                       "int8_attention_from_prequantized", "_prepare_attn_mask"):
+                if _n in globals() and not getattr(globals()[_n], "_xdev_pinned", False):
+                    globals()[_n] = _hip_backend._xdev_pinned(globals()[_n])
+    except Exception:
+        pass
