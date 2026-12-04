@@ -46,8 +46,9 @@ constexpr int NSTAGE = 2;      // pipeline depth; occupancy beats depth here
 // qs:  [B,T,H] f32
 // kiP: [B*H,Tp,D] int8 (perm_key + perm_d)   ksb: [B*H,Tp] float2 = (ks, bias)
 // vTi: [B*H][block][D][64] int8 (vt_at; perm_d on keys, no perm_key)   vsc: [B*H,D] f32
-// sm_120 fits 3 blocks/SM without spilling; sm_89 would spill, so Ada is unbounded.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Held to 3 blocks/SM on sm_120 and on Ada (sm_89), which unbounded takes 223 registers and fits only 2;
+// the price on Ada is a 40 B spill (8 B under a row order). The other targets stay unbounded.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
 #define SOL_EXACT_BOUNDS __launch_bounds__(NTHREADS, 3)
 #else
 #define SOL_EXACT_BOUNDS __launch_bounds__(NTHREADS)
