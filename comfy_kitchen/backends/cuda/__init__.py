@@ -3033,12 +3033,15 @@ def _check_sol_args(device, sink_blocks, sink_q, topk_ratio, **tensors):
 def _check_order(order, shape, device, name):
     """``order`` contiguous, after checking it is int32 ``shape`` ([B, H, T]) on ``device`` and holds
     each row of [0, T) once per head: a row outside is an out-of-bounds read that poisons the context,
-    a repeated one leaves output rows unwritten. One device sync."""
+    a repeated one leaves output rows unwritten. One device sync, skipped while a CUDA graph is being
+    captured (as in ``_check_indices``: the caller who captures owns the order)."""
     t = shape[-1]
     if order.dtype != torch.int32 or tuple(order.shape) != tuple(shape) or order.device != device:
         raise ValueError(f"{name}: order must be int32 {list(shape)} on {device}, "
                          f"got {order.dtype} {list(order.shape)} on {order.device}")
     order = order.contiguous()
+    if torch.cuda.is_current_stream_capturing():
+        return order
     lo, hi = order.aminmax()
     rows = order.view(-1, t)
     hit = torch.zeros(rows.shape, dtype=torch.bool, device=device).scatter_(1, rows.long().clamp_(0, t - 1), True)
