@@ -3279,7 +3279,7 @@ def _perm_key_index(device):
     return 16 * (p >> 4) + 4 * ((p & 7) >> 1) + 2 * ((p >> 3) & 1) + (p & 1)
 
 
-def _key_order_from_carriers(ws, p, kmean, t, h, start):
+def _key_order_from_carriers(ws, staging, p, kmean, t, h, start):
     """``sol_key_order`` on the producer's staged raster carriers. The int8 keys
     are centred, so their mean is added back in feature space. Full blocks from
     ``start`` on are grouped; a ragged last block stays in place."""
@@ -3291,8 +3291,8 @@ def _key_order_from_carriers(ws, p, kmean, t, h, start):
         return order.view(1, h, t)
     tp = p["Tp"]
     # stored layout: row p of a block is logical key perm_key(p), channel c sits at perm_d(c)
-    k8 = ws[p["rkiP"]:p["rkiP"] + h * tp * d].view(torch.int8).view(h, tp, d)[:, start:tfull]
-    ks = ws[p["rksb"]:p["rksb"] + h * tp * 8].view(torch.float32).view(h, tp, 2)[:, start:tfull, 0]
+    k8 = staging[p["rkiP"]:p["rkiP"] + h * tp * d].view(torch.int8).view(h, tp, d)[:, start:tfull]
+    ks = staging[p["rksb"]:p["rksb"] + h * tp * 8].view(torch.float32).view(h, tp, 2)[:, start:tfull, 0]
     step = max(1, n // _SOL_GROUP_BASIS_ROWS)
     q8 = ws[p["qiP"]:p["qiP"] + t * h * d].view(torch.int8).view(t, h, d)[start:tfull:step]
     qsc = ws[p["qs"]:p["qs"] + t * h * 4].view(torch.float32).view(t, h)[start:tfull:step]
@@ -3306,7 +3306,7 @@ def _key_order_from_carriers(ws, p, kmean, t, h, start):
     dir8 = torch.round(wt / dsc.unsqueeze(-1)).to(torch.int8)
     doff = torch.bmm(km.unsqueeze(1), w).squeeze(1).contiguous()
     feat = torch.empty(h, n + 1, r, dtype=torch.bfloat16, device=dev)
-    _C.sol_group_features(_wrap_for_dlpack(ws), _wrap_for_dlpack(dir8), _wrap_for_dlpack(dsc), _wrap_for_dlpack(doff),
+    _C.sol_group_features(_wrap_for_dlpack(staging), _wrap_for_dlpack(dir8), _wrap_for_dlpack(dsc), _wrap_for_dlpack(doff),
                           _wrap_for_dlpack(feat), 1, t, h, start // 64, n // 64,
                           torch.cuda.current_stream(dev).cuda_stream)
     feat[:, n] = 0
@@ -3385,8 +3385,10 @@ def sol_attn_chunked(
     if factory is None and (kmean is None or vscale is None) and not reorder:
         qkv_chunks = list(qkv_chunks)          # need two passes over it
         factory = lambda: iter(qkv_chunks)     # noqa: E731
-    p = _C.sol_attn_plan(1, t, h, token_aug=int(token_aug), reorder=reorder)
+    p = _C.sol_attn_plan(1, t, h, token_aug=int(token_aug))
     ws = torch.empty(p["total"], dtype=torch.uint8, device=dev)
+    # a row order's raster k / V rows: their own buffer, released before the output is allocated
+    staging = torch.empty(p["stage"], dtype=torch.uint8, device=dev) if reorder else None
     stream = torch.cuda.current_stream(dev).cuda_stream
     width = 3 * h * d
     dtype = torch.bfloat16
@@ -3412,7 +3414,8 @@ def sol_attn_chunked(
             _wrap_for_dlpack(km), _wrap_for_dlpack(vsc),
             float(rope_eps), rot, t0, chunk.shape[-2], 1, t, h, stream,
             block_len=None if block_len is None else _wrap_for_dlpack(block_len),
-            token_aug=int(token_aug), split_half=bool(rope_split_half), reorder=reorder)
+            token_aug=int(token_aug), split_half=bool(rope_split_half),
+            staging=None if staging is None else _wrap_for_dlpack(staging))
         return vsc
 
     def produce(km, vsc, chunks=None):
@@ -3474,10 +3477,11 @@ def sol_attn_chunked(
         produce(kmean, vscale)
     if reorder:
         if order is None:
-            order = _key_order_from_carriers(ws, p, kmean, t, h, int(key_order_from))
-        _C.sol_attn_reorder(_wrap_for_dlpack(ws), _wrap_for_dlpack(order), _wrap_for_dlpack(kmean),
-                            _wrap_for_dlpack(vscale), 1, t, h, stream,
+            order = _key_order_from_carriers(ws, staging, p, kmean, t, h, int(key_order_from))
+        _C.sol_attn_reorder(_wrap_for_dlpack(ws), _wrap_for_dlpack(staging), _wrap_for_dlpack(order),
+                            _wrap_for_dlpack(kmean), _wrap_for_dlpack(vscale), 1, t, h, stream,
                             vfac=None if vfac is None else _wrap_for_dlpack(vfac), vfac_rows=int(vfac_rows))
+        staging = None
     ktail = (2 if reorder else 1) if tail else 0
     sb, sq = _sink_pair(sink_blocks), _sink_pair(sink_q)
     out = torch.empty(1, t, h, d, dtype=torch.bfloat16, device=dev)

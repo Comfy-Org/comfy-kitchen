@@ -95,9 +95,12 @@ struct Plan {
     size_t idx, cnt, oPart, mPart, lPart, statsV, qmean, vRow, tokIdx, tokCnt, tokRef, tokHist, tokBits;
     size_t tokTiles, tokTileCnt, gCen8, gCens, gRef, gBits;
     size_t tokPartO, tokPartM, tokPartL, skiP, sksb, svT, scratch;
-    size_t rkiP, rksb, rvRow, total;   // raster k / v carriers staged for sol_attn_reorder
+    size_t total;
+    // raster k / v rows staged for sol_attn_reorder: offsets into their own buffer of `stage` bytes, which the
+    // caller releases once the carriers are regrouped (the output then takes its place)
+    size_t rkiP, rksb, rvRow, stage;
 
-    Plan(int B, int T, int Tk, int H, int n_tok, bool reorder = false) {
+    Plan(int B, int T, int Tk, int H, int n_tok) {
         NTB = (Tk + BLK - 1) / BLK;
         Tp = NTB * BLK;
         NPAD = ((NTB + 63) / 64) * 64;      // route reads pooled keys in 64-block groups
@@ -150,12 +153,12 @@ struct Plan {
         sksb    = take(bh * NPAD * 2 * sizeof(float));
         svT     = take(bh * HD * NPAD);
         scratch = take(sol_preprocess_scratch_bytes(B, H, NPAD));
-        // last: no other offset may depend on `reorder`
-        const size_t ro = reorder ? 1 : 0;
-        rkiP    = take(ro * bh * Tp * HD);
-        rksb    = take(ro * bh * Tp * 2 * sizeof(float));
-        rvRow   = take(ro * bh * Tp * HD);
         total = o;
+        o = 0;
+        rkiP    = take(bh * Tp * HD);
+        rksb    = take(bh * Tp * 2 * sizeof(float));
+        rvRow   = take(bh * Tp * HD);
+        stage = o;
     }
 };
 
@@ -257,15 +260,15 @@ extern "C" const char* const sol_attn_plan_names[] = {
     "idx", "cnt", "oPart", "mPart", "lPart", "statsV", "qmean",
     "vRow", "tokIdx", "tokCnt", "tokRef", "tokHist", "tokBits", "tokTiles", "tokTileCnt",
     "gCen8", "gCens", "gRef", "gBits", "tokPartO", "tokPartM", "tokPartL",
-    "skiP", "sksb", "svT", "scratch", "rkiP", "rksb", "rvRow", "total", nullptr,
+    "skiP", "sksb", "svT", "scratch", "rkiP", "rksb", "rvRow", "stage", "total", nullptr,
 };
 // Writes the values into out[0..count) and returns count; writes nothing if
 // cap < count, so a caller with a fixed buffer can detect a grown Plan.
 extern "C" int sol_attn_plan(int batch, int seq_len, int key_len, int num_heads, int n_tok,
-                             int64_t* out, int cap, bool reorder) {
+                             int64_t* out, int cap) {
     validate_shape(batch, seq_len, key_len, num_heads);
     validate_token_aug(n_tok);
-    const Plan p(batch, seq_len, key_len, num_heads, n_tok, reorder);
+    const Plan p(batch, seq_len, key_len, num_heads, n_tok);
     const int64_t v[] = {
         p.Tp, p.NTB, p.NPAD, p.NQ,
         (int64_t)p.qiP, (int64_t)p.qs, (int64_t)p.kiP, (int64_t)p.ksb, (int64_t)p.vTi,
@@ -277,7 +280,7 @@ extern "C" int sol_attn_plan(int batch, int seq_len, int key_len, int num_heads,
         (int64_t)p.gCen8, (int64_t)p.gCens, (int64_t)p.gRef, (int64_t)p.gBits,
         (int64_t)p.tokPartO, (int64_t)p.tokPartM, (int64_t)p.tokPartL,
         (int64_t)p.skiP, (int64_t)p.sksb, (int64_t)p.svT, (int64_t)p.scratch,
-        (int64_t)p.rkiP, (int64_t)p.rksb, (int64_t)p.rvRow, (int64_t)p.total,
+        (int64_t)p.rkiP, (int64_t)p.rksb, (int64_t)p.rvRow, (int64_t)p.stage, (int64_t)p.total,
     };
     const int count = (int)(sizeof(v) / sizeof(v[0]));
     if (cap >= count)
@@ -303,15 +306,16 @@ extern "C" void sol_producer_chunk(
     const void* qw, const void* kw, const void* kmean, const void* vscale,
     const void* blen, float rope_eps, int rot_dim, bool split_half, int t0, int M,
     int batch, int seq_len, int num_heads, int n_tok, cudaStream_t stream,
-    bool reorder)   // sol_attn_reorder follows: k / V rows go to the staging slots
+    void* staging)   // sol_attn_reorder follows: k / V rows go to this buffer (Plan::stage bytes), else null
 {
     validate_token_aug(n_tok);
-    const Plan p(batch, seq_len, seq_len, num_heads, n_tok, reorder);
+    const Plan p(batch, seq_len, seq_len, num_heads, n_tok);
     char* w = reinterpret_cast<char*>(workspace);
+    char* s = reinterpret_cast<char*>(staging);
     launch_sol_producer(qkv, fab, qw, kw, kmean, vscale,
                         w + p.qiP, w + p.qs,
-                        w + (reorder ? p.rkiP : p.kiP), w + (reorder ? p.rksb : p.ksb),
-                        reorder ? nullptr : w + p.vTi, reorder ? w + p.rvRow : (n_tok ? w + p.vRow : nullptr),
+                        s ? s + p.rkiP : w + p.kiP, s ? s + p.rksb : w + p.ksb,
+                        s ? nullptr : w + p.vTi, s ? s + p.rvRow : (n_tok ? w + p.vRow : nullptr),
                         w + p.vcT, w + p.scratch,
                         w + p.cen8, w + p.cens, w + p.qmean, w + p.statsV,
                         blen, rope_eps, rot_dim, split_half, t0, M, seq_len, p.Tp, num_heads,
@@ -319,16 +323,16 @@ extern "C" void sol_producer_chunk(
 }
 
 // Row-order planner: grouping features of the staged keys of blocks [b0, b0 + nblocks) (group_features).
-extern "C" void sol_group_features(void* workspace, const void* dir8, const void* dsc, const void* doff,
+extern "C" void sol_group_features(const void* staging, const void* dir8, const void* dsc, const void* doff,
                                    void* feat, int batch, int seq_len, int num_heads,
                                    int b0, int nblocks, cudaStream_t stream)
 {
     validate_shape(batch, seq_len, seq_len, num_heads);
-    const Plan p(batch, seq_len, seq_len, num_heads, 0, true);
+    const Plan p(batch, seq_len, seq_len, num_heads, 0);
     if (b0 < 0 || nblocks <= 0 || (b0 + nblocks) * BLK > seq_len)
         throw std::runtime_error("sol_group_features: blocks must be whole blocks of the sequence");
-    char* w = reinterpret_cast<char*>(workspace);
-    launch_sol_group_features(w + p.rkiP, w + p.rksb, dir8, dsc, doff, feat, batch * num_heads, p.Tp,
+    const char* s = reinterpret_cast<const char*>(staging);
+    launch_sol_group_features(s + p.rkiP, s + p.rksb, dir8, dsc, doff, feat, batch * num_heads, p.Tp,
                               b0, nblocks, nblocks * BLK + 1, stream);
     check_launch("sol_group_features");
 }
@@ -345,16 +349,19 @@ extern "C" void sol_group_leaves(const void* feat, void* perm, int bh, int n, in
 }
 
 // The staged raster carriers -> the kernels' carriers and block statistics in `order`, for
-// launch_sol_attn_core with the same order. kmean / vscale: what the producer quantized with.
-extern "C" void sol_attn_reorder(void* workspace, const void* order, const void* kmean, const void* vscale,
+// launch_sol_attn_core with the same order; `staging` is free again once this has run.
+// kmean / vscale: what the producer quantized with.
+extern "C" void sol_attn_reorder(void* workspace, const void* staging, const void* order,
+                                 const void* kmean, const void* vscale,
                                  int batch, int seq_len, int num_heads, cudaStream_t stream,
                                  const void* vfac,   // per-chunk V scale / vscale [chunks, B*H, HD], or null
                                  int vfac_rows)      // rows per producer chunk
 {
     validate_shape(batch, seq_len, seq_len, num_heads);
-    const Plan p(batch, seq_len, seq_len, num_heads, 0, true);
+    const Plan p(batch, seq_len, seq_len, num_heads, 0);
     char* w = reinterpret_cast<char*>(workspace);
-    launch_sol_reorder(w + p.qiP, w + p.qs, w + p.rkiP, w + p.rksb, w + p.rvRow,
+    const char* s = reinterpret_cast<const char*>(staging);
+    launch_sol_reorder(w + p.qiP, w + p.qs, s + p.rkiP, s + p.rksb, s + p.rvRow,
                        w + p.kiP, w + p.ksb, w + p.vTi, w + p.vcT, w + p.scratch,
                        w + p.cen8, w + p.cens, w + p.qmean, order, kmean, vscale, vfac, vfac_rows,
                        batch, seq_len, p.Tp, num_heads, p.NTB, p.NPAD, p.NQ, stream);
