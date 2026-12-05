@@ -3266,7 +3266,8 @@ def sol_attn_chunked(
     if coarse_gate is not None:
         coarse_gate = _check_coarse_gate(coarse_gate, (1, t, h, d), dev)
     lengths = _block_lengths(t, (t + 63) // 64, dev, block_len)
-    qw, kw = (w.to(device=dev, dtype=torch.bfloat16).contiguous() for w in qk_norm_weights)
+    # The producer reads the norm weights and kmean as 8- and 16-byte vectors.
+    qw, kw = (_aligned(w.to(device=dev, dtype=torch.bfloat16).contiguous()) for w in qk_norm_weights)
     factory = qkv_chunks if callable(qkv_chunks) else None
     if factory is None and (kmean is None or vscale is None):
         qkv_chunks = list(qkv_chunks)          # need two passes over it
@@ -3293,7 +3294,7 @@ def sol_attn_chunked(
                     f"got {tuple(chunk.shape)} {chunk.dtype} on {chunk.device}")
             dtype = chunk.dtype
             _C.sol_producer_chunk(
-                _dl(ws), _dl(chunk.to(torch.bfloat16).contiguous()), _dl(fab), _dl(qw), _dl(kw), _dl(km), _dl(vsc),
+                _dl(ws), _dl(_aligned(chunk.to(torch.bfloat16).contiguous())), _dl(fab), _dl(qw), _dl(kw), _dl(_aligned(km)), _dl(vsc),
                 float(rope_eps), rot, t0, m, 1, t, h, stream,
                 block_len=None if block_len is None else _dl(block_len),
                 token_aug=int(token_aug), split_half=bool(rope_split_half))

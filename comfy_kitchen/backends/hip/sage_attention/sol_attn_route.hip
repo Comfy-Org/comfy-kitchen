@@ -103,7 +103,7 @@ __global__ __launch_bounds__(kThreads) void sol_route_kernel(
     const int W = (NTB + 31) >> 5;
 
     for (int gs = 0; gs < NTB; gs += BN) {
-        __syncthreads();
+        __barrier(__CLK_LOCAL_MEM_FENCE);
         // 8-byte units: kStrideKc is a multiple of 8, not of 16, on gfx12.
         for (int idx = tid; idx < BN * (HD / 8); idx += kThreads) {
             const int p = idx / (HD / 8), c8 = (idx % (HD / 8)) * 8;
@@ -120,7 +120,7 @@ __global__ __launch_bounds__(kThreads) void sol_route_kernel(
             sLen[tid] = (b < NTB) ? static_cast<float>(block_len_of(blen, b, T)) : 0.f;
             sKcs[tid] = kcs[static_cast<int64_t>(bh) * NPAD + b];
         }
-        __syncthreads();
+        __barrier(__CLK_LOCAL_MEM_FENCE);
 
         typename MmaInt8::Acc s_acc[KT];
 #pragma unroll

@@ -428,6 +428,23 @@ def test_chunked_producer_fp16_chunks():
     assert torch.equal(got, ref.half())
 
 
+def test_chunked_producer_takes_misaligned_statistics():
+    """The producer reads the norm weights and kmean as vectors, so views that
+    start off a 16-byte boundary must give the same result as aligned copies."""
+    c = _chunked_case(seed=11, rot=64, v_scale=0.02)
+    t, h = c["t"], c["h"]
+    ref, km, vs = backend.sol_attn_chunked(c["chunks"], t, h, c["freqs"], c["norm"], tau=1.4)
+    ref, _, _ = backend.sol_attn_chunked(c["chunks"], t, h, c["freqs"], c["norm"],
+                                         kmean=km, vscale=vs, tau=1.4)
+    km_view = torch.empty(km.numel() + 1, device="cuda")[1:].view_as(km).copy_(km)
+    norm_views = tuple(torch.empty(HD + 1, device="cuda", dtype=w.dtype)[1:].copy_(w)
+                       for w in c["norm"])
+    assert km_view.data_ptr() % 16 and all(w.data_ptr() % 16 for w in norm_views)
+    got, _, _ = backend.sol_attn_chunked(c["chunks"], t, h, c["freqs"], norm_views,
+                                         kmean=km_view, vscale=vs, tau=1.4)
+    assert torch.equal(got, ref)
+
+
 def test_exact_branch_quantization_error():
     """Full-range per-block P quantization: with every block routed the exact
     branch must sit well under the ~2%% relL2 of the running-max scheme."""
@@ -652,6 +669,37 @@ def test_bindings_check_buffer_sizes():
     for t0, m in ((-64, 64), (32, 64), (t, 64), (t - 32, 64)):
         with pytest.raises(RuntimeError, match="64-aligned"):
             produce(t0=t0, m=m)
+
+
+@pytest.mark.skipif(
+    backend is not hip_backend, reason="only the HIP producer binding checks base alignment"
+)
+def test_producer_binding_checks_vector_load_alignment():
+    """The producer reads qkv, fab and kmean as 16-byte vectors and the norm weights
+    as 8-byte packs; a contiguous view one element past an aligned base is refused."""
+    ext, w = backend._C, _wrap
+    t, h, rot = 256, 2, 64
+    ws = torch.empty(ext.sol_attn_plan(1, t, h)["total"], dtype=torch.uint8, device="cuda")
+    stream = torch.cuda.current_stream().cuda_stream
+
+    def shifted(n, dtype, shape):
+        return torch.zeros(n + 8, device="cuda", dtype=dtype)[1:1 + n].view(shape)
+
+    good = {
+        "qkv": torch.zeros(64, 3 * h * HD, device="cuda", dtype=torch.bfloat16),
+        "fab": torch.zeros(t, rot, 2, device="cuda"),
+        "qw": torch.ones(HD, device="cuda", dtype=torch.bfloat16),
+        "kw": torch.ones(HD, device="cuda", dtype=torch.bfloat16),
+        "kmean": torch.zeros(h, HD, device="cuda"),
+    }
+    vscale = torch.ones(h, HD, device="cuda")
+    for name, align in (("qkv", 16), ("fab", 16), ("kmean", 16), ("qw", 8), ("kw", 8)):
+        args = dict(good)
+        args[name] = shifted(good[name].numel(), good[name].dtype, good[name].shape)
+        assert args[name].is_contiguous() and args[name].data_ptr() % align != 0
+        with pytest.raises(RuntimeError, match=f"{name} must have a {align}-byte aligned base"):
+            ext.sol_producer_chunk(w(ws), w(args["qkv"]), w(args["fab"]), w(args["qw"]), w(args["kw"]),
+                                   w(args["kmean"]), w(vscale), 1e-6, rot, 0, 64, 1, t, h, stream)
 
 
 def test_bindings_check_dtype_and_layout():
