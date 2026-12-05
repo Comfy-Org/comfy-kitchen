@@ -161,10 +161,11 @@ __forceinline__ __device__ void convrot64(float* v) {
     const int half_lane = threadIdx.x & 15;
 #pragma unroll
     for (int bit = 1; bit < 16; bit <<= 1) {
+        const uint32_t neg = (half_lane & bit) ? 0x80000000u : 0u;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
             const float other = __shfl_xor(v[c], bit, 16);
-            v[c] = (half_lane & bit) ? other - v[c] : v[c] + other;
+            v[c] = other + __uint_as_float(__float_as_uint(v[c]) ^ neg);
         }
     }
 #pragma unroll
@@ -176,10 +177,11 @@ __forceinline__ __device__ void convrot128_plain(float* v) {
     const int lane = threadIdx.x & 31;
 #pragma unroll
     for (int bit = 1; bit < 32; bit <<= 1) {
+        const uint32_t neg = (lane & bit) ? 0x80000000u : 0u;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
             const float other = __shfl_xor(v[c], bit, 32);
-            v[c] = (lane & bit) ? other - v[c] : v[c] + other;
+            v[c] = other + __uint_as_float(__float_as_uint(v[c]) ^ neg);
         }
     }
 #pragma unroll

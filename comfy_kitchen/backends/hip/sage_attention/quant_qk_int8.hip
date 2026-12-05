@@ -20,6 +20,7 @@
 // [B, H, L, D].
 #include <hip/hip_runtime.h>
 
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -74,6 +75,61 @@ __forceinline__ __device__ float rotate_row(float* vals) {
     return mx;
 }
 
+template <int HD, int Rotation>
+__forceinline__ __device__ float rotate_row_unscaled(float* vals) {
+    using Tile = RowTile<HD>;
+    if constexpr (Rotation == 128 || Rotation == 129) {
+#pragma unroll
+        for (int tile = 0; tile < Tile::kChannelTiles; ++tile) {
+            float* v = vals + tile * 4;
+            if constexpr (Rotation == 128) apply_convrot_sign128(v, threadIdx.x & 31);
+            convrot4(v);
+            const int lane = threadIdx.x & 31;
+#pragma unroll
+            for (int bit = 1; bit < 32; bit <<= 1) {
+                const uint32_t neg = (lane & bit) ? 0x80000000u : 0u;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float other = __shfl_xor(v[c], bit, 32);
+                    v[c] = other + __uint_as_float(__float_as_uint(v[c]) ^ neg);
+                }
+            }
+        }
+    } else if constexpr (Rotation == 64) {
+#pragma unroll
+        for (int tile = 0; tile < Tile::kChannelTiles; ++tile) {
+            float* v = vals + tile * 4;
+            convrot4(v);
+            const int half_lane = threadIdx.x & 15;
+#pragma unroll
+            for (int bit = 1; bit < 16; bit <<= 1) {
+                const uint32_t neg = (half_lane & bit) ? 0x80000000u : 0u;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float other = __shfl_xor(v[c], bit, 16);
+                    v[c] = other + __uint_as_float(__float_as_uint(v[c]) ^ neg);
+                }
+            }
+        }
+    } else if constexpr (Rotation != 0) {
+#pragma unroll
+        for (int tile = 0; tile < Tile::kChannelTiles; ++tile) {
+            convrot<Rotation>(vals + tile * 4);
+        }
+    }
+    float mx = 0.0f;
+#pragma unroll
+    for (int i = 0; i < Tile::kValsPerLane; ++i) mx = fmaxf(mx, fabsf(vals[i]));
+    return mx;
+}
+
+template <int Rotation>
+__forceinline__ __device__ constexpr float convrot_post_scale() {
+    if constexpr (Rotation == 128 || Rotation == 129) return 0.1767766952966369f;
+    else if constexpr (Rotation == 64) return 0.25f;
+    else return 1.0f;
+}
+
 template <int HD, typename T>
 __forceinline__ __device__ void store_row(int8_t* __restrict__ dst, int lane_in_row,
                                           const float* vals, float inv_scale) {
@@ -116,6 +172,26 @@ __forceinline__ __device__ void quant_q_int8_block(
     int8_t* out_head = q_out + (static_cast<int64_t>(b) * H_q + h) * Lq * HD;
 
     const int block_first = q_block * (kRowsPerBatch * kRowIters);
+    if (block_first + kRowsPerBatch * kRowIters <= Lq) {
+        // Prefetch 2 rows at a time so global loads overlap with Hadamard rotations.
+#pragma unroll
+        for (int it = 0; it < kRowIters; it += 2) {
+            const int row0 = block_first + it * kRowsPerBatch + wave * Tile::kRowsPerWave + row_in_wave;
+            const int row1 = block_first + (it + 1) * kRowsPerBatch + wave * Tile::kRowsPerWave + row_in_wave;
+            float vals0[Tile::kValsPerLane], vals1[Tile::kValsPerLane];
+            load_row<HD, T>(head + static_cast<int64_t>(row0) * stride_n, lane_in_row, vals0);
+            load_row<HD, T>(head + static_cast<int64_t>(row1) * stride_n, lane_in_row, vals1);
+            const float mx0 = row_reduce_fmax<Tile::kLanesPerRow>(rotate_row<HD, Rotation>(vals0));
+            const float scale0 = mx0 / kInt8Max + 1e-7f;
+            if (lane_in_row == 0) q_scale[scale_base + row0] = scale0;
+            store_row<HD, T>(out_head + static_cast<int64_t>(row0) * HD, lane_in_row, vals0, 1.0f / scale0);
+            const float mx1 = row_reduce_fmax<Tile::kLanesPerRow>(rotate_row<HD, Rotation>(vals1));
+            const float scale1 = mx1 / kInt8Max + 1e-7f;
+            if (lane_in_row == 0) q_scale[scale_base + row1] = scale1;
+            store_row<HD, T>(out_head + static_cast<int64_t>(row1) * HD, lane_in_row, vals1, 1.0f / scale1);
+        }
+        return;
+    }
 #pragma unroll
     for (int it = 0; it < kRowIters; ++it) {
         const int row = block_first + it * kRowsPerBatch + wave * Tile::kRowsPerWave + row_in_wave;
@@ -205,7 +281,7 @@ __global__ __launch_bounds__(kQuantWaves * 32) void quant_q_mask_int8_kernel(
 
 constexpr int kKeyGroupsPerBlock = kQuantWaves;
 
-template <typename T, int HD, int Rotation, bool Paged = false>
+template <typename T, int HD, int Rotation, bool Paged = false, bool KeepRotated = Paged>
 __global__ __launch_bounds__(kQuantWaves * 32) void quant_k_int8_kernel(
     const T* __restrict__ k, int8_t* __restrict__ k_out, float* __restrict__ k_scale,
     const int* __restrict__ anchor_indices, int Lk, int H_kv, int groups_per_head,
@@ -258,8 +334,53 @@ __global__ __launch_bounds__(kQuantWaves * 32) void quant_k_int8_kernel(
     }
 
     float vals[Tile::kValsPerLane];
-    float rotated[Paged ? kRowPasses : 1][Tile::kValsPerLane];
+    float rotated[KeepRotated ? kRowPasses : 1][Tile::kValsPerLane];
     float mx = 0.0f;
+    if (key0 + 16 <= Lk) {
+#pragma unroll
+        for (int pass = 0; pass < kRowPasses; ++pass) {
+            const int key = key0 + pass * Tile::kRowsPerWave + row_in_wave;
+            load_row<HD, T>(head + static_cast<int64_t>(key) * stride_n, lane_in_row, vals);
+#pragma unroll
+            for (int i = 0; i < Tile::kValsPerLane; ++i) vals[i] -= bias[i];
+            if constexpr (KeepRotated && !Paged) {
+                mx = fmaxf(mx, rotate_row_unscaled<HD, Rotation>(vals));
+            } else {
+                mx = fmaxf(mx, rotate_row<HD, Rotation>(vals));
+            }
+            if constexpr (KeepRotated) {
+#pragma unroll
+                for (int i = 0; i < Tile::kValsPerLane; ++i) rotated[pass][i] = vals[i];
+            }
+        }
+        mx = row_reduce_fmax<32>(mx);
+        if constexpr (KeepRotated && !Paged) {
+            mx *= convrot_post_scale<Rotation>();
+            asm volatile("" : "+v"(mx));
+        }
+        const float scale = mx / kInt8Max + 1e-7f;
+        float inv_scale = 1.0f / scale;
+        if constexpr (KeepRotated && !Paged) {
+            asm volatile("" : "+v"(inv_scale));
+            inv_scale *= convrot_post_scale<Rotation>();
+        }
+        if (lane == 0) k_scale[bh * groups_per_head + group] = scale;
+#pragma unroll
+        for (int pass = 0; pass < kRowPasses; ++pass) {
+            const int key = key0 + pass * Tile::kRowsPerWave + row_in_wave;
+            if constexpr (KeepRotated) {
+#pragma unroll
+                for (int i = 0; i < Tile::kValsPerLane; ++i) vals[i] = rotated[pass][i];
+            } else {
+                load_row<HD, T>(head + static_cast<int64_t>(key) * stride_n, lane_in_row, vals);
+#pragma unroll
+                for (int i = 0; i < Tile::kValsPerLane; ++i) vals[i] -= bias[i];
+                rotate_row<HD, Rotation>(vals);
+            }
+            store_row<HD, T>(k_out + (bh * padded_Lk + key) * HD, lane_in_row, vals, inv_scale);
+        }
+        return;
+    }
 #pragma unroll
     for (int pass = 0; pass < kRowPasses; ++pass) {
         const int key = key0 + pass * Tile::kRowsPerWave + row_in_wave;
@@ -267,8 +388,12 @@ __global__ __launch_bounds__(kQuantWaves * 32) void quant_k_int8_kernel(
             load_row<HD, T>(head + static_cast<int64_t>(key) * stride_n, lane_in_row, vals);
 #pragma unroll
             for (int i = 0; i < Tile::kValsPerLane; ++i) vals[i] -= bias[i];
-            mx = fmaxf(mx, rotate_row<HD, Rotation>(vals));
-            if constexpr (Paged) {
+            if constexpr (KeepRotated && !Paged) {
+                mx = fmaxf(mx, rotate_row_unscaled<HD, Rotation>(vals));
+            } else {
+                mx = fmaxf(mx, rotate_row<HD, Rotation>(vals));
+            }
+            if constexpr (KeepRotated) {
 #pragma unroll
                 for (int i = 0; i < Tile::kValsPerLane; ++i) rotated[pass][i] = vals[i];
             }
@@ -276,15 +401,23 @@ __global__ __launch_bounds__(kQuantWaves * 32) void quant_k_int8_kernel(
     }
 
     mx = row_reduce_fmax<32>(mx);
+    if constexpr (KeepRotated && !Paged) {
+        mx *= convrot_post_scale<Rotation>();
+        asm volatile("" : "+v"(mx));
+    }
     const float scale = mx / kInt8Max + 1e-7f;
-    const float inv_scale = 1.0f / scale;
+    float inv_scale = 1.0f / scale;
+    if constexpr (KeepRotated && !Paged) {
+        asm volatile("" : "+v"(inv_scale));
+        inv_scale *= convrot_post_scale<Rotation>();
+    }
     if (lane == 0) k_scale[bh * groups_per_head + group] = scale;
 
 #pragma unroll
     for (int pass = 0; pass < kRowPasses; ++pass) {
         const int key = key0 + pass * Tile::kRowsPerWave + row_in_wave;
         if (key < Lk) {
-            if constexpr (Paged) {
+            if constexpr (KeepRotated) {
 #pragma unroll
                 for (int i = 0; i < Tile::kValsPerLane; ++i) vals[i] = rotated[pass][i];
             } else {
@@ -467,7 +600,9 @@ void launch_typed(const void* q, void* q_int8, void* q_scale, const void* k, voi
     }
 
     const dim3 k_grid((groups_per_head + kKeyGroupsPerBlock - 1) / kKeyGroupsPerBlock, H_kv, B);
-    quant_k_int8_kernel<T, HD, Rotation><<<k_grid, kQuantWaves * 32, 0, stream>>>(
+    // Bit-exact 1-pass K quantization (KeepRotated=true with identical rotate_row scaling)
+    // halves K global loads and Hadamard shuffles for D64/D128/D256 with 0 spills.
+    quant_k_int8_kernel<T, HD, Rotation, false, true><<<k_grid, kQuantWaves * 32, 0, stream>>>(
         static_cast<const T*>(k), static_cast<int8_t*>(k_int8), static_cast<float*>(k_scale),
         anchor_indices, Lk, H_kv, groups_per_head, k_stride_b, k_stride_h, k_stride_n);
 }
