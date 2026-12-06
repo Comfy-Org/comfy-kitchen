@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.19)
+set(CMAKE_ASC_ARCHITECTURES dav-2201)
+list(PREPEND CMAKE_PREFIX_PATH "$ENV{ASCEND_HOME_PATH}")
+find_package(ASC REQUIRED)
+project(comfy_kitchen_ascend LANGUAGES ASC CXX)
+find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
+execute_process(COMMAND "${Python_EXECUTABLE}" -c
+    "import importlib.util as u; from pathlib import Path; print(Path(u.find_spec('torch').origin).parent); print(Path(u.find_spec('torch_npu').origin).parent)"
+    OUTPUT_VARIABLE package_dirs OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+string(REPLACE "\n" ";" package_dirs "${package_dirs}")
+list(GET package_dirs 0 torch_dir)
+list(GET package_dirs 1 npu_dir)
+find_package(Torch REQUIRED PATHS "${torch_dir}/share/cmake/Torch" NO_DEFAULT_PATH)
+add_library(_C SHARED bindings.cpp pack.asc w4a4.asc)
+set_target_properties(_C PROPERTIES LINKER_LANGUAGE ASC BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "$ORIGIN/../../../torch/lib;$ORIGIN/../../../torch_npu/lib" PREFIX "" SUFFIX ".${Python_SOABI}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+target_compile_features(_C PRIVATE cxx_std_17)
+target_include_directories(_C PRIVATE "${npu_dir}/include" "$ENV{ASCEND_HOME_PATH}/include")
+target_compile_options(_C PRIVATE $<$<COMPILE_LANGUAGE:ASC>:--npu-arch=dav-2201>)
+target_link_directories(_C PRIVATE "$ENV{ASCEND_HOME_PATH}/lib64")
+target_link_libraries(_C PRIVATE Python::Module "${TORCH_LIBRARIES}" "${npu_dir}/lib/libtorch_npu.so" tiling_api register platform ascendcl)
