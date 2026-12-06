@@ -2440,7 +2440,7 @@ void flash_attention_decode_tree_merge(nb::ndarray<> out, nb::ndarray<> lse, nb:
     }
     const int64_t batch = q.shape(0), heads = q.shape(1), rows = q.shape(2);
     const int64_t kv_heads = k.shape(1);
-    if (batch <= 0 || heads <= 0 || rows <= 0 || rows > 8 || kv_heads <= 0 ||
+    if (batch <= 0 || heads <= 0 || rows <= 0 || rows > 16 || kv_heads <= 0 ||
         heads % kv_heads != 0 || q.shape(3) != kHeadDim || k.shape(0) != batch ||
         k.shape(2) != rows || k.shape(3) != kHeadDim || v.shape(0) != batch ||
         v.shape(1) != kv_heads || v.shape(2) != rows || v.shape(3) != kHeadDim ||
@@ -2889,10 +2889,10 @@ bool deltanet_conv_step(nb::ndarray<> proj, nb::ndarray<> conv_state, nb::ndarra
     return used;
 }
 
-// ctl is the deferred-decode program {pending, parity, slot[8], parent[8], prog[8]}
+// ctl is the deferred-decode program {pending, parity, slot[16], parent[16], prog[16]}
 // the kernels index directly, so it has to be a packed int32 vector of exactly
 // that length.
-static constexpr int kDeferredSlots = 8;
+static constexpr int kDeferredSlots = 16;
 static constexpr int kDeferredCtlLen = 2 + 3 * kDeferredSlots;
 
 static void require_deferred_ctl(const nb::ndarray<>& ctl, const char* fn) {
