@@ -52,7 +52,7 @@ def lokr_bypass_backward(
 def lokr_merge(weight: Tensor, w1: Tensor, w2: Tensor, scale: float = 1.0) -> Tensor:
     """weight + scale * kron(w1, w2), in the weight's dtype."""
     dt = factor_dtype(w1, w2)
-    delta = torch.kron(w1.to(dt), w2.to(dt))
+    delta = torch.kron(w1.to(dt).contiguous(), w2.to(dt).contiguous())
     return (weight + scale * delta.reshape(weight.shape)).to(weight.dtype)
 
 

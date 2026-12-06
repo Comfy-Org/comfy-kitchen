@@ -1,6 +1,5 @@
 import torch
 
-from . import adapters
 from .allocation import set_allocation_context
 from .backends import cuda as _cuda_backend
 
@@ -9,6 +8,8 @@ from .backends import ascend as _ascend_backend  # noqa: F401
 from .backends import eager as _eager_backend  # noqa: F401
 from .backends import tilelang as _tilelang_backend  # noqa: F401
 from .backends import triton as _triton_backend  # noqa: F401
+# The adapters API imports eager ops and tensor layouts, which need the CUDA module in place.
+from . import adapters
 from .backends.cuda import sol_attn_chunked  # chunked-producer form of sol_attn (HIP's below)
 from .backends.cuda import memmove_ as _memmove_
 from .backends.eager.quantization import DTYPE_TO_CODE

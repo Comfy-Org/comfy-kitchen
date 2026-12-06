@@ -115,7 +115,8 @@ def weight_decompose_backward(
 
     gb = g_b.to(base.dtype) if base_role == GIVEN else absent(weight)
     gn = g_n.to(norm_weight.dtype) if norm_role == GIVEN else absent(weight)
-    gdelta = g_m.to(delta.dtype) if delta is not None else absent(weight)
+    # Custom-op outputs must own separate storage even when both gradients equal g_m.
+    gdelta = g_m.to(delta.dtype, copy=g_w is g_m) if delta is not None else absent(weight)
     return g_w.to(weight.dtype), gd, gb, gn, gdelta
 
 
@@ -148,8 +149,8 @@ def channel_scale_backward(
     """(grad_x, grad_w) for :func:`channel_scale`."""
     view = _channel_view(x, channel_axis)
     gx = (grad.float() * (alpha + gamma * w.reshape(view).float())).to(x.dtype)
-    dims = [d for d in range(x.dim()) if d != channel_axis % x.dim()]
-    gw = (grad.float() * x.float()).sum(dims) * gamma
+    channel_shape = w.reshape(view).shape
+    gw = (grad.float() * x.float()).sum_to_size(channel_shape) * gamma
     return gx, gw.reshape(w.shape).to(w.dtype)
 
 

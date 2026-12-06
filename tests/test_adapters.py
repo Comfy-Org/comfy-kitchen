@@ -3,11 +3,16 @@
 
 """Weight-adapter ops against an fp64 reference written from the definitions.
 
-One case per op x dtype x kernel backend (tilelang, triton), forward and
+One case per op x dtype x backend (eager, tilelang, triton), forward and
 backward. The reference never calls the eager backend: each family is
 restated in float64 (block-diagonal matrices for OFT, an explicit kron for
 LoKr), and its gradients come from autograd on that restatement.
 """
+
+import os
+import subprocess
+import sys
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -22,7 +27,7 @@ except ImportError:
 
 ADAPTERS = ck.adapters
 _DTYPES = [torch.float32, torch.float16, torch.bfloat16]
-_BACKENDS = ["tilelang", "triton"]
+_BACKENDS = ["eager", "tilelang", "triton"]
 # (max-abs, frobenius) relative error bounds per compute dtype.
 _TOL = {
     torch.float32: (5e-4, 2e-4),
@@ -78,10 +83,12 @@ def _rand(*shape, dtype=torch.float32, scale=1.0):
 def _compare(backend, op, inputs, reference, dtype, tag, out_dtype=None):
     """op(*leaves) under backend vs reference(*fp64 leaves), output and every grad."""
     leaves = [t.detach().clone().requires_grad_(True) for t in inputs]
-    with ck.use_backend(backend):
+    # Keep backward on this thread so it observes the registry's backend override.
+    backend_context = ck.use_backend(backend) if backend else nullcontext()
+    with backend_context, torch.autograd.set_multithreading_enabled(False):
         out = op(*leaves)
-    up = torch.randn_like(out)
-    got = torch.autograd.grad(out, leaves, up)
+        up = torch.randn_like(out)
+        got = torch.autograd.grad(out, leaves, up)
     ref_leaves = [t.detach().double().requires_grad_(True) for t in inputs]
     ref = reference(*ref_leaves)
     want = torch.autograd.grad(ref, ref_leaves, up.double())
@@ -200,6 +207,8 @@ def test_merge(family, dtype, backend):
     i, o = _shape(family)
     weight = _rand(o, i, dtype=dtype)
     factors = _factors(family, dtype)
+    if family == "lokr":
+        factors[0] = factors[0].T.contiguous().T
     _require(
         backend,
         f"{family}_merge",
@@ -216,12 +225,31 @@ def test_merge(family, dtype, backend):
     )
 
 
+@pytest.mark.parametrize("merge", [False, True], ids=["bypass", "merge"])
+def test_loha_independent_ranks(merge):
+    dtype = torch.float16
+    operand = _rand(32 if merge else 8, 64, dtype=dtype)
+    a = _rand(32, 4, dtype=dtype)
+    b = _rand(4, 64, dtype=dtype)
+    op = ADAPTERS.loha_merge if merge else ADAPTERS.loha_bypass
+
+    def reference(x, a, b, c, d):
+        delta = (a @ b) * (c @ d)
+        return x + delta if merge else x @ delta.T
+
+    # Warm dispatch with equal ranks, then reuse the same dtypes and tensor ranks.
+    for rank in (4, 8):
+        c = _rand(32, rank, dtype=dtype)
+        d = _rand(rank, 64, dtype=dtype)
+        _compare(None, op, [operand, a, b, c, d], reference, dtype, "LoHa independent ranks")
+
+
 @pytest.mark.parametrize("backend", _BACKENDS)
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_oft(dtype, backend):
     """Blocks of 12 on channels-last activations and blocks of 6 (the fma layout's range) on conv activations."""
     torch.manual_seed(0)
-    for k, s, shape, axis in ((8, 12, (2, 50, 96), -1), (16, 6, (2, 96, 5, 7), 1)):
+    for k, s, shape, axis in ((8, 12, (2, 50, 96), -1), (16, 6, (2, 96, 5, 7), 1), (8, 12, (96,), 0)):
         x = _rand(*shape, dtype=dtype)
         blocks = _rand(k, s, s, scale=0.05)
         rescale = 1 + 0.1 * _rand(k * s)
@@ -280,12 +308,26 @@ def test_weight_decompose(dtype, backend):
         "weight_decompose input axis",
     )
 
+    def merged_ref(w, d, dl):
+        merged = w + dl
+        return merged * (d / (merged.norm(dim=1) + eps))[:, None]
+
+    _compare(
+        backend,
+        lambda w, d, dl: ADAPTERS.weight_decompose(w, d, delta=dl),
+        [w, d_out, delta],
+        merged_ref,
+        dtype,
+        "weight_decompose with merged base and norm",
+    )
+
 
 @pytest.mark.parametrize("backend", _BACKENDS)
 @pytest.mark.parametrize("dtype", _DTYPES)
-def test_channel_scale(dtype, backend):
+@pytest.mark.parametrize("shape", [(4, 77, 320), (320,)])
+def test_channel_scale(dtype, backend, shape):
     torch.manual_seed(0)
-    x = _rand(4, 77, 320, dtype=dtype)
+    x = _rand(*shape, dtype=dtype)
     w = _rand(320, dtype=dtype, scale=0.5)
     _require(backend, "channel_scale", {"x": x, "w": w})
     _compare(
@@ -295,6 +337,34 @@ def test_channel_scale(dtype, backend):
         lambda x, w: x * (1.0 + 0.8 * w),
         dtype,
         "channel_scale",
+    )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two GPUs required")
+def test_adapter_on_noncurrent_gpu():
+    current = torch.cuda.current_device()
+    device = torch.device("cuda", (current + 1) % torch.cuda.device_count())
+    x = torch.randn(16, 32, device=device)
+    w = torch.randn(32, device=device)
+    torch.testing.assert_close(ADAPTERS.channel_scale(x, w), x * (1 + w))
+    assert torch.cuda.current_device() == current
+
+
+@pytest.mark.skipif(torch.version.cuda is None, reason="NVIDIA PyTorch runtime required")
+def test_import_preserves_cuda_initialization():
+    code = """
+import torch
+import comfy_kitchen
+from comfy_kitchen.backends import cuda
+from comfy_kitchen.tensor import svdquant_w4a4
+
+assert not torch.cuda.is_initialized()
+assert svdquant_w4a4.cuda_backend is cuda
+"""
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "PYTORCH_NVML_BASED_CUDA_CHECK": "1"},
+        check=True,
     )
 
 
@@ -312,13 +382,15 @@ def test_kernel_backend_selected():
     """fp16 reaches tilelang where installed, else triton; bf16 reaches triton, eager below sm_80."""
     if DEVICE == "cpu" or set_mode is None:
         pytest.skip("no kernel device")
-    pre_ampere = DEVICE == "cuda" and torch.cuda.get_device_capability() < (8, 0)
-    want16 = (
-        "tilelang"
-        if DEVICE == "cuda" and registry.is_available("tilelang")
-        else "triton"
-    )
-    want_bf16 = "eager" if pre_ampere else "triton"
+    want16 = want_bf16 = "triton"
+    if DEVICE == "cuda" and torch.version.cuda is not None:
+        capability = torch.cuda.get_device_capability()
+        if capability < (7, 0):
+            want16 = "eager"
+        elif registry.is_available("tilelang"):
+            want16 = "tilelang"
+        if capability < (8, 0):
+            want_bf16 = "eager"
     assert (
         registry.get_capable_backend("lora_bypass", _lora_kwargs(torch.float16))
         == want16

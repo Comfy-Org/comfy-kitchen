@@ -517,7 +517,7 @@ def _merge_run(cfg, w2d, f1, f2, scale):
     o, i = a * c, b * d
     out = torch.empty_like(w2d)
     if cfg == TORCH:
-        return out.copy_(w2d + scale * torch.kron(f1, f2))
+        return out.copy_(w2d + scale * torch.kron(f1.contiguous(), f2.contiguous()))
     grid = (triton.cdiv(o, cfg["BLOCK_M"]), triton.cdiv(i, cfg["BLOCK_N"]))
     _merge_fwd_kernel[grid](
         f1,

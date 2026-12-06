@@ -5,7 +5,7 @@
 
 import torch
 
-from comfy_kitchen.constraints import ExactDims, FunctionConstraints, ParamConstraint
+from comfy_kitchen.constraints import ExactDims, FunctionConstraints, ParamConstraint, ValidationResult
 
 from .decompose import (
     channel_scale,
@@ -91,7 +91,17 @@ _MATRICES = frozenset(
 )
 
 
-def adapter_constraints(devices: frozenset[str]) -> dict:
+def _matching_loha_factors(kwargs):
+    # The fused kernels tile both matrix products with the first product's extents.
+    for name in ("up", "down"):
+        first = kwargs.get(f"w1_{name}")
+        second = kwargs.get(f"w2_{name}")
+        if first is not None and second is not None and first.shape != second.shape:
+            return ValidationResult.fail(f"w2_{name}", "fused LoHa requires matching factor shapes")
+    return ValidationResult.ok()
+
+
+def adapter_constraints(devices: frozenset[str], *, fused: bool = False) -> dict:
     """Constraints for the adapter ops, for _build_constraints to out.update()."""
     floats = frozenset({torch.float32, torch.float16, torch.bfloat16})
     out = {}
@@ -102,5 +112,6 @@ def adapter_constraints(devices: frozenset[str]) -> dict:
             if arg == "blocks":
                 rules = (ExactDims(3),)
             params[arg] = ParamConstraint(dtypes=floats, shape_rules=rules)
-        out[name] = FunctionConstraints(params=params, default_devices=devices)
+        rules = (_matching_loha_factors,) if fused and name.startswith("loha_") else ()
+        out[name] = FunctionConstraints(params=params, default_devices=devices, call_rules=rules)
     return out

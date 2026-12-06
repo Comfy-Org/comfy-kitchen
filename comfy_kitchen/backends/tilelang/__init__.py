@@ -3,6 +3,8 @@
 
 """TileLang backend: fp16 adapter kernels for NVIDIA sm_70+, autotuned against triton and torch."""
 
+from importlib.util import find_spec
+
 import torch
 
 from comfy_kitchen.registry import registry
@@ -22,16 +24,12 @@ __all__ = [
 ]
 
 
-def _nvidia_present() -> bool:
-    if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
-        return False
-    return any(
-        torch.cuda.get_device_capability(i) >= (7, 0)
-        for i in range(torch.cuda.device_count())
-    )
-
-
-_ERROR = None if _nvidia_present() else "no NVIDIA CUDA device sm_70+"
+_ERROR = None
+if find_spec("tilelang") is None:
+    _ERROR = "TileLang is not installed"
+elif torch.version.cuda is None or not torch.cuda.is_available():
+    _ERROR = "no NVIDIA CUDA device"
+# The per-call constraints check the operand's SM without initializing CUDA on import.
 if _ERROR is None:
     try:
         from .adapters import (

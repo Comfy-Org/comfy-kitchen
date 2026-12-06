@@ -120,12 +120,11 @@ def oft_apply_backward(
     r = rotation(blocks, constraint, multiplier)
     xg = _grouped(x, channel_axis, k, s)
     gg = _grouped(grad, channel_axis, k, s)
-    batch = tuple(range(xg.dim() - 2))
     g_res = absent(x)
     gy = gg
     if rescale is not None:
         y = torch.einsum("knm,...kn->...km", r, xg)
-        g_res = (gg * y).sum(batch).reshape(rescale.shape).to(rescale.dtype)
+        g_res = (gg * y).sum_to_size(k, s).reshape(rescale.shape).to(rescale.dtype)
         gy = gg * rescale.float().reshape(k, s)
     gx = torch.einsum("knm,...km->...kn", r, gy)
     if shift:

@@ -56,12 +56,12 @@ def _device_rule(op: str):
 
 def adapter_constraints(names) -> dict:
     """The eager ops' param rules for the named ops on CUDA, plus the device rule."""
-    eager = eager_constraints(_DEVICES)
+    eager = eager_constraints(_DEVICES, fused=True)
     return {
         name: FunctionConstraints(
             params=eager[name].params,
             default_devices=_DEVICES,
-            call_rules=(_device_rule(name),),
+            call_rules=(*eager[name].call_rules, _device_rule(name)),
         )
         for name in names
     }

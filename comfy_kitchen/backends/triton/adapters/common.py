@@ -49,10 +49,8 @@ def dtype_key(dtype: torch.dtype) -> str:
 
 
 def dot_precision(dev: DeviceInfo, dtype: torch.dtype) -> str:
-    """tl.dot input precision: tf32 for 16-bit, torch's matmul precision for fp32."""
-    if dtype != torch.float32:
-        return "tf32"
-    if dev.tf32 and torch.get_float32_matmul_precision() != "highest":
+    """Use a precision supported by the device and respect PyTorch's fp32 setting."""
+    if dev.tf32 and (dtype != torch.float32 or torch.get_float32_matmul_precision() != "highest"):
         return "tf32"
     return "ieee"
 

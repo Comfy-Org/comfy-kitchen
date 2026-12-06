@@ -46,7 +46,7 @@ def adapter_constraints() -> dict:
         name: FunctionConstraints(
             params=fc.params,
             default_devices=_DEVICES,
-            call_rules=(_device_rule,),
+            call_rules=(*fc.call_rules, _device_rule),
         )
-        for name, fc in eager_constraints(_DEVICES).items()
+        for name, fc in eager_constraints(_DEVICES, fused=True).items()
     }

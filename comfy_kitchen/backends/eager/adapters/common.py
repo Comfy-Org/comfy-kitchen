@@ -12,11 +12,15 @@ _CHOICES: dict[tuple, object] = {}
 
 
 def _signature(kwargs) -> tuple:
-    """Dispatch cache key: each tensor's dtype, device and rank, every other argument's type."""
-    return tuple(
-        (k, v.dtype, v.device, v.dim()) if isinstance(v, Tensor) else (k, type(v))
-        for k, v in kwargs.items()
-    )
+    """Include LoHa factor shapes because their ranks can vary independently."""
+    signature = []
+    for name, value in kwargs.items():
+        if isinstance(value, Tensor):
+            shape = value.shape if name in {"w1_up", "w1_down", "w2_up", "w2_down"} else value.dim()
+            signature.append((name, value.dtype, value.device, shape))
+        else:
+            signature.append((name, type(value)))
+    return tuple(signature)
 
 
 def dispatch(name: str, **kwargs):
@@ -26,6 +30,14 @@ def dispatch(name: str, **kwargs):
     if impl is None:
         impl = registry.get_implementation(name, kwargs=kwargs)
         _CHOICES[key] = impl
+    # Triton launches and tuning events use the current device. Every adapter
+    # takes its primary tensor first, including the gradient in backward ops.
+    device = next(iter(kwargs.values())).device
+    if device.type in {"cuda", "xpu"}:
+        api = getattr(torch, device.type)
+        if api.current_device() != device.index:
+            with api.device(device):
+                return impl(**kwargs)
     return impl(**kwargs)
 
 
