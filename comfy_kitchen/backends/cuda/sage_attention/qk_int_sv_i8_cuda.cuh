@@ -1174,6 +1174,9 @@ __device__ __forceinline__ void qk_int_sv_i8_attn_body(
     O_load_idx_lane_base += global_to_shared_copy_lines_per_warp_O;
   }
 
+  // Base-2 log-sum-exp of the effective (key-anchor-shifted) logits. m already
+  // includes the u8 probability offset, and d is the denominator that
+  // normalized O, so O * 2^(lse - m) is the row's unnormalized P*V sum.
   if constexpr (return_lse) {
     if (lane_id % 4 == 0) {
 #pragma unroll
@@ -1182,7 +1185,8 @@ __device__ __forceinline__ void qk_int_sv_i8_attn_body(
         for (uint32_t k = 0; k < 2; ++k) {
           const uint32_t row = bx * CTA_Q + WARP_Q * get_warp_idx_q<num_warps_q, num_warps_k>() + fq * 16 + lane_id / 4 + k * 8;
           if (row < qo_len)
-            Lse[(batch_id * num_qo_heads + head_id) * qo_len + row] = math::ptx_log2(d[fq][k]) + m[fq][k];
+            Lse[(static_cast<size_t>(batch_id) * num_qo_heads + head_id) * qo_len + row] =
+                math::ptx_log2(d[fq][k]) + m[fq][k];
         }
       }
     }
