@@ -81,6 +81,7 @@ __global__ void prep_reduce_kv(const E* __restrict__ k,
     float sk = 0.f, sv = 0.f, av = 0.f;
     for (int i = 0; i < len; ++i) {
         const int64_t row = ord ? ord[(size_t)bh * T + t0 + i] : t0 + i;
+        if (row < 0) continue;   // an empty slot of the order: a zero row
         const int64_t voff = batch * vb + row * vt + head * vh + d;
         const float kk = to_f32(k[batch * sb + row * st + head * sh + d]);
         const float vv = to_f32(v[voff]);

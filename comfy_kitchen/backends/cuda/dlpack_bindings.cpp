@@ -312,12 +312,18 @@ extern "C" {
         const void* q, const void* k, const void* v, void* out, void* workspace,
         int batch, int seq_len, int key_len, int num_heads, int head_dim, int elem,
         float tau, float scale, const void* key_bias,
-        const void* blen, int tail,
+        const void* blen, int tail, int route,
         int sink_start, int sink_end, int sink_q_start, int sink_q_end, int q_offset,
         int64_t qs_b, int64_t qs_t, int64_t qs_h,
         int64_t ks_b, int64_t ks_t, int64_t ks_h,
         int64_t vs_b, int64_t vs_t, int64_t vs_h,
         int n_tok, cudaStream_t stream, const void* order, int topk_count);
+
+    // VSA2 router — see sage_attention/vsa2_router.cu.
+    void launch_vsa2_router(
+        const void* q, const void* k, const void* rows, const void* order, const void* start, const void* live,
+        void* means, void* scores, int B, int T, int H, int prefix_rows, int NV, float scale_log2,
+        int elem, cudaStream_t stream);
 
     // fp16-accumulate NDHWC conv3d with fused bias/residual — see ops/cutlass_conv3d_fp16.cu.
     // resid is a full NZPQK tensor (resid_full) or a K-vector broadcast to every row.
@@ -1838,7 +1844,7 @@ void sol_attn(
         (int)batch, (int)seq_len, (int)key_len, (int)num_heads, (int)head_dim, elem,
         tau, scale,
         key_bias ? key_bias->data() : nullptr,
-        block_len ? block_len->data() : nullptr, (int)tail,
+        block_len ? block_len->data() : nullptr, (int)tail, 1,
         (int)sink_start, (int)sink_end, (int)sink_q_start, (int)sink_q_end, (int)q_offset,
         q.stride(0), q.stride(1), q.stride(2),
         k.stride(0), k.stride(1), k.stride(2),
@@ -1969,6 +1975,70 @@ void sol_attn_core_py(
         (int)sink_start, (int)sink_end, (int)sink_q_start, (int)sink_q_end,
         (int)token_aug, reinterpret_cast<cudaStream_t>(stream_ptr), order ? order->data() : nullptr,
         (int)topk_count);
+}
+
+// Nanobind wrapper for the VSA2 router; rows: the input row at each layout row, -1 for padding.
+void vsa2_router(
+    nb::ndarray<nb::device::cuda> q, nb::ndarray<nb::device::cuda> k, nb::ndarray<nb::device::cuda> rows,
+    nb::ndarray<nb::device::cuda> window_order, nb::ndarray<nb::device::cuda> window_start,
+    nb::ndarray<nb::device::cuda> window_live,
+    nb::ndarray<nb::device::cuda> means, nb::ndarray<nb::device::cuda> scores,
+    int64_t prefix_rows, float scale, uintptr_t stream_ptr) {
+    const int elem = sol_elem_code(q);
+    if (q.ndim() != 4 || q.shape(3) != 128 || elem < 0)
+        throw std::runtime_error("vsa2_router: q must be a (B, T, H, 128) bfloat16 or float16 array");
+    const int64_t B = q.shape(0), T = q.shape(1), H = q.shape(2), NV = window_live.size();
+    need_bthd(k, B, T, H, 128, elem, "vsa2_router", "k");
+    need_contiguous(q, "vsa2_router", "q");
+    need_contiguous(k, "vsa2_router", "k");
+    need_staging_layout(q, "vsa2_router", "q");
+    need_staging_layout(k, "vsa2_router", "k");
+    if (rows.dtype() != nb::dtype<int32_t>() || window_order.dtype() != nb::dtype<int16_t>() ||
+        window_start.dtype() != nb::dtype<int16_t>() || window_live.dtype() != nb::dtype<int32_t>())
+        throw std::runtime_error("vsa2_router: rows and window_live must be int32, window_order and window_start int16");
+    if (NV < 1 || prefix_rows < 0 || prefix_rows + NV * 128 != (int64_t)rows.size())
+        throw std::runtime_error("vsa2_router: rows must cover prefix_rows and then 128 rows per video tile");
+    need_elems(window_order, NV * 128, "vsa2_router", "window_order");
+    need_elems(window_start, NV * 17, "vsa2_router", "window_start");
+    if (sol_elem_code(means) != 1 || scores.dtype() != nb::dtype<float>())
+        throw std::runtime_error("vsa2_router: means must be float16 and scores float32");
+    need_elems(means, 2 * B * H * NV * 16 * 128, "vsa2_router", "means");
+    need_elems(scores, B * H * NV * NV, "vsa2_router", "scores");
+    launch_vsa2_router(
+        q.data(), k.data(), rows.data(), window_order.data(), window_start.data(), window_live.data(),
+        means.data(), scores.data(), (int)B, (int)T, (int)H, (int)prefix_rows, (int)NV,
+        scale * 1.4426950408889634f, elem, reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+// Nanobind wrapper for VSA2's fine branch on one batch item: sol's preprocess and exact stages over the routed lists
+// the caller wrote into the workspace, through order ([H, S] int32, the input row at each layout row, -1 for padding).
+void vsa2_fine(
+    nb::ndarray<nb::device::cuda> q, nb::ndarray<nb::device::cuda> k, nb::ndarray<nb::device::cuda> v,
+    nb::ndarray<nb::device::cuda> out, nb::ndarray<nb::device::cuda> workspace,
+    nb::ndarray<nb::device::cuda> order, nb::ndarray<nb::device::cuda> block_len,
+    float scale, uintptr_t stream_ptr) {
+    const int elem = sol_elem_code(q);
+    if (q.ndim() != 4 || q.shape(0) != 1 || q.shape(3) != 128 || elem < 0)
+        throw std::runtime_error("vsa2_fine: q must be a (1, T, H, 128) bfloat16 or float16 array");
+    const int64_t T = q.shape(1), H = q.shape(2), S = (int64_t)block_len.size() * 64;
+    need_bthd(k, 1, T, H, 128, elem, "vsa2_fine", "k");
+    need_bthd(v, 1, T, H, 128, elem, "vsa2_fine", "v");
+    need_bthd(out, 1, T, H, 128, elem, "vsa2_fine", "out");
+    need_staging_layout(q, "vsa2_fine", "q");
+    need_staging_layout(k, "vsa2_fine", "k");
+    need_staging_layout(v, "vsa2_fine", "v");
+    need_contiguous(out, "vsa2_fine", "out");
+    need_workspace(workspace, 1, S, S, H, 0, "vsa2_fine");
+    check_block_len(block_len, S, "vsa2_fine");
+    need_order(order, 1, S, H, "vsa2_fine");
+    launch_sol_attn(
+        q.data(), k.data(), v.data(), out.data(), workspace.data(),
+        1, (int)S, (int)S, (int)H, 128, elem, 1.0f, scale, nullptr, block_len.data(), 0, 0,
+        0, 0, 0, 0, 0,
+        q.stride(0), q.stride(1), q.stride(2),
+        k.stride(0), k.stride(1), k.stride(2),
+        v.stride(0), v.stride(1), v.stride(2), 0, reinterpret_cast<cudaStream_t>(stream_ptr),
+        order.data(), -1);
 }
 
 // Nanobind wrapper for fused AdaLN (LayerNorm statistics)
@@ -5571,6 +5641,17 @@ NB_MODULE(_C, m) {
           nb::arg("block_len") = nb::none(),
           nb::arg("tail") = 1, nb::arg("token_aug") = 0, nb::arg("order") = nb::none(),
           nb::arg("topk_count") = -1);
+
+    m.def("vsa2_router", &vsa2_router,
+          "VSA2 router scores: window means, then each query window's softmax over every key window, pooled to tile pairs",
+          nb::arg("q"), nb::arg("k"), nb::arg("rows"), nb::arg("window_order"), nb::arg("window_start"),
+          nb::arg("window_live"), nb::arg("means"), nb::arg("scores"), nb::arg("prefix_rows"), nb::arg("scale"),
+          nb::arg("stream_ptr"));
+
+    m.def("vsa2_fine", &vsa2_fine,
+          "VSA2 fine branch: Sol-Attn's INT8 exact stage over caller-written routed lists, through a row order",
+          nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("out"), nb::arg("workspace"), nb::arg("order"),
+          nb::arg("block_len"), nb::arg("scale"), nb::arg("stream_ptr"));
 
     m.def("flash_attention_decode", &flash_attention_decode,
           "Flash Attention decode over a fixed-capacity variable-length KV cache",
