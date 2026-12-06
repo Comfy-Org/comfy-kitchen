@@ -47,8 +47,8 @@ __global__ void vquant_transpose(const E* __restrict__ v,
     for (int idx = threadIdx.x; idx < TT * (HD / 16); idx += NTHREADS) {
         const int t = idx / (HD / 16), c16 = (idx % (HD / 16)) * 16;
         __align__(16) int8_t out[16];
-        if (t0 + t < T) {
-            const int64_t row = ord ? ord[(size_t)bh * T + t0 + t] : t0 + t;
+        const int64_t row = t0 + t >= T ? -1 : ord ? ord[(size_t)bh * T + t0 + t] : t0 + t;
+        if (row >= 0) {   // -1: past the end or an empty slot of the order
             const E* src = v + batch * sb + row * st + head * sh + c16;
             #pragma unroll
             for (int j = 0; j < 16; ++j)

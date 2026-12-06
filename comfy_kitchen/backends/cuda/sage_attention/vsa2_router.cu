@@ -15,11 +15,9 @@
  * limitations under the License.
  */
 
-// VSA2 router (backends/eager/vsa2_attn.py, router_select): Q and K mean-pooled
+// VSA2 router (backends/eager/vsa2_attn.py, router_scores): Q and K mean-pooled
 // over 2 x 2 x 2 windows (16 per 4 x 4 x 8 tile), each query window's softmax
-// over every key window, pooled to tile pairs. The window scores stay on chip:
-// one sweep over the key tiles finds each query window's softmax normalizer,
-// a second sums the normalized probabilities per key tile.
+// over every key window, pooled to tile pairs without storing the window scores.
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -40,9 +38,8 @@ constexpr int CH = HD / 8;      // 16-byte chunks per row
 constexpr int MEAN_THREADS = 256;
 
 // One CTA per (tile, batch item, q or k); thread (head, chunk) walks the tile's
-// rows window by window. Means go out in fp16, the router's MMA operand: bf16's
-// rounding flips real tile pairs well away from the top-k threshold.
-// Saturated, as bf16 inputs can exceed fp16's range.
+// rows window by window. Means go out in fp16 (bf16 rounding flips real tile
+// pairs away from the top-k threshold), saturated to its range.
 
 __device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
     lo = fminf(fmaxf(lo, -65504.f), 65504.f);
@@ -53,18 +50,20 @@ __device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
 template <typename T>
 __global__ void __launch_bounds__(MEAN_THREADS) vsa2_window_means_kernel(
     const T* __restrict__ q, const T* __restrict__ k,
+    const int32_t* __restrict__ rows,    // [prefix_rows + N_v * 128] input row at each layout row, -1 for padding
     const int16_t* __restrict__ order,   // [N_v, 128] tile rows sorted by window, padding last
     const int16_t* __restrict__ start,   // [N_v, 17] each window's first entry in order
     __half* __restrict__ out,            // [2, B*H, N_v*16, 128]: q means, then k means
-    int S, int H, int prefix_rows, int NV) {
-    __shared__ int16_t sOrder[ROWS];
+    int rows_per_item, int H, int prefix_rows, int NV) {
+    __shared__ int32_t sRow[ROWS];       // input rows of the tile, by window
     __shared__ int16_t sStart[G + 1];
     const int n = blockIdx.x, b = blockIdx.y, which = blockIdx.z;
     const T* x = which ? k : q;
-    if (threadIdx.x < ROWS) sOrder[threadIdx.x] = order[n * ROWS + threadIdx.x];
+    if (threadIdx.x < ROWS)
+        sRow[threadIdx.x] = rows[prefix_rows + n * ROWS + order[n * ROWS + threadIdx.x]];
     if (threadIdx.x <= G) sStart[threadIdx.x] = start[n * (G + 1) + threadIdx.x];
     __syncthreads();
-    const int64_t row0 = (int64_t)b * S + prefix_rows + (int64_t)n * ROWS;
+    const int64_t row0 = (int64_t)b * rows_per_item;
     for (int idx = threadIdx.x; idx < H * CH; idx += MEAN_THREADS) {
         const int h = idx / CH, c = idx % CH;
         __half* dst = out + ((((int64_t)which * gridDim.y + b) * H + h) * NV + n) * G * HD + c * 8;
@@ -72,7 +71,7 @@ __global__ void __launch_bounds__(MEAN_THREADS) vsa2_window_means_kernel(
             float acc[8] = {};
             const int s0 = sStart[w], s1 = sStart[w + 1];
             for (int p = s0; p < s1; ++p) {
-                const uint4 raw = *reinterpret_cast<const uint4*>(x + ((row0 + sOrder[p]) * H + h) * HD + c * 8);
+                const uint4 raw = *reinterpret_cast<const uint4*>(x + ((row0 + sRow[p]) * H + h) * HD + c * 8);
                 const T* e = reinterpret_cast<const T*>(&raw);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) acc[i] += to_f32(e[i]);
@@ -243,22 +242,22 @@ void check_launch(const char* who) {
 
 }  // namespace
 
-// q, k: (B, S, H, 128) contiguous, elem SOL_BF16 or SOL_FP16. means: [2, B*H, N_v*16, 128] fp16 scratch.
+// q, k: (B, T, H, 128) contiguous, read through rows. means: [2, B*H, N_v*16, 128] fp16 scratch.
 extern "C" void launch_vsa2_router(
-    const void* q, const void* k, const void* order, const void* start, const void* live,
-    void* means, void* scores, int B, int S, int H, int prefix_rows, int NV, float scale_log2,
+    const void* q, const void* k, const void* rows, const void* order, const void* start, const void* live,
+    void* means, void* scores, int B, int T, int H, int prefix_rows, int NV, float scale_log2,
     int elem, cudaStream_t stream)
 {
     const dim3 mgrid(NV, B, 2);
     auto* mean = (__half*)means;
     if (elem == SOL_FP16)
         vsa2_window_means_kernel<__half><<<mgrid, MEAN_THREADS, 0, stream>>>(
-            (const __half*)q, (const __half*)k, (const int16_t*)order, (const int16_t*)start, mean,
-            S, H, prefix_rows, NV);
+            (const __half*)q, (const __half*)k, (const int32_t*)rows, (const int16_t*)order,
+            (const int16_t*)start, mean, T, H, prefix_rows, NV);
     else
         vsa2_window_means_kernel<__nv_bfloat16><<<mgrid, MEAN_THREADS, 0, stream>>>(
-            (const __nv_bfloat16*)q, (const __nv_bfloat16*)k, (const int16_t*)order, (const int16_t*)start, mean,
-            S, H, prefix_rows, NV);
+            (const __nv_bfloat16*)q, (const __nv_bfloat16*)k, (const int32_t*)rows, (const int16_t*)order,
+            (const int16_t*)start, mean, T, H, prefix_rows, NV);
     check_launch("vsa2_router (window means)");
     const dim3 rgrid((NV + RW - 1) / RW, B * H);
     vsa2_router_kernel<<<rgrid, RTHREADS, 0, stream>>>(

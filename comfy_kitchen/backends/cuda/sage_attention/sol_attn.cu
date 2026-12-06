@@ -188,9 +188,8 @@ void check_launch(const char* op) {
 
 // route + exact over a populated workspace. The launch check covers every
 // stage launched before it; without it a rejected launch leaves route's
-// handover values in `out`. route == 0: the caller already wrote the routed
-// lists (idx, cnt) and their handover states (oPart, mPart, lPart) into the
-// workspace, and exact walks those.
+// handover values in `out`. route == 0: the caller wrote the routed lists and
+// their handover states into the workspace.
 void run_route_exact(const Plan& p, char* w, void* out,
                      const void* blen, int tail, int route,
                      int batch, int seq_len, int key_len, int num_heads,
@@ -202,8 +201,8 @@ void run_route_exact(const Plan& p, char* w, void* out,
 {
     if (tail < 0 || tail > 2)
         throw std::runtime_error("sol_attn: tail must be 0, 1 or 2, got " + std::to_string(tail));
-    if (ord && (n_tok || blen || key_len != seq_len))
-        throw std::runtime_error("sol_attn: a row order takes no token_aug, block_len or longer k");
+    if (ord && (n_tok || (blen && route) || key_len != seq_len))
+        throw std::runtime_error("sol_attn: a row order takes no token_aug or longer k, and block_len only unrouted");
     // tail 2: every unrouted key block reaches each row as one summary key, in the exact kernel's
     // ordered instantiation only
     const bool summary = tail == 2;
@@ -410,13 +409,11 @@ extern "C" void launch_sol_attn(
     int64_t ks_b, int64_t ks_t, int64_t ks_h,
     int64_t vs_b, int64_t vs_t, int64_t vs_h,
     int n_tok, cudaStream_t stream,
-    const void* order,   // [B*H, T] int32 per-head row order (source row per position), or nullptr
+    const void* order,   // [B*H, T] int32 per-head row order (source row per position, -1: empty), or nullptr
     int topk_count)      // >= 0: top-k routing with this many key blocks beyond the sinks
 {
     if (head_dim != HD)
         throw std::runtime_error("sol_attn supports head_dim 128, got " + std::to_string(head_dim));
-    if (!route && (n_tok || topk_count >= 0 || tail == 2))
-        throw std::runtime_error("sol_attn: caller-written routed lists take no token routing, top-k or per-row tail");
     validate_shape(batch, seq_len, key_len, num_heads);
     validate_token_aug(n_tok);
 

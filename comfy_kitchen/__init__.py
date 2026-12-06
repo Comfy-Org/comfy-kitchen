@@ -99,6 +99,7 @@ __all__ = [
     "sol_attn_chunked",
     "sol_attn_is_available",
     "vsa2_attn",
+    "vsa2_attn_is_available",
     # Quantization / dequantization
     "quantize_per_tensor_fp8",
     "dequantize_per_tensor_fp8",
@@ -278,26 +279,24 @@ def vsa2_attn(
     text_len: int,
     topk: int,
     scale: float | None = None,
+    token_order: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """VSA2 sparse attention (Zhang et al., ICML 2026) over a joint [text; video] sequence, as FastVideo's
-    VSA-H3 ``vsa2`` variant runs it.
+    """VSA2 sparse attention (Zhang et al., ICML 2026) over a joint text and video sequence, as FastVideo runs it;
+    backends/eager/vsa2_attn.py is the definition.
 
     Args:
-        q, k, v, gate: ``(B, S, H, 128)`` in VSA2's block layout: ceil(text_len / 128) blocks of 128 text rows
-            (the last one padded at its end), then the ``thw`` video latent in 4 x 4 x 8 tiles from its origin, in
-            raster order of the tile grid, each tile's tokens first (raster order of the tile), then padding.
-            Padding rows must be zero; their output rows are unspecified. ``gate`` is the per-row gate of the
-            coarse branch (a layer's ``to_gate_compress``), read on the video rows only; None drops that branch.
+        q, k, v: ``(B, T, H, 128)`` over the ``text_len + t * h * w`` tokens: the text, then the ``thw`` video
+            latent in raster order, unless ``token_order`` says otherwise.
+        gate: ``(B, T', H, 128)``, T' <= T, the coarse branch's gate (a layer's ``to_gate_compress``) for the
+            first T' input rows. Only video rows take it; None drops the branch.
         thw: the latent's extent in tokens.
-        text_len: the text tokens.
-        topk: tiles a query tile keeps on average: per head the top ``N_v * topk`` tile pairs of the router are
-            attended exactly, plus every tile with itself; ``N_v`` or more keeps them all.
+        topk: tiles a query tile keeps on average: per head the router's top ``N_v * topk`` tile pairs are
+            attended exactly, plus every tile with itself.
         scale: score scale; None means ``head_dim ** -0.5``.
-
-    The fused backend's fine branch runs on Sol-Attn's INT8 exact stage; the eager backend is the full-precision
-    definition (see backends/eager/vsa2_attn.py).
+        token_order: int32 ``[T]`` permutation, the token each input row holds. The output keeps the input's rows.
     """
-    return torch.ops.comfy_kitchen.vsa2_attn(q, k, v, gate, [int(x) for x in thw], int(text_len), int(topk), scale)
+    return torch.ops.comfy_kitchen.vsa2_attn(q, k, v, gate, [int(x) for x in thw], int(text_len), int(topk), scale,
+                                             token_order)
 
 
 def memmove(dst: torch.Tensor, src: torch.Tensor):
@@ -324,6 +323,12 @@ def sol_attn_is_available(device: torch.device | None = None) -> bool:
     return (registry.is_available("cuda") and _cuda_backend._EXT_AVAILABLE and hasattr(ext, "sol_attn")
             and rules is not None
             and torch.cuda.get_device_capability(device) >= rules.min_compute_capability)
+
+
+def vsa2_attn_is_available(device: torch.device | None = None) -> bool:
+    """Whether ``vsa2_attn`` has its fused path on ``device``: the CUDA backend on sm_80+. Elsewhere the op is the
+    eager definition, which scores every pair."""
+    return not getattr(torch.version, "hip", None) and sol_attn_is_available(device)
 
 
 def na3d(

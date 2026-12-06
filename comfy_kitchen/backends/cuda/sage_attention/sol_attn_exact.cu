@@ -305,8 +305,10 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     for (int rr = 0; rr < 2; ++rr) {
         const int r = q_row0 + rr * 8;
         if (r >= T) continue;
+        const int o = ORDERED ? ord[(int64_t)bh * T + r] : r;
+        if (o < 0) continue;   // an empty slot of the order
         const float inv = rr ? inv1 : inv0;
-        TOut* orow = out + bh_base + (int64_t)(ORDERED ? ord[(int64_t)bh * T + r] : r) * H * HD;
+        TOut* orow = out + bh_base + (int64_t)o * H * HD;
         #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
             const int c = nt * 8 + qd * 2;

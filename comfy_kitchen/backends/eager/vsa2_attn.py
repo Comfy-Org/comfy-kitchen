@@ -1,25 +1,18 @@
 """VSA2 sparse attention (Zhang et al., "Improving Video Sparse Attention with Fine-grained Router and Sparse
-Rebasing", ICML 2026) over a joint [text; video] sequence, as FastVideo's VSA-H3 ``vsa2`` variant runs it.
+Rebasing", ICML 2026) over a joint text and video sequence, as FastVideo's VSA-H3 ``vsa2`` variant runs it. The
+full-precision reference; the CUDA backend shares the layout and the router's top-k.
 
-Layout: q, k, v and gate are ``(B, S, H, 128)``, S = (P + N_v) * 128 rows in 128-row blocks. The first
-P = ceil(text_len / 128) blocks hold the text tokens in order, the last one padded at its end. The other N_v blocks
-are the (t, h, w) video latent cut into 4 x 4 x 8 tiles from its origin (a short tile at the end of an axis), in
-raster order of the tile grid; each tile holds its tokens first, in raster order of the tile, then padding. Padding
-rows must be zero; they are never keys and their output rows are unspecified.
+Layout: 128-row blocks, ceil(text_len / 128) of text, then one per 4 x 4 x 8 video tile (a short tile at the end of
+an axis), each with its tokens first, in raster order, then zero padding rows, which are never keys.
 
-- Coarse branch: dense attention between the blocks' mean-pooled Q, K and V (text blocks and video tiles alike),
-  each block's output broadcast back to its rows.
 - Router, over the video alone: Q and K mean-pooled over 2 x 2 x 2 windows (16 per tile), a softmax of each query
-  window over every key window, the probabilities pooled to tile pairs (their sum over the 16 x 16 window pairs / 256),
-  and per head the top N_v * topk tile pairs, plus every tile with itself.
-- Fine branch: exact attention of each query row over the blocks its block keeps. Text queries keep every block,
-  video tiles keep every text block and the tiles the router selected for them.
-- out = fine + gate * coarse on the video rows; the text rows take no gate.
+  window over every key window, summed over a tile pair's 16 x 16 window pairs / 256; per head the top N_v * topk
+  tile pairs are kept, plus every tile with itself.
+- Fine branch: exact attention of each query row over the blocks its block keeps: every block for text, every text
+  block and the selected tiles for a video tile.
+- Coarse branch: dense attention between the blocks' means, added as gate * coarse on the video rows.
 
-FastVideo samples with the time axis reversed before tiling (its ``first`` tile policy, which gives an image-
-conditioned first latent frame a tile of its own); a caller gets the same partition by laying the frames out last to
-first. This module is the full-precision reference; the CUDA backend shares its coarse branch and the router's
-top-k.
+FastVideo tiles the frames last to first (its ``first`` tile policy); ``token_order`` gives a caller that partition.
 """
 
 import functools
@@ -27,6 +20,7 @@ import math
 
 import torch
 
+from ...allocation import allocation_context
 from ...registry import registry
 
 TILE = (4, 4, 8)
@@ -36,11 +30,6 @@ WINDOWS_PER_TILE = 16
 # bounds of the router's softmax and the eager fine branch's score tiles, fp32 elements
 _ROUTER_CHUNK_ELEMENTS = 1 << 27
 _FINE_CHUNK_ELEMENTS = 1 << 26
-
-
-def vsa2_topk(sparsity: float, num_video_tiles: int) -> int:
-    """Tiles a query tile keeps on average at ``sparsity``, as FastVideo computes it: clamped to [1, N_v]."""
-    return max(1, min(math.ceil((1.0 - sparsity) * num_video_tiles), num_video_tiles))
 
 
 class Layout:
@@ -54,7 +43,7 @@ class Layout:
         self.video_tiles = math.prod(self.grid)
         self.blocks = self.prefix_blocks + self.video_tiles
         self.seq = self.blocks * ROWS
-        nt, nh, nw = self.grid
+        _, nh, nw = self.grid
         tile = torch.arange(self.video_tiles, device=device)
         origin = torch.stack([tile // (nh * nw) * TILE[0], tile // nw % nh * TILE[1], tile % nw * TILE[2]], -1)
         extent = torch.minimum(torch.tensor(TILE, device=device), torch.tensor(self.thw, device=device) - origin)
@@ -65,18 +54,20 @@ class Layout:
         live = r < counts[:, None]                                            # [N_v, 128]
         (wt, wh, ww), (_, bh, bw) = WINDOW, (b // s for b, s in zip(TILE, WINDOW, strict=True))
         self.window = torch.where(live, (lt // wt * bh + lh // wh) * bw + lw // ww, -1)   # [N_v, 128], -1 = padding
-        # raster index of each video row's token in the (t, h, w) latent, -1 for padding
-        self.video_token = torch.where(live, ((origin[:, :1] + lt) * h + origin[:, 1:2] + lh) * w + origin[:, 2:] + lw, -1)
+        # layout row of each token
+        raster = ((origin[:, :1] + lt) * h + origin[:, 1:2] + lh) * w + origin[:, 2:] + lw
+        self.token_pos = torch.empty(self.text_len + t * h * w, dtype=torch.long, device=device)
+        self.token_pos[:self.text_len] = torch.arange(self.text_len, device=device)
+        self.token_pos[self.text_len + raster[live]] = ((self.prefix_blocks + tile[:, None]) * ROWS + r)[live]
         text_counts = (self.text_len - torch.arange(self.prefix_blocks, device=device) * ROWS).clamp(max=ROWS)
         self.counts = torch.cat([text_counts, counts])                        # [N] live rows per 128-row block
-        # live rows per 64-row half block (the sol kernels' blocks), 0 for an all-padding half
-        self.half_counts = torch.stack([self.counts.clamp(max=64), (self.counts - 64).clamp(min=0)], -1).reshape(-1)
+        # live rows per 64-row half block, sol's block_len
+        self.half_counts = torch.stack([self.counts.clamp(max=64), (self.counts - 64).clamp(min=0)], -1).reshape(-1).int()
         win_counts = torch.zeros(self.video_tiles, WINDOWS_PER_TILE, device=device)
         win_counts.scatter_add_(1, self.window.clamp(min=0), live.float())
         self.window_counts = win_counts.reshape(-1)                           # [N_v * 16]
         self.window_live = self.window_counts > 0
-        # for the CUDA router: each tile's rows sorted by window (padding last), where each window starts in that
-        # order, and a bitmask of the tile's live windows
+        # for the CUDA router: tile rows sorted by window (padding last), each window's start, live-window bits
         self.window_order = torch.where(live, self.window * ROWS + r, WINDOWS_PER_TILE * ROWS).argsort(-1).to(torch.int16)
         starts = win_counts.cumsum(-1)
         self.window_start = torch.cat([torch.zeros_like(starts[:, :1]), starts], -1).to(torch.int16)   # [N_v, 17]
@@ -86,7 +77,13 @@ class Layout:
 
 @functools.lru_cache(maxsize=8)
 def layout(thw: tuple, text_len: int, device: torch.device) -> Layout:
-    return Layout(thw, text_len, device)
+    with allocation_context():   # the cache outlives the call
+        return Layout(thw, text_len, device)
+
+
+def to_layout(x: torch.Tensor, pos: torch.Tensor, lay: Layout) -> torch.Tensor:
+    """Input rows ``(B, T', H, D)``, T' <= T, at their layout rows ``pos[:T']`` of a zero ``(B, S, H, D)``."""
+    return x.new_zeros(x.shape[0], lay.seq, *x.shape[2:]).index_copy_(1, pos[:x.shape[1]], x)
 
 
 def block_means(x: torch.Tensor, lay: Layout) -> torch.Tensor:
@@ -117,14 +114,8 @@ def window_means(x: torch.Tensor, lay: Layout) -> torch.Tensor:
     return out.view(b, -1, h, d).permute(0, 2, 1, 3)
 
 
-def router_select(q, k, lay: Layout, topk: int, scale: float) -> torch.Tensor:
-    """The fine branch's video tile pairs, ``[B, H, N_v, N_v]`` bool."""
-    return top_pairs(router_scores(q, k, lay, scale), topk)
-
-
 def router_scores(q, k, lay: Layout, scale: float) -> torch.Tensor:
-    """``[B, H, N_v, N_v]`` fp32: each query window's softmax over every key window, summed over the tile pair's
-    16 x 16 window pairs / 256."""
+    """``[B, H, N_v, N_v]`` fp32, the pooled window softmax of every tile pair."""
     qw, kw = window_means(q, lay), window_means(k, lay)
     b, h, nwin, _ = qw.shape
     n, g = lay.video_tiles, WINDOWS_PER_TILE
@@ -141,8 +132,7 @@ def router_scores(q, k, lay: Layout, scale: float) -> torch.Tensor:
 
 
 def top_pairs(scores: torch.Tensor, topk: int) -> torch.Tensor:
-    """Pooled router scores -> ``[B, H, N_v, N_v]`` bool: per head the top N_v * topk pairs over all of them, plus
-    every tile with itself."""
+    """Router scores -> ``[B, H, N_v, N_v]`` bool: per head the top N_v * topk pairs, plus every tile with itself."""
     b, h, n, _ = scores.shape
     keep = min(max(int(topk), 0) * n, n * n)
     select = torch.zeros(b, h, n * n, device=scores.device, dtype=torch.bool)
@@ -188,14 +178,16 @@ def _fine_branch(q, k, v, keep, lay: Layout, scale: float) -> torch.Tensor:
     return out
 
 
-def vsa2_attn(q, k, v, gate, thw, text_len, topk, scale=None):
+def vsa2_attn(q, k, v, gate, thw, text_len, topk, scale=None, token_order=None):
     lay = layout(tuple(int(x) for x in thw), int(text_len), q.device)
     scale = q.shape[-1] ** -0.5 if scale is None else scale
-    keep = block_keep(router_select(q, k, lay, topk, scale), lay)
+    pos = lay.token_pos if token_order is None else lay.token_pos[token_order.long()]
+    q, k, v = (to_layout(x, pos, lay) for x in (q, k, v))
+    keep = block_keep(top_pairs(router_scores(q, k, lay, scale), topk), lay)
     out = _fine_branch(q, k, v, keep, lay, scale)
     if gate is not None:
-        add_gated_coarse_(out, gate.float(), coarse_branch(q, k, v, lay, scale), lay)
-    return out.to(q.dtype)
+        add_gated_coarse_(out, to_layout(gate, pos, lay).float(), coarse_branch(q, k, v, lay, scale), lay)
+    return out[:, pos].to(q.dtype)
 
 
 @torch.library.custom_op("comfy_kitchen::vsa2_attn", mutates_args=())
@@ -208,12 +200,14 @@ def _op_vsa2_attn(
     text_len: int,
     topk: int,
     scale: float | None,
+    token_order: torch.Tensor | None,
 ) -> torch.Tensor:
-    kwargs = {"q": q, "k": k, "v": v, "gate": gate, "thw": thw, "text_len": text_len, "topk": topk, "scale": scale}
+    kwargs = {"q": q, "k": k, "v": v, "gate": gate, "thw": thw, "text_len": text_len, "topk": topk, "scale": scale,
+              "token_order": token_order}
     impl = registry.get_implementation("vsa2_attn", kwargs=kwargs)
     return impl(**kwargs)
 
 
 @_op_vsa2_attn.register_fake
-def _op_vsa2_attn_fake(q, k, v, gate, thw, text_len, topk, scale):
+def _op_vsa2_attn_fake(q, k, v, gate, thw, text_len, topk, scale, token_order):
     return torch.empty(q.shape, dtype=q.dtype, device=q.device)

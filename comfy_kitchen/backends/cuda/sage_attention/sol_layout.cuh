@@ -136,16 +136,17 @@ __device__ __forceinline__ void stage_tile64(
     }
 }
 
-// stage_tile64 through a row table: tile row t is source row rows[t] (src points at row 0).
+// stage_tile64 through a row table: tile row t is source row rows[t] (src points at row 0), zero for -1.
 template <typename T>
 __device__ __forceinline__ void stage_tile64_rows(
     T* tile, const T* __restrict__ src, int64_t stride, const int32_t* __restrict__ rows, int len)
 {
     for (int idx = threadIdx.x; idx < BLOCK * (HEAD_DIM / 8); idx += HEAD_DIM) {
         const int t = idx / (HEAD_DIM / 8), c8 = (idx % (HEAD_DIM / 8)) * 8;
+        const int32_t row = t < len ? rows[t] : -1;
         uint4 val = make_uint4(0u, 0u, 0u, 0u);
-        if (t < len)
-            val = *reinterpret_cast<const uint4*>(src + (int64_t)rows[t] * stride + c8);
+        if (row >= 0)
+            val = *reinterpret_cast<const uint4*>(src + (int64_t)row * stride + c8);
         *reinterpret_cast<uint4*>(tile + t * LD_TILE + c8) = val;
     }
 }

@@ -209,14 +209,9 @@ from comfy_kitchen.backends.eager.sol_attn import (  # noqa: E402
     add_coarse_,
     coarse_output,
 )
-from comfy_kitchen.backends.eager.vsa2_attn import (  # noqa: E402
-    add_gated_coarse_ as vsa2_add_gated_coarse_,
-)
+from comfy_kitchen.backends.eager.vsa2_attn import ROWS as VSA2_ROWS  # noqa: E402
 from comfy_kitchen.backends.eager.vsa2_attn import (  # noqa: E402
     block_keep as vsa2_block_keep,
-)
-from comfy_kitchen.backends.eager.vsa2_attn import (  # noqa: E402
-    coarse_branch as vsa2_coarse_branch,
 )
 from comfy_kitchen.backends.eager.vsa2_attn import layout as vsa2_layout  # noqa: E402
 from comfy_kitchen.backends.eager.vsa2_attn import (  # noqa: E402
@@ -3352,12 +3347,12 @@ def _key_order_from_carriers(ws, staging, p, kmean, t, h, start):
 
 _SOL_NEG = -3.0e38   # sol_layout.cuh NEG: the empty online-softmax state
 _VSA2_LIST_HEADS = 8   # (batch, head) rows per slice of the routed-list sort
+_VSA2_ADD_ROWS = 8192   # input rows per slice of the gated coarse add
 
 
 def _write_routed_lists(workspace, p, keep, half_counts):
-    """Fill sol's routed lists from a 128-row block selection: per (batch, head, 64-row query block) the live
-    64-row key blocks of the 128-row blocks it keeps, ascending, each starting from an empty softmax state.
-    ``keep`` is ``[B, H, N, N]`` bool, ``half_counts`` the live rows of each 64-row block."""
+    """Fill sol's routed lists from ``keep``, a ``[B, H, N, N]`` selection of 128-row blocks: per 64-row query block
+    the live 64-row key blocks it keeps, ascending, each from an empty softmax state."""
     b, h, n, _ = keep.shape
     bh, nq = b * h, p["NQ"]
     if nq != 2 * n or p["NTB"] != nq or nq > 32767:
@@ -3375,18 +3370,37 @@ def _write_routed_lists(workspace, p, keep, half_counts):
     workspace[p["lPart"]:p["lPart"] + bh * nq * 4].zero_()
 
 
-def _vsa2_router_scores(q, k, lay, scale):
-    """The eager ``router_scores`` from the router kernel: fp16 window means, fp32 softmax. q, k contiguous."""
+def _vsa2_router_scores(q, k, rows, lay, scale):
+    """The eager ``router_scores`` from the router kernel. rows: int32 ``[S]``, the input row at each layout row
+    (-1 for padding)."""
     batch, _, h, d = q.shape
     means = torch.empty(2, batch * h, lay.video_tiles * 16, d, dtype=torch.float16, device=q.device)
     scores = torch.empty(batch, h, lay.video_tiles, lay.video_tiles, dtype=torch.float32, device=q.device)
     _C.vsa2_router(
-        _wrap_for_dlpack(q), _wrap_for_dlpack(k),
+        _wrap_for_dlpack(q), _wrap_for_dlpack(k), _wrap_for_dlpack(rows),
         _wrap_for_dlpack(lay.window_order), _wrap_for_dlpack(lay.window_start), _wrap_for_dlpack(lay.window_mask),
         _wrap_for_dlpack(means), _wrap_for_dlpack(scores), lay.prefix_blocks * 128, float(scale),
         torch.cuda.current_stream(q.device).cuda_stream,
     )
     return scores
+
+
+def _vsa2_coarse(workspace, p, h, lay, scale):
+    """The coarse branch, ``[H, N, D]`` fp32, from the 64-row block means sol's preprocess left in the workspace."""
+    halves = lay.half_counts.view(1, -1, 2, 1)
+    qm, km, vm = ((x.view(h, -1, 2, _SOL_HD) * halves).sum(2) / lay.counts.view(1, -1, 1)
+                  for x in _ws_block_means(workspace, p, h, lay.half_counts.clamp(min=1)))
+    return coarse_output(qm, km, vm, scale)
+
+
+def _vsa2_add_gated_coarse_(out, gate, coarse, block, prefix_blocks):
+    """out[:T'] += gate * coarse[block of the row], in place: out ``(T, H, D)``, gate ``(T', H, D)``."""
+    oc = coarse.transpose(0, 1).to(out.dtype)
+    oc[:prefix_blocks] = 0   # the text rows take no coarse term
+    n = gate.shape[0]
+    for a in range(0, n, _VSA2_ADD_ROWS):
+        z = slice(a, min(a + _VSA2_ADD_ROWS, n))
+        out[z].addcmul_(gate[z], oc[block[z]])
 
 
 def vsa2_attn(
@@ -3398,37 +3412,41 @@ def vsa2_attn(
     text_len: int,
     topk: int,
     scale: float | None = None,
+    token_order: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """VSA2 (see backends/eager/vsa2_attn.py): the router's scores in one kernel (window means, then the window
-    softmax pooled to tile pairs without storing it), the fine branch on sol's preprocess and exact stages, which walk
-    the router's lists instead of routing, and the eager coarse branch."""
-    batch, s, h, d = q.shape
+    """VSA2 (see backends/eager/vsa2_attn.py): the router kernel's scores, then the fine branch on sol's preprocess
+    and exact stages over the router's lists, read and written through the layout's row order."""
+    cap = torch.cuda.get_device_capability(q.device)
+    if cap < (8, 0):   # the registry gate holds the current device's capability, and sub-sm_80 kernels are empty
+        raise RuntimeError(f"vsa2_attn: requires sm_80+ (cp.async, MMA); {q.device} is sm_{cap[0]}{cap[1]}")
+    batch, t, h, d = q.shape
     lay = vsa2_layout(tuple(int(x) for x in thw), int(text_len), q.device)
     if scale is None:
         scale = d ** -0.5
+    if token_order is not None:
+        _check_order(token_order.view(1, 1, t), (1, 1, t), q.device, "vsa2_attn")
+    pos = lay.token_pos if token_order is None else lay.token_pos[token_order.long()]
+    rows = torch.full((lay.seq,), -1, dtype=torch.int32, device=q.device)
+    rows[pos] = torch.arange(t, dtype=torch.int32, device=q.device)
     q, k, v = (x.contiguous() for x in (q, k, v))
-    keep = vsa2_block_keep(vsa2_top_pairs(_vsa2_router_scores(q, k, lay, scale), topk), lay)
-    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-    p = _C.sol_attn_plan(batch, s, h)
+    keep = vsa2_block_keep(vsa2_top_pairs(_vsa2_router_scores(q, k, rows, lay, scale), topk), lay)
+    order = rows.expand(h, -1).contiguous()
+    block = pos // VSA2_ROWS
+    p = _C.sol_attn_plan(1, lay.seq, h)
     workspace = torch.empty(p["total"], dtype=torch.uint8, device=q.device)
-    _write_routed_lists(workspace, p, keep, lay.half_counts)
-    del keep
-    _C.sol_attn(
-        _wrap_for_dlpack(q),
-        _wrap_for_dlpack(k),
-        _wrap_for_dlpack(v),
-        _wrap_for_dlpack(out),
-        _wrap_for_dlpack(workspace),
-        batch, s, h, d,
-        1.0, float(scale),
-        0, 0, 0, 0,
-        torch.cuda.current_stream(q.device).cuda_stream,
-        block_len=_wrap_for_dlpack(lay.half_counts.to(torch.int32)),
-        tail=0, route=False,
-    )
-    del workspace
-    if gate is not None:
-        vsa2_add_gated_coarse_(out, gate, vsa2_coarse_branch(q, k, v, lay, scale), lay)
+    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    stream = torch.cuda.current_stream(q.device).cuda_stream
+    # one batch item per call: the exact stage writes rows through the order at the layout's length
+    for b in range(batch):
+        _write_routed_lists(workspace, p, keep[b:b + 1], lay.half_counts)
+        _C.vsa2_fine(
+            _wrap_for_dlpack(q[b:b + 1]), _wrap_for_dlpack(k[b:b + 1]), _wrap_for_dlpack(v[b:b + 1]),
+            _wrap_for_dlpack(out[b:b + 1]), _wrap_for_dlpack(workspace), _wrap_for_dlpack(order),
+            _wrap_for_dlpack(lay.half_counts), float(scale), stream,
+        )
+        if gate is not None:
+            _vsa2_add_gated_coarse_(out[b], gate[b], _vsa2_coarse(workspace, p, h, lay, scale), block,
+                                    lay.prefix_blocks)
     return out
 
 
