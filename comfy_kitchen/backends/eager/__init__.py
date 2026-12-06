@@ -1,5 +1,6 @@
 __all__ = [
     "adaln",
+    "gated_residual_adaln",
     "rms_gated_residual",
     "fp16_conv3d",
     "fp16_conv3d_out",
@@ -116,7 +117,7 @@ from .adapters import (
     weight_decompose,
     weight_decompose_backward,
 )
-from .adaln import adaln, rms_adaln
+from .adaln import adaln, gated_residual_adaln, rms_adaln
 from .awq import gemv_awq_w4a16
 from .conv3d import fp16_conv3d, fp16_conv3d_out
 from .convrot_w4a4 import (
@@ -193,6 +194,9 @@ def _build_constraints() -> dict:
                 "scale": ParamConstraint(dtypes=standard_floats),
                 "shift": ParamConstraint(dtypes=standard_floats),
             },
+            default_devices=all_devices,
+        ),
+        "gated_residual_adaln": FunctionConstraints(
             default_devices=all_devices,
         ),
         "rms_adaln": FunctionConstraints(
