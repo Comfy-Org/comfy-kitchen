@@ -2581,6 +2581,26 @@ def w4a8_int8_linear(
     # The chunked and two-pass CUTLASS GEMMs are sm_80+. Older GPUs take the INT8 route below
     # (the small-M GEMV is unchanged).
     pre_sm80 = not _cuda_device_supports_cutlass_int8_dequant(x)
+
+    def eager_fallback():
+        return eager_w4a8_int8_linear(
+            x,
+            qdata,
+            s_rel,
+            s_channel,
+            codebook=codebook,
+            correction=correction,
+            bias=bias,
+            group_size=group_size,
+            convrot_groupsize=convrot_groupsize,
+            out_dtype=out_dtype,
+            input_act=input_act,
+            input_act_weight=input_act_weight,
+            input_act_eps=input_act_eps,
+        )
+
+    if pre_sm80 and convrot_groupsize != 256:
+        return eager_fallback()  # the CUDA row-wise quantizer only supports group 256
     chunked = (
         _W4A8_CHUNKED
         and not pre_sm80
@@ -2673,6 +2693,7 @@ def w4a8_int8_linear(
     if pre_sm80:
         # The helper allocates its own output, so free ours instead of holding two M x N buffers.
         del out
+        s_channel = _gemm_vector_arg(s_channel, x.device, torch.float32)  # epilogue reads 16-byte vectors
         out = _int4_linear_via_int8_values(xq, int8_weight, xs, s_channel, bias_arg, out_dtype)
     elif not _C.cutlass_int8_dequant(
         _wrap_for_dlpack(xq),
@@ -2684,21 +2705,7 @@ def w4a8_int8_linear(
         output_dtype_code,
         stream_ptr,
     ):
-        return eager_w4a8_int8_linear(
-            x,
-            qdata,
-            s_rel,
-            s_channel,
-            codebook=codebook,
-            correction=correction,
-            bias=bias,
-            group_size=group_size,
-            convrot_groupsize=convrot_groupsize,
-            out_dtype=out_dtype,
-            input_act=input_act,
-            input_act_weight=input_act_weight,
-            input_act_eps=input_act_eps,
-        )
+        return eager_fallback()
 
     if correction is not None:
         sx = xq.view(m, groups, group_size).sum(-1, dtype=torch.int32).to(out_dtype)
@@ -5486,7 +5493,8 @@ def _build_constraints() -> dict:
                 ),
             },
             default_devices=cuda_devices,
-            min_compute_capability=(7, 5),
+            # below sm_80 the linear decodes to INT8 and needs the cuBLAS INT8 GEMM (Turing fallback)
+            min_compute_capability=(7, 5) if _CUBLASLT_AVAILABLE else (8, 0),
         ),
         "dequantize_int8_convrot_weight": FunctionConstraints(
             params={

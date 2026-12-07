@@ -371,6 +371,32 @@ class TestPreSm80Route:
         ref = eager_w4a8.w4a8_int8_linear(x, q, s, c, out_dtype=torch.bfloat16, **kwargs)
         assert rel_l2(got, ref) < 2e-2
 
+    def test_unsupported_convrot_group_uses_eager(self, pre_sm80, weight):
+        # the CUDA row-wise quantizer only supports group 256; other groups must not reach it
+        q, s, c, _, cb = eager_w4a8.quantize_w4a8_int8_weight(weight, convrot_groupsize=64)
+        x = torch.randn(64, 1024, device="cuda", dtype=torch.bfloat16)
+        kwargs = {"codebook": cb, "convrot_groupsize": 64, "out_dtype": torch.bfloat16}
+        got = cuda_backend.w4a8_int8_linear(x, q, s, c, **kwargs)
+        assert torch.equal(got, eager_w4a8.w4a8_int8_linear(x, q, s, c, **kwargs))
+
+    def test_channel_scale_is_aligned_for_the_epilogue(self, pre_sm80, weight, monkeypatch):
+        # a view into a larger buffer can start off a 16-byte boundary; the CUTLASS epilogue needs one
+        q, s, c, _, cb = eager_w4a8.quantize_w4a8_int8_weight(weight, bits=4)
+        buf = torch.empty(c.numel() + 1, device="cuda", dtype=c.dtype)
+        buf[1:] = c
+        misaligned = buf[1:]
+        assert misaligned.data_ptr() % 16 != 0
+        seen = []
+        helper = cuda_backend._int4_linear_via_int8_values
+        monkeypatch.setattr(
+            cuda_backend, "_int4_linear_via_int8_values",
+            lambda xq, w, xs, ws, *a: seen.append(ws.data_ptr() % 16) or helper(xq, w, xs, ws, *a),
+        )
+        x = torch.randn(64, 1024, device="cuda", dtype=torch.bfloat16)
+        got = cuda_backend.w4a8_int8_linear(x, q, s, misaligned, codebook=cb, out_dtype=torch.bfloat16)
+        assert seen == [0]
+        assert rel_l2(got, eager_w4a8.w4a8_int8_linear(x, q, s, c, codebook=cb, out_dtype=torch.bfloat16)) < 2e-2
+
     def test_very_large_k_uses_the_staged_quantizer(self, pre_sm80, weight, monkeypatch):
         # past the device's shared-memory limit the row-wise quantizer cannot run; the staged one has none
         monkeypatch.setattr(cuda_backend, "_w4a8_fused_quant_fits", lambda x, k: False)
