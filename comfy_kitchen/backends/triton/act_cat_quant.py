@@ -156,13 +156,14 @@ def act_cat_quantize_fp8(
     out = torch.empty((m, dx + dm), dtype=output_type, device=x.device)
     if m > 0 and dx + dm > 0:
         grid = (triton.cdiv(m, BLOCK_M), triton.cdiv(dx, BLOCK_N) + triton.cdiv(dm, BLOCK_N))
-        _act_cat_quant_kernel[grid](
-            x2, h2, out, scale, m,
-            x2.stride(0), h2.stride(0), out.stride(0),
-            dx=dx, dm=dm, act=_ACT_CODE[act], fp8_max=F8_E4M3_MAX, hip=_HIP,
-            block_m=BLOCK_M, block_n=BLOCK_N, num_warps=NUM_WARPS,
-            # The activation formulas are matched with FMA contraction on (the
-            # default before Triton 3.10, and how the PyTorch kernels are built).
-            enable_fp_fusion=True,
-        )
+        with torch.cuda.device(x.device):
+            _act_cat_quant_kernel[grid](
+                x2, h2, out, scale, m,
+                x2.stride(0), h2.stride(0), out.stride(0),
+                dx=dx, dm=dm, act=_ACT_CODE[act], fp8_max=F8_E4M3_MAX, hip=_HIP,
+                block_m=BLOCK_M, block_n=BLOCK_N, num_warps=NUM_WARPS,
+                # The activation formulas are matched with FMA contraction on (the
+                # default before Triton 3.10, and how the PyTorch kernels are built).
+                enable_fp_fusion=True,
+            )
     return out.view(*x.shape[:-1], dx + dm)
