@@ -112,6 +112,11 @@ void launch_mxfp8_quantization(const void *input, void *output, void *scales,
 } // namespace
 } // namespace comfy
 
+extern "C" cudaError_t mxfp8_quantizer_status() {
+  cudaFuncAttributes attributes{};
+  return cudaFuncGetAttributes(&attributes, comfy::quantize_mxfp8_kernel<__half, 16, false>);
+}
+
 extern "C" void launch_quantize_mxfp8_kernel(const void *input, void *output,
                                              void *scales, int64_t rows,
                                              int64_t columns,

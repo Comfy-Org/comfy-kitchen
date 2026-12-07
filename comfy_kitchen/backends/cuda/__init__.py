@@ -4919,6 +4919,28 @@ def gemv_awq_w4a16(
     return out2d.reshape(*orig_shape[:-1], n)
 
 
+@cache
+def _cuda_quantizer_available(probe_name: str, minimum: tuple[int, int], device: int) -> bool:
+    if _cuda_device_capability(device) < minimum:
+        return False
+    with torch.cuda.device(device):
+        return getattr(_C, probe_name)()
+
+
+def _cuda_quantizer_rule(probe_name: str, minimum: tuple[int, int]):
+    def validate(kwargs):
+        if not hasattr(_C, probe_name):
+            return ValidationResult.fail("__hardware__", "CUDA quantizer was not compiled")
+        x = kwargs.get("x")
+        if x is None and not torch.cuda.is_available():
+            return ValidationResult.fail("__hardware__", "CUDA device is unavailable")
+        device = x.get_device() if x is not None else torch.cuda.current_device()
+        if not _cuda_quantizer_available(probe_name, minimum, device):
+            return ValidationResult.fail("__hardware__", "no compatible CUDA quantizer image for this device")
+        return ValidationResult.ok()
+    return validate
+
+
 def _build_constraints() -> dict:
     def _na3d_launch_rule(q):
         # head dims the kernel is built for, and grid y = T * H, grid z = B * heads
@@ -5130,6 +5152,7 @@ def _build_constraints() -> dict:
             default_devices=cuda_devices,
         ),
         "quantize_per_tensor_fp8": FunctionConstraints(
+            call_rules=(_cuda_quantizer_rule("_has_fp8_quantizer_image", (8, 9)),),
             params={
                 "x": ParamConstraint(
                     dtypes=frozenset({torch.float32, torch.float16, torch.bfloat16}),
@@ -5158,6 +5181,7 @@ def _build_constraints() -> dict:
             default_devices=cuda_devices,
         ),
         "stochastic_rounding_fp8": FunctionConstraints(
+            call_rules=(_cuda_quantizer_rule("_has_fp8_quantizer_image", (8, 9)),),
             params={
                 "x": ParamConstraint(
                     dtypes=frozenset({torch.float32, torch.float16, torch.bfloat16}),
@@ -5170,6 +5194,7 @@ def _build_constraints() -> dict:
             default_devices=cuda_devices,
         ),
         "quantize_nvfp4": FunctionConstraints(
+            call_rules=(_cuda_quantizer_rule("_has_nvfp4_quantizer_image", (10, 0)),),
             params={
                 "x": ParamConstraint(
                     dtypes=frozenset({torch.float16, torch.bfloat16}),
@@ -5182,6 +5207,7 @@ def _build_constraints() -> dict:
             default_devices=cuda_devices,
         ),
         "quantize_mxfp8": FunctionConstraints(
+            call_rules=(_cuda_quantizer_rule("_has_mxfp8_quantizer_image", (10, 0)),),
             params={
                 "x": ParamConstraint(
                     dtypes=frozenset({torch.float32, torch.float16, torch.bfloat16}),

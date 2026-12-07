@@ -3,6 +3,9 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+if(COMFY_CUDA_ARCHS STREQUAL "native")
+    set(CMAKE_CUDA_ARCHITECTURES native)
+endif()
 project(comfy_kitchen_cuda LANGUAGES CXX CUDA)
 
 # Enable compiler launchers only after CMake identifies the host and CUDA
@@ -123,7 +126,6 @@ endif()
 set(CUDA_SOURCES
     ops/per_tensor_quantize.cu
     ops/quantize_nvfp4.cu
-    ops/quantize_mxfp8.cu
     ops/cublas_gemm_nvfp4.cu
     ops/cublas_gemm_int8.cu
     ops/cutlass_gemm_int8.cu
@@ -218,6 +220,40 @@ else()
 endif()
 
 target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_kitchen_cuda_kernels>)
+
+# Compile quantization separately so every pass sees the same kernel templates.
+# The main object target still compiles dequantization for every requested SM.
+set(quantizer_archs ${COMFY_CUDA_ARCHS})
+if(COMFY_CUDA_ARCHS STREQUAL "all")
+    set(quantizer_archs ${CMAKE_CUDA_ARCHITECTURES_ALL})
+elseif(COMFY_CUDA_ARCHS STREQUAL "all-major")
+    set(quantizer_archs ${CMAKE_CUDA_ARCHITECTURES_ALL_MAJOR})
+elseif(COMFY_CUDA_ARCHS STREQUAL "native")
+    set(quantizer_archs ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+endif()
+
+function(add_cuda_quantizers target minimum capability)
+    set(architectures "")
+    foreach(arch IN LISTS quantizer_archs)
+        if(arch MATCHES "^([0-9]+)" AND CMAKE_MATCH_1 GREATER_EQUAL minimum)
+            list(APPEND architectures "${arch}")
+        endif()
+    endforeach()
+    if(architectures)
+        add_library(${target} OBJECT ${ARGN})
+        set_target_properties(${target} PROPERTIES CUDA_ARCHITECTURES "${architectures}")
+        target_compile_definitions(${target} PRIVATE COMFY_BUILD_QUANTIZERS)
+        target_compile_options(${target} PRIVATE ${CUDA_NVCC_FLAGS})
+        target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CUDAToolkit_INCLUDE_DIRS})
+        target_sources(_C PRIVATE $<TARGET_OBJECTS:${target}>)
+        target_compile_definitions(_C PRIVATE ${capability})
+    endif()
+endfunction()
+
+add_cuda_quantizers(comfy_fp8_quantizers 89 COMFY_HAVE_FP8_QUANTIZERS
+    ops/per_tensor_quantize.cu)
+add_cuda_quantizers(comfy_block_quantizers 100 COMFY_HAVE_BLOCK_QUANTIZERS
+    ops/quantize_nvfp4.cu ops/quantize_mxfp8.cu)
 
 # The packed converter requires architecture-specific images. Derive these
 # from the requested architectures; NVCC supplies the members of 'f' families.
