@@ -277,7 +277,7 @@ template <> __device__ __forceinline__ float2 load2<float>(const float* p) { ret
 template <> __device__ __forceinline__ float2 load2<__half>(const __half* p) { return __half22float2(*reinterpret_cast<const __half2*>(p)); }
 template <> __device__ __forceinline__ float2 load2<__nv_bfloat16>(const __nv_bfloat16* p) { return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p)); }
 
-constexpr int kSlotMax = 8;   // token slots per side buffer (S <= 8)
+constexpr int kSlotMax = 16;  // token slots per side buffer
 
 // Deferred-commit DeltaNet decode. A verify step of S draft tokens never writes
 // state speculatively: the conv/qkv output, projections, gates and q/k sums of
@@ -316,7 +316,7 @@ __global__ void deltanet_conv_deferred_kernel(
     const int* __restrict__ slot = ctl + 2;
     const int* __restrict__ parent = ctl + 2 + kSlotMax;
     const int L = KS - 1;
-    constexpr int MAXW = 16;   // (KS - 1) + S <= 7 + 8
+    constexpr int MAXW = 7 + kSlotMax;
     const int64_t proj_slab = static_cast<int64_t>(B) * kSlotMax * C;
     const T* __restrict__ prev_proj = proj_buf + (1 - par) * proj_slab + (static_cast<int64_t>(b) * kSlotMax) * C + c;
     T* __restrict__ cur_proj = proj_buf + par * proj_slab + (static_cast<int64_t>(b) * kSlotMax) * C + c;
@@ -624,29 +624,29 @@ gated_delta_decode_deferred_kernel(
     }
     __syncthreads();
 
-    // warp s finishes token s: block sum of squares to every sibling, then the norm
-    float o_out = 0.0f;
-    if (wid < S) {
-        o_out = oc[wid][lane];
+    // Each warp finishes one token in each eight-row tile.
+    for (int s = wid; s < S; s += NW) {
+        const float o_out = oc[s][lane];
         float ss = o_out * o_out;
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1)
             ss += __shfl_xor_sync(0xffffffffu, ss, o);
         if (lane < CL)
-            cluster.map_shared_rank(&xch[rank][wid], lane)[0] = ss;
+            cluster.map_shared_rank(&xch[rank][s], lane)[0] = ss;
     }
     cluster.sync();
-    if (wid < S) {
+    for (int s = wid; s < S; s += NW) {
+        const float o_out = oc[s][lane];
         // torch rms_norm (fp32 compute, one rounding) times a bf16 silu gate
         float ss = 0.0f;
         #pragma unroll
         for (int r = 0; r < CL; ++r)
-            ss += xch[r][wid];
+            ss += xch[r][s];
         const float rstd = rsqrtf(ss / static_cast<float>(DV) + eps);
         const int oc_col = rank * COLS + lane;
         const float y = round_to<T>(o_out * rstd * to_f<T>(norm_w[oc_col]));
-        const int64_t orow = ((static_cast<int64_t>(b) * S + wid) * Hv + h) * DV + oc_col;
-        const float zz = to_f<T>(z[(static_cast<int64_t>(b) * S + wid) * ldz + h * DV + oc_col]);
+        const int64_t orow = ((static_cast<int64_t>(b) * S + s) * Hv + h) * DV + oc_col;
+        const float zz = to_f<T>(z[(static_cast<int64_t>(b) * S + s) * ldz + h * DV + oc_col]);
         const float gate = round_to<T>(zz / (1.0f + expf(-zz)));
         out[orow] = comfy::from_float<T>(round_to<T>(y * gate));
     }
@@ -884,9 +884,9 @@ gated_delta_decode_deferred_flat_kernel(
     }
     __syncthreads();
 
-    if (wid < S) {
-        const int64_t row = ((static_cast<int64_t>(b) * S + wid) * Hv + h) * DV;
-        out[row + rank * COLS + lane] = comfy::from_float<T>(oc[wid][lane]);
+    for (int s = wid; s < S; s += NW) {
+        const int64_t row = ((static_cast<int64_t>(b) * S + s) * Hv + h) * DV;
+        out[row + rank * COLS + lane] = comfy::from_float<T>(oc[s][lane]);
     }
 }
 
@@ -992,7 +992,7 @@ extern "C" bool launch_gated_delta_decode_deferred(
     int64_t B, int64_t Hv, int64_t Hk, int64_t S, int64_t DK, int64_t DV, int64_t C, int64_t Hd,
     int64_t key_dim, float scale, int64_t ldz, int dtype_code, cudaStream_t stream)
 {
-    if (DK != 128 || DV != 128 || (S != 1 && S != 4 && S != 8) || Hk <= 0 || Hv % Hk != 0 || Hd % 8 != 0
+    if (DK != 128 || DV != 128 || (S != 1 && S != 4 && S != 8 && S != 16) || Hk <= 0 || Hv % Hk != 0 || Hd % 8 != 0
             || dtype_code < 0 || dtype_code > 2)
         return false;
     int device = 0, cc_major = 0;
@@ -1024,7 +1024,8 @@ extern "C" bool launch_gated_delta_decode_deferred(
         switch (S) {
             case 1: launch.template operator()<1>(); break;
             case 4: launch.template operator()<4>(); break;
-            default: launch.template operator()<8>(); break;
+            case 8: launch.template operator()<8>(); break;
+            default: launch.template operator()<16>(); break;
         }
         if (cc_major < 9) {
             if (cudaGetLastError() != cudaSuccess)
