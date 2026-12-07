@@ -21,8 +21,8 @@
 // All-INT8 MMA. The PV A operand wants 4 consecutive keys per lane where the
 // score C layout gives 2; sol::perm_key (applied host-side to K and its
 // scales) makes the repack free: score n-tiles (4kk, 4kk+1) hold lane q's
-// logical keys 32kk+4q..+3. sK and the K scales are indexed by PHYSICAL slot,
-// sVt by LOGICAL key. K scales/bias are read straight from global ((ks, bias)
+// logical keys 32kk+4q..+3. The K tile and the K scales are indexed by PHYSICAL slot,
+// the V^T tile by LOGICAL key. K scales/bias are read straight from global ((ks, bias)
 // of an adjacent column pair is one aligned 16 B load). Inputs are padded to
 // Tp so the cp.async copies run unconditionally. The V scale and the 1/255 P
 // scale are constant across key blocks and fold into the epilogue.
@@ -40,8 +40,11 @@ constexpr int HD = HEAD_DIM, BQ = BLOCK, BK = BLOCK;
 constexpr int NWARP = BQ / 16, NTHREADS = NWARP * 32;
 constexpr int KC = TILE_KC, NKT = TILE_NKT, NT = TILE_NT;   // tile shapes: sol_layout.cuh
 constexpr int LDK = TILE_LDK, LDV = TILE_LDV;               // K / V^T tile row strides, XOR-swizzled
-constexpr int NSTAGE = 2;      // pipeline depth; occupancy beats depth here
-constexpr int SMEM = HD > 128 ? NSTAGE * (BK * LDK + HD * LDV) : 0;   // tiles past the static limit: sized at launch
+constexpr int TILE_B = BK * LDK > HD * LDV ? BK * LDK : HD * LDV;   // bytes of a staged tile, K or V^T
+// Staged tiles per block; occupancy beats depth here. Four (two K, two V^T) are what three blocks per SM leave
+// room for up to head_dim 128. At 256 four are 64 KB, one block per SM where the registers allow two: three fit.
+constexpr int NBUF = HD > 128 ? 3 : 4;
+constexpr int SMEM = HD > 128 ? NBUF * TILE_B : 0;   // tiles past the static limit: sized at launch
 
 // qi:  [B,T,H,D] int8
 // qs:  [B,T,H] f32
@@ -49,9 +52,10 @@ constexpr int SMEM = HD > 128 ? NSTAGE * (BK * LDK + HD * LDV) : 0;   // tiles p
 // vTi: [B*H][block][D][64] int8 (vt_at; perm_d on keys, no perm_key)   vsc: [B*H,D] f32
 // Held to 3 blocks/SM on sm_120, Ada and Ampere. Unbounded, the sm_89 and sm_80 builds take 220+ registers
 // and fit only 2; the bound costs them an 8-48 B spill and is still faster (a 3080: 3.5-7% per call).
-// Hopper and sm_100 stay unbounded.
+// Head_dim 64 fits 4 blocks in 128 registers without a spill (sm_120: 2% per call); a fourth block costs
+// head_dim 96 1-2% and, on three tile buffers, 128 20%. Hopper and sm_100 stay unbounded.
 #if SOL_HEAD_DIM <= 128 && defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900) || __CUDA_ARCH__ >= 1200)
-#define SOL_EXACT_BOUNDS __launch_bounds__(NTHREADS, 3)
+#define SOL_EXACT_BOUNDS __launch_bounds__(NTHREADS, HD == 64 ? 4 : 3)
 #else
 #define SOL_EXACT_BOUNDS __launch_bounds__(NTHREADS)
 #endif
@@ -81,14 +85,11 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
 {
 #if SOL_SM80
 #if SOL_HEAD_DIM > 128
-    extern __shared__ __align__(16) int8_t sK[];
-    int8_t* const sVt = sK + NSTAGE * BK * LDK;
+    extern __shared__ __align__(16) int8_t sT[];
 #else
-    __shared__ __align__(16) int8_t sK[NSTAGE * BK * LDK];
-    __shared__ __align__(16) int8_t sVt[NSTAGE * HD * LDV];
+    __shared__ __align__(16) int8_t sT[NBUF * TILE_B];
 #endif
-#define SK(b)   (sK   + (size_t)(b) * BK * LDK)
-#define SVT(b)  (sVt  + (size_t)(b) * HD * LDV)
+#define BUF(b)  (sT + (size_t)(b) * TILE_B)
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, qd = lane & 3;
@@ -165,55 +166,56 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
         const int8_t* src = k_src0 + (int64_t)kbi * BK * HD;
         #pragma unroll
         for (int i = 0; i < CPT; ++i)
-            cp_async16(SK(buf) + (K_STRIDE ? sk_off[0] + i * KROWS * LDK : sk_off[i]), src + i * NTHREADS * 16);
+            cp_async16(BUF(buf) + (K_STRIDE ? sk_off[0] + i * KROWS * LDK : sk_off[i]), src + i * NTHREADS * 16);
     };
     auto stage_v = [&](int kbi, int buf) {
         const int8_t* src = v_src0 + (int64_t)kbi * HD * BK;
         #pragma unroll
-        for (int i = 0; i < CPT; ++i) cp_async16(SVT(buf) + sv_off + i * 32 * LDV, src + i * 32 * BK);
+        for (int i = 0; i < CPT; ++i) cp_async16(BUF(buf) + sv_off + i * 32 * LDV, src + i * 32 * BK);
     };
 
-    // Split-phase staging. A tile's K is read in its first half (scores) and its V in the second (P.V), so
-    // the K buffer of tile kb is free at mid-tile: K(kb + 2) is requested there and V(kb + 1) at the top,
-    // which gives both one and a half tiles to land. Commit order: K(0), V(0), K(1), then V(kb + 1), K(kb + 2).
-    static_assert(NSTAGE == 2, "split-phase staging alternates two buffers");
+    // The tiles' halves K(0), V(0), K(1), V(1), ... go through the buffers in rotation: half i sits in buffer
+    // i % NBUF and is requested once half i - NBUF has been read, which leaves NBUF - 2 later requests in flight
+    // when it is waited for. A tile's K is read in its first half (scores) and its V in the second (P.V), so
+    // with four buffers a half has one and a half tiles to land, with three half a tile.
+    static_assert(NBUF == 3 || NBUF == 4, "the requests below name the halves of three or four buffers");
     int kbi0 = n_blocks > 0 ? my_idx[0] : 0;   // block of tile kb
     int kbi1 = n_blocks > 1 ? my_idx[1] : 0;   // block of tile kb + 1
-    if (n_blocks > 0) stage_k(kbi0, 0);
-    cp_commit();
-    if (n_blocks > 0) stage_v(kbi0, 0);
-    cp_commit();
-    if (n_blocks > 1) stage_k(kbi1, 1);
-    cp_commit();
+    auto request = [&](int half, int kbi) {   // half 2t is tile t's K, 2t + 1 its V^T; kbi is the tile's block
+        if (half >> 1 < n_blocks) {
+            if (half & 1) stage_v(kbi, half % NBUF);
+            else stage_k(kbi, half % NBUF);
+        }
+        cp_commit();
+    };
+    #pragma unroll
+    for (int i = 0; i < NBUF - 1; ++i) request(i, i < 2 ? kbi0 : kbi1);
 
-    auto compute_tile = [&](int cur, const float2* kb_src) {
+    auto compute_tile = [&](const float2* kb_src) {   // K in buffer 0, V^T in buffer 1
         int32_t s_acc[NKT][4];
-        tile_qk(SK(cur), qa, g, qd, s_acc);
+        tile_qk(BUF(0), qa, g, qd, s_acc);
         float p_val[NKT][4];
         float bmax[2] = {m_r[0] - 20.f, m_r[1] - 20.f};   // floor: 2^-20 under the running max
         bool has[2] = {true, true};                         // routed blocks always hold live keys
         tile_scores<true>(s_acc, kb_src, qsc, qd, p_val, bmax);
-        tile_softmax_pv<false>(p_val, bmax, has, SVT(cur), g, qd, m_r, l_r, c_r, o_acc);
+        tile_softmax_pv<false>(p_val, bmax, has, BUF(1), g, qd, m_r, l_r, c_r, o_acc);
     };
 
     for (int kb = 0; kb < n_blocks; ++kb) {
-        const int cur = kb % NSTAGE;
         const int kbi2 = kb + 2 < n_blocks ? my_idx[kb + 2] : 0;   // read half a tile before its use
-        cp_wait<2>();      // K(kb) has landed; V(kb) and K(kb + 1) may still be in flight
-        __syncthreads();   // ... for every thread, and no one still reads the other V buffer
+        cp_wait<NBUF - 2>();   // K(kb) has landed
+        __syncthreads();       // ... for every thread, and no one still reads V(kb - 1)
         int32_t s_acc[NKT][4];
-        tile_qk(SK(cur), qa, g, qd, s_acc);
-        if (kb + 1 < n_blocks) stage_v(kbi1, (kb + 1) % NSTAGE);
-        cp_commit();
+        tile_qk(BUF(2 * kb % NBUF), qa, g, qd, s_acc);
+        request(2 * kb + NBUF - 1, kbi1);   // into V(kb - 1)'s buffer: V(kb + 1) of four, K(kb + 1) of three
         float p_val[NKT][4];
         float bmax[2] = {m_r[0] - 20.f, m_r[1] - 20.f};   // floor: 2^-20 under the running max
         bool has[2] = {true, true};                         // routed blocks always hold live keys
         tile_scores<true>(s_acc, ksb + kp_base + (int64_t)kbi0 * BK, qsc, qd, p_val, bmax);
-        cp_wait<2>();      // V(kb) has landed; K(kb + 1) and V(kb + 1) may still be in flight
-        __syncthreads();   // ... for every thread, and no one still reads this K buffer
-        tile_softmax_pv<false>(p_val, bmax, has, SVT(cur), g, qd, m_r, l_r, c_r, o_acc);
-        if (kb + 2 < n_blocks) stage_k(kbi2, cur);
-        cp_commit();
+        cp_wait<NBUF - 2>();   // V(kb) has landed
+        __syncthreads();       // ... for every thread, and no one still reads K(kb)
+        tile_softmax_pv<false>(p_val, bmax, has, BUF((2 * kb + 1) % NBUF), g, qd, m_r, l_r, c_r, o_acc);
+        request(2 * kb + NBUF, NBUF == 4 ? kbi2 : kbi1);   // into K(kb)'s buffer: K(kb + 2) of four, V(kb + 1) of three
         kbi0 = kbi1;
         kbi1 = kbi2;
     }
@@ -222,8 +224,8 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     if (n_tok > 0) {
         cp_wait<0>();
         __syncthreads();
-        // (scale, bias) go in the idle stage-1 V buffer: more static smem would cost a CTA/SM
-        float2* sKsb = reinterpret_cast<float2*>(SVT(1));
+        // (scale, bias) go in an idle tile buffer: more static smem would cost a CTA/SM
+        float2* sKsb = reinterpret_cast<float2*>(BUF(2));
         const int NG = (gridDim.x + TOK_GROUP - 1) / TOK_GROUP;   // one list per group
         const int64_t qs_tok = (int64_t)bh * NG + q_block / TOK_GROUP;
         const int n_sel = min(tok_cnt[qs_tok], n_tok);
@@ -233,7 +235,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
             const int nvalid = min(BK, n_sel - ti * BK);
             for (int idx = tid; idx < BK * VEC; idx += NTHREADS) {
                 const int p = idx / VEC, c16 = idx % VEC, jj = perm_key(p);
-                int8_t* dst = SK(0) + p * LDK + ((c16 ^ swz_k(p)) << 4);
+                int8_t* dst = BUF(0) + p * LDK + ((c16 ^ swz_k(p)) << 4);
                 if (jj < nvalid) {
                     const uint32_t t = my_tok[ti * BK + jj];
                     cp_async16(dst, kiP + kd_base + ((int64_t)(t >> 6) * BK + perm_key_inv(t & 63)) * HD + c16 * 16);
@@ -260,13 +262,13 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) {
                     const int c = c16 * 16 + i;
-                    SVT(0)[c * LDV + (((kp >> 4) ^ swz_v(c)) << 4) + (kp & 15)] = (int8_t)b[i];
+                    BUF(1)[c * LDV + (((kp >> 4) ^ swz_v(c)) << 4) + (kp & 15)] = (int8_t)b[i];
                 }
             }
             cp_commit();
             cp_wait<0>();
             __syncthreads();
-            compute_tile(0, sKsb);
+            compute_tile(sKsb);
             __syncthreads();
         }
     }
@@ -276,7 +278,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     if (ORDERED && sum_bits) {
         cp_wait<0>();
         __syncthreads();
-        float2* sKsb = reinterpret_cast<float2*>(SVT(1));   // as the token tiles: no smem to spare
+        float2* sKsb = reinterpret_cast<float2*>(BUF(2));   // as the token tiles: no smem to spare
         const uint32_t* my_bits = sum_bits + ((int64_t)bh * gridDim.x + q_block) * ((NTB + 31) >> 5);
         constexpr int VEC = HD / 16;
         for (int base = 0; base < NTB; base += BK) {
@@ -284,12 +286,12 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
             if (!(w0 | w1)) continue;   // nothing of this group is in the tail (same for the whole CTA)
             for (int idx = tid; idx < BK * VEC; idx += NTHREADS) {
                 const int p = idx / VEC, c16 = idx % VEC;
-                cp_async16(SK(0) + p * LDK + ((c16 ^ swz_k(p)) << 4),
+                cp_async16(BUF(0) + p * LDK + ((c16 ^ swz_k(p)) << 4),
                            sum_k + ((int64_t)bh * NPAD + base + p) * HD + c16 * 16);
             }
             for (int idx = tid; idx < HD * 4; idx += NTHREADS) {
                 const int c = idx >> 2, part = idx & 3;
-                cp_async16(SVT(0) + c * LDV + ((part ^ swz_v(c)) << 4),
+                cp_async16(BUF(1) + c * LDV + ((part ^ swz_v(c)) << 4),
                            sum_vT + (int64_t)bh * HD * NPAD + vt_at(base / BK, c) + part * 16);
             }
             if (tid < BK)
@@ -298,7 +300,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
             cp_commit();
             cp_wait<0>();
             __syncthreads();
-            compute_tile(0, sKsb);
+            compute_tile(sKsb);
             __syncthreads();
         }
     }

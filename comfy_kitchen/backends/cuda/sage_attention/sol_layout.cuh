@@ -98,11 +98,14 @@ __host__ __device__ __forceinline__ int perm_key_inv(int s) {
     return 16 * (s >> 4) + 8 * ((s >> 1) & 1) + 4 * ((s >> 3) & 1) + 2 * ((s >> 2) & 1) + (s & 1);
 }
 
-// Smem XOR swizzles (K tile 64 x HEAD_POW2 B, V^T tile HEAD_DIM x 64 B). Both move whole 32 B sectors only: a
+// Smem XOR swizzles (K tile 64 x HEAD_DIM B, V^T tile HEAD_DIM x 64 B). Both move whole 32 B sectors only: a
 // swizzle that also swaps the 16 B halves of a sector doubles the wavefronts of every cp.async into the
 // tile. Verify any change by enumerating both 16-lane LDS.64 phases against 32 banks. A 64 B K row spans
-// half the banks, so there the row pair picks the sector, as it does for V^T.
-__device__ __forceinline__ int swz_k(int row) { return HEAD_POW2 == 64 ? (row & 2) : (row & 3) * 2; }
+// half the banks, so there the row pair picks the sector, as it does for V^T. A 96 B row needs none: each
+// row starts a sector off the last, and the tile stays the one run its copy reads.
+__device__ __forceinline__ int swz_k(int row) {
+    return HEAD_DIM == 96 ? 0 : HEAD_DIM == 64 ? (row & 2) : (row & 3) * 2;
+}
 __device__ __forceinline__ int swz_v(int col) { return ((col >> 2) ^ col) & 2; }
 
 // Valid tokens at the FRONT of 64-block n: the caller's per-block table
@@ -259,14 +262,17 @@ __device__ __forceinline__ void quant_k_rows(
         const float bias = (kbias && live) ? kbias[s] : 0.f;
         ksb[p] = make_float2(live ? sc : 0.f, live ? bias : NEG);
         const float inv = 1.f / sc;
-        __align__(16) int8_t out[HEAD_DIM];
-        #pragma unroll
-        for (int d = 0; d < HEAD_DIM; ++d)
-            out[perm_d(d)] = live ? q8(to_f32(row[d]) - kmean[d], inv) : (int8_t)0;
-        #pragma unroll
-        for (int c = 0; c < HEAD_DIM; c += 16)
-            *reinterpret_cast<uint4*>(kiP + (size_t)p * HEAD_DIM + c) =
-                *reinterpret_cast<const uint4*>(out + c);
+        constexpr int G = HEAD_DIM > 128 ? 128 : HEAD_DIM;   // channels at a time: a row of 256 in registers takes 255
+        for (int c0 = 0; c0 < HEAD_DIM; c0 += G) {
+            __align__(16) int8_t out[G];
+            #pragma unroll
+            for (int d = 0; d < G; ++d)
+                out[perm_d(d)] = live ? q8(to_f32(row[c0 + d]) - kmean[c0 + d], inv) : (int8_t)0;
+            #pragma unroll
+            for (int c = 0; c < G; c += 16)
+                *reinterpret_cast<uint4*>(kiP + (size_t)p * HEAD_DIM + c0 + c) =
+                    *reinterpret_cast<const uint4*>(out + c);
+        }
     }
 }
 
@@ -370,7 +376,7 @@ constexpr int TILE_KC  = HEAD_DIM / 32;   // int8 k-chunks of S = Q.K^T
 constexpr int TILE_NKT = BLOCK / 8;       // score n8 tiles
 constexpr int TILE_NT  = HEAD_DIM / 8;    // output n8 tiles
 constexpr int TILE_PKC = BLOCK / 32;      // int8 k-chunks of O += P.V
-constexpr int TILE_LDK = HEAD_POW2;       // K tile row stride, bytes: the swizzle needs a power of two
+constexpr int TILE_LDK = HEAD_DIM;        // K tile row stride, bytes
 constexpr int TILE_LDV = BLOCK;           // V^T tile row stride, bytes
 constexpr float TILE_MASKED = -1.0e37f;   // scores at or below this are masked (NEG lands here)
 static_assert(HEAD_DIM <= 256 && BLOCK <= 128, "math::i2f_exact needs |Q.K| and |P.V| <= 2^22");
