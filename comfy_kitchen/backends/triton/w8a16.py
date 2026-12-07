@@ -314,9 +314,10 @@ def linear_w8a16(
         kernel, m_bucket = _small_m_kernel, m
     else:
         kernel, m_bucket = _large_m_kernel, triton.next_power_of_2(m)
-    kernel[_grid(m, n)](
-        x2, weight, weight if bias is None else bias, out, m, n, k, m_bucket,
-        x2.stride(0), weight.stride(0), out.stride(0),
-        has_bias=bias is not None,
-    )
+    with torch.cuda.device(x.device):
+        kernel[_grid(m, n)](
+            x2, weight, weight if bias is None else bias, out, m, n, k, m_bucket,
+            x2.stride(0), weight.stride(0), out.stride(0),
+            has_bias=bias is not None,
+        )
     return out.view(*x.shape[:-1], n)

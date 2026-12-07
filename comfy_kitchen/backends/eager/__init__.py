@@ -530,7 +530,8 @@ def _build_constraints() -> dict:
                     shape_rules=(ExactDims(2),),
                 ),
                 "bias": ParamConstraint(
-                    dtypes=standard_floats | frozenset({torch.float8_e4m3fn, torch.float8_e5m2}),
+                    dtypes=standard_floats
+                    | frozenset({torch.float64, torch.float8_e4m3fn, torch.float8_e5m2}),
                     shape_rules=(ExactDims(1),),
                 ),
             },

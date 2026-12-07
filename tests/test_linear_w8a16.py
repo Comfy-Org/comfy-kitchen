@@ -39,7 +39,10 @@ def _bias(kind, n, device):
     if kind == "none":
         return None
     b = torch.randn(n, device=device) * 0.02
-    dtypes = {"fp8": FP8, "bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+    dtypes = {
+        "fp8": FP8, "bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32,
+        "fp64": torch.float64,
+    }
     return b.to(dtypes[kind])
 
 
@@ -339,7 +342,7 @@ class TestLinearW8A16Triton:
 
 class TestLinearW8A16Eager:
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-    @pytest.mark.parametrize("bias", ["none", "fp8", "fp32"])
+    @pytest.mark.parametrize("bias", ["none", "fp8", "fp32", "fp64"])
     def test_eager_is_reference(self, dtype, bias, device, seed):
         if device == "cpu" and dtype == torch.float16:
             pytest.skip("fp16 linear on CPU not checked")
@@ -351,7 +354,7 @@ class TestLinearW8A16Eager:
         assert torch.equal(out, _ref(x, w, b))
 
     @pytest.mark.parametrize(
-        "case", ["fp32_x", "e5m2_weight", "k_not_multiple", "weight_col_stride", "cpu"]
+        "case", ["fp32_x", "e5m2_weight", "k_not_multiple", "weight_col_stride", "fp64_bias", "cpu"]
     )
     def test_fallback(self, case, seed):
         """Calls the triton kernel does not serve are refused there and run the eager
@@ -363,7 +366,7 @@ class TestLinearW8A16Eager:
         device = "cpu" if case == "cpu" else "cuda"
         dtype = torch.float32 if case in ("fp32_x", "cpu") else torch.bfloat16
         k = 100 if case == "k_not_multiple" else 256
-        x, w, b = _inputs(10, k, 64, dtype, "fp8", device)
+        x, w, b = _inputs(10, k, 64, dtype, "fp64" if case == "fp64_bias" else "fp8", device)
         if case == "e5m2_weight":
             w = w.to(torch.bfloat16).to(torch.float8_e5m2)
         elif case == "weight_col_stride":
