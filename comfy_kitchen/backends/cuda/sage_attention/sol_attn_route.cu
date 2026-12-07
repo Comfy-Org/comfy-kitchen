@@ -36,7 +36,8 @@ using namespace sol;
 constexpr int HD = HEAD_DIM, BQ = BLOCK, BN = 64;
 constexpr int NWARP = BQ / 16, NTHREADS = NWARP * 32;
 constexpr int KC = HD / 32, NKT = BN / 8, NT = HD / 8, PKC = BN / 16;
-constexpr int LDK = HD, LDV = BN + 8;
+constexpr int LDK = TILE_LDK, LDV = BN + 8;
+constexpr int SMEM = HD > 128 ? BN * LDK + HD * LDV * 2 : 0;   // tiles past the static limit: sized at launch
 
 __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
     const int8_t* __restrict__ cen8, const float* __restrict__ cens,
@@ -55,8 +56,13 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
     float scale_log2,
     int scores_only) {                  // top-k pass 1: only write each row's pooled scores (fp16) into blk_idx
 #if SOL_SM80
+#if SOL_HEAD_DIM > 128
+    extern __shared__ __align__(16) int8_t sKc[];
+    __nv_bfloat16* const sVcT = reinterpret_cast<__nv_bfloat16*>(sKc + BN * LDK);
+#else
     __shared__ __align__(16) int8_t sKc[BN * LDK];
     __shared__ __align__(16) __nv_bfloat16 sVcT[HD * LDV];
+#endif
     __shared__ float sLen[BN];
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -328,6 +334,7 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
 
 // Top-k threshold per query block from the scores pass: the k-th largest fp16 score outside the sinks,
 // as the fp32 bound just below it. Order-preserving fp16 codes, selected with two 256-bin histograms.
+#if SOL_HEAD_DIM == 128   // scores only: no head width in it
 __global__ void sol_topk_threshold_kernel(const uint16_t* __restrict__ scores, float* __restrict__ thr,
                                           int NTB, int NQ, int k, int sink_s, int sink_e) {
     __shared__ uint32_t hist[256];
@@ -372,14 +379,17 @@ __global__ void sol_topk_threshold_kernel(const uint16_t* __restrict__ scores, f
         __syncthreads();
     }
 }
+#endif
 
 }  // namespace
 
+#if SOL_HEAD_DIM == 128
 void launch_sol_topk_threshold(const void* scores, void* thr, int BH, int NTB, int NQ, int k,
                                int sink_s, int sink_e, cudaStream_t stream) {
     sol_topk_threshold_kernel<<<dim3(NQ, BH), 256, 0, stream>>>(
         (const uint16_t*)scores, (float*)thr, NTB, NQ, k, sink_s, sink_e);
 }
+#endif
 
 void launch_sol_route(
     const void* cen8, const void* cens, const void* kciP, const void* kcs,
@@ -393,7 +403,8 @@ void launch_sol_route(
     float scale_log2, cudaStream_t stream, int scores_only)
 {
     dim3 grid((NQ + BQ - 1) / BQ, B * H);
-    sol_route_kernel<<<grid, NTHREADS, 0, stream>>>(
+    allow_smem(sol_route_kernel, SMEM);
+    sol_route_kernel<<<grid, NTHREADS, SMEM, stream>>>(
         (const int8_t*)cen8, (const float*)cens, (const int8_t*)kciP,
         (const float*)kcs, (const __nv_bfloat16*)vcT, (const float*)vsc,
         (const float*)threshold,

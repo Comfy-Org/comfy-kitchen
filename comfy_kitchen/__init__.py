@@ -213,10 +213,11 @@ def sol_attn(
     below roughly 12k tokens dense or a fused attention is usually faster.
 
     Args:
-        q, k, v: ``(B, T, H, 128)`` tensors of one dtype. k and v share a
+        q, k, v: ``(B, T, H, D)`` tensors of one dtype. k and v share a
             length ``Tk >= T``: they may carry keys the queries leave out,
             such as clean conditioning frames (see ``q_offset``). The fused
-            backends take bfloat16 or float16; head_dim is fixed at 128.
+            backends take bfloat16 or float16 at the head_dims their kernels
+            are built for (``sol_attn_is_available(device, head_dim)``).
         tau: Routing threshold in sigmas of the proxy row. Higher routes fewer
             blocks exactly: cheaper and less accurate.
         scale: Score scale; None means ``head_dim ** -0.5``.
@@ -236,7 +237,7 @@ def sol_attn(
             64-token block, for zero-padded tiles. Values are clamped to
             ``[1, rows in the block]``; dead rows are never keys and their
             output rows are unspecified.
-        coarse_gate: ``(B, T, H, 128)`` per-token gate for VSA's coarse branch:
+        coarse_gate: ``(B, T, H, D)`` per-token gate for VSA's coarse branch:
             ``gate * softmax(q_mean k_mean^T * scale) v_mean`` is added per block.
         token_aug: 0, or a multiple of 64 up to 256: up to that many tokens per
             query block are routed individually, the highest-scoring ones outside
@@ -258,7 +259,7 @@ def sol_attn(
             ``key_bias``, ``coarse_gate`` or ``token_aug``.
 
     Returns:
-        ``(B, T, H, 128)`` attention output, one row per query.
+        ``(B, T, H, D)`` attention output, one row per query.
     """
     return torch.ops.comfy_kitchen.sol_attn(
         q, k, v, tau, scale,
@@ -311,10 +312,12 @@ def memmove(dst: torch.Tensor, src: torch.Tensor):
     dst.copy_(src.clone())
 
 
-def sol_attn_is_available(device: torch.device | None = None) -> bool:
-    """Whether the compiled Sol-Attn kernels can run on ``device``: the CUDA
-    backend on sm_80+, or the HIP backend on a GPU with matrix cores. The
-    per-call rules (bf16/fp16, head_dim 128, matching q/k/v) still apply."""
+def sol_attn_is_available(device: torch.device | None = None, head_dim: int = 128) -> bool:
+    """Whether the compiled Sol-Attn kernels can run on ``device`` at this head
+    width: the CUDA backend on sm_80+ at the widths it is built for
+    (``backends.cuda.SOL_ATTN_HEAD_DIMS``), or the HIP backend on a GPU with matrix
+    cores at 128. Any other width has no capable backend. The per-call rules
+    (bf16/fp16, matching q/k/v) still apply."""
     if device is not None and device.type != "cuda":
         return False
     if not torch.cuda.is_available():
@@ -322,11 +325,12 @@ def sol_attn_is_available(device: torch.device | None = None) -> bool:
     if getattr(torch.version, "hip", None):
         # torch.cuda is the ROCm API here; the HIP backend advertises sol_attn
         # only on WMMA parts, so its registration is the answer
-        return registry.is_available("hip") and registry.get_constraints("hip", "sol_attn") is not None
+        return (head_dim == 128 and registry.is_available("hip")
+                and registry.get_constraints("hip", "sol_attn") is not None)
     rules = registry.get_constraints("cuda", "sol_attn")
     ext = getattr(_cuda_backend, "_C", None)
     return (registry.is_available("cuda") and _cuda_backend._EXT_AVAILABLE and hasattr(ext, "sol_attn")
-            and rules is not None
+            and head_dim in _cuda_backend.SOL_ATTN_HEAD_DIMS and rules is not None
             and torch.cuda.get_device_capability(device) >= rules.min_compute_capability)
 
 

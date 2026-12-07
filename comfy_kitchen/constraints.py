@@ -260,7 +260,8 @@ def validate_function_call(
 def sol_attn_common_call_rule(kwargs):
     """Shared ``sol_attn`` validation. The fused backends size everything from
     ``q`` and ``k`` and reach the tensors as bare pointers, so a mismatch becomes
-    an out-of-bounds read; head_dim 128 is baked into the kernels' layout.
+    an out-of-bounds read. The head width is each backend's own rule
+    (``sol_attn_head_dims_call_rule``): the kernels' layout is built per head_dim.
     ``k``/``v`` share one length, at least ``q``'s."""
     q = kwargs.get("q")
     if q is not None:
@@ -289,8 +290,6 @@ def sol_attn_common_call_rule(kwargs):
                 return ValidationResult.fail(
                     name, f"must be on the same device as q ({q.device}), got {other.device}"
                 )
-        if q.shape[-1] != 128:
-            return ValidationResult.fail("q", "head_dim must be 128")
         for name in ("block_len", "coarse_gate"):   # they describe query and key blocks alike
             if key_len != q.shape[1] and kwargs.get(name) is not None:
                 return ValidationResult.fail(name, "needs q and k of the same length")
@@ -335,6 +334,21 @@ def sol_attn_common_call_rule(kwargs):
     if token_aug < 0 or token_aug > 256 or token_aug % 64:
         return ValidationResult.fail("token_aug", f"must be 0 or a multiple of 64 up to 256, got {token_aug}")
     return ValidationResult.ok()
+
+
+def sol_attn_head_dims_call_rule(head_dims):
+    """A ``sol_attn`` call rule for a backend built for these head widths. A
+    width no backend is built for has no capable backend: the eager reference
+    takes 128 only, so nothing falls through to its O(T^2) scores unasked."""
+    def rule(kwargs):
+        q = kwargs.get("q")
+        if q is not None and q.shape[-1] not in head_dims:
+            return ValidationResult.fail("q", f"head_dim must be one of {list(head_dims)}")
+        return ValidationResult.ok()
+    return rule
+
+
+sol_attn_head_dim_128_call_rule = sol_attn_head_dims_call_rule((128,))
 
 
 def sol_attn_no_row_order_call_rule(kwargs):
