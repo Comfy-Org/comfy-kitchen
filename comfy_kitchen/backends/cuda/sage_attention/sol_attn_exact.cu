@@ -39,8 +39,9 @@ using namespace sol;
 constexpr int HD = HEAD_DIM, BQ = BLOCK, BK = BLOCK;
 constexpr int NWARP = BQ / 16, NTHREADS = NWARP * 32;
 constexpr int KC = TILE_KC, NKT = TILE_NKT, NT = TILE_NT;   // tile shapes: sol_layout.cuh
-constexpr int LDK = TILE_LDK, LDV = TILE_LDV;               // 128 B / 64 B rows, XOR-swizzled
+constexpr int LDK = TILE_LDK, LDV = TILE_LDV;               // K / V^T tile row strides, XOR-swizzled
 constexpr int NSTAGE = 2;      // pipeline depth; occupancy beats depth here
+constexpr int SMEM = HD > 128 ? NSTAGE * (BK * LDK + HD * LDV) : 0;   // tiles past the static limit: sized at launch
 
 // qi:  [B,T,H,D] int8
 // qs:  [B,T,H] f32
@@ -49,7 +50,7 @@ constexpr int NSTAGE = 2;      // pipeline depth; occupancy beats depth here
 // Held to 3 blocks/SM on sm_120, Ada and Ampere. Unbounded, the sm_89 and sm_80 builds take 220+ registers
 // and fit only 2; the bound costs them an 8-48 B spill and is still faster (a 3080: 3.5-7% per call).
 // Hopper and sm_100 stay unbounded.
-#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900) || __CUDA_ARCH__ >= 1200)
+#if SOL_HEAD_DIM <= 128 && defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900) || __CUDA_ARCH__ >= 1200)
 #define SOL_EXACT_BOUNDS __launch_bounds__(NTHREADS, 3)
 #else
 #define SOL_EXACT_BOUNDS __launch_bounds__(NTHREADS)
@@ -79,8 +80,13 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     int NPAD)
 {
 #if SOL_SM80
+#if SOL_HEAD_DIM > 128
+    extern __shared__ __align__(16) int8_t sK[];
+    int8_t* const sVt = sK + NSTAGE * BK * LDK;
+#else
     __shared__ __align__(16) int8_t sK[NSTAGE * BK * LDK];
     __shared__ __align__(16) int8_t sVt[NSTAGE * HD * LDV];
+#endif
 #define SK(b)   (sK   + (size_t)(b) * BK * LDK)
 #define SVT(b)  (sVt  + (size_t)(b) * HD * LDV)
 
@@ -138,33 +144,34 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
         l_r[0] = l_r[1] = l_part[qb_s];
     }
 
-    // Staging: thread tid copies the 16-byte chunks tid + NTHREADS * i (i < 4) of the K tile and of the V^T
-    // tile. Source and destination both advance at a constant stride (the swizzles repeat every 16 K rows /
-    // 32 V^T rows), so a tile costs two base pointers instead of an index computation per chunk.
-    static_assert(BK * HD / 16 == 4 * NTHREADS && NTHREADS == 128, "staging strides assume 4 chunks per thread");
-    const int sk_off = (tid >> 3) * LDK + (((tid & 7) ^ swz_k(tid >> 3)) << 4);   // + i * 16 * LDK
+    // Staging: thread tid copies the 16-byte chunks tid + NTHREADS * i (i < CPT) of the K tile and of the V^T
+    // tile, each a contiguous run of the source. The swizzles repeat every pass (KROWS K rows / 32 V^T rows),
+    // so the destinations advance at a constant stride and a tile costs two base pointers. Head_dim 96 is the
+    // exception: a K pass ends mid-row there, and each K chunk keeps its own offset.
+    constexpr int KCH = HD / 16, CPT = HD / 32;   // 16 B chunks per K row; chunks per thread and tile
+    constexpr int KROWS = NTHREADS / KCH;         // K rows per pass, when it is whole rows
+    constexpr bool K_STRIDE = KROWS * KCH == NTHREADS;
+    static_assert(NTHREADS == 128 && BK * KCH == CPT * NTHREADS, "staging assumes HD / 32 chunks per thread");
+    int sk_off[CPT];   // only [0] is live under K_STRIDE
+    #pragma unroll
+    for (int i = 0; i < CPT; ++i) {
+        const unsigned c = tid + i * NTHREADS, r = c / KCH;   // unsigned: shifts at a power-of-two width
+        sk_off[i] = r * LDK + (((c % KCH) ^ swz_k(r)) << 4);
+    }
     const int sv_off = (tid >> 2) * LDV + (((tid & 3) ^ swz_v(tid >> 2)) << 4);   // + i * 32 * LDV
-    const int8_t* const k_src0 = kiP + kd_base + tid * 16;                        // + block * BK * HD + i * 16 * HD
+    const int8_t* const k_src0 = kiP + kd_base + tid * 16;                        // + block * BK * HD + i * NTHREADS * 16
     const int8_t* const v_src0 = vTi + vT_base + tid * 16;                        // + block * HD * BK + i * 32 * BK
-    // the four chunks written out: a pragma cannot sit in a macro portably
-#define SOLX_STAGE_K(kbi, buf)   /* kbi is a block id */                   \
-    {                                                                      \
-        int8_t* kd_ = SK(buf) + sk_off;                                    \
-        const int8_t* ks_ = k_src0 + (int64_t)(kbi) * BK * HD;             \
-        cp_async16(kd_, ks_);                                              \
-        cp_async16(kd_ + 16 * LDK, ks_ + 16 * HD);                         \
-        cp_async16(kd_ + 32 * LDK, ks_ + 32 * HD);                         \
-        cp_async16(kd_ + 48 * LDK, ks_ + 48 * HD);                         \
-    }
-#define SOLX_STAGE_V(kbi, buf)                                             \
-    {                                                                      \
-        int8_t* vd_ = SVT(buf) + sv_off;                                   \
-        const int8_t* vs_ = v_src0 + (int64_t)(kbi) * HD * BK;             \
-        cp_async16(vd_, vs_);                                              \
-        cp_async16(vd_ + 32 * LDV, vs_ + 32 * BK);                         \
-        cp_async16(vd_ + 64 * LDV, vs_ + 64 * BK);                         \
-        cp_async16(vd_ + 96 * LDV, vs_ + 96 * BK);                         \
-    }
+    auto stage_k = [&](int kbi, int buf) {   // kbi is a block id
+        const int8_t* src = k_src0 + (int64_t)kbi * BK * HD;
+        #pragma unroll
+        for (int i = 0; i < CPT; ++i)
+            cp_async16(SK(buf) + (K_STRIDE ? sk_off[0] + i * KROWS * LDK : sk_off[i]), src + i * NTHREADS * 16);
+    };
+    auto stage_v = [&](int kbi, int buf) {
+        const int8_t* src = v_src0 + (int64_t)kbi * HD * BK;
+        #pragma unroll
+        for (int i = 0; i < CPT; ++i) cp_async16(SVT(buf) + sv_off + i * 32 * LDV, src + i * 32 * BK);
+    };
 
     // Split-phase staging. A tile's K is read in its first half (scores) and its V in the second (P.V), so
     // the K buffer of tile kb is free at mid-tile: K(kb + 2) is requested there and V(kb + 1) at the top,
@@ -172,11 +179,11 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     static_assert(NSTAGE == 2, "split-phase staging alternates two buffers");
     int kbi0 = n_blocks > 0 ? my_idx[0] : 0;   // block of tile kb
     int kbi1 = n_blocks > 1 ? my_idx[1] : 0;   // block of tile kb + 1
-    if (n_blocks > 0) { SOLX_STAGE_K(kbi0, 0); }
+    if (n_blocks > 0) stage_k(kbi0, 0);
     cp_commit();
-    if (n_blocks > 0) { SOLX_STAGE_V(kbi0, 0); }
+    if (n_blocks > 0) stage_v(kbi0, 0);
     cp_commit();
-    if (n_blocks > 1) { SOLX_STAGE_K(kbi1, 1); }
+    if (n_blocks > 1) stage_k(kbi1, 1);
     cp_commit();
 
     auto compute_tile = [&](int cur, const float2* kb_src) {
@@ -196,7 +203,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
         __syncthreads();   // ... for every thread, and no one still reads the other V buffer
         int32_t s_acc[NKT][4];
         tile_qk(SK(cur), qa, g, qd, s_acc);
-        if (kb + 1 < n_blocks) { SOLX_STAGE_V(kbi1, (kb + 1) % NSTAGE); }
+        if (kb + 1 < n_blocks) stage_v(kbi1, (kb + 1) % NSTAGE);
         cp_commit();
         float p_val[NKT][4];
         float bmax[2] = {m_r[0] - 20.f, m_r[1] - 20.f};   // floor: 2^-20 under the running max
@@ -205,13 +212,11 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
         cp_wait<2>();      // V(kb) has landed; K(kb + 1) and V(kb + 1) may still be in flight
         __syncthreads();   // ... for every thread, and no one still reads this K buffer
         tile_softmax_pv<false>(p_val, bmax, has, SVT(cur), g, qd, m_r, l_r, c_r, o_acc);
-        if (kb + 2 < n_blocks) { SOLX_STAGE_K(kbi2, cur); }
+        if (kb + 2 < n_blocks) stage_k(kbi2, cur);
         cp_commit();
         kbi0 = kbi1;
         kbi1 = kbi2;
     }
-#undef SOLX_STAGE_K
-#undef SOLX_STAGE_V
 
     // token tiles: the listed tokens gathered into the block layout
     if (n_tok > 0) {
@@ -333,7 +338,8 @@ void launch_sol_exact(
 {
     dim3 grid(NQ, B * H);
 #define SOLX_LAUNCH(TOut, ORD)                                                         \
-    sol_exact_kernel<TOut, ORD><<<grid, NTHREADS, 0, stream>>>(                        \
+    allow_smem(sol_exact_kernel<TOut, ORD>, SMEM);                                     \
+    sol_exact_kernel<TOut, ORD><<<grid, NTHREADS, SMEM, stream>>>(                     \
         (const int8_t*)qi, (const float*)qs, (const int8_t*)kiP, (const float2*)ksb,   \
         (const int8_t*)vTi, (const float*)vsc,                                         \
         (const uint16_t*)blk_idx, (const int32_t*)blk_cnt,                             \
@@ -343,11 +349,11 @@ void launch_sol_exact(
         (const int8_t*)sum_k, (const float2*)sum_sb, (const int8_t*)sum_vT,            \
         (const uint32_t*)sum_bits, NPAD)
     if (ord) {
-        if (elem == sol::SOL_FP16) SOLX_LAUNCH(__half, true);
-        else SOLX_LAUNCH(__nv_bfloat16, true);
+        if (elem == sol::SOL_FP16) { SOLX_LAUNCH(__half, true); }
+        else { SOLX_LAUNCH(__nv_bfloat16, true); }
     } else {
-        if (elem == sol::SOL_FP16) SOLX_LAUNCH(__half, false);
-        else SOLX_LAUNCH(__nv_bfloat16, false);
+        if (elem == sol::SOL_FP16) { SOLX_LAUNCH(__half, false); }
+        else { SOLX_LAUNCH(__nv_bfloat16, false); }
     }
 #undef SOLX_LAUNCH
 }
