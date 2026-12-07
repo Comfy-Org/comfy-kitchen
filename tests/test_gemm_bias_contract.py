@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The fused CUTLASS GEMMs read bias (and the residual scale) in the OUTPUT
-dtype. Every route that lands on them -- int8, int4 via int8, W4A8 chunked and
-2-pass -- must hand them that, and must never pass a pointer the epilogue's
+dtype. Every route that reads them -- int8, int4 via int8, W4A8 chunked,
+2-pass and pre-sm_80 -- must hand them that, and must never pass a pointer the epilogue's
 16-byte vector loads cannot dereference."""
 
 import pytest
@@ -27,16 +27,25 @@ def _offset_view(t: torch.Tensor) -> torch.Tensor:
 
 class TestW4A8Bias:
     @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
-    @pytest.mark.parametrize("route", ["chunked", "two_pass"])
-    def test_bias_is_added_in_the_output_dtype(self, seed, out_dtype, route):
+    @pytest.mark.parametrize("route", ["chunked", "two_pass", "pre_sm80"])
+    def test_bias_is_added_in_the_output_dtype(self, seed, out_dtype, route, monkeypatch):
         n, k, m = 512, 512, 256
         w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02
+        if route == "chunked" and not cuda_backend._cuda_device_supports_cutlass_int8_dequant(w):
+            pytest.skip("the chunked GEMM is sm_80+")
+        if route == "pre_sm80":  # the decode-then-INT8-GEMM route of pre-sm_80 devices, forced on any GPU
+            monkeypatch.setattr(cuda_backend, "_cuda_device_supports_cutlass_int8_dequant", lambda t: False)
+            for name in ("cutlass_int8_dequant", "w4a8_codebook_linear_chunked", "w4a8_codebook_gemm_chunked"):
+                monkeypatch.setattr(cuda_backend._C, name, lambda *a, **k: pytest.fail("sm_80-only kernel ran"))
         # an asymmetric quant carries a correction, which forces the 2-pass route
+        symmetric = route != "two_pass"
         qdata, s_rel, s_channel, correction, cb = eager_w4a8.quantize_w4a8_int8_weight(
-            w, symmetric=(route == "chunked"), codebook=(route == "chunked"))
-        if route == "chunked":  # the preconditions of the chunked branch, so both routes really run
+            w, symmetric=symmetric, codebook=symmetric)
+        if route == "chunked":  # the preconditions of the chunked branch, so every route really runs
             assert cuda_backend._W4A8_CHUNKED and correction is None and s_rel.dtype == torch.float8_e4m3fn
             assert hasattr(cuda_backend._C, "w4a8_codebook_linear_chunked")
+        elif route == "pre_sm80":
+            assert correction is None
         else:
             assert correction is not None
         x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)

@@ -14,6 +14,7 @@
 # limitations under the License.
 import contextlib
 import ctypes
+import dataclasses
 import importlib.util
 import os
 import sys
@@ -1606,7 +1607,17 @@ def quantize_w4a8_int8_weight(
             cb = (codebook_tensor if codebook_tensor is not None
                   else _decide_codebook(weight, rotate_int8_convrot_weight, group_size, convrot_groupsize,
                                         levels=16 if bits == 4 else 8))
-        out = _fused_quantize_wxa8(weight, bits, group_size, convrot_groupsize, cb, stochastic_rounding)
+        fused_weight = weight
+        if (weight.dtype == torch.float32 and bits != 4
+                and not _cuda_device_supports_cutlass_int8_dequant(weight)
+                and _WXA8_FUSED_QUANT and convrot_groupsize == 256
+                and weight.shape[1] % 256 == 0 and weight.shape[1] % group_size == 0):
+            # Pre-sm_80 GPUs requantize merged LoRA weights in fp32, which only 4-bit has a fast path
+            # for. Feed the fused kernel 16-bit instead: fp16, or bf16 if the 16x row rotation
+            # could overflow fp16.
+            fp16_safe = weight.abs().amax().item() * 16 < torch.finfo(torch.float16).max
+            fused_weight = weight.to(torch.float16 if fp16_safe else torch.bfloat16)
+        out = _fused_quantize_wxa8(fused_weight, bits, group_size, convrot_groupsize, cb, stochastic_rounding)
         if out is not None:
             return out
         if (bits == 4 and _W4A8_STAGED_QUANT
@@ -2553,7 +2564,10 @@ def w4a8_int8_linear(
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """CUDA W4A8/W6A8 linear using chunked INT4/INT6 decode and the tuned INT8 GEMM."""
+    """CUDA W4A8/W6A8 linear using chunked INT4/INT6 decode and the tuned INT8 GEMM.
+
+    Below sm_80 the weight is decoded to INT8 and run through the Turing/cuBLAS INT8 GEMM.
+    """
     if residual is not None:
         return _apply_residual(
             w4a8_int8_linear(
@@ -2564,8 +2578,12 @@ def w4a8_int8_linear(
             residual,
             residual_scale,
         )
+    # The chunked and two-pass CUTLASS GEMMs are sm_80+. Older GPUs take the INT8 route below
+    # (the small-M GEMV is unchanged).
+    pre_sm80 = not _cuda_device_supports_cutlass_int8_dequant(x)
     chunked = (
         _W4A8_CHUNKED
+        and not pre_sm80
         and correction is None
         and s_rel.dtype == torch.float8_e4m3fn
     )
@@ -2636,6 +2654,9 @@ def w4a8_int8_linear(
         )
         if used:
             return out.reshape(*x.shape[:-1], n)
+    elif pre_sm80 and not _w4a8_fused_quant_fits(x_2d, k):
+        # very large K: the row-wise quantizer's shared-memory row buffer exceeds this device's limit
+        xq, xs = quantize_int8_convrot_staged(x_2d, convrot_groupsize)
     else:
         _C.quantize_int8_rowwise_convrot(
             _wrap_for_dlpack(x_2d),
@@ -2649,7 +2670,11 @@ def w4a8_int8_linear(
 
     int8_weight = _dequant_int4_grouped_to_int8(qdata, s_rel, codebook, group_size)
 
-    used = _C.cutlass_int8_dequant(
+    if pre_sm80:
+        # The helper allocates its own output, so free ours instead of holding two M x N buffers.
+        del out
+        out = _int4_linear_via_int8_values(xq, int8_weight, xs, s_channel, bias_arg, out_dtype)
+    elif not _C.cutlass_int8_dequant(
         _wrap_for_dlpack(xq),
         _wrap_for_dlpack(int8_weight),
         _wrap_for_dlpack(xs),
@@ -2658,8 +2683,7 @@ def w4a8_int8_linear(
         _wrap_for_dlpack(out),
         output_dtype_code,
         stream_ptr,
-    )
-    if not used:
+    ):
         return eager_w4a8_int8_linear(
             x,
             qdata,
@@ -5394,7 +5418,7 @@ def _build_constraints() -> dict:
                 "codebook": ParamConstraint(dtypes=frozenset({bool})),
             },
             default_devices=cuda_devices,
-            min_compute_capability=(8, 0),
+            min_compute_capability=(7, 5),
         ),
         "dequantize_w4a8_int8_weight": FunctionConstraints(
             params={
@@ -5425,7 +5449,7 @@ def _build_constraints() -> dict:
                 ),
             },
             default_devices=cuda_devices,
-            min_compute_capability=(8, 0),
+            min_compute_capability=(7, 5),
         ),
         "w4a8_int8_linear": FunctionConstraints(
             params={
@@ -5462,7 +5486,7 @@ def _build_constraints() -> dict:
                 ),
             },
             default_devices=cuda_devices,
-            min_compute_capability=(8, 0),
+            min_compute_capability=(7, 5),
         ),
         "dequantize_int8_convrot_weight": FunctionConstraints(
             params={
@@ -5747,7 +5771,11 @@ def _build_constraints() -> dict:
     for name in ("fp16_conv3d", "group_norm_silu_pad3d"):
         if name in constraints:
             constraints[name + "_out"] = with_out_param(constraints[name])
-    constraints["w4a8_packed_linear"] = with_w4a8_packed_storage(constraints["w4a8_int8_linear"])
+    # The resident MMA layout and its kernels are sm_80+ only, unlike the unpacked ops above.
+    constraints["w4a8_packed_linear"] = dataclasses.replace(
+        with_w4a8_packed_storage(constraints["w4a8_int8_linear"]),
+        min_compute_capability=(8, 0),
+    )
     return constraints
 
 
