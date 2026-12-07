@@ -33,6 +33,8 @@ class TestW4A8Bias:
         w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02
         if route == "chunked" and not cuda_backend._cuda_device_supports_cutlass_int8_dequant(w):
             pytest.skip("the chunked GEMM is sm_80+")
+        if route == "pre_sm80" and not cuda_backend._CUBLASLT_AVAILABLE:
+            pytest.skip("the pre-sm_80 route needs cuBLASLt")
         if route == "pre_sm80":  # the decode-then-INT8-GEMM route of pre-sm_80 devices, forced on any GPU
             monkeypatch.setattr(cuda_backend, "_cuda_device_supports_cutlass_int8_dequant", lambda t: False)
             for name in ("cutlass_int8_dequant", "w4a8_codebook_linear_chunked", "w4a8_codebook_gemm_chunked"):

@@ -316,10 +316,16 @@ class TestPreSm80Route:
         for name in ("cutlass_int8_dequant", "w4a8_codebook_linear_chunked", "w4a8_codebook_gemm_chunked"):
             monkeypatch.setattr(cuda_backend._C, name, sm80_kernel_must_not_run)
 
+    @pytest.fixture
+    def pre_sm80_cublas(self, pre_sm80):
+        # these tests reach the cuBLAS INT8 GEMM, which raises without the optional cuBLASLt runtime
+        if not cuda_backend._CUBLASLT_AVAILABLE:
+            pytest.skip("cuBLASLt not available")
+
     @pytest.mark.parametrize("bits", [3, 4, 5, 6])
     @pytest.mark.parametrize("lead", [(9,), (64,), (3, 11)])  # 2-D just above the GEMV limit, and 3-D
     @pytest.mark.parametrize("with_bias", [False, True])
-    def test_linear_matches_eager(self, pre_sm80, weight, bits, lead, with_bias):
+    def test_linear_matches_eager(self, pre_sm80_cublas, weight, bits, lead, with_bias):
         q, s, c, _, cb = eager_w4a8.quantize_w4a8_int8_weight(weight, bits=bits)
         x = torch.randn(*lead, 1024, device="cuda", dtype=torch.bfloat16)
         bias = torch.randn(384, device="cuda", dtype=torch.bfloat16) if with_bias else None
@@ -337,7 +343,7 @@ class TestPreSm80Route:
     )
     @pytest.mark.parametrize("scale_dtype", [torch.float8_e4m3fn, torch.float32])
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-    def test_scale_group_and_dtype_variants_match_eager(self, pre_sm80, weight, bits, group_size, scale_dtype, dtype):
+    def test_scale_group_and_dtype_variants_match_eager(self, pre_sm80_cublas, weight, bits, group_size, scale_dtype, dtype):
         # fp32 scales never take the fused GEMV, and the activation and output dtypes follow the caller
         q, s, c, _, cb = eager_w4a8.quantize_w4a8_int8_weight(
             weight, bits=bits, group_size=group_size, scale_dtype=scale_dtype
@@ -350,7 +356,7 @@ class TestPreSm80Route:
         assert rel_l2(got, ref) < 2e-2
 
     @pytest.mark.parametrize("m", [1, 64])  # M=1 skips the GEMV (correction) and reaches the helper's GEMV
-    def test_correction_weights_match_eager(self, pre_sm80, weight, m):
+    def test_correction_weights_match_eager(self, pre_sm80_cublas, weight, m):
         # an asymmetric quant carries a correction, applied from the INT8 activations after the GEMM
         q, s, c, corr, cb = eager_w4a8.quantize_w4a8_int8_weight(weight, symmetric=False, codebook=False)
         assert corr is not None
@@ -360,7 +366,7 @@ class TestPreSm80Route:
         assert rel_l2(got, ref) < 2e-2
 
     @pytest.mark.parametrize("input_act", ["swiglu", "rms_norm"])
-    def test_input_act_matches_eager(self, pre_sm80, weight, input_act):
+    def test_input_act_matches_eager(self, pre_sm80_cublas, weight, input_act):
         # the fused activation is never folded into the quantizer on this route, so it runs eagerly first
         q, s, c, _, cb = eager_w4a8.quantize_w4a8_int8_weight(weight, bits=4)
         width = 2048 if input_act == "swiglu" else 1024  # swiglu halves the raw row
@@ -379,7 +385,7 @@ class TestPreSm80Route:
         got = cuda_backend.w4a8_int8_linear(x, q, s, c, **kwargs)
         assert torch.equal(got, eager_w4a8.w4a8_int8_linear(x, q, s, c, **kwargs))
 
-    def test_channel_scale_is_aligned_for_the_epilogue(self, pre_sm80, weight, monkeypatch):
+    def test_channel_scale_is_aligned_for_the_epilogue(self, pre_sm80_cublas, weight, monkeypatch):
         # a view into a larger buffer can start off a 16-byte boundary; the CUTLASS epilogue needs one
         q, s, c, _, cb = eager_w4a8.quantize_w4a8_int8_weight(weight, bits=4)
         buf = torch.empty(c.numel() + 1, device="cuda", dtype=c.dtype)
@@ -397,7 +403,7 @@ class TestPreSm80Route:
         assert seen == [0]
         assert rel_l2(got, eager_w4a8.w4a8_int8_linear(x, q, s, c, codebook=cb, out_dtype=torch.bfloat16)) < 2e-2
 
-    def test_very_large_k_uses_the_staged_quantizer(self, pre_sm80, weight, monkeypatch):
+    def test_very_large_k_uses_the_staged_quantizer(self, pre_sm80_cublas, weight, monkeypatch):
         # past the device's shared-memory limit the row-wise quantizer cannot run; the staged one has none
         monkeypatch.setattr(cuda_backend, "_w4a8_fused_quant_fits", lambda x, k: False)
         calls = []
