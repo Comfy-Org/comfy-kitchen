@@ -194,10 +194,11 @@ def linear_gelu(
     def grid(meta):
         return (triton.cdiv(m, meta["block_m"]) * triton.cdiv(n, meta["block_n"]),)
 
-    _linear_gelu_tanh_kernel[grid](
-        x2, weight, bias if has_bias else weight, out,
-        m, n, k,
-        x2.stride(0), weight.stride(0), out.stride(0),
-        has_bias=has_bias,
-    )
+    with torch.cuda.device(x.device):
+        _linear_gelu_tanh_kernel[grid](
+            x2, weight, bias if has_bias else weight, out,
+            m, n, k,
+            x2.stride(0), weight.stride(0), out.stride(0),
+            has_bias=has_bias,
+        )
     return out.view(*x.shape[:-1], n)

@@ -93,6 +93,19 @@ class TestLinearGelu:
         assert_values_close(out.float(), ref.float(), rtol=rtol, atol=atol,
                             name=f"linear_gelu[{backend}/{dtype}/{shape}]")
 
+    def test_eager_autocast_returns_x_dtype(self, seed, cuda_available):
+        """Under autocast the eager matmul runs in the autocast dtype; the result still comes
+        back in x's dtype, as documented and as the fake implementation promises."""
+        if not cuda_available:
+            pytest.skip("autocast check is done on GPU")
+        x, weight, bias = _inputs((2, 64), 256, 128, torch.float32, "cuda")
+        with ck.use_backend("eager"), torch.autocast("cuda", dtype=torch.bfloat16):
+            out = ck.linear_gelu(x, weight, bias)
+        assert out.dtype == torch.float32
+        ref = _ref_linear_gelu(x.bfloat16(), weight.bfloat16(), bias.bfloat16()).float()
+        rtol, atol = _tol(torch.bfloat16)
+        assert_values_close(out, ref, rtol=rtol, atol=atol, name="linear_gelu[eager/autocast]")
+
     @pytest.mark.parametrize("backend", ["triton"])
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
     def test_vs_eager(self, backend, dtype, seed, cuda_available):

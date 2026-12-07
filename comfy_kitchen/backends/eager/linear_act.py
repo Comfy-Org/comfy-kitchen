@@ -15,8 +15,9 @@ def linear_gelu(
     bias: Tensor | None = None,
     approximate: str = "tanh",
 ) -> Tensor:
-    """Reference ``gelu(linear(x, weight, bias), approximate=approximate)``."""
-    return functional.gelu(functional.linear(x, weight, bias), approximate=approximate)
+    """Reference ``gelu(linear(x, weight, bias), approximate=approximate)``, in x's dtype."""
+    # Autocast may run the matmul in another dtype; the contract (and the fake) is x's dtype.
+    return functional.gelu(functional.linear(x, weight, bias), approximate=approximate).to(x.dtype)
 
 
 # =============================================================================
