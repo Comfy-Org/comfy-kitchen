@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Packed W4A8 tensor-core decode (M <= 8, one 8-token MMA beat) against the unpacked
+"""Packed W4A8 tensor-core decode (M <= 16, one or two 8-token MMA beats) against the unpacked
 chunked route on the same int8 grid."""
 
 import dataclasses
@@ -20,6 +20,27 @@ pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
                        reason="packed W4A8 MMA requires sm_80+"),
 ]
+
+
+@pytest.mark.parametrize("m", [8, 16, 32])
+@pytest.mark.parametrize("packed", [False, True])
+def test_wide_linear_integer_reference(m, packed, monkeypatch):
+    n, k = 128, 25600
+    qdata, s_rel, s_channel, cb, mma = _packed_weight(n, k)
+    limit = cuda_backend._max_dynamic_shared_memory_per_block(qdata)
+    monkeypatch.setattr(cuda_backend, "_max_dynamic_shared_memory_per_block", lambda x: min(limit, 96 * 1024))
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    if packed:
+        got = cuda_backend.w4a8_packed_linear(x, mma, s_rel[:0], s_channel, cb)
+    else:
+        got = cuda_backend.w4a8_int8_linear(x, qdata, s_rel, s_channel, cb, group_size=16)
+    xq, xs = cuda_backend.quantize_int8_convrot_staged(x, 256)
+    bits = qdata.view(torch.uint8)
+    codes = torch.stack((bits & 15, bits >> 4), dim=-1).flatten(1).long()
+    wi = (cb[codes] * s_rel.float().repeat_interleave(16, dim=1)).round().clamp(-127, 127).to(torch.int8)
+    padded = torch.nn.functional.pad(xq, (0, 0, 0, max(0, 32 - m)))
+    expected = (torch._int_mm(padded, wi.t())[:m].float() * xs * s_channel).to(torch.bfloat16)
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
 
 
 def _packed_weight(n, k, seed=0, bits=4):
@@ -106,7 +127,7 @@ class TestW4A8PackedMMA:
     # (n, k) covering each native split: 8 records (K = 1280, 40 records = 5 splits)
     # and 16 records (K % 512 == 0, single and multi-split).
     @pytest.mark.parametrize(("n", "k"), [(4096, 4096), (320, 1280), (17408, 2560), (16384, 512)])
-    @pytest.mark.parametrize("m", [1, 7, 8])
+    @pytest.mark.parametrize("m", [1, 7, 8, 9, 15, 16])
     @pytest.mark.parametrize("bias", [False, True])
     @pytest.mark.parametrize("bits", [3, 4, 5, 6])
     def test_matches_unpacked_route(self, n, k, m, bias, bits, seed):
@@ -151,7 +172,7 @@ class TestW4A8PackedMMA:
         assert torch.equal(workspace[:n % chunk], decoded[-(n % chunk):].to(torch.int8))
         assert torch.equal(packed, original)
 
-    @pytest.mark.parametrize("m", [1, 7])
+    @pytest.mark.parametrize("m", [1, 7, 9, 16])
     @pytest.mark.parametrize("bias", [False, True])
     @pytest.mark.parametrize("bits", [3, 4, 5, 6])
     def test_fused_residual_matches_addcmul(self, m, bias, bits, seed):
@@ -174,14 +195,14 @@ class TestW4A8PackedMMA:
                                             residual=residual, residual_scale=ones)
         assert torch.equal(got, residual + linear)
         # the prefill-shaped (unfused) route applies the same contract
-        big = torch.randn(9, k, device="cuda", dtype=torch.bfloat16)
-        big_res = torch.randn(9, n, device="cuda", dtype=torch.bfloat16)
+        big = torch.randn(33, k, device="cuda", dtype=torch.bfloat16)
+        big_res = torch.randn(33, n, device="cuda", dtype=torch.bfloat16)
         linear = ck.w4a8_int8_linear(big, packed, empty, s_channel, codebook=cb, bias=b, mma_packed=True)
         got = ck.w4a8_int8_linear(big, packed, empty, s_channel, codebook=cb, bias=b, mma_packed=True,
                                             residual=big_res, residual_scale=scale)
         assert torch.equal(got, torch.addcmul(big_res, linear, scale))
 
-    @pytest.mark.parametrize("m", [1, 5, 8])
+    @pytest.mark.parametrize("m", [1, 5, 8, 9, 16])
     @pytest.mark.parametrize("act", ["rms_norm", "swiglu"])
     @pytest.mark.parametrize("bits", [3, 4, 5, 6])
     def test_fused_activation_matches_eager(self, m, act, bits, seed):
@@ -200,26 +221,26 @@ class TestW4A8PackedMMA:
 
     @pytest.mark.parametrize("bits", [3, 4])
     def test_prefill_without_codebook_decodes_the_frozen_table(self, bits, seed):
-        # the M<=8 stream always decodes through the frozen LUT, so a prefill-shaped call
-        # (M>8, chunk decode) without a codebook must read the same table
+        # A prefill-shaped call (M>16, chunk decode) without a codebook must
+        # read the same frozen table as the small-M stream.
         n, k = 4096, 4096
         _, _, s_channel, cb, packed = _packed_weight(n, k, bits=bits)
         empty = torch.empty(0, device="cuda", dtype=torch.float8_e4m3fn)
-        for m in (1, 9):
+        for m in (1, 9, 17):
             x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
             got = ck.w4a8_int8_linear(x, packed, empty, s_channel, mma_packed=True)
             ref = ck.w4a8_int8_linear(x, packed, empty, s_channel, codebook=cb, mma_packed=True)
             assert torch.equal(got, ref), m
 
-    def test_rows_are_independent(self, seed):
-        # Row r of a 7-row call must equal row 0 of a 1-row call on the same input: the MMA
-        # beat's padding rows must not leak into the real ones.
+    @pytest.mark.parametrize("m", [7, 8, 9, 15, 16])
+    @pytest.mark.parametrize("bits", [3, 4, 5, 6])
+    def test_rows_are_independent(self, m, bits, seed):
         n, k = 4096, 4096
-        _, _, s_channel, _, packed = _packed_weight(n, k)
-        x = torch.randn(7, k, device="cuda", dtype=torch.bfloat16)
+        _, _, s_channel, _, packed = _packed_weight(n, k, bits=bits)
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
         empty = torch.empty(0, device="cuda", dtype=torch.float8_e4m3fn)
         full = ck.w4a8_int8_linear(x, packed, empty, s_channel, mma_packed=True)
-        for r in (0, 3, 6):
+        for r in range(m):
             single = ck.w4a8_int8_linear(x[r:r + 1], packed, empty, s_channel, mma_packed=True)
             assert torch.equal(full[r], single[0]), f"row {r}"
 
@@ -228,7 +249,7 @@ class TestW4A8PackedMMA:
         # another invocation's split-K sums or arrival counters, even for identical N.
         n, k = 4096, 4096
         _, _, s_channel, _, packed = _packed_weight(n, k)
-        inputs = [torch.randn(8, k, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+        inputs = [torch.randn(m, k, device="cuda", dtype=torch.bfloat16) for m in (8, 16)]
         empty = torch.empty(0, device="cuda", dtype=torch.float8_e4m3fn)
 
         def linear(x):
@@ -251,6 +272,60 @@ class TestW4A8PackedMMA:
             torch.cuda.synchronize()
             for got, ref in zip(outputs, expected, strict=False):
                 assert torch.equal(got, ref)
+
+    @pytest.mark.parametrize("bits", [3, 4])
+    def test_first_decode_under_graph_capture(self, bits, monkeypatch, seed):
+        # Prefill takes the chunked path, so the first MMA decode can be the captured one:
+        # packing must already have built the decode table (its host copy fails in capture).
+        monkeypatch.setattr(cuda_backend, "_W4A8_DECODE_LUTS", {})
+        cuda_backend._w4a8_fixed_decode_lut.cache_clear()
+        _, _, s_channel, _, packed = _packed_weight(1024, 4096, bits=bits)
+        x = torch.randn(1, 4096, device="cuda", dtype=torch.bfloat16)
+        empty = torch.empty(0, device="cuda", dtype=torch.float8_e4m3fn)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = ck.w4a8_int8_linear(x, packed, empty, s_channel, mma_packed=True)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, ck.w4a8_int8_linear(x, packed, empty, s_channel, mma_packed=True))
+
+    @pytest.mark.parametrize("m", [1, 8, 16, 33])
+    def test_custom_codebook_resident_mma_preserves_integer_grid(self, m, seed):
+        n, k = 272, 1280
+        codes = torch.randint(0, 16, (n, k), device="cuda", dtype=torch.int32)
+        codebook = torch.linspace(-1, 1, 16, device="cuda").pow(3)
+        qdata = eager_w4a8._pack_codes(codes, 4)
+        scales = torch.randint(1, 127, (n, k // 16), device="cuda", dtype=torch.uint8).view(torch.float8_e4m3fn)
+        channel = torch.rand(n, device="cuda") * 0.01
+        storage = torch.cat((qdata.view(torch.uint8).flatten(), scales.view(torch.uint8).flatten()))
+        params = AsymW4A8Int8Layout.Params(
+            scale=storage[qdata.nbytes:].view(scales.dtype).view_as(scales),
+            s_channel=channel, codebook=codebook, orig_dtype=torch.bfloat16, orig_shape=(n, k),
+        )
+        resident = QuantizedTensor(storage[:qdata.nbytes].view(qdata.dtype).view_as(qdata), "AsymW4A8Int8Layout", params)
+        packed = resident.optimize_for_gemv(storage)
+        assert packed.params.decode_lut is not None
+        assert packed.params.mma_packed
+        decoded = (codebook[codes.long()] * scales.float().repeat_interleave(16, dim=1)).round().clamp(-127, 127)
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        xq, xs = cuda_backend.quantize_int8_rowwise_convrot(x, 256)
+        expected = ((xq.double() @ decoded.double().t()).float() * xs * channel).to(x.dtype)
+        got = torch.nn.functional.linear(x, packed)
+        assert torch.equal(got, expected)
+        canonical = ck.w4a8_int8_linear(x, qdata, scales, channel, codebook=codebook)
+        assert torch.equal(got, canonical)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = torch.nn.functional.linear(x, packed)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(captured, got)
+        portable = eager_w4a8.w4a8_packed_linear(
+            x, packed._qdata, packed.params.scale, channel, codebook=codebook,
+            decode_lut=packed.params.decode_lut,
+        )
+        portable_reference = eager_w4a8.w4a8_int8_linear(x, qdata, scales, channel, codebook=codebook)
+        assert torch.equal(portable, portable_reference)
 
     @pytest.mark.parametrize("bits", [3, 4, 5, 6])
     def test_gemv_optimization_roundtrip(self, bits, seed):
@@ -312,14 +387,18 @@ class TestW4A8PackedMMA:
                 scale=s_rel, s_channel=s_channel, codebook=table,
                 orig_dtype=torch.bfloat16, orig_shape=(n, k),
             )
-            storage = torch.empty(qdata.nbytes + s_rel.nbytes, dtype=torch.uint8, device="cuda")
+            storage = torch.empty(qdata.nbytes + s_rel.nbytes + table.nbytes, dtype=torch.uint8, device="cuda")
             resident_q = storage[:qdata.nbytes].view(torch.int8).view_as(qdata)
-            resident_s = storage[qdata.nbytes:].view(s_rel.dtype).view_as(s_rel)
+            resident_s = storage[qdata.nbytes:qdata.nbytes + s_rel.nbytes].view(s_rel.dtype).view_as(s_rel)
+            resident_cb = storage[-table.nbytes:].view(table.dtype).view_as(table)
             resident_q.copy_(qdata)
             resident_s.copy_(s_rel)
-            resident = QuantizedTensor(resident_q, "AsymW4A8Int8Layout", dataclasses.replace(params, scale=resident_s))
+            resident_cb.copy_(table)
+            resident = QuantizedTensor(resident_q, "AsymW4A8Int8Layout",
+                                       dataclasses.replace(params, scale=resident_s, codebook=resident_cb))
             weight = resident.optimize_for_gemv(storage)
             assert weight.params.mma_packed and tuple(weight.params.decode_lut.shape) == (256, table.numel())
+            assert weight.params.codebook is resident_cb
             weights.append(weight)
             reference = QuantizedTensor(qdata, "AsymW4A8Int8Layout", params)
             for m, x in xs.items():
