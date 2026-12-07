@@ -69,6 +69,7 @@ CASES = [
     ((1, 2, 6, 70, 2, 128), 4, 2, [(5, 40)], 3, True),        # hd 128 with four warps along W (wide window)
     ((1, 1, 9, 20, 8, 128), 3, 2, [(5, 7), (5, 7), (3, 5)], None, False),  # hd 128 on the grouped-head patch kernel
     ((1, 2, 6, 10, 2, 32), 10, 2, [(3, 5)] * 10, 2, True),     # more than 8 planes, all with the same window
+    ((1, 1, 120, 120, 2, 64), 1, 2, [(48, 48)], 1, True),      # square frame, unequal tiles: the axis cache key must include q1 (#366)
 ]
 
 

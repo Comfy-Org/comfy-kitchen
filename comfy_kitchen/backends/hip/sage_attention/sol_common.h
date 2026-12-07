@@ -128,6 +128,28 @@ __forceinline__ __device__ void stage_tile64(T* tile, const T* __restrict__ src,
     }
 }
 
+// Transposed V carriers, [B*H][block][channel][64 keys]: a block's 128 channel rows are one
+// 8 KB run, so a tile copy reads whole cache lines instead of 128 half lines Tp apart.
+// Offset of (block, channel) within one (b, h).
+__host__ __device__ __forceinline__ int64_t vt_at(int64_t block, int channel) {
+    return (block * kHeadDim + channel) * kBlock;
+}
+
+// stage_tile64 through a row table: tile row t is source row rows[t] (src points at row 0).
+template <typename T>
+__forceinline__ __device__ void stage_tile64_rows(T* tile, const T* __restrict__ src,
+                                                  int64_t stride, const int32_t* __restrict__ rows,
+                                                  int len) {
+    for (int idx = threadIdx.x; idx < kBlock * (kHeadDim / 8); idx += kHeadDim) {
+        const int t = idx / (kHeadDim / 8), c8 = (idx % (kHeadDim / 8)) * 8;
+        uint4 val = make_uint4(0u, 0u, 0u, 0u);
+        if (t < len) {
+            val = *reinterpret_cast<const uint4*>(src + static_cast<int64_t>(rows[t]) * stride + c8);
+        }
+        *reinterpret_cast<uint4*>(tile + t * kLdTile + c8) = val;
+    }
+}
+
 // Per-token absmax scale and INT8 row, one thread per token. qi / qs point at
 // (this tile's first token, this head). Rows [len, nrows) exist in memory but are
 // dead (zero-padded tiles) and get zeros; rows past nrows do not exist.
@@ -212,12 +234,14 @@ __forceinline__ __device__ void quant_k_rows(const T* tile, int len,
     }
 }
 
-// Fused per-head RMSNorm + split-half RoPE in place, matching ops/rms_rope.hip
+// Fused per-head RMSNorm + RoPE in place, over split-half pairs (c, c + rot/2) or
+// interleaved pairs (2c, 2c + 1). The split-half form matches ops/rms_rope.hip
 // including its bf16 rounding between norm and rotation. One wave per token, lane
 // owns channels 4 * lane .. +3.
 __forceinline__ __device__ void norm_rope_rows(__bf16* tile, int ld, int len,
                                                const float* __restrict__ fab_t0,
-                                               const __bf16* __restrict__ w, float eps, int rot) {
+                                               const __bf16* __restrict__ w, float eps, int rot,
+                                               bool split_half) {
     // fab [T, rot, 2] is per-channel: out[c] = f.x * n[c] + f.y * n[partner(c)]
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
     const int nw = static_cast<int>(blockDim.x >> 5), c0 = lane * 4;
@@ -237,13 +261,19 @@ __forceinline__ __device__ void norm_rope_rows(__bf16* tile, int ld, int len,
         // round_bf16, not a __bf16 round trip: -ffast-math folds the cast away.
 #pragma unroll
         for (int i = 0; i < 4; ++i) n[i] = round_bf16(x[i] * rrms * wreg[i]);
-        // Explicit source lane: an xor shuffle is only correct for power-of-two
-        // offsets and rot/8 need not be one (H3 rot=96 -> 12).
-        const int poff = rot >> 3;
-        const int src = (c0 < (rot >> 1)) ? lane + poff : (c0 < rot ? lane - poff : lane);
         float p[4];
+        if (split_half) {
+            // Explicit source lane: an xor shuffle is only correct for power-of-two
+            // offsets and rot/8 need not be one (H3 rot=96 -> 12).
+            const int poff = rot >> 3;
+            const int src = (c0 < (rot >> 1)) ? lane + poff : (c0 < rot ? lane - poff : lane);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) p[i] = __shfl(n[i], src, 32);
+            for (int i = 0; i < 4; ++i) p[i] = __shfl(n[i], src, 32);
+        } else {
+            // an interleaved lane holds both channels of its two pairs
+#pragma unroll
+            for (int i = 0; i < 4; ++i) p[i] = n[i ^ 1];
+        }
         float out[4];
         if (c0 < rot) {
             const float* fr = fab_t0 + static_cast<int64_t>(t) * (rot * 2) + c0 * 2;

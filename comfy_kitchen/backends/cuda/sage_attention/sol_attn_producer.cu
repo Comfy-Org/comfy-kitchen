@@ -48,10 +48,10 @@ __global__ void sol_producer_kernel(
     int8_t* __restrict__ vTi, int8_t* __restrict__ vRow, __nv_bfloat16* __restrict__ vcT,
     float* __restrict__ ksumP,               // [H, NPAD, HD] block K sums (post-rope)
     int8_t* __restrict__ cen8, float* __restrict__ cens,
-    float* __restrict__ qmean,               // [H, NPAD, HD] f32 block means (post-rope)
+    float* __restrict__ qmean,               // [H, NQ, HD] f32 block means (post-rope)
     float* __restrict__ vamax_next,          // [H, HD] atomicMax accumulator
     const int32_t* __restrict__ blen,        // [NTB] valid tokens per block, or null
-    float rope_eps, int rot,
+    float rope_eps, int rot, bool split_half,
     int t0, int M, int T, int Tp, int H, int NPAD, int NQ)
 {
     __shared__ __align__(16) __nv_bfloat16 sT[BLK * LD_TILE];
@@ -70,19 +70,19 @@ __global__ void sol_producer_kernel(
     // ---------------- Q phase ----------------
     stage_tile64(sT, rows + (int64_t)h * HD, row_stride, len);
     __syncthreads();
-    norm_rope_rows(sT, LD_TILE, len, fab_t0, qw, rope_eps, rot);
+    norm_rope_rows(sT, LD_TILE, len, fab_t0, qw, rope_eps, rot, split_half);
     __syncthreads();
     quant_q_rows(sT, len, nrows, qiP + ((size_t)tb0 * H + h) * HD, qs + (size_t)tb0 * H + h, H);
     __syncthreads();
     const size_t qrow = (size_t)h * NQ + nblk;
     const float c = centroid_quant(sT, len, sred, cen8 + qrow * HD, cens + qrow);
-    qmean[((size_t)h * NPAD + nblk) * HD + tid] = c;
+    qmean[qrow * HD + tid] = c;
     __syncthreads();
 
     // ---------------- K phase ----------------
     stage_tile64(sT, rows + (int64_t)(H + h) * HD, row_stride, len);
     __syncthreads();
-    norm_rope_rows(sT, LD_TILE, len, fab_t0, kw, rope_eps, rot);
+    norm_rope_rows(sT, LD_TILE, len, fab_t0, kw, rope_eps, rot, split_half);
     __syncthreads();
     {
         // block K sums (post-rope, uncentered) for the pooled tensors
@@ -101,7 +101,7 @@ __global__ void sol_producer_kernel(
         const int d = tid;
         const float inv = 1.f / vscale[(size_t)h * HD + d];
         float sv = 0.f, av = 0.f;
-        // vTi: raw channel rows, perm_d on the KEY axis per 64-block
+        // vTi: this block's channel rows (vt_at), perm_d on the KEY axis
         __align__(16) int8_t col[BLK];
         for (int t = 0; t < BLK; ++t) {
             const float x = (t < len) ? __bfloat162float(sT[t * LD_TILE + d]) : 0.f;
@@ -109,11 +109,13 @@ __global__ void sol_producer_kernel(
             col[perm_d(t)] = q8(x, inv);
             if (vRow) vRow[((size_t)h * Tp + nblk * BLK + t) * HD + d] = col[perm_d(t)];   // row-major copy (token routing)
         }
-        const size_t vbase = ((size_t)h * HD + d) * Tp + nblk * BLK;
-        #pragma unroll
-        for (int c = 0; c < BLK; c += 16)
-            *reinterpret_cast<uint4*>(vTi + vbase + c) = *reinterpret_cast<const uint4*>(col + c);
-        vcT[((size_t)h * HD + d) * NPAD + nblk] = __float2bfloat16(sv);
+        if (vTi) {   // null when a row order follows: sol_attn_reorder writes the tiles and their sums
+            const size_t vbase = (size_t)h * HD * Tp + vt_at(nblk, d);
+            #pragma unroll
+            for (int c = 0; c < BLK; c += 16)
+                *reinterpret_cast<uint4*>(vTi + vbase + c) = *reinterpret_cast<const uint4*>(col + c);
+            vcT[((size_t)h * HD + d) * NPAD + nblk] = __float2bfloat16(sv);
+        }
         atomicMax(reinterpret_cast<unsigned int*>(&vamax_next[(size_t)h * HD + d]),
                   __float_as_uint(av));
     }
@@ -126,7 +128,7 @@ void launch_sol_producer(
     const void* kmean, const void* vscale,
     void* qiP, void* qs, void* kiP, void* ksb, void* vTi, void* vRow, void* vcT,
     void* ksumP, void* cen8, void* cens, void* qmean, void* vamax_next,
-    const void* blen, float rope_eps, int rot,
+    const void* blen, float rope_eps, int rot, bool split_half,
     int t0, int M, int T, int Tp, int H, int NPAD, int NQ,
     cudaStream_t stream)
 {
@@ -138,5 +140,5 @@ void launch_sol_producer(
         (int8_t*)qiP, (float*)qs, (int8_t*)kiP, (float2*)ksb,
         (int8_t*)vTi, (int8_t*)vRow, (__nv_bfloat16*)vcT, (float*)ksumP,
         (int8_t*)cen8, (float*)cens, (float*)qmean, (float*)vamax_next,
-        (const int32_t*)blen, rope_eps, rot, t0, M, T, Tp, H, NPAD, NQ);
+        (const int32_t*)blen, rope_eps, rot, split_half, t0, M, T, Tp, H, NPAD, NQ);
 }
