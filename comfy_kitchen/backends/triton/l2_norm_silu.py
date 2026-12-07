@@ -89,7 +89,8 @@ def l2_norm_silu(
     # the reference rounds the weight to x's dtype (gamma.to(x)) before it multiplies
     w = weight.reshape(-1).to(x.dtype).contiguous()
     grid = (triton.cdiv(positions, _BLOCK_P), batch)
-    _l2_norm_silu_kernel[grid](x, w, y, channels, positions, x.stride(0), x.stride(1), stride_p,
-                               float(scale), _eps_in(x.dtype, eps),
-                               block_p=_BLOCK_P, block_c=_BLOCK_C, num_warps=_NUM_WARPS)
+    with torch.cuda.device(x.device):
+        _l2_norm_silu_kernel[grid](x, w, y, channels, positions, x.stride(0), x.stride(1), stride_p,
+                                   float(scale), _eps_in(x.dtype, eps),
+                                   block_p=_BLOCK_P, block_c=_BLOCK_C, num_warps=_NUM_WARPS)
     return y
