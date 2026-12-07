@@ -196,7 +196,7 @@ def window_attention(
     axes = {}
 
     def axis(q0, q1, size, window):
-        key = (q0, size, window)
+        key = (q0, q1, size, window)
         if key not in axes:
             axes[key] = _axis_keys(q0, q1, size, window, clamp, q.device)
         return axes[key]
