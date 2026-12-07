@@ -499,7 +499,8 @@ void rms_gated_residual_bf16(
 void int8_gemm_a_tiled128(
     nb::ndarray<> a, nb::ndarray<> b, nb::ndarray<> c,
     nb::ndarray<> scale_a, nb::ndarray<> scale_b, int scale_b_stride,
-    OptArray bias, int M, int N, int K, int out_code, uintptr_t stream_ptr) {
+    OptArray bias, int M, int N, int K, int out_code, uintptr_t stream_ptr,
+    int b_tiled) {
     constexpr const char* kFn = "int8_gemm_a_tiled128";
     if (scale_b_stride != 0 && scale_b_stride != 1) {
         throw std::runtime_error(std::string(kFn) +
@@ -512,6 +513,10 @@ void int8_gemm_a_tiled128(
         throw std::runtime_error(
             std::string(kFn) +
             ": requires positive N/K and K divisible by 128");
+    }
+    if (b_tiled && N % 256 != 0) {
+        throw std::runtime_error(
+            std::string(kFn) + ": tiled B requires N divisible by 256");
     }
     require_dtype(a, 4, 4, kFn, "a");
     require_dtype(b, 4, 4, kFn, "b");
@@ -529,7 +534,7 @@ void int8_gemm_a_tiled128(
     launch_int8_gemm_a_tiled128_kernel(
         a.data(), b.data(), c.data(), scale_a.data(), scale_b.data(),
         scale_b_stride, opt_data(bias), opt_code(bias), M, N, K, N,
-        out_code, reinterpret_cast<hipStream_t>(stream_ptr));
+        out_code, b_tiled, reinterpret_cast<hipStream_t>(stream_ptr));
     check_hip_launch();
 }
 
@@ -962,9 +967,9 @@ void unpack_int4(nb::ndarray<> q, nb::ndarray<> out, int64_t nbytes, uintptr_t s
 
 // scale_code names the s_rel storage: 0 float32, 5 e4m3 (crossing as uint8, as
 // elsewhere). codebook is optional; without it the levels are uniform.
-// Fused ConvRot + W4A8/W6A8 requantize from the raw weight [N, K]: packed codes
-// [N, K*bits/8], raw e4m3 s_rel [N, K/group_size] and f32 s_channel [N] in one launch.
-// codebook is 16 floats at 4 bits and ignored at 6. The rotation reads 16-byte
+// Fused ConvRot + W4A8/W6A8 (and 3/5-bit) requantize from the raw weight [N, K]: packed
+// codes [N, K*bits/8], raw e4m3 s_rel [N, K/group_size] and f32 s_channel [N] in one launch.
+// codebook is 16 floats at 4 bits, 8 at 3, and ignored at 5/6. The rotation reads 16-byte
 // vectors, so the weight has to start 16-byte aligned.
 void quantize_wxa8_convrot_fused(nb::ndarray<> weight, nb::ndarray<> codebook,
                                  nb::ndarray<> packed, nb::ndarray<> s_rel,
@@ -973,10 +978,11 @@ void quantize_wxa8_convrot_fused(nb::ndarray<> weight, nb::ndarray<> codebook,
     constexpr const char* kFn = "quantize_wxa8_convrot_fused";
     require_nonneg(N, kFn, "N");
     require_nonneg(K, kFn, "K");
-    if (!((bits == 4 && group_size == 16) ||
-          (bits == 6 && (group_size == 16 || group_size == 32 || group_size == 64)))) {
+    const bool codebook_bits = bits == 4 || bits == 3, uniform_bits = bits == 6 || bits == 5;
+    if (!((codebook_bits && group_size == 16) ||
+          (uniform_bits && (group_size == 16 || group_size == 32 || group_size == 64)))) {
         throw std::runtime_error(std::string(kFn) +
-                                 ": bits/group_size must be 4/16 or 6/{16,32,64}");
+                                 ": bits/group_size must be 4/16, 3/16, 6/{16,32,64} or 5/{16,32,64}");
     }
     if (K % 256 != 0 || K % group_size != 0) {
         throw std::runtime_error(std::string(kFn) +
@@ -986,8 +992,8 @@ void quantize_wxa8_convrot_fused(nb::ndarray<> weight, nb::ndarray<> codebook,
     require_dtype(packed, 4, 4, kFn, "packed");
     require_dtype(s_rel, 3, 3, kFn, "s_rel");
     require_scale_len(s_channel, static_cast<size_t>(N), kFn, "s_channel");
-    if (bits == 4) {
-        require_scale_len(codebook, 16, kFn, "codebook");
+    if (codebook_bits) {
+        require_scale_len(codebook, bits == 4 ? 16 : 8, kFn, "codebook");
     }
     require_len(weight, static_cast<int64_t>(N) * K, kFn, "weight");
     require_len(packed, static_cast<int64_t>(N) * K * bits / 8, kFn, "packed");
@@ -997,7 +1003,7 @@ void quantize_wxa8_convrot_fused(nb::ndarray<> weight, nb::ndarray<> codebook,
     }
 
     launch_quantize_wxa8_convrot_fused_kernel(
-        weight.data(), bits == 4 ? codebook.data() : nullptr, packed.data(), s_rel.data(),
+        weight.data(), codebook_bits ? codebook.data() : nullptr, packed.data(), s_rel.data(),
         s_channel.data(), N, K, bits, group_size, map_dtype_to_code(weight.dtype()), stochastic,
         seed, reinterpret_cast<hipStream_t>(stream_ptr));
     check_hip_launch();
@@ -1046,17 +1052,21 @@ static int w4a8_bits(const nb::ndarray<>& qdata, int N, int K, int group_size,
         return 4;
     }
     const int64_t bits = cols * 8 / K;
-    if ((bits != 4 && bits != 6) || cols * 8 != static_cast<int64_t>(K) * bits) {
+    if ((bits != 3 && bits != 4 && bits != 5 && bits != 6) || cols * 8 != static_cast<int64_t>(K) * bits) {
         throw std::runtime_error(std::string(fn) +
-                                 ": packed width must be K/2 (4-bit) or 3K/4 (6-bit)");
+                                 ": packed width must be 3K/8, K/2, 5K/8 or 3K/4 (3/4/5/6-bit)");
     }
-    if (bits == 6 && (K % 32 != 0 || group_size < 16 || group_size % 16 != 0)) {
-        throw std::runtime_error(std::string(fn) +
-                                 ": 6-bit storage needs K % 32 == 0 and group_size a "
-                                 "multiple of 16");
+    const int64_t k_align = bits == 6 ? 32 : 64;
+    if (bits != 4 && (K % k_align != 0 || group_size < 16 || group_size % 16 != 0)) {
+        throw std::runtime_error(std::string(fn) + ": " + std::to_string(bits) +
+                                 "-bit storage needs K % " + std::to_string(k_align) +
+                                 " == 0 and group_size a multiple of 16");
     }
-    if (bits == 6 && has_codebook) {
-        throw std::runtime_error(std::string(fn) + ": 6-bit storage has no codebook");
+    if ((bits == 5 || bits == 6) && has_codebook) {
+        throw std::runtime_error(std::string(fn) + ": " + std::to_string(bits) + "-bit storage has no codebook");
+    }
+    if (bits == 3 && !has_codebook) {
+        throw std::runtime_error(std::string(fn) + ": 3-bit storage needs its 8-entry codebook");
     }
     return static_cast<int>(bits);
 }
@@ -1082,7 +1092,7 @@ void dequant_int4_grouped_to_int8(nb::ndarray<> qdata, nb::ndarray<> s_rel, int 
     require_len(out, static_cast<int64_t>(N) * K, kFn, "out");
     require_len(s_rel, static_cast<int64_t>(N) * (K / group_size), kFn, "s_rel");
     if (codebook.has_value()) {
-        require_scale_len(*codebook, 16, kFn, "codebook");
+        require_scale_len(*codebook, bits == 3 ? 8 : 16, kFn, "codebook");
     }
 
     launch_dequant_int4_grouped_to_int8_kernel(
@@ -1129,7 +1139,7 @@ void w4a8_int8_gemm_chunked(nb::ndarray<> xq, nb::ndarray<> qdata, nb::ndarray<>
     require_scale_len(xs, static_cast<size_t>(M), kFn, "xs");
     require_bias(bias, N, kFn);
     if (codebook.has_value()) {
-        require_scale_len(*codebook, 16, kFn, "codebook");
+        require_scale_len(*codebook, bits == 3 ? 8 : 16, kFn, "codebook");
     }
 
     launch_w4a8_int8_gemm_chunked_kernel(
@@ -1171,7 +1181,7 @@ bool w4a8_codebook_gemv(nb::ndarray<> xq, nb::ndarray<> qdata, nb::ndarray<> s_r
     require_scale_len(xs, static_cast<size_t>(M), kFn, "xs");
     require_bias(bias, N, kFn);
     if (codebook.has_value()) {
-        require_scale_len(*codebook, 16, kFn, "codebook");
+        require_scale_len(*codebook, bits == 3 ? 8 : 16, kFn, "codebook");
     }
 
     const bool used = launch_w4a8_codebook_gemv_kernel(
@@ -2430,7 +2440,7 @@ void flash_attention_decode_tree_merge(nb::ndarray<> out, nb::ndarray<> lse, nb:
     }
     const int64_t batch = q.shape(0), heads = q.shape(1), rows = q.shape(2);
     const int64_t kv_heads = k.shape(1);
-    if (batch <= 0 || heads <= 0 || rows <= 0 || rows > 8 || kv_heads <= 0 ||
+    if (batch <= 0 || heads <= 0 || rows <= 0 || rows > 16 || kv_heads <= 0 ||
         heads % kv_heads != 0 || q.shape(3) != kHeadDim || k.shape(0) != batch ||
         k.shape(2) != rows || k.shape(3) != kHeadDim || v.shape(0) != batch ||
         v.shape(1) != kv_heads || v.shape(2) != rows || v.shape(3) != kHeadDim ||
@@ -2549,13 +2559,19 @@ static void sol_check_block_len(const nb::ndarray<>& b, int64_t seq_len, const c
     }
 }
 
+// staging: `ws` is a row order's staging buffer (the Plan's "stage" bytes), not the workspace
 static void sol_need_workspace(const nb::ndarray<>& ws, int64_t batch, int64_t seq_len,
-                               int64_t num_heads, int64_t token_aug, const char* fn) {
-    int64_t v[48];
+                               int64_t key_len, int64_t num_heads, int64_t token_aug,
+                               const char* fn, bool staging = false) {
+    int64_t v[64];
     const int n = sol_attn_plan(static_cast<int>(batch), static_cast<int>(seq_len),
-                                static_cast<int>(num_heads), static_cast<int>(token_aug), v, 48);
-    if (n > 48 || static_cast<int64_t>(ws.size()) < v[n - 1]) {  // last slot is "total"
-        throw std::runtime_error(std::string(fn) + ": workspace too small for this shape");
+                                static_cast<int>(key_len), static_cast<int>(num_heads),
+                                static_cast<int>(token_aug), v, 64);
+    // the last two slots are "stage" and "total"
+    if (n > 64 || static_cast<int64_t>(ws.size()) < v[n - (staging ? 2 : 1)]) {
+        throw std::runtime_error(std::string(fn) +
+                                 (staging ? ": staging buffer" : ": workspace") +
+                                 " too small for this shape");
     }
     // sol_attn_plan reports byte offsets and the Python layer slices the workspace
     // with them to read the block means back out, so a workspace of anything but
@@ -2604,13 +2620,27 @@ static void sol_need_contiguous(const nb::ndarray<>& a, const char* fn, const ch
     }
 }
 
+// Per-head row order: contiguous int32, B*H*T elements.
+static void sol_need_order(const nb::ndarray<>& order, int64_t batch, int64_t seq_len,
+                           int64_t num_heads, const char* fn) {
+    if (order.dtype().code != static_cast<uint8_t>(nb::dlpack::dtype_code::Int) ||
+        order.dtype().bits != 32 ||
+        static_cast<int64_t>(order.size()) != batch * num_heads * seq_len) {
+        throw std::runtime_error(std::string(fn) +
+                                 ": order must be an int32 array of B*H*T row indices");
+    }
+    sol_need_contiguous(order, fn, "order");
+}
+
 // Workspace dims and slot byte offsets, from the C++ Plan (the one definition).
+// key_len < 0: k/v as long as q.
 nb::dict sol_attn_plan_py(int64_t batch, int64_t seq_len, int64_t num_heads,
-                          int64_t token_aug = 0) {
-    int64_t v[48];
+                          int64_t token_aug = 0, int64_t key_len = -1) {
+    int64_t v[64];
     const int n = sol_attn_plan(static_cast<int>(batch), static_cast<int>(seq_len),
-                                static_cast<int>(num_heads), static_cast<int>(token_aug), v, 48);
-    if (n > 48) throw std::runtime_error("sol_attn_plan: Plan grew past the binding's buffer");
+                                static_cast<int>(key_len < 0 ? seq_len : key_len),
+                                static_cast<int>(num_heads), static_cast<int>(token_aug), v, 64);
+    if (n > 64) throw std::runtime_error("sol_attn_plan: Plan grew past the binding's buffer");
     nb::dict d;
     for (int i = 0; i < n && sol_attn_plan_names[i]; ++i) d[sol_attn_plan_names[i]] = v[i];
     return d;
@@ -2620,45 +2650,65 @@ void sol_attn(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> o
               nb::ndarray<> workspace, int64_t batch, int64_t seq_len, int64_t num_heads,
               int64_t head_dim, float tau, float scale, int64_t sink_start, int64_t sink_end,
               int64_t sink_q_start, int64_t sink_q_end, uintptr_t stream_ptr,
-              OptArray key_bias = std::nullopt, OptArray threshold = std::nullopt,
-              OptArray block_len = std::nullopt, bool tail = true, int64_t token_aug = 0) {
+              OptArray key_bias = std::nullopt, OptArray block_len = std::nullopt,
+              int64_t tail = 1,   // 0 none, 1 per query block, 2 per row
+              int64_t token_aug = 0, int64_t q_offset = 0, OptArray order = std::nullopt,
+              int64_t topk_count = -1) {   // >= 0: top-k with this many blocks beyond the sinks
     constexpr const char* kFn = "sol_attn";
     auto stream = reinterpret_cast<hipStream_t>(stream_ptr);
     sol_need_extents(batch, seq_len, num_heads, kFn);
+    // k and v may be longer than q (seq_len is q's length)
+    const int64_t key_len = k.ndim() == 4 ? static_cast<int64_t>(k.shape(1)) : seq_len;
+    if (q_offset < 0 || q_offset > key_len - seq_len) {  // also k shorter than q
+        throw std::runtime_error(std::string(kFn) +
+                                 ": q_offset must leave the queries inside the keys");
+    }
     sol_need_sinks(sink_start, sink_end, kFn, "sink_blocks");
     sol_need_sinks(sink_q_start, sink_q_end, kFn, "sink_q");
-    if (threshold) {
-        sol_need_elems(*threshold, batch * num_heads * ((seq_len + 63) / 64), 0, kFn, "threshold");
+    if (block_len && key_len != seq_len) {
+        throw std::runtime_error(std::string(kFn) + ": block_len needs q and k of the same length");
     }
     if (block_len) sol_check_block_len(*block_len, seq_len, kFn);
     const int elem = sol_elem_code(q);
     if (elem < 0) throw std::runtime_error(std::string(kFn) + ": q must be bfloat16 or float16");
     sol_need_bthd(q, batch, seq_len, num_heads, head_dim, elem, kFn, "q");
-    sol_need_bthd(k, batch, seq_len, num_heads, head_dim, elem, kFn, "k");
-    sol_need_bthd(v, batch, seq_len, num_heads, head_dim, elem, kFn, "v");
+    sol_need_bthd(k, batch, key_len, num_heads, head_dim, elem, kFn, "k");
+    sol_need_bthd(v, batch, key_len, num_heads, head_dim, elem, kFn, "v");
     sol_need_bthd(out, batch, seq_len, num_heads, head_dim, elem, kFn, "out");
     sol_need_staging_layout(q, kFn, "q");
     sol_need_staging_layout(k, kFn, "k");
     sol_need_staging_layout(v, kFn, "v");
     sol_need_contiguous(out, kFn, "out");
-    sol_need_workspace(workspace, batch, seq_len, num_heads, token_aug, kFn);
-    if (key_bias) sol_need_elems(*key_bias, batch * seq_len, 0, kFn, "key_bias");
+    sol_need_workspace(workspace, batch, seq_len, key_len, num_heads, token_aug, kFn);
+    if (key_bias) sol_need_elems(*key_bias, batch * key_len, 0, kFn, "key_bias");
+    if (order) {
+        if (key_len != seq_len || q_offset != 0 || block_len || key_bias) {
+            throw std::runtime_error(std::string(kFn) +
+                                     ": order needs q and k of one length and no q_offset, "
+                                     "block_len or key_bias");
+        }
+        sol_need_order(*order, batch, seq_len, num_heads, kFn);
+    }
     // Explicit strides: only the last dim must be contiguous (BHND views go in as-is).
     launch_sol_attn(q.data(), k.data(), v.data(), out.data(), workspace.data(),
                     static_cast<int>(batch), static_cast<int>(seq_len),
-                    static_cast<int>(num_heads), static_cast<int>(head_dim), elem, tau, scale,
-                    opt_data(key_bias), opt_data(threshold), opt_data(block_len), tail ? 1 : 0,
+                    static_cast<int>(key_len), static_cast<int>(num_heads),
+                    static_cast<int>(head_dim), elem, tau, scale,
+                    opt_data(key_bias), opt_data(block_len), static_cast<int>(tail),
                     static_cast<int>(sink_start), static_cast<int>(sink_end),
-                    static_cast<int>(sink_q_start), static_cast<int>(sink_q_end), q.stride(0),
+                    static_cast<int>(sink_q_start), static_cast<int>(sink_q_end),
+                    static_cast<int>(q_offset), q.stride(0),
                     q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2), v.stride(0),
-                    v.stride(1), v.stride(2), static_cast<int>(token_aug), stream);
+                    v.stride(1), v.stride(2), static_cast<int>(token_aug), stream,
+                    opt_data(order), static_cast<int>(topk_count));
     check_hip_launch();
 }
 
 void sol_producer_begin_py(nb::ndarray<> workspace, int64_t batch, int64_t seq_len,
                            int64_t num_heads, uintptr_t stream_ptr, int64_t token_aug = 0) {
     sol_need_extents(batch, seq_len, num_heads, "sol_producer_begin");
-    sol_need_workspace(workspace, batch, seq_len, num_heads, token_aug, "sol_producer_begin");
+    sol_need_workspace(workspace, batch, seq_len, seq_len, num_heads, token_aug,
+                       "sol_producer_begin");
     sol_producer_begin(workspace.data(), static_cast<int>(batch), static_cast<int>(seq_len),
                        static_cast<int>(num_heads), static_cast<int>(token_aug),
                        reinterpret_cast<hipStream_t>(stream_ptr));
@@ -2670,7 +2720,8 @@ void sol_producer_chunk_py(nb::ndarray<> workspace, nb::ndarray<> qkv, nb::ndarr
                            nb::ndarray<> vscale, float rope_eps, int64_t rot_dim, int64_t t0,
                            int64_t m, int64_t batch, int64_t seq_len, int64_t num_heads,
                            uintptr_t stream_ptr, OptArray block_len = std::nullopt,
-                           int64_t token_aug = 0) {
+                           int64_t token_aug = 0, bool split_half = true,
+                           OptArray staging = std::nullopt) {
     constexpr const char* kFn = "sol_producer_chunk";
     sol_need_extents(batch, seq_len, num_heads, kFn);
     if (batch != 1) throw std::runtime_error(std::string(kFn) + ": the producer path is B=1 only");
@@ -2684,7 +2735,8 @@ void sol_producer_chunk_py(nb::ndarray<> workspace, nb::ndarray<> qkv, nb::ndarr
             ": chunk [t0, t0 + m) must lie in [0, seq_len] with a 64-aligned start");
     }
     if (block_len) sol_check_block_len(*block_len, seq_len, kFn);
-    sol_need_workspace(workspace, batch, seq_len, num_heads, token_aug, kFn);
+    sol_need_workspace(workspace, batch, seq_len, seq_len, num_heads, token_aug, kFn);
+    if (staging) sol_need_workspace(*staging, batch, seq_len, seq_len, num_heads, 0, kFn, true);
     sol_need_elems(qkv, m * 3 * num_heads * 128, 2, kFn, "qkv");
     sol_need_elems(fab, seq_len * rot_dim * 2, 0, kFn, "fab");
     sol_need_elems(qw, 128, 2, kFn, "qw");
@@ -2693,10 +2745,77 @@ void sol_producer_chunk_py(nb::ndarray<> workspace, nb::ndarray<> qkv, nb::ndarr
     sol_need_elems(vscale, batch * num_heads * 128, 0, kFn, "vscale");
     sol_producer_chunk(workspace.data(), qkv.data(), fab.data(), qw.data(), kw.data(),
                        kmean.data(), vscale.data(), opt_data(block_len), rope_eps,
-                       static_cast<int>(rot_dim), static_cast<int>(t0), static_cast<int>(m),
-                       static_cast<int>(batch), static_cast<int>(seq_len),
+                       static_cast<int>(rot_dim), split_half, static_cast<int>(t0),
+                       static_cast<int>(m), static_cast<int>(batch), static_cast<int>(seq_len),
                        static_cast<int>(num_heads), static_cast<int>(token_aug),
-                       reinterpret_cast<hipStream_t>(stream_ptr));
+                       reinterpret_cast<hipStream_t>(stream_ptr),
+                       staging ? staging->data() : nullptr);
+    check_hip_launch();
+}
+
+void sol_group_features_py(nb::ndarray<> staging, nb::ndarray<> dir8, nb::ndarray<> dsc,
+                           nb::ndarray<> doff, nb::ndarray<> feat, int64_t batch, int64_t seq_len,
+                           int64_t num_heads, int64_t b0, int64_t nblocks, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sol_group_features";
+    sol_need_extents(batch, seq_len, num_heads, kFn);
+    sol_need_workspace(staging, batch, seq_len, seq_len, num_heads, 0, kFn, true);
+    const int64_t bh = batch * num_heads;
+    if (b0 < 0 || nblocks <= 0) {
+        throw std::runtime_error(std::string(kFn) + ": b0 and nblocks must select whole blocks");
+    }
+    sol_need_elems(dir8, bh * 16 * 128, 4, kFn, "dir8");
+    sol_need_elems(dsc, bh * 16, 0, kFn, "dsc");
+    sol_need_elems(doff, bh * 16, 0, kFn, "doff");
+    sol_need_elems(feat, bh * (nblocks * 64 + 1) * 16, 2, kFn, "feat");
+    sol_group_features(staging.data(), dir8.data(), dsc.data(), doff.data(), feat.data(),
+                       static_cast<int>(batch), static_cast<int>(seq_len),
+                       static_cast<int>(num_heads), static_cast<int>(b0),
+                       static_cast<int>(nblocks), reinterpret_cast<hipStream_t>(stream_ptr));
+    check_hip_launch();
+}
+
+void sol_group_leaves_py(nb::ndarray<> feat, nb::ndarray<> perm, int64_t bh, int64_t n,
+                         int64_t size, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sol_group_leaves";
+    const int64_t total = bh > 0 ? static_cast<int64_t>(perm.size()) / bh : 0;
+    if (bh <= 0 || size <= 0 || size > 1024 || total < n || total % size ||
+        static_cast<int64_t>(perm.size()) != bh * total ||
+        perm.dtype().code != static_cast<uint8_t>(nb::dlpack::dtype_code::Int) ||
+        perm.dtype().bits != 32) {
+        throw std::runtime_error(std::string(kFn) +
+                                 ": feat bfloat16 [B*H, n + 1, 16], perm int32 [B*H, nodes * size], "
+                                 "size <= 1024");
+    }
+    sol_need_elems(feat, bh * (n + 1) * 16, 2, kFn, "feat");
+    sol_need_contiguous(perm, kFn, "perm");
+    sol_group_leaves(feat.data(), perm.data(), static_cast<int>(bh), static_cast<int>(n),
+                     static_cast<int>(size), static_cast<int>(total),
+                     reinterpret_cast<hipStream_t>(stream_ptr));
+    check_hip_launch();
+}
+
+void sol_attn_reorder_py(nb::ndarray<> workspace, nb::ndarray<> staging, nb::ndarray<> order,
+                         nb::ndarray<> kmean, nb::ndarray<> vscale, int64_t batch, int64_t seq_len, int64_t num_heads,
+                         uintptr_t stream_ptr, OptArray vfac = std::nullopt,
+                         int64_t vfac_rows = 0) {
+    constexpr const char* kFn = "sol_attn_reorder";
+    sol_need_extents(batch, seq_len, num_heads, kFn);
+    sol_need_workspace(workspace, batch, seq_len, seq_len, num_heads, 0, kFn);
+    sol_need_workspace(staging, batch, seq_len, seq_len, num_heads, 0, kFn, true);
+    if (vfac) {
+        if (vfac_rows <= 0) {
+            throw std::runtime_error(std::string(kFn) + ": vfac_rows must be positive with vfac");
+        }
+        sol_need_elems(*vfac, ((seq_len + vfac_rows - 1) / vfac_rows) * batch * num_heads * 128, 0,
+                       kFn, "vfac");
+    }
+    sol_need_order(order, batch, seq_len, num_heads, kFn);
+    sol_need_elems(kmean, batch * num_heads * 128, 0, kFn, "kmean");
+    sol_need_elems(vscale, batch * num_heads * 128, 0, kFn, "vscale");
+    sol_attn_reorder(workspace.data(), staging.data(), order.data(), kmean.data(), vscale.data(),
+                     static_cast<int>(batch), static_cast<int>(seq_len),
+                     static_cast<int>(num_heads), reinterpret_cast<hipStream_t>(stream_ptr),
+                     opt_data(vfac), static_cast<int>(vfac_rows));
     check_hip_launch();
 }
 
@@ -2704,9 +2823,10 @@ void sol_attn_core_py(nb::ndarray<> workspace, nb::ndarray<> out, nb::ndarray<> 
                       nb::ndarray<> kmean_next, nb::ndarray<> vamax_out, int64_t batch,
                       int64_t seq_len, int64_t num_heads, float tau, float scale,
                       int64_t sink_start, int64_t sink_end, int64_t sink_q_start,
-                      int64_t sink_q_end, uintptr_t stream_ptr, OptArray threshold = std::nullopt,
-                      OptArray block_len = std::nullopt, bool tail = true,
-                      int64_t token_aug = 0) {
+                      int64_t sink_q_end, uintptr_t stream_ptr, OptArray block_len = std::nullopt,
+                      int64_t tail = 1,   // 0 none, 1 per query block, 2 per row
+                      int64_t token_aug = 0, OptArray order = std::nullopt,
+                      int64_t topk_count = -1) {
     constexpr const char* kFn = "sol_attn_core";
     sol_need_extents(batch, seq_len, num_heads, kFn);
     sol_need_sinks(sink_start, sink_end, kFn, "sink_blocks");
@@ -2715,20 +2835,18 @@ void sol_attn_core_py(nb::ndarray<> workspace, nb::ndarray<> out, nb::ndarray<> 
     sol_need_elems(vscale, stats, 0, kFn, "vscale");
     sol_need_elems(kmean_next, stats, 0, kFn, "kmean_next");
     sol_need_elems(vamax_out, stats, 0, kFn, "vamax_out");
-    if (threshold) {
-        sol_need_elems(*threshold, batch * num_heads * ((seq_len + 63) / 64), 0, kFn, "threshold");
-    }
     if (block_len) sol_check_block_len(*block_len, seq_len, kFn);
-    sol_need_workspace(workspace, batch, seq_len, num_heads, token_aug, kFn);
+    sol_need_workspace(workspace, batch, seq_len, seq_len, num_heads, token_aug, kFn);
     sol_need_elems(out, batch * seq_len * num_heads * 128, 2, kFn, "out");
+    if (order) sol_need_order(*order, batch, seq_len, num_heads, kFn);
     launch_sol_attn_core(workspace.data(), out.data(), vscale.data(), kmean_next.data(),
-                         vamax_out.data(), opt_data(block_len), tail ? 1 : 0,
+                         vamax_out.data(), opt_data(block_len), static_cast<int>(tail),
                          static_cast<int>(batch), static_cast<int>(seq_len),
-                         static_cast<int>(num_heads), tau, scale, opt_data(threshold),
+                         static_cast<int>(num_heads), tau, scale,
                          static_cast<int>(sink_start), static_cast<int>(sink_end),
                          static_cast<int>(sink_q_start), static_cast<int>(sink_q_end),
-                         static_cast<int>(token_aug),
-                         reinterpret_cast<hipStream_t>(stream_ptr));
+                         static_cast<int>(token_aug), reinterpret_cast<hipStream_t>(stream_ptr),
+                         opt_data(order), static_cast<int>(topk_count));
     check_hip_launch();
 }
 
@@ -2862,10 +2980,10 @@ bool deltanet_conv_step(nb::ndarray<> proj, nb::ndarray<> conv_state, nb::ndarra
     return used;
 }
 
-// ctl is the deferred-decode program {pending, parity, slot[8], parent[8], prog[8]}
+// ctl is the deferred-decode program {pending, parity, slot[16], parent[16], prog[16]}
 // the kernels index directly, so it has to be a packed int32 vector of exactly
 // that length.
-static constexpr int kDeferredSlots = 8;
+static constexpr int kDeferredSlots = 16;
 static constexpr int kDeferredCtlLen = 2 + 3 * kDeferredSlots;
 
 static void require_deferred_ctl(const nb::ndarray<>& ctl, const char* fn) {
@@ -3340,16 +3458,16 @@ NB_MODULE(_C, m) {
     m.def("sol_attn_plan", &sol_attn_plan_py,
           "Workspace dims, slot byte offsets and total bytes for this shape and token budget",
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"),
-          nb::arg("token_aug") = 0);
+          nb::arg("token_aug") = 0, nb::arg("key_len") = -1);
     m.def("sol_attn", &sol_attn,
           "Sol-Attn training-free sparse attention (BF16 or FP16 in/out, head_dim 128)",
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("out"), nb::arg("workspace"),
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("head_dim"),
           nb::arg("tau"), nb::arg("scale"), nb::arg("sink_start"), nb::arg("sink_end"),
           nb::arg("sink_q_start"), nb::arg("sink_q_end"), nb::arg("stream_ptr"),
-          nb::arg("key_bias") = nb::none(), nb::arg("threshold") = nb::none(),
-          nb::arg("block_len") = nb::none(), nb::arg("tail") = true,
-          nb::arg("token_aug") = 0);
+          nb::arg("key_bias") = nb::none(), nb::arg("block_len") = nb::none(),
+          nb::arg("tail") = 1, nb::arg("token_aug") = 0, nb::arg("q_offset") = 0,
+          nb::arg("order") = nb::none(), nb::arg("topk_count") = -1);
     m.def("sol_producer_begin", &sol_producer_begin_py,
           nb::arg("workspace"), nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"),
           nb::arg("stream_ptr"), nb::arg("token_aug") = 0);
@@ -3358,21 +3476,40 @@ NB_MODULE(_C, m) {
           nb::arg("kmean"), nb::arg("vscale"), nb::arg("rope_eps"), nb::arg("rot_dim"),
           nb::arg("t0"), nb::arg("m"), nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"),
           nb::arg("stream_ptr"), nb::arg("block_len") = nb::none(),
-          nb::arg("token_aug") = 0);
+          nb::arg("token_aug") = 0, nb::arg("split_half") = true, nb::arg("staging") = nb::none());
+    m.def("sol_group_features", &sol_group_features_py,
+          "Sol-Attn producer path: row-order planner features of the staged int8 keys",
+          nb::arg("staging"), nb::arg("dir8"), nb::arg("dsc"), nb::arg("doff"), nb::arg("feat"),
+          nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("b0"),
+          nb::arg("nblocks"), nb::arg("stream_ptr"));
+    m.def("sol_group_leaves", &sol_group_leaves_py,
+          "Sol-Attn row-order planner: the last levels of the grouping tree, in place on perm",
+          nb::arg("feat"), nb::arg("perm"), nb::arg("bh"), nb::arg("n"), nb::arg("size"),
+          nb::arg("stream_ptr"));
+    m.def("sol_attn_reorder", &sol_attn_reorder_py,
+          "Sol-Attn producer path: regroup the staged raster carriers into a per-head row order",
+          nb::arg("workspace"), nb::arg("staging"), nb::arg("order"), nb::arg("kmean"),
+          nb::arg("vscale"),
+          nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("stream_ptr"),
+          nb::arg("vfac") = nb::none(), nb::arg("vfac_rows") = 0);
     m.def("sol_attn_core", &sol_attn_core_py,
           nb::arg("workspace"), nb::arg("out"), nb::arg("vscale"), nb::arg("kmean_next"),
           nb::arg("vamax_out"), nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"),
           nb::arg("tau"), nb::arg("scale"), nb::arg("sink_start"), nb::arg("sink_end"),
           nb::arg("sink_q_start"), nb::arg("sink_q_end"), nb::arg("stream_ptr"),
-          nb::arg("threshold") = nb::none(), nb::arg("block_len") = nb::none(),
-          nb::arg("tail") = true, nb::arg("token_aug") = 0);
+          nb::arg("block_len") = nb::none(), nb::arg("tail") = 1, nb::arg("token_aug") = 0,
+          nb::arg("order") = nb::none(), nb::arg("topk_count") = -1);
     m.def("quantize_per_tensor_fp8", &quantize_per_tensor_fp8);
     m.def("dequantize_per_tensor_fp8", &dequantize_per_tensor_fp8);
     m.def("stochastic_round_fp8", &stochastic_round_fp8);
     m.def("scaled_mm_fp8", &scaled_mm_fp8);
     m.def("int8_gemm", &int8_gemm);
     m.def("rms_gated_residual_bf16", &rms_gated_residual_bf16);
-    m.def("int8_gemm_a_tiled128", &int8_gemm_a_tiled128);
+    m.def("int8_gemm_a_tiled128", &int8_gemm_a_tiled128,
+          nb::arg("a"), nb::arg("b"), nb::arg("c"), nb::arg("scale_a"),
+          nb::arg("scale_b"), nb::arg("scale_b_stride"), nb::arg("bias"),
+          nb::arg("M"), nb::arg("N"), nb::arg("K"), nb::arg("out_code"),
+          nb::arg("stream_ptr"), nb::arg("b_tiled") = 0);
     m.def("convrot_w4a4_gemm", &convrot_w4a4_gemm);
     m.def("fp16_gemm", &fp16_gemm, nb::arg("a"), nb::arg("b"), nb::arg("d"),
           nb::arg("bias").none(), nb::arg("rscale").none(), nb::arg("resid").none(), nb::arg("M"),

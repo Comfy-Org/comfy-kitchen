@@ -315,7 +315,8 @@ GQA_OPERANDS = [(torch.bfloat16, 256), (torch.float32, 256), (torch.bfloat16, 12
 
 
 @pytest.mark.parametrize(("dtype", "head_dim"), GQA_OPERANDS)
-@pytest.mark.parametrize("parent", [[-1], [-1, 0, 1, 2, 3, 4, 5, 6], [-1, 0, 1, 2, 0, 1, 4, 4]])
+@pytest.mark.parametrize("parent", [[-1], [-1, 0, 1, 2, 3, 4, 5, 6], [-1, 0, 1, 2, 0, 1, 4, 4],
+                                  list(range(-1, 15)), [-1, 0, 1] + [1] * 6 + [0] * 7])
 def test_flash_attention_decode_tree_merge_matches_full_softmax(dtype, head_dim, parent):
     # A verify tree's rows read the committed prefix through one non-causal decode pass and
     # fold their own ancestors in afterwards. Row r must then equal a plain softmax over the
