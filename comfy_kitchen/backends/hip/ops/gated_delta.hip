@@ -327,7 +327,10 @@ __global__ void deltanet_conv_step_kernel(
     }
 }
 
-constexpr int kDeltaSlotMax = 8;  // token slots per deferred side buffer, as in CUDA
+constexpr int kDeltaSlotMax = 16;  // token slots per deferred side buffer, as in CUDA
+// committed taps (KS - 1 <= 7) plus a full step of rows
+constexpr int kDeltaConvDeferredWindow = 7 + kDeltaSlotMax;
+constexpr int kDeltaGateRows = 8;
 
 // Deferred-commit conv step: one thread per (batch, channel). The window after the
 // pending accepted tokens of the previous step (at their side-buffer slots) is
@@ -341,7 +344,7 @@ __global__ void deltanet_conv_deferred_kernel(
     const T* __restrict__ conv_w,  // [C, KS] depthwise taps
     const T* __restrict__ conv_b,  // [C] or null
     T* __restrict__ qkv_buf,       // [2, B, C, kDeltaSlotMax] silu(conv) of the previous / current step
-    const int* __restrict__ ctl,   // {pending, parity, slot[8], parent[8], prog[8]}
+    const int* __restrict__ ctl,   // {pending, parity, slot[16], parent[16], prog[16]}
     int B, int C, int S, int KS) {
 
     const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -361,9 +364,9 @@ __global__ void deltanet_conv_deferred_kernel(
         proj_buf + par * proj_slab + (static_cast<int64_t>(b) * kDeltaSlotMax) * C + c;
     T* __restrict__ state_row = conv_state + (static_cast<int64_t>(b) * C + c) * L;
 
-    float win[kDeltaConvMaxWindow];
+    float win[kDeltaConvDeferredWindow];
 #pragma unroll
-    for (int j = 0; j < kDeltaConvMaxWindow; ++j) {
+    for (int j = 0; j < kDeltaConvDeferredWindow; ++j) {
         if (j < L) {
             // committed window = the last L of [conv_state, prev_proj[slot[0..pending)]]
             const int i = pending + j;
@@ -376,7 +379,7 @@ __global__ void deltanet_conv_deferred_kernel(
         }
     }
 #pragma unroll
-    for (int j = 0; j < kDeltaConvMaxWindow; ++j) {
+    for (int j = 0; j < kDeltaConvDeferredWindow; ++j) {
         if (j < L) {
             rope_store<T>(state_row, j, win[j]);
         }
@@ -437,7 +440,7 @@ __global__ void gated_delta_decode_deferred_kernel(
     const T* __restrict__ qkv_buf,      // [2, B, C, kDeltaSlotMax] conv+silu output, previous / current step
     float* __restrict__ gates_buf,      // [2, B, kDeltaSlotMax, Hv, 2]: decay g, beta
     float* __restrict__ sumsq_buf,      // [2, B, kDeltaSlotMax, Hk, 2]: sum q^2, sum k^2
-    const int* __restrict__ ctl,        // {pending, parity, slot[8], parent[8], prog[8]}
+    const int* __restrict__ ctl,        // {pending, parity, slot[16], parent[16], prog[16]}
     float* __restrict__ state,          // [B, Hv, DK, DV] committed state, updated in place
     T* __restrict__ out,                // [B, S, Hv, DV]
     const T* __restrict__ z,            // [B, S, Hv*DV] norm gate
@@ -482,26 +485,28 @@ __global__ void gated_delta_decode_deferred_kernel(
         st[j] = state[state_off + static_cast<int64_t>(kk0 + j) * DV + v];
     }
 
-    // gate projections and q/k sums of squares of the current rows, one block-wide pass
-    float da[kDeltaSlotMax], db[kDeltaSlotMax], qs[kDeltaSlotMax], ks[kDeltaSlotMax];
+    // gate projections and q/k sums of squares of the current rows, block-wide, in
+    // tiles of kDeltaGateRows: a tile's sums stay in registers for the whole Hd sweep,
+    // so a 16-row step costs a second sweep instead of spilling on 1024-VGPR parts
+    const T* __restrict__ wa = w_a + static_cast<int64_t>(h) * Hd;
+    const T* __restrict__ wb = w_b + static_cast<int64_t>(h) * Hd;
+    const T* __restrict__ xb = x + static_cast<int64_t>(b) * S * Hd;
+    for (int s0 = 0; s0 < S; s0 += kDeltaGateRows) {
+        float da[kDeltaGateRows], db[kDeltaGateRows], qs[kDeltaGateRows], ks[kDeltaGateRows];
 #pragma unroll
-    for (int s = 0; s < kDeltaSlotMax; ++s) {
-        da[s] = 0.0f;
-        db[s] = 0.0f;
-        qs[s] = 0.0f;
-        ks[s] = 0.0f;
-    }
-    {
-        const T* __restrict__ wa = w_a + static_cast<int64_t>(h) * Hd;
-        const T* __restrict__ wb = w_b + static_cast<int64_t>(h) * Hd;
-        const T* __restrict__ xb = x + static_cast<int64_t>(b) * S * Hd;
+        for (int s = 0; s < kDeltaGateRows; ++s) {
+            da[s] = 0.0f;
+            db[s] = 0.0f;
+            qs[s] = 0.0f;
+            ks[s] = 0.0f;
+        }
         for (int i = t; i < Hd; i += blockDim.x) {
             const float wav = to_f<T>(wa[i]);
             const float wbv = to_f<T>(wb[i]);
 #pragma unroll
-            for (int s = 0; s < kDeltaSlotMax; ++s) {
-                if (s < S) {
-                    const float xv = to_f<T>(xb[static_cast<int64_t>(s) * Hd + i]);
+            for (int s = 0; s < kDeltaGateRows; ++s) {
+                if (s0 + s < S) {
+                    const float xv = to_f<T>(xb[static_cast<int64_t>(s0 + s) * Hd + i]);
                     da[s] = fmaf(xv, wav, da[s]);
                     db[s] = fmaf(xv, wbv, db[s]);
                 }
@@ -510,35 +515,35 @@ __global__ void gated_delta_decode_deferred_kernel(
         if (t < DK) {
             const int64_t qrow = static_cast<int64_t>(hk) * DK + t;
 #pragma unroll
-            for (int s = 0; s < kDeltaSlotMax; ++s) {
-                if (s < S) {
-                    const float q = to_f<T>(cur_qkv[qrow * kDeltaSlotMax + s]);
-                    const float k = to_f<T>(cur_qkv[(qrow + key_dim) * kDeltaSlotMax + s]);
+            for (int s = 0; s < kDeltaGateRows; ++s) {
+                if (s0 + s < S) {
+                    const float q = to_f<T>(cur_qkv[qrow * kDeltaSlotMax + s0 + s]);
+                    const float k = to_f<T>(cur_qkv[(qrow + key_dim) * kDeltaSlotMax + s0 + s]);
                     qs[s] = q * q;
                     ks[s] = k * k;
                 }
             }
         }
-    }
 #pragma unroll
-    for (int s = 0; s < kDeltaSlotMax; ++s) {
+        for (int s = 0; s < kDeltaGateRows; ++s) {
 #pragma unroll
-        for (int off = kWave / 2; off > 0; off >>= 1) {
-            da[s] += __shfl_xor(da[s], off, kWave);
-            db[s] += __shfl_xor(db[s], off, kWave);
-            qs[s] += __shfl_xor(qs[s], off, kWave);
-            ks[s] += __shfl_xor(ks[s], off, kWave);
+            for (int off = kWave / 2; off > 0; off >>= 1) {
+                da[s] += __shfl_xor(da[s], off, kWave);
+                db[s] += __shfl_xor(db[s], off, kWave);
+                qs[s] += __shfl_xor(qs[s], off, kWave);
+                ks[s] += __shfl_xor(ks[s], off, kWave);
+            }
         }
-    }
-    if ((t & (kWave - 1)) == 0) {
-        const int wid = t / kWave;
+        if ((t & (kWave - 1)) == 0) {
+            const int wid = t / kWave;
 #pragma unroll
-        for (int s = 0; s < kDeltaSlotMax; ++s) {
-            if (s < S) {
-                red[(4 * s + 0) * waves + wid] = da[s];
-                red[(4 * s + 1) * waves + wid] = db[s];
-                red[(4 * s + 2) * waves + wid] = qs[s];
-                red[(4 * s + 3) * waves + wid] = ks[s];
+            for (int s = 0; s < kDeltaGateRows; ++s) {
+                if (s0 + s < S) {
+                    red[(4 * (s0 + s) + 0) * waves + wid] = da[s];
+                    red[(4 * (s0 + s) + 1) * waves + wid] = db[s];
+                    red[(4 * (s0 + s) + 2) * waves + wid] = qs[s];
+                    red[(4 * (s0 + s) + 3) * waves + wid] = ks[s];
+                }
             }
         }
     }
@@ -816,8 +821,8 @@ extern "C" bool launch_gated_delta_decode_deferred_kernel(
     using namespace comfy::hip_backend;
     // DV = DK = 128 is the shape the side buffers and Core serve; KPT = 16 then puts
     // the state in 1024 threads as the snapshot kernel does. S is the physical row
-    // count: 1, 4 or 8.
-    if (DK != kDeltaKeyDim || DV != kDeltaKeyDim || (S != 1 && S != 4 && S != 8) || Hk <= 0 ||
+    // count: 1, 4, 8 or 16.
+    if (DK != kDeltaKeyDim || DV != kDeltaKeyDim || (S != 1 && S != 4 && S != 8 && S != 16) || Hk <= 0 ||
         Hv <= 0 || Hv % Hk != 0 || B <= 0 || dtype_code < 0 || dtype_code > 2) {
         return false;
     }
@@ -857,7 +862,7 @@ extern "C" bool launch_deltanet_conv_deferred_kernel(
 
     using namespace comfy::hip_backend;
     if (S < 1 || S > kDeltaSlotMax || KS < 2 || KS > 8 || B <= 0 || C <= 0 || dtype_code < 0 ||
-        dtype_code > 2 || KS - 1 + S > kDeltaConvMaxWindow) {
+        dtype_code > 2 || KS - 1 + S > kDeltaConvDeferredWindow) {
         return false;
     }
     constexpr int threads = 256;
