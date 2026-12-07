@@ -576,7 +576,7 @@ __device__ __forceinline__ void update_mdo(
     for (uint32_t k = 0; k < 2; k++) {
       // assign the smallest value possible
       const float m_prev = m[fq][k];
-      float m_temp = -50000.0f;
+      float m_temp = fuse_scale ? -50000.0f : -1.0e30f;
 #pragma unroll
       for (uint32_t fk = 0; fk < num_tiles_k; fk++) {
         const float m_local = max(

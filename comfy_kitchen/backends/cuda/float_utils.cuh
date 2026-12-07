@@ -18,6 +18,7 @@
 #define COMFY_FLOAT_UTILS_CUH_
 
 #include <cstdint>
+#include <type_traits>
 
 #include <cuda.h>
 #include <cuda_fp8.h>
@@ -170,6 +171,113 @@ scale_factor_swizzled_offset(size_t row_idx, size_t col_idx, uint32_t col_length
 }
 
 #endif // CUDA_VERSION >= 12080
+
+namespace quantization {
+// Vector and masked loads share one register representation on every GPU.
+template <typename T, int N> union Group {
+  float4 vectors[(N * sizeof(T) + 15) / 16];
+  uint64_t words[(N * sizeof(T) + 7) / 8];
+  uint32_t words32[(N * sizeof(T) + 3) / 4];
+  T values[N];
+};
+
+// With reciprocal = UINT64_MAX / columns, the quotient is at most one low.
+__device__ __forceinline__ uint64_t row_index(uint64_t element, uint64_t columns,
+                                            uint64_t reciprocal, uint64_t *remainder = nullptr) {
+  const uint64_t row = __umul64hi(element, reciprocal);
+  const uint64_t col = element - row * columns;
+  const bool correction = col >= columns;
+  if (remainder)
+    *remainder = col - (correction ? columns : 0);
+  return row + correction;
+}
+
+template <typename T, int N, bool Masked>
+__device__ __forceinline__ Group<T, N>
+load_group(const T *input, uint64_t group, uint64_t columns,
+           uint64_t original_rows, uint64_t original_columns,
+           uint64_t row, uint64_t col) {
+  Group<T, N> result;
+  if constexpr (Masked) {
+    constexpr int alignment = N * sizeof(T) < 16 ? N * sizeof(T) : 16;
+    if (original_columns == columns && group * N < original_rows * columns &&
+        (reinterpret_cast<uintptr_t>(input) & (alignment - 1)) == 0)
+      return load_group<T, N, false>(input, group, columns, original_rows,
+                                     original_columns, row, col);
+    if constexpr (N == 16 && sizeof(T) == 2) {
+      const uintptr_t begin = reinterpret_cast<uintptr_t>(input);
+      const uintptr_t address =
+          begin + (row * original_columns + col) * sizeof(T);
+      const uintptr_t aligned = address & ~uintptr_t(15);
+      // Reassemble an unaligned group from three aligned loads. Boundary
+      // groups fall through so every load stays inside the input allocation.
+      if (row < original_rows && col + N <= original_columns &&
+          aligned >= begin &&
+          aligned + 48 <= begin + original_rows * original_columns * sizeof(T)) {
+        union {
+          float4 vectors[3];
+          uint32_t words[12];
+        } source;
+#pragma unroll
+        for (int i = 0; i < 3; ++i)
+          source.vectors[i] = reinterpret_cast<const float4 *>(aligned)[i];
+        const int offset = (address & 15) / 4;
+        uint32_t shifted[10];
+#pragma unroll
+        for (int i = 0; i < 10; ++i)
+          shifted[i] = offset & 2 ? source.words[i + 2] : source.words[i];
+        uint32_t window[9];
+#pragma unroll
+        for (int i = 0; i < 9; ++i)
+          window[i] = offset & 1 ? shifted[i + 1] : shifted[i];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          result.words32[i] =
+              __funnelshift_r(window[i], window[i + 1], (address & 3) * 8);
+        return result;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+      result.values[i] = row < original_rows && col + i < original_columns
+                             ? input[row * original_columns + col + i]
+                             : T(0.0f);
+    }
+  } else if constexpr (N * sizeof(T) == 8) {
+    result.words[0] = *reinterpret_cast<const uint64_t *>(input + group * N);
+  } else {
+#pragma unroll
+    for (int i = 0; i < N / 8; ++i)
+      result.vectors[i] =
+          reinterpret_cast<const float4 *>(input + group * N)[i];
+  }
+  return result;
+}
+
+template <typename T, int N>
+__device__ __forceinline__ float group_absmax(const Group<T, N> &group) {
+  using Pair =
+      std::conditional_t<std::is_same_v<T, __half>, __half2, __nv_bfloat162>;
+  const auto *pairs = reinterpret_cast<const Pair *>(group.values);
+  Pair maximum = __habs2(pairs[0]);
+#pragma unroll
+  for (int i = 1; i < N / 2; ++i)
+    maximum = __hmax2(maximum, __habs2(pairs[i]));
+  if constexpr (std::is_same_v<T, __half>)
+    return __half2float(__hmax(__low2half(maximum), __high2half(maximum)));
+  else
+    return __bfloat162float(
+        __hmax(__low2bfloat16(maximum), __high2bfloat16(maximum)));
+}
+
+// Every API dimension is a multiple of 16 or 32. Adjust the block size to
+// divide the work exactly, including tiny shapes, so kernels need no tail loop.
+inline int block_size(int64_t chunks, int preferred) {
+  while (chunks % preferred)
+    preferred /= 2;
+  return preferred;
+}
+} // namespace quantization
 
 } // namespace comfy
 
