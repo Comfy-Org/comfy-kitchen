@@ -264,6 +264,29 @@ class TestLinearGeglu:
         h, gate = functional.linear(x, weight, bias).chunk(2, dim=-1)
         assert torch.equal(out, h * functional.gelu(gate, approximate=approximate))
 
+    def test_eager_autocast_returns_x_dtype(self, seed, cuda_available):
+        """Under autocast the eager matmuls run in the autocast dtype; the results still come
+        back in x's dtype, as documented and as the fake implementations promise."""
+        if not cuda_available:
+            pytest.skip("autocast check is done on GPU")
+        _require("linear_geglu", "eager", "cuda")
+        _require("linear_swiglu", "eager", "cuda")
+        x, weight, bias = _geglu_inputs((3, 17), 64, 32, torch.float32, "cuda")
+        xs, w1, w3, b1, b3 = _swiglu_inputs((3, 17), 64, 32, torch.float32, "cuda", bias=True)
+        with ck.use_backend("eager"), torch.autocast("cuda", dtype=torch.bfloat16):
+            geglu = ck.linear_geglu(x, weight, bias)
+            swiglu = ck.linear_swiglu(xs, w1, w3, b1, b3)
+        assert geglu.dtype == torch.float32
+        assert swiglu.dtype == torch.float32
+        bf = torch.bfloat16
+        h, gate = functional.linear(x.to(bf), weight.to(bf), bias.to(bf)).chunk(2, dim=-1)
+        geglu_ref = (h * functional.gelu(gate)).float()
+        swiglu_ref = (functional.silu(functional.linear(xs.to(bf), w1.to(bf), b1.to(bf)))
+                      * functional.linear(xs.to(bf), w3.to(bf), b3.to(bf))).float()
+        rtol, atol = _tol(bf)
+        assert_values_close(geglu, geglu_ref, rtol=rtol, atol=atol, name="linear_geglu[eager/autocast]")
+        assert_values_close(swiglu, swiglu_ref, rtol=rtol, atol=atol, name="linear_swiglu[eager/autocast]")
+
     def test_eager_cpu_matches_torch(self, seed):
         """CPU dispatch (no GPU backend involved) is the unfused PyTorch ops."""
         x, weight, bias = _geglu_inputs((3, 17), 40, 12, torch.float32, "cpu")

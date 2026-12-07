@@ -259,13 +259,14 @@ def _launch(kernel, x, w1, w2, w2_row0, b1, b2, n, act):
     def grid(meta):
         return (triton.cdiv(m, meta["block_m"]) * triton.cdiv(n, meta["block_n"]),)
 
-    kernel[grid](
-        x2, w1, w2, w1 if b1 is None else b1, w1 if b2 is None else b2, out,
-        m, n, k,
-        x2.stride(0), w1.stride(0), w2.stride(0), out.stride(0),
-        w2_row0,
-        act=act, has_b1=b1 is not None, has_b2=b2 is not None,
-    )
+    with torch.cuda.device(x.device):
+        kernel[grid](
+            x2, w1, w2, w1 if b1 is None else b1, w1 if b2 is None else b2, out,
+            m, n, k,
+            x2.stride(0), w1.stride(0), w2.stride(0), out.stride(0),
+            w2_row0,
+            act=act, has_b1=b1 is not None, has_b2=b2 is not None,
+        )
     return out.view(*x.shape[:-1], n)
 
 

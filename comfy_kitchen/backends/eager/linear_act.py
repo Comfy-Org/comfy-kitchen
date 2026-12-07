@@ -17,7 +17,8 @@ def linear_geglu(
 ) -> Tensor:
     """Reference ``h * gelu(gate)``, ``h, gate = linear(x, weight, bias).chunk(2, -1)``."""
     h, gate = functional.linear(x, weight, bias).chunk(2, dim=-1)
-    return h * functional.gelu(gate, approximate=approximate)
+    # Autocast may run the matmul in another dtype; the contract (and the fake) is x's dtype.
+    return (h * functional.gelu(gate, approximate=approximate)).to(x.dtype)
 
 
 def linear_swiglu(
@@ -28,7 +29,8 @@ def linear_swiglu(
     b3: Tensor | None = None,
 ) -> Tensor:
     """Reference SwiGLU: ``silu(linear(x, w1, b1)) * linear(x, w3, b3)``."""
-    return functional.silu(functional.linear(x, w1, b1)) * functional.linear(x, w3, b3)
+    out = functional.silu(functional.linear(x, w1, b1)) * functional.linear(x, w3, b3)
+    return out.to(x.dtype)  # x's dtype also under autocast, like the fake
 
 
 # =============================================================================
