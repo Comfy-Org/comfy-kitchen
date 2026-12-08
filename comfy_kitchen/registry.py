@@ -23,7 +23,7 @@ class BackendRegistry:
         self._capabilities = {}  # {name: set of function names}
         self._constraints = {}  # {(backend_name, func_name): FunctionConstraints}
         # tilelang takes fp16 adapter calls on NVIDIA sm_70+ and times triton's kernel against its own.
-        self._priority = ["ascend", "cuda", "tilelang", "triton", "eager"]
+        self._priority = ["ascend", "mps", "cuda", "tilelang", "triton", "eager"]
         self._disabled = set()  # Manually disabled backends
         self._unavailable = {}  # {name: error_message} for failed backends
         self._lock = threading.Lock()
