@@ -335,9 +335,11 @@ def sol_attn_is_available(device: torch.device | None = None, head_dim: int = 12
 
 
 def vsa2_attn_is_available(device: torch.device | None = None) -> bool:
-    """Whether ``vsa2_attn`` has its fused path on ``device``: the CUDA backend on sm_80+. Elsewhere the op is the
-    eager definition, which scores every pair."""
-    return not getattr(torch.version, "hip", None) and sol_attn_is_available(device)
+    """Whether ``vsa2_attn`` has its fused path on ``device``: the CUDA backend on sm_80+, or the HIP backend on a
+    GPU with matrix cores. Elsewhere the op is the eager definition, which scores every pair."""
+    if getattr(torch.version, "hip", None):
+        return sol_attn_is_available(device) and registry.get_constraints("hip", "vsa2_attn") is not None
+    return sol_attn_is_available(device)
 
 
 def na3d(

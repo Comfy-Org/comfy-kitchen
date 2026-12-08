@@ -2694,13 +2694,85 @@ void sol_attn(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> o
                     static_cast<int>(batch), static_cast<int>(seq_len),
                     static_cast<int>(key_len), static_cast<int>(num_heads),
                     static_cast<int>(head_dim), elem, tau, scale,
-                    opt_data(key_bias), opt_data(block_len), static_cast<int>(tail),
+                    opt_data(key_bias), opt_data(block_len), static_cast<int>(tail), 1,
                     static_cast<int>(sink_start), static_cast<int>(sink_end),
                     static_cast<int>(sink_q_start), static_cast<int>(sink_q_end),
                     static_cast<int>(q_offset), q.stride(0),
                     q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2), v.stride(0),
                     v.stride(1), v.stride(2), static_cast<int>(token_aug), stream,
                     opt_data(order), static_cast<int>(topk_count));
+    check_hip_launch();
+}
+
+static void vsa2_need_int(const nb::ndarray<>& a, int bits, int64_t n, const char* what) {
+    if (a.dtype().code != static_cast<uint8_t>(nb::dlpack::dtype_code::Int) ||
+        a.dtype().bits != bits || static_cast<int64_t>(a.size()) != n) {
+        throw std::runtime_error(std::string("vsa2_router: ") + what + " must be int" +
+                                 std::to_string(bits) + " with " + std::to_string(n) +
+                                 " elements");
+    }
+    sol_need_contiguous(a, "vsa2_router", what);
+}
+
+// rows: the input row at each layout row, -1 for padding.
+void vsa2_router(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> rows, nb::ndarray<> window_order,
+                 nb::ndarray<> window_start, nb::ndarray<> window_live, nb::ndarray<> means,
+                 nb::ndarray<> scores, int64_t prefix_rows, float scale, uintptr_t stream_ptr) {
+    const int elem = sol_elem_code(q);
+    if (q.ndim() != 4 || q.shape(3) != 128 || elem < 0)
+        throw std::runtime_error("vsa2_router: q must be a (B, T, H, 128) bfloat16 or float16 array");
+    const int64_t B = q.shape(0), T = q.shape(1), H = q.shape(2);
+    const int64_t NV = static_cast<int64_t>(window_live.size());
+    sol_need_bthd(k, B, T, H, 128, elem, "vsa2_router", "k");
+    sol_need_contiguous(q, "vsa2_router", "q");
+    sol_need_contiguous(k, "vsa2_router", "k");
+    sol_need_staging_layout(q, "vsa2_router", "q");
+    sol_need_staging_layout(k, "vsa2_router", "k");
+    if (NV < 1 || prefix_rows < 0 || prefix_rows + NV * 128 != static_cast<int64_t>(rows.size()))
+        throw std::runtime_error(
+            "vsa2_router: rows must cover prefix_rows and then 128 rows per video tile");
+    vsa2_need_int(rows, 32, prefix_rows + NV * 128, "rows");
+    vsa2_need_int(window_order, 16, NV * 128, "window_order");
+    vsa2_need_int(window_start, 16, NV * 17, "window_start");
+    vsa2_need_int(window_live, 32, NV, "window_live");
+    sol_need_elems(means, 2 * B * H * NV * 16 * 128, 1, "vsa2_router", "means");
+    sol_need_elems(scores, B * H * NV * NV, 0, "vsa2_router", "scores");
+    launch_vsa2_router(q.data(), k.data(), rows.data(), window_order.data(), window_start.data(),
+                       window_live.data(), means.data(), scores.data(), static_cast<int>(B),
+                       static_cast<int>(T), static_cast<int>(H), static_cast<int>(prefix_rows),
+                       static_cast<int>(NV), scale * 1.4426950408889634f, elem,
+                       reinterpret_cast<hipStream_t>(stream_ptr));
+    check_hip_launch();
+}
+
+// VSA2's fine branch on one batch item: sol's preprocess and exact stages over the
+// routed lists the caller wrote into the workspace, through order ([H, S] int32, the
+// input row at each layout row, -1 for padding).
+void vsa2_fine(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> out,
+               nb::ndarray<> workspace, nb::ndarray<> order, nb::ndarray<> block_len,
+               float scale, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "vsa2_fine";
+    const int elem = sol_elem_code(q);
+    if (q.ndim() != 4 || q.shape(0) != 1 || q.shape(3) != 128 || elem < 0)
+        throw std::runtime_error("vsa2_fine: q must be a (1, T, H, 128) bfloat16 or float16 array");
+    const int64_t T = q.shape(1), H = q.shape(2), S = static_cast<int64_t>(block_len.size()) * 64;
+    sol_need_bthd(k, 1, T, H, 128, elem, kFn, "k");
+    sol_need_bthd(v, 1, T, H, 128, elem, kFn, "v");
+    sol_need_bthd(out, 1, T, H, 128, elem, kFn, "out");
+    sol_need_staging_layout(q, kFn, "q");
+    sol_need_staging_layout(k, kFn, "k");
+    sol_need_staging_layout(v, kFn, "v");
+    sol_need_contiguous(out, kFn, "out");
+    sol_need_extents(1, S, H, kFn);
+    sol_need_workspace(workspace, 1, S, S, H, 0, kFn);
+    sol_check_block_len(block_len, S, kFn);
+    sol_need_order(order, 1, S, H, kFn);
+    launch_sol_attn(q.data(), k.data(), v.data(), out.data(), workspace.data(), 1,
+                    static_cast<int>(S), static_cast<int>(S), static_cast<int>(H), 128, elem, 1.0f,
+                    scale, nullptr, block_len.data(), 0, 0, 0, 0, 0, 0, 0, q.stride(0),
+                    q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2), v.stride(0),
+                    v.stride(1), v.stride(2), 0, reinterpret_cast<hipStream_t>(stream_ptr),
+                    order.data(), -1);
     check_hip_launch();
 }
 
@@ -3468,6 +3540,19 @@ NB_MODULE(_C, m) {
           nb::arg("key_bias") = nb::none(), nb::arg("block_len") = nb::none(),
           nb::arg("tail") = 1, nb::arg("token_aug") = 0, nb::arg("q_offset") = 0,
           nb::arg("order") = nb::none(), nb::arg("topk_count") = -1);
+
+    m.def("vsa2_router", &vsa2_router,
+          "VSA2 router scores: window means, then each query window's softmax over every key "
+          "window, pooled to tile pairs",
+          nb::arg("q"), nb::arg("k"), nb::arg("rows"), nb::arg("window_order"),
+          nb::arg("window_start"), nb::arg("window_live"), nb::arg("means"), nb::arg("scores"),
+          nb::arg("prefix_rows"), nb::arg("scale"), nb::arg("stream_ptr"));
+
+    m.def("vsa2_fine", &vsa2_fine,
+          "VSA2 fine branch: Sol-Attn's INT8 exact stage over caller-written routed lists, "
+          "through a row order",
+          nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("out"), nb::arg("workspace"),
+          nb::arg("order"), nb::arg("block_len"), nb::arg("scale"), nb::arg("stream_ptr"));
     m.def("sol_producer_begin", &sol_producer_begin_py,
           nb::arg("workspace"), nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"),
           nb::arg("stream_ptr"), nb::arg("token_aug") = 0);

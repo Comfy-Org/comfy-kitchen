@@ -44,6 +44,10 @@ from comfy_kitchen.backends.eager.sol_attn import (
     add_coarse_,
     coarse_output,
 )
+from comfy_kitchen.backends.eager.vsa2_attn import ROWS as VSA2_ROWS
+from comfy_kitchen.backends.eager.vsa2_attn import block_keep as vsa2_block_keep
+from comfy_kitchen.backends.eager.vsa2_attn import layout as vsa2_layout
+from comfy_kitchen.backends.eager.vsa2_attn import top_pairs as vsa2_top_pairs
 from comfy_kitchen.backends.eager.w4a8_int8 import (
     _QUANT_ROW_ELEM_BUDGET,
     _decide_codebook,
@@ -133,6 +137,7 @@ __all__ = [
     "sol_attn_chunked",
     "sol_key_order",
     "stochastic_rounding_fp8",
+    "vsa2_attn",
     "w4a8_int8_linear",
 ]
 
@@ -227,6 +232,7 @@ _WMMA_ONLY_OPS = frozenset({
     "na3d",
     "window_attention",
     "sol_attn",
+    "vsa2_attn",
     "convrot_w4a4_linear",
     "scaled_mm_svdquant_w4a4",
     "w4a8_int8_linear",
@@ -3541,6 +3547,106 @@ def _ws_block_means(ws, p, bh, lengths):
     return qm, _ws_ksums(ws, p, bh), vm.transpose(1, 2).float() / lengths.view(1, -1, 1)
 
 
+_SOL_NEG = -3.0e38   # sol_common.h kNeg: the empty online-softmax state
+_VSA2_LIST_HEADS = 8   # (batch, head) rows per slice of the routed-list sort
+_VSA2_ADD_ROWS = 8192   # input rows per slice of the gated coarse add
+
+
+def _write_routed_lists(workspace, p, keep, half_counts):
+    """Fill sol's routed lists from ``keep``, a ``[B, H, N, N]`` selection of 128-row blocks: per 64-row query block
+    the live 64-row key blocks it keeps, ascending, each from an empty softmax state."""
+    b, h, n, _ = keep.shape
+    bh, nq = b * h, p["NQ"]
+    if nq != 2 * n or p["NTB"] != nq or nq > 32767:
+        raise ValueError(f"vsa2_attn: {n} blocks of 128 rows do not fit sol's {nq} query blocks")
+    live = half_counts > 0
+    idx = workspace[p["idx"]:p["idx"] + bh * nq * nq * 2].view(torch.int16).view(bh, nq, nq)
+    cnt = workspace[p["cnt"]:p["cnt"] + bh * nq * 4].view(torch.int32).view(bh, nq)
+    keep = keep.reshape(bh, n, n)
+    for a in range(0, bh, _VSA2_LIST_HEADS):
+        k64 = keep[a:a + _VSA2_LIST_HEADS].repeat_interleave(2, 1).repeat_interleave(2, 2) & live
+        cnt[a:a + _VSA2_LIST_HEADS] = k64.sum(-1, dtype=torch.int32)
+        idx[a:a + _VSA2_LIST_HEADS] = k64.to(torch.uint8).argsort(dim=-1, descending=True, stable=True)
+    workspace[p["oPart"]:p["oPart"] + bh * nq * _SOL_HD * 2].zero_()
+    workspace[p["mPart"]:p["mPart"] + bh * nq * 4].view(torch.float32).fill_(_SOL_NEG)
+    workspace[p["lPart"]:p["lPart"] + bh * nq * 4].zero_()
+
+
+def _vsa2_router_scores(q, k, rows, lay, scale):
+    """The eager ``router_scores`` from the router kernel. rows: int32 ``[S]``, the input row at each layout row
+    (-1 for padding)."""
+    batch, _, h, d = q.shape
+    means = torch.empty(2, batch * h, lay.video_tiles * 16, d, dtype=torch.float16, device=q.device)
+    scores = torch.empty(batch, h, lay.video_tiles, lay.video_tiles, dtype=torch.float32, device=q.device)
+    _C.vsa2_router(
+        _dl(q), _dl(k), _dl(rows), _dl(lay.window_order), _dl(lay.window_start), _dl(lay.window_mask),
+        _dl(means), _dl(scores), lay.prefix_blocks * 128, float(scale), _stream(q),
+    )
+    return scores
+
+
+def _vsa2_coarse(workspace, p, h, lay, scale):
+    """The coarse branch, ``[H, N, D]`` fp32, from the 64-row block means sol's preprocess left in the workspace."""
+    halves = lay.half_counts.view(1, -1, 2, 1)
+    qm, km, vm = ((x.view(h, -1, 2, _SOL_HD) * halves).sum(2) / lay.counts.view(1, -1, 1)
+                  for x in _ws_block_means(workspace, p, h, lay.half_counts.clamp(min=1)))
+    return coarse_output(qm, km, vm, scale)
+
+
+def _vsa2_add_gated_coarse_(out, gate, coarse, block, prefix_blocks):
+    """out[:T'] += gate * coarse[block of the row], in place: out ``(T, H, D)``, gate ``(T', H, D)``."""
+    oc = coarse.transpose(0, 1).to(out.dtype)
+    oc[:prefix_blocks] = 0   # the text rows take no coarse term
+    n = gate.shape[0]
+    for a in range(0, n, _VSA2_ADD_ROWS):
+        z = slice(a, min(a + _VSA2_ADD_ROWS, n))
+        out[z].addcmul_(gate[z], oc[block[z]])
+
+
+def vsa2_attn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor | None,
+    thw: list[int],
+    text_len: int,
+    topk: int,
+    scale: float | None = None,
+    token_order: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """VSA2 (see backends/eager/vsa2_attn.py): the router kernel's scores, then the fine branch on sol's preprocess
+    and exact stages over the router's lists, read and written through the layout's row order."""
+    if not has_wmma():
+        raise RuntimeError("vsa2_attn: requires RDNA3 or newer matrix cores (WMMA); this device has none")
+    batch, t, h, d = q.shape
+    lay = vsa2_layout(tuple(int(x) for x in thw), int(text_len), q.device)
+    if scale is None:
+        scale = d ** -0.5
+    if token_order is not None:
+        _check_order(token_order.view(1, 1, t), (1, 1, t), q.device, "vsa2_attn")
+    pos = lay.token_pos if token_order is None else lay.token_pos[token_order.long()]
+    rows = torch.full((lay.seq,), -1, dtype=torch.int32, device=q.device)
+    rows[pos] = torch.arange(t, dtype=torch.int32, device=q.device)
+    q, k, v = (x.contiguous() for x in (q, k, v))
+    keep = vsa2_block_keep(vsa2_top_pairs(_vsa2_router_scores(q, k, rows, lay, scale), topk), lay)
+    order = rows.expand(h, -1).contiguous()
+    block = pos // VSA2_ROWS
+    p = _C.sol_attn_plan(1, lay.seq, h)
+    workspace = torch.empty(p["total"], dtype=torch.uint8, device=q.device)
+    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    # one batch item per call: the exact stage writes rows through the order at the layout's length
+    for b in range(batch):
+        _write_routed_lists(workspace, p, keep[b:b + 1], lay.half_counts)
+        _C.vsa2_fine(
+            _dl(q[b:b + 1]), _dl(k[b:b + 1]), _dl(v[b:b + 1]), _dl(out[b:b + 1]), _dl(workspace), _dl(order),
+            _dl(lay.half_counts), float(scale), _stream(q),
+        )
+        if gate is not None:
+            _vsa2_add_gated_coarse_(out[b], gate[b], _vsa2_coarse(workspace, p, h, lay, scale), block,
+                                    lay.prefix_blocks)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
@@ -3556,6 +3662,7 @@ def _build_constraints(has_wmma: bool = True) -> dict:
         na3d_common_call_rule,
         sol_attn_common_call_rule,
         sol_attn_head_dim_128_call_rule,
+        vsa2_attn_common_call_rule,
         window_attention_common_call_rule,
         with_out_param,
     )
@@ -3624,6 +3731,17 @@ def _build_constraints(has_wmma: bool = True) -> dict:
             },
             default_devices=dev,
             call_rules=(sol_attn_common_call_rule, sol_attn_head_dim_128_call_rule),
+        ),
+        "vsa2_attn": FunctionConstraints(
+            params={
+                name: ParamConstraint(
+                    dtypes=frozenset({torch.bfloat16, torch.float16}),
+                    shape_rules=(ExactDims(4),),
+                )
+                for name in ("q", "k", "v")
+            },
+            default_devices=dev,
+            call_rules=(vsa2_attn_common_call_rule,),
         ),
         # fp32 has no 16-bit matrix path, so it goes to triton/eager.
         "na3d": FunctionConstraints(

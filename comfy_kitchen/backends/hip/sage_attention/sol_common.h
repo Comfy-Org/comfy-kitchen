@@ -135,16 +135,17 @@ __host__ __device__ __forceinline__ int64_t vt_at(int64_t block, int channel) {
     return (block * kHeadDim + channel) * kBlock;
 }
 
-// stage_tile64 through a row table: tile row t is source row rows[t] (src points at row 0).
+// stage_tile64 through a row table: tile row t is source row rows[t] (src points at row 0), zero for -1.
 template <typename T>
 __forceinline__ __device__ void stage_tile64_rows(T* tile, const T* __restrict__ src,
                                                   int64_t stride, const int32_t* __restrict__ rows,
                                                   int len) {
     for (int idx = threadIdx.x; idx < kBlock * (kHeadDim / 8); idx += kHeadDim) {
         const int t = idx / (kHeadDim / 8), c8 = (idx % (kHeadDim / 8)) * 8;
+        const int32_t row = t < len ? rows[t] : -1;
         uint4 val = make_uint4(0u, 0u, 0u, 0u);
-        if (t < len) {
-            val = *reinterpret_cast<const uint4*>(src + static_cast<int64_t>(rows[t]) * stride + c8);
+        if (row >= 0) {
+            val = *reinterpret_cast<const uint4*>(src + static_cast<int64_t>(row) * stride + c8);
         }
         *reinterpret_cast<uint4*>(tile + t * kLdTile + c8) = val;
     }

@@ -262,6 +262,7 @@ __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
     // l is zero only when a row got no mass from either branch; zeros are right there
     const float inv = 1.f / fmaxf(l_r, 1e-30f);
     const int o_row = ORDERED ? ord[static_cast<int64_t>(bh) * T + q_row] : q_row;
+    if (o_row < 0) return;   // an empty slot of the order
     TOut* orow = out + bh_base + static_cast<int64_t>(o_row) * H * HD;
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
