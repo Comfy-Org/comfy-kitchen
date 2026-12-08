@@ -340,10 +340,10 @@ class TensorWiseINT8Layout(QuantizedLayout):
     def linear_input_act(cls, weight: QuantizedTensor, x: torch.Tensor, bias=None,
                          input_act=None, input_act_weight=None, input_act_eps=0.0,
                          residual=None, residual_scale=None):
+        if weight._params.transposed:
+            return NotImplemented
         weight = _untile_off_gfx12(weight, x.device)
         params = weight._params
-        if params.transposed:
-            return NotImplemented
         return ck.int8_linear(
             x, weight._qdata, params.scale, bias, x.dtype,
             convrot=params.convrot, convrot_groupsize=params.convrot_groupsize,
