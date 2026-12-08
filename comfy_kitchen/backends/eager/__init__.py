@@ -10,6 +10,7 @@ __all__ = [
     "na3d",
     "window_attention",
     "sol_attn",
+    "vsa2_attn",
     "rms_adaln",
     "apply_rope",
     "apply_rope_",
@@ -61,6 +62,24 @@ __all__ = [
     "int8_linear_rms_modulated",
     "w4a8_int8_linear",
     "w4a8_packed_linear",
+    "lora_bypass",
+    "lora_bypass_backward",
+    "lora_merge",
+    "lora_merge_backward",
+    "loha_bypass",
+    "loha_bypass_backward",
+    "loha_merge",
+    "loha_merge_backward",
+    "lokr_bypass",
+    "lokr_bypass_backward",
+    "lokr_merge",
+    "lokr_merge_backward",
+    "oft_apply",
+    "oft_apply_backward",
+    "weight_decompose",
+    "weight_decompose_backward",
+    "channel_scale",
+    "channel_scale_backward",
 ]
 
 import torch
@@ -71,12 +90,36 @@ from comfy_kitchen.constraints import (
     ParamConstraint,
     na3d_common_call_rule,
     sol_attn_common_call_rule,
+    sol_attn_head_dim_128_call_rule,
+    sol_attn_no_row_order_call_rule,
+    vsa2_attn_common_call_rule,
     window_attention_common_call_rule,
     with_out_param,
     with_w4a8_packed_storage,
 )
 from comfy_kitchen.registry import registry
 
+from .adapters import (
+    adapter_constraints,
+    channel_scale,
+    channel_scale_backward,
+    loha_bypass,
+    loha_bypass_backward,
+    loha_merge,
+    loha_merge_backward,
+    lokr_bypass,
+    lokr_bypass_backward,
+    lokr_merge,
+    lokr_merge_backward,
+    lora_bypass,
+    lora_bypass_backward,
+    lora_merge,
+    lora_merge_backward,
+    oft_apply,
+    oft_apply_backward,
+    weight_decompose,
+    weight_decompose_backward,
+)
 from .adaln import adaln, rms_adaln
 from .input_act import input_act
 from .awq import gemv_awq_w4a16
@@ -134,6 +177,7 @@ from .rope import (
     rms_rope_split_half_,
 )
 from .sol_attn import sol_attn
+from .vsa2_attn import vsa2_attn
 from .svdquant import quantize_svdquant_w4a4, scaled_mm_svdquant_w4a4
 from .w4a8_int8 import (
     dequantize_w4a8_int8_weight,
@@ -697,7 +741,16 @@ def _build_constraints() -> dict:
             "v": ParamConstraint(dtypes=standard_floats, shape_rules=(ExactDims(4),)),
         },
         default_devices=all_devices,
-        call_rules=(sol_attn_common_call_rule,),
+        call_rules=(sol_attn_common_call_rule, sol_attn_head_dim_128_call_rule, sol_attn_no_row_order_call_rule),
+    )
+    out["vsa2_attn"] = FunctionConstraints(
+        params={
+            "q": ParamConstraint(dtypes=standard_floats, shape_rules=(ExactDims(4),)),
+            "k": ParamConstraint(dtypes=standard_floats, shape_rules=(ExactDims(4),)),
+            "v": ParamConstraint(dtypes=standard_floats, shape_rules=(ExactDims(4),)),
+        },
+        default_devices=all_devices,
+        call_rules=(vsa2_attn_common_call_rule,),
     )
     out["na3d"] = FunctionConstraints(
         params={
@@ -721,6 +774,7 @@ def _build_constraints() -> dict:
         if name in out:
             out[name + "_out"] = with_out_param(out[name])
     out["w4a8_packed_linear"] = with_w4a8_packed_storage(out["w4a8_int8_linear"])
+    out.update(adapter_constraints(all_devices))
     return out
 
 

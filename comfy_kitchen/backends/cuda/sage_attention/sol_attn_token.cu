@@ -26,7 +26,7 @@
 //           replaces route's pooled tail
 // A sort makes each list's order deterministic and a merge folds the splits'
 // states into the exact kernel's handover buffers. Shared memory stays under
-// 33 KB so three CTAs fit per SM.
+// 33 KB so three CTAs fit per SM (head_dim 256: 66 KB, one).
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -79,7 +79,7 @@ __global__ void sol_token_group_kernel(const float* __restrict__ qmean,        /
     float c = 0.f;
     for (int qb = qb0; qb < qb1; ++qb) c += qmean[((size_t)bh * NQ + qb) * HD + d];
     c /= (float)(qb1 - qb0);
-    const float csc = fmaxf(block_max128(fabsf(c), sred) / 127.0f, 1e-8f);
+    const float csc = fmaxf(block_max(fabsf(c), sred) / 127.0f, 1e-8f);
     const size_t gs = (size_t)bh * NG + grp;
     gcen8[gs * HD + perm_d(d)] = q8(c, 1.f / csc);
     if (d == 0) {
@@ -95,6 +95,7 @@ __global__ void sol_token_group_kernel(const float* __restrict__ qmean,        /
     }
 }
 
+#if SOL_HEAD_DIM == 128   // bit masks to a list: no head width in it
 // per CTA of 64 groups: the union of the rows' unrouted blocks as a tile list
 __global__ void sol_token_tiles_kernel(const uint32_t* __restrict__ bits, uint16_t* __restrict__ tiles,
                                        int32_t* __restrict__ tile_cnt, int NQ, int NTB, int W) {
@@ -122,9 +123,10 @@ __global__ void sol_token_tiles_kernel(const uint32_t* __restrict__ bits, uint16
         tile_cnt[(size_t)bh * gridDim.x + grp] = n;
     }
 }
+#endif
 
 // 3 blocks/SM: no spill on sm_120; Ampere spills 56 B but is ~15% faster than at 2.
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200 || (__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890))
+#if SOL_HEAD_DIM <= 128 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200 || (__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890))
 #define SOL_TOKEN_BOUNDS __launch_bounds__(NTHREADS, 3)
 #else
 #define SOL_TOKEN_BOUNDS __launch_bounds__(NTHREADS)
@@ -249,7 +251,7 @@ __global__ void SOL_TOKEN_BOUNDS sol_token_kernel(
             for (int idx = tid; idx < HD * 4; idx += NTHREADS) {               \
                 const int c = idx >> 2, part = idx & 3;                        \
                 cp_async16(SVT(buf) + c * LDV + ((part ^ swz_v(c)) << 4),      \
-                           vTi + vT_base + (int64_t)c * Tp + k0_ + part * 16); \
+                           vTi + vT_base + vt_at(kbi, c) + part * 16);         \
             }                                                                  \
         }                                                                      \
     }
@@ -378,6 +380,7 @@ __global__ void SOL_TOKEN_BOUNDS sol_token_kernel(
 #endif  // SOL_SM80
 }
 
+#if SOL_HEAD_DIM == 128   // token ids only: no head width in it
 // sort each list so the exact kernel's order is deterministic: a 256-lane bitonic
 // network padded with a max sentinel (n_tok need not be a power of two)
 __global__ void sol_token_sort_kernel(uint32_t* __restrict__ tok_idx, const int32_t* __restrict__ tok_cnt,
@@ -401,6 +404,7 @@ __global__ void sol_token_sort_kernel(uint32_t* __restrict__ tok_idx, const int3
     }
     if (t < n) row[t] = s[t];
 }
+#endif
 
 // merge the split states into the exact kernel's handover buffers
 __global__ void sol_token_merge_kernel(
@@ -433,6 +437,21 @@ __global__ void sol_token_merge_kernel(
 
 }  // namespace
 
+// The tile-list and sort stages are the 128 build's at every width.
+void launch_sol_token_tiles(const void*, void*, void*, int, int, int, int, int, cudaStream_t);
+void launch_sol_token_sort(void*, const void*, int, int, int, cudaStream_t);
+#if SOL_HEAD_DIM == 128
+void launch_sol_token_tiles(const void* gbits, void* tiles, void* tile_cnt, int groups, int BH, int NG, int NTB,
+                            int W, cudaStream_t stream) {
+    sol_token_tiles_kernel<<<dim3(groups, BH), 128, 0, stream>>>(   // (CTAs of 64 groups, B*H)
+        (const uint32_t*)gbits, (uint16_t*)tiles, (int32_t*)tile_cnt, NG, NTB, W);
+}
+void launch_sol_token_sort(void* tok_idx, const void* tok_cnt, int BH, int NG, int n_tok, cudaStream_t stream) {
+    sol_token_sort_kernel<<<dim3(NG, BH), NTOK_MAX, 0, stream>>>(
+        (uint32_t*)tok_idx, (const int32_t*)tok_cnt, NG, n_tok);
+}
+#endif
+
 // splits of the tile list: enough CTAs that short sequences fill the GPU and a
 // head's K/V stays in L2. A function of the shape only, so the plan can size the slots.
 int sol_token_splits(int B, int H, int NG) {
@@ -462,8 +481,7 @@ void launch_sol_token(
     // pass 1 has no partial state, so it may split further to keep the 16-bit bins from overflowing
     const int nsplit1 = max(nsplit, (NTB + P1_MAX_TILES * HIST_STRIDE - 1) / (P1_MAX_TILES * HIST_STRIDE));
     dim3 grid1(grid.x, nsplit1, B * H);
-    sol_token_tiles_kernel<<<dim3(grid.x, B * H), 128, 0, stream>>>(   // (CTAs of 64 groups, B*H)
-        (const uint32_t*)gbits, (uint16_t*)tok_tiles, (int32_t*)tok_tilecnt, NG, NTB, W);
+    launch_sol_token_tiles(gbits, tok_tiles, tok_tilecnt, grid.x, B * H, NG, NTB, W, stream);
     cudaMemsetAsync(tok_hist, 0, (size_t)B * H * NG * NB * sizeof(uint32_t), stream);
     cudaMemsetAsync(tok_cnt, 0, (size_t)B * H * NG * sizeof(int32_t), stream);
 #define SOLT_ARGS                                                                          \
@@ -473,10 +491,12 @@ void launch_sol_token(
     (const float*)gref, (uint32_t*)tok_hist, (uint32_t*)tok_idx, (int32_t*)tok_cnt,        \
     (__nv_bfloat16*)part_o, (float*)part_m, (float*)part_l,                                \
     Tp, NG, NTB, n_tok, tail, NQ, sink_q_start, sink_q_end, scale_log2
+    allow_smem(sol_token_kernel<1>, s1);
+    allow_smem(sol_token_kernel<2>, s2);
     sol_token_kernel<1><<<grid1, NTHREADS, s1, stream>>>(SOLT_ARGS);
     sol_token_kernel<2><<<grid, NTHREADS, s2, stream>>>(SOLT_ARGS);
 #undef SOLT_ARGS
-    sol_token_sort_kernel<<<dim3(NG, B * H), NTOK_MAX, 0, stream>>>((uint32_t*)tok_idx, (const int32_t*)tok_cnt, NG, n_tok);
+    launch_sol_token_sort(tok_idx, tok_cnt, B * H, NG, n_tok, stream);
     sol_token_merge_kernel<<<dim3(NQ, B * H), HD, 0, stream>>>(
         (const __nv_bfloat16*)part_o, (const float*)part_m, (const float*)part_l,
         (__nv_bfloat16*)o_part, (float*)m_part, (float*)l_part, NQ, NG, nsplit);
