@@ -949,11 +949,6 @@ def int8_linear(
     m = x2d.shape[0]
     k = k_act
     n = weight.shape[0]
-    if weight_tiled and _gfx_arch(x.device) not in _ARCH_WMMA_GFX12:
-        # Tiled B is only produced on gfx12, for its big-tile GEMM; a weight tiled
-        # there and moved to another GPU is read row-major instead.
-        weight = weight.view(n // 256, k // 64, 256, 64).transpose(1, 2).reshape(n, k)
-        weight_tiled = False
     tiled = weight_tiled or _use_tiled_int8(m, n, k, x.device)
 
     # The WMMA K-step and the small-M GEMV both read a row 16 bytes at a time.
