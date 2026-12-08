@@ -436,7 +436,7 @@ namespace {
 
 constexpr int kMergeHeadDim = 256;
 constexpr int kMergeWaves = 8;
-constexpr int kMergeMaxRows = 8;
+constexpr int kMergeMaxRows = 16;
 constexpr int kMergeDims = kMergeHeadDim / kWave;
 
 __global__ __launch_bounds__(kMergeWaves * kWave) void flash_decode_tree_merge_kernel(

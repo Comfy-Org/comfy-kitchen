@@ -15,8 +15,8 @@ _MAX_STEPS = 8
 # budget, so the shmem check alone waves V100 through to a rejected launch.
 _NATIVE_MINIMUM_CAPABILITY = (7, 5)
 _device_optin: dict[int, int] = {}
-SLOT_MAX = 8  # token slots per deferred side buffer; verify steps run S <= SLOT_MAX tokens
-CTL_INTS = 2 + 3 * SLOT_MAX  # ctl = {pending, parity, slot[8], parent[8], prog[8]}
+SLOT_MAX = 16
+CTL_INTS = 2 + 3 * SLOT_MAX  # ctl = {pending, parity, slot[], parent[], prog[]}
 
 
 def _fused_shmem_bytes(key_head_dim: int, value_head_dim: int) -> int:
@@ -100,8 +100,8 @@ def deltanet_conv_step_deferred(
 ) -> None:
     """Depthwise causal conv + silu over proj [B, S, C] into qkv_buf[ctl[1]] (stride SLOT_MAX).
 
-    ctl is an int32 device vector of CTL_INTS entries {pending, parity, slot[8], parent[8],
-    prog[8]}: the `pending` accepted tokens of the previous step, at its side-buffer slots
+    ctl is an int32 device vector of CTL_INTS entries {pending, parity, slot[SLOT_MAX],
+    parent[SLOT_MAX], prog[SLOT_MAX]}: the `pending` accepted tokens of the previous step, at its side-buffer slots
     slot[0..pending) of proj_buf[1 - parity], are committed into conv_state first; then each
     current row is convolved over its own ancestors, parent[r] naming the row that row r
     extends (-1: the committed window). The current projections are saved to proj_buf[parity]
@@ -185,7 +185,7 @@ def gated_delta_decode_deferred(
     sumsq_buf: torch.Tensor,
     ctl: torch.Tensor,
 ) -> torch.Tensor:
-    """1, 4 or 8 GatedDeltaNet rows from qkv_buf[ctl[1]] written by deltanet_conv_step_deferred.
+    """1, 4, 8 or 16 GatedDeltaNet rows from qkv_buf[ctl[1]] written by deltanet_conv_step_deferred.
 
     Replays the `ctl[0]` accepted tokens of the previous step from the [1 - parity] side
     buffers (at the slots named by ctl), writes the committed fp32 state [B, Hv, DK, DV] in
