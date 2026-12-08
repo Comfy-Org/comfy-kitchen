@@ -74,6 +74,7 @@ __global__ __launch_bounds__(HD) void prep_reduce_kv(
     float sk = 0.f, sv = 0.f, av = 0.f;
     for (int i = 0; i < len; ++i) {
         const int64_t row = ord ? ord[static_cast<size_t>(bh) * T + t0 + i] : t0 + i;
+        if (row < 0) continue;   // an empty slot of the order: a zero row
         const int64_t koff = batch * sb + row * st + head * sh + d;
         const int64_t voff = batch * vb + row * vt + head * vh + d;
         const float kk = static_cast<float>(k[koff]);
