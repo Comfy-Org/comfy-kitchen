@@ -2999,7 +2999,8 @@ def rms_rope_split_half_(
 # and query carriers as stored rather than un-permuting them.
 # ---------------------------------------------------------------------------
 
-_SOL_HD = 128
+# head widths the extension's Sol-Attn kernels are built for (the CMake list)
+SOL_ATTN_HEAD_DIMS = tuple(sorted(getattr(_C, "sol_attn_head_dims", ())))
 _SOL_VSCALE_MARGIN = 1.1   # clip headroom on last step's V absmax
 
 
@@ -3062,12 +3063,12 @@ def _check_sol_args(sink_blocks, sink_q, topk_ratio, **tensors):
     test. has_wmma() is the intersection over every visible device, so it is
     already the conservative answer for whichever one the tensors are on.
     """
-    from comfy_kitchen.constraints import sol_attn_common_call_rule, sol_attn_head_dim_128_call_rule
+    from comfy_kitchen.constraints import sol_attn_common_call_rule, sol_attn_head_dims_call_rule
 
     if not has_wmma():
         raise RuntimeError(
             "sol_attn: requires RDNA3 or newer matrix cores (WMMA); this device has none")
-    for rule in (sol_attn_common_call_rule, sol_attn_head_dim_128_call_rule):
+    for rule in (sol_attn_common_call_rule, sol_attn_head_dims_call_rule(SOL_ATTN_HEAD_DIMS)):
         check = rule({"sink_blocks": sink_blocks, "sink_q": sink_q, "topk_ratio": topk_ratio, **tensors})
         if not check.success:
             raise ValueError(f"sol_attn: {check.failed_param}: {check.failure_reason}")
@@ -3116,7 +3117,7 @@ def sol_attn(
     order: torch.Tensor | None = None,
     key_order_from: int | None = None,
 ) -> torch.Tensor:
-    """Sol-Attn sparse attention over ``(B, T, H, 128)`` bf16 or fp16 tensors;
+    """Sol-Attn sparse attention over ``(B, T, H, D)`` bf16 or fp16 tensors;
     k and v may be longer than q. See sage_attention/sol_attn.hip and the
     public docstring for ``tail``, ``block_len``, ``coarse_gate``, ``q_offset``
     and ``key_order_from`` (the latter is ``order=sol_key_order(q, k, key_order_from)``).
@@ -3182,7 +3183,7 @@ def sol_attn(
         kb = _normalize_key_bias(key_bias, batch, tk, q.device)
         kb = (kb * _LOG2E).expand(batch, tk).contiguous()
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-    p = _C.sol_attn_plan(batch, t, h, token_aug=int(token_aug), key_len=tk)
+    p = _C.sol_attn_plan(batch, t, h, token_aug=int(token_aug), key_len=tk, head_dim=d)
     workspace = torch.empty(p["total"], dtype=torch.uint8, device=q.device)
     # an order's blocks hold similar keys, not similar queries: the tail is taken per row (kernel tail 2)
     ktail = (2 if order is not None else 1) if tail else 0
@@ -3219,7 +3220,7 @@ def sol_key_order(
 ) -> torch.Tensor:
     """A row order for ``sol_attn(order=...)`` whose 64-token blocks hold similar
     keys: int32 ``[B, H, T]``, rows below ``start`` (a multiple of 64) in place,
-    the rest grouped per head. q, k: ``(B, T, H, 128)`` post-rope, as given to
+    the rest grouped per head. q, k: ``(B, T, H, D)`` post-rope, as given to
     ``sol_attn``. Same planner as the CUDA backend's ``sol_key_order``.
     """
     if q.dim() != 4 or k.shape != q.shape:
@@ -3320,7 +3321,7 @@ def _key_order_from_carriers(ws, staging, p, kmean, t, h, start):
     are centred, so their mean is added back in feature space. Full blocks from
     ``start`` on are grouped; a ragged last block stays in place. The HIP carriers
     are in natural row and channel order, so the planned rows need no un-permuting."""
-    d, dev, r = _SOL_HD, ws.device, _SOL_GROUP_DIMS   # group_features is built for 16 directions
+    d, dev, r = p["HD"], ws.device, _SOL_GROUP_DIMS   # group_features is built for 16 directions
     tfull = (t // 64) * 64
     n = tfull - start
     order = torch.arange(t, device=dev, dtype=torch.int32).expand(h, t).contiguous()
@@ -3342,7 +3343,7 @@ def _key_order_from_carriers(ws, staging, p, kmean, t, h, start):
     # the feature table borrows the V^T slot, which nothing reads or writes before sol_attn_reorder
     feat = ws[p["vTi"]:p["vTi"] + h * (n + 1) * r * 2].view(torch.bfloat16).view(h, n + 1, r)
     _C.sol_group_features(_dl(staging), _dl(dir8), _dl(dsc), _dl(doff), _dl(feat), 1, t, h, start // 64, n // 64,
-                          _stream(ws))
+                          _stream(ws), head_dim=d)
     feat[:, n] = 0
     order[:, start:tfull] = (_group_rows(feat) + start).to(torch.int32)
     return order.view(1, h, t)
@@ -3370,7 +3371,7 @@ def sol_attn_chunked(
     order: torch.Tensor | None = None,
     key_order_from: int | None = None,
 ):
-    """Chunked-producer Sol-Attn over fused qkv projection chunks ([M, 3*H*128]
+    """Chunked-producer Sol-Attn over fused qkv projection chunks ([M, 3*H*D]
     bf16 or fp16, 64-aligned starts, B=1); full Q/K/V are never materialised.
     ``tail`` / ``block_len`` / ``coarse_gate`` / ``token_aug`` as in ``sol_attn``.
 
@@ -3380,18 +3381,26 @@ def sol_attn_chunked(
     Not with ``block_len``, ``coarse_gate`` or ``token_aug``.
 
     ``qkv_chunks``: an iterable of chunks or a zero-arg callable returning one.
-    ``kmean``/``vscale`` are LAST step's statistics ([H,128] f32); when None the
+    ``kmean``/``vscale`` are LAST step's statistics ([H,D] f32); when None the
     producer runs twice (measure, then quantize), so pass a callable to stream on
     the first call; under a row order it runs once, over chunks of one size (the
     last may be shorter). ``rope_split_half``: q and k rotate in the pairs
     (i, i + rot/2) of ``rms_rope_split_half``, or when False in the interleaved
-    pairs (2i, 2i + 1) of ``rms_rope``. Returns ``(out[1,T,H,128] in the chunks'
+    pairs (2i, 2i + 1) of ``rms_rope``; an odd multiple of 32 as head_dim takes split-half pairs only
+    (ValueError otherwise, before any chunk is read). Returns ``(out[1,T,H,D] in the chunks'
     dtype, kmean_next, vscale_next)``."""
-    d = _SOL_HD
+    d = qk_norm_weights[0].shape[-1]
+    if d not in SOL_ATTN_HEAD_DIMS:
+        raise ValueError(f"sol_attn_chunked: head_dim must be one of {list(SOL_ATTN_HEAD_DIMS)}, got {d}")
+    if any(w.numel() != d for w in qk_norm_weights):
+        raise ValueError(f"sol_attn_chunked: both norm weights must have {d} elements, got "
+                         f"{[w.numel() for w in qk_norm_weights]}")
     rot = rope_freqs.shape[-3] * 2
-    # the fused rope pairs channels across lanes of 4: rot/2 must be lane-aligned
-    if rot % 8 or not 0 < rot <= d:
-        raise ValueError(f"sol_attn_chunked: rot_dim must be a multiple of 8 in (0, {d}], got {rot}")
+    # the fused rope pairs channels across lanes of d / 32: rot/2 must be lane-aligned
+    if rot % (d // 16) or not 0 < rot <= d:
+        raise ValueError(f"sol_attn_chunked: rot_dim must be a multiple of {d // 16} in (0, {d}], got {rot}")
+    if not rope_split_half and d // 32 % 2:   # an interleaved pair must sit in one lane
+        raise ValueError(f"sol_attn_chunked: head_dim {d} takes split-half rope pairs only")
     fab = _packed_rope_fab(rope_freqs, t, rot, bool(rope_split_half))
     dev = fab.device
     _check_sol_args(sink_blocks, sink_q, topk_ratio)
@@ -3418,7 +3427,7 @@ def sol_attn_chunked(
     if factory is None and (kmean is None or vscale is None) and not reorder:
         qkv_chunks = list(qkv_chunks)          # need two passes over it
         factory = lambda: iter(qkv_chunks)     # noqa: E731
-    p = _C.sol_attn_plan(1, t, h, token_aug=int(token_aug))
+    p = _C.sol_attn_plan(1, t, h, token_aug=int(token_aug), head_dim=d)
     ws = torch.empty(p["total"], dtype=torch.uint8, device=dev)
     # a row order's raster k / V rows: their own buffer, released before the output is allocated
     staging = torch.empty(p["stage"], dtype=torch.uint8, device=dev) if reorder else None
@@ -3446,13 +3455,13 @@ def sol_attn_chunked(
             float(rope_eps), rot, t0, chunk.shape[-2], 1, t, h, stream,
             block_len=None if block_len is None else _dl(block_len),
             token_aug=int(token_aug), split_half=bool(rope_split_half),
-            staging=None if staging is None else _dl(staging))
+            staging=None if staging is None else _dl(staging), head_dim=d)
         return vsc
 
     def produce(km, vsc, chunks=None):
         """Stage every chunk; ``vsc`` as in stage. Returns the V scales used and
         the chunk length."""
-        _C.sol_producer_begin(_dl(ws), 1, t, h, stream, token_aug=int(token_aug))
+        _C.sol_producer_begin(_dl(ws), 1, t, h, stream, token_aug=int(token_aug), head_dim=d)
         t0, scales, rows = 0, [], 0
         for chunk in (chunks if chunks is not None else factory() if factory is not None else qkv_chunks):
             m = chunk.shape[-2]
@@ -3483,7 +3492,7 @@ def sol_attn_chunked(
         if head[0] is None:
             raise ValueError(f"sol_attn_chunked: chunks cover 0 tokens, T={t}")
         m0 = head[0].shape[-2]
-        _C.sol_producer_begin(_dl(ws), 1, t, h, stream, token_aug=int(token_aug))
+        _C.sol_producer_begin(_dl(ws), 1, t, h, stream, token_aug=int(token_aug), head_dim=d)
         stage(head[0], 0, torch.zeros(h, d, device=dev), torch.ones(h, d, device=dev))
         kmean = (_ws_ksums(ws, p, h)[:, :(m0 + 63) // 64].sum(1) / m0).contiguous()
 
@@ -3510,7 +3519,7 @@ def sol_attn_chunked(
         if order is None:
             order = _key_order_from_carriers(ws, staging, p, kmean, t, h, int(key_order_from))
         _C.sol_attn_reorder(_dl(ws), _dl(staging), _dl(order), _dl(kmean), _dl(vscale), 1, t, h, stream,
-                            vfac=None if vfac is None else _dl(vfac), vfac_rows=int(vfac_rows))
+                            vfac=None if vfac is None else _dl(vfac), vfac_rows=int(vfac_rows), head_dim=d)
         staging = None
     ktail = (2 if reorder else 1) if tail else 0
     sb, sq = _sink_pair(sink_blocks), _sink_pair(sink_q)
@@ -3522,7 +3531,7 @@ def sol_attn_chunked(
         1, t, h, float(tau), float(scale), sb[0], sb[1], sq[0], sq[1], stream,
         block_len=None if block_len is None else _dl(block_len), tail=ktail,
         token_aug=int(token_aug), order=_dl(order) if reorder else None,
-        topk_count=_topk_budget(p, sb, topk_ratio))
+        topk_count=_topk_budget(p, sb, topk_ratio), head_dim=d)
     if coarse_gate is not None:
         add_coarse_(out, coarse_output(*_ws_block_means(ws, p, h, lengths), scale), coarse_gate)
     ws = None   # released before a converted copy of out exists
@@ -3530,18 +3539,18 @@ def sol_attn_chunked(
 
 
 def _ws_ksums(ws, p, bh):
-    """The producer's post-rope block K sums, [BH, NTB, 128] f32 view into scratch
+    """The producer's post-rope block K sums, [BH, NTB, D] f32 view into scratch
     (block MEANS on the direct path, and once sol_attn_core has run)."""
-    d = _SOL_HD
+    d = p["HD"]
     return ws[p["scratch"]:p["scratch"] + bh * p["NPAD"] * d * 4] \
         .view(torch.float32).view(bh, p["NPAD"], d)[:, :p["NTB"]]
 
 
 def _ws_block_means(ws, p, bh, lengths):
-    """(qm, km, vm) ``[BH, NTB, 128]`` fp32 block means over live rows, read from
+    """(qm, km, vm) ``[BH, NTB, D]`` fp32 block means over live rows, read from
     what the kernels already left in the workspace: the qmean slot, K means in
     scratch, V sums in vcT (bf16)."""
-    ntb, npad, nq, d = p["NTB"], p["NPAD"], p["NQ"], _SOL_HD
+    ntb, npad, nq, d = p["NTB"], p["NPAD"], p["NQ"], p["HD"]
     qm = ws[p["qmean"]:p["qmean"] + bh * nq * d * 4].view(torch.float32).view(bh, nq, d)
     vm = ws[p["vcT"]:p["vcT"] + bh * d * npad * 2].view(torch.bfloat16).view(bh, d, npad)[:, :, :ntb]
     return qm, _ws_ksums(ws, p, bh), vm.transpose(1, 2).float() / lengths.view(1, -1, 1)
@@ -3567,7 +3576,7 @@ def _write_routed_lists(workspace, p, keep, half_counts):
         k64 = keep[a:a + _VSA2_LIST_HEADS].repeat_interleave(2, 1).repeat_interleave(2, 2) & live
         cnt[a:a + _VSA2_LIST_HEADS] = k64.sum(-1, dtype=torch.int32)
         idx[a:a + _VSA2_LIST_HEADS] = k64.to(torch.uint8).argsort(dim=-1, descending=True, stable=True)
-    workspace[p["oPart"]:p["oPart"] + bh * nq * _SOL_HD * 2].zero_()
+    workspace[p["oPart"]:p["oPart"] + bh * nq * p["HD"] * 2].zero_()
     workspace[p["mPart"]:p["mPart"] + bh * nq * 4].view(torch.float32).fill_(_SOL_NEG)
     workspace[p["lPart"]:p["lPart"] + bh * nq * 4].zero_()
 
@@ -3588,7 +3597,7 @@ def _vsa2_router_scores(q, k, rows, lay, scale):
 def _vsa2_coarse(workspace, p, h, lay, scale):
     """The coarse branch, ``[H, N, D]`` fp32, from the 64-row block means sol's preprocess left in the workspace."""
     halves = lay.half_counts.view(1, -1, 2, 1)
-    qm, km, vm = ((x.view(h, -1, 2, _SOL_HD) * halves).sum(2) / lay.counts.view(1, -1, 1)
+    qm, km, vm = ((x.view(h, -1, 2, p["HD"]) * halves).sum(2) / lay.counts.view(1, -1, 1)
                   for x in _ws_block_means(workspace, p, h, lay.half_counts.clamp(min=1)))
     return coarse_output(qm, km, vm, scale)
 
@@ -3661,7 +3670,7 @@ def _build_constraints(has_wmma: bool = True) -> dict:
         ValidationResult,
         na3d_common_call_rule,
         sol_attn_common_call_rule,
-        sol_attn_head_dim_128_call_rule,
+        sol_attn_head_dims_call_rule,
         vsa2_attn_common_call_rule,
         window_attention_common_call_rule,
         with_out_param,
@@ -3730,7 +3739,7 @@ def _build_constraints(has_wmma: bool = True) -> dict:
                 ),
             },
             default_devices=dev,
-            call_rules=(sol_attn_common_call_rule, sol_attn_head_dim_128_call_rule),
+            call_rules=(sol_attn_common_call_rule, sol_attn_head_dims_call_rule(SOL_ATTN_HEAD_DIMS)),
         ),
         "vsa2_attn": FunctionConstraints(
             params={
