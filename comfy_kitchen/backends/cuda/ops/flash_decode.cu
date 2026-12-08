@@ -176,7 +176,7 @@ namespace tree_merge {
 
 constexpr int kMergeHeadDim = 256;
 constexpr int kMergeWarps = 8;
-constexpr int kMaxRows = 8;
+constexpr int kMaxRows = 16;
 
 __global__ void __launch_bounds__(kMergeWarps * 32) flash_decode_tree_merge_kernel(
     const __nv_bfloat16* __restrict__ out, const float* __restrict__ lse,
