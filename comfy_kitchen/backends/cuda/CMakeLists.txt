@@ -143,6 +143,7 @@ set(CUDA_SOURCES
     sage_attention/sol_attn_route.cu
     sage_attention/sol_attn_exact.cu
     sage_attention/sol_attn_token.cu
+    sage_attention/vsa2_router.cu
     ops/quantize_svdquant_w4a4.cu
     ops/scaled_mm_svdquant_w4a4.cu
     ops/awq_w4a16.cu
@@ -217,6 +218,25 @@ else()
 endif()
 
 target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_kitchen_cuda_kernels>)
+
+# Sol-Attn's head width is a compile-time constant (sol_layout.cuh): its sources are built again for
+# every width other than 128. This list is the only one: the binding dispatches on it (SOL_WIDTHS) and
+# Python reads it back as _C.sol_attn_head_dims.
+set(SOL_ATTN_EXTRA_HEAD_DIMS 64 96 256)
+list(TRANSFORM SOL_ATTN_EXTRA_HEAD_DIMS REPLACE "(.+)" "X(\\1, name)" OUTPUT_VARIABLE SOL_WIDTHS)
+list(JOIN SOL_WIDTHS " " SOL_WIDTHS)
+file(CONFIGURE OUTPUT sol_attn_widths.h CONTENT "#define SOL_WIDTHS(X, name) ${SOL_WIDTHS}\n")
+target_include_directories(_C PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+set(SOL_ATTN_SOURCES ${CUDA_SOURCES})
+list(FILTER SOL_ATTN_SOURCES INCLUDE REGEX "sol_attn")
+foreach(hd ${SOL_ATTN_EXTRA_HEAD_DIMS})
+    add_library(comfy_sol_attn_hd${hd} OBJECT ${SOL_ATTN_SOURCES})
+    target_compile_definitions(comfy_sol_attn_hd${hd} PRIVATE SOL_HEAD_DIM=${hd})
+    target_compile_options(comfy_sol_attn_hd${hd} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${CUDA_NVCC_FLAGS}>)
+    target_include_directories(comfy_sol_attn_hd${hd} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/sage_attention ${CUDAToolkit_INCLUDE_DIRS})
+    target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_sol_attn_hd${hd}>)
+endforeach()
 
 # The packed converter requires architecture-specific images. Derive these
 # from the requested architectures; NVCC supplies the members of 'f' families.
