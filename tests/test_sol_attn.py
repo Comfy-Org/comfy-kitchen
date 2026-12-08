@@ -637,6 +637,66 @@ def test_token_aug_surplus_over_the_budget_stays_in_the_tail():
     assert _rel(aug, ref) < 0.15 * no_aug, (_rel(aug, ref), no_aug)
 
 
+@pytest.mark.skipif(backend is not cuda_backend, reason="CUDA-only token overflow retry")
+@pytest.mark.parametrize("d", WIDTHS)
+@pytest.mark.parametrize("prefix", [0, 128])
+def test_cuda_token_aug_clamped_top_bin_is_deterministic_and_preserves_tail(prefix, d):
+    """The open-ended high-score bin can reserve ~1952 tokens for a 256-slot list.
+
+    All unretained tokens must still enter the approximate tail, and the
+    selected exact subset must not change with cross-CTA scheduling, including
+    when the key sequence has a conditioning prefix.
+    """
+    t, h = 4096, 2
+    c = 30.0 * (d / HD) ** 0.25  # keep the score above the clamped bin at every width
+    key_len = t + prefix
+    g = torch.Generator(device="cuda").manual_seed(0)
+    u = torch.randn(h, d, device="cuda", generator=g)
+    u = u / u.norm(dim=-1, keepdim=True)
+    sign = torch.where(torch.arange(key_len, device="cuda") % 2 == 0, 1.0, -1.0)
+    q = (c * u)[None].expand(t, h, d)
+    k = (c * u)[None] * sign[:, None, None]
+    v = torch.randn(key_len, h, d, device="cuda", generator=g)
+    q, k, v = (x[None].to(torch.bfloat16).contiguous() for x in (q, k, v))
+    plan = cuda_backend._C.sol_attn_plan(1, t, h, token_aug=256, key_len=key_len, head_dim=d)
+    assert plan["NQ"] == t // 64
+    assert plan["NTB"] == key_len // 64
+    assert plan["HD"] == d
+    assert 0 <= plan["tokOverflow"] < plan["tokHist"] < plan["total"]
+    assert plan["tokOverflow"] % 128 == 0
+    assert plan["tokHist"] - plan["tokOverflow"] >= h * (t // 128) * 4
+    # A fully dense query group shares the CTA with overflowing groups. Inspect
+    # the actual native workspace so this test cannot silently miss the retry.
+    ext, w = cuda_backend._C, _wrap
+    ws = torch.empty(plan["total"], dtype=torch.uint8, device="cuda")
+    ng = t // 128
+
+    def run():
+        out = torch.empty_like(q)
+        ext.sol_attn(w(q), w(k), w(v), w(out), w(ws), 1, t, h, d, 4.0, d ** -0.5,
+                     0, 0, 0, 2, torch.cuda.current_stream().cuda_stream,
+                     token_aug=256, q_offset=prefix)
+        flags = ws[plan["tokOverflow"]:plan["tokOverflow"] + h * ng * 4].view(torch.int32).reshape(h, ng)
+        counts = ws[plan["tokCnt"]:plan["tokCnt"] + h * ng * 4].view(torch.int32).reshape(h, ng)
+        ids = ws[plan["tokIdx"]:plan["tokIdx"] + h * ng * 256 * 4].view(torch.int32).reshape(h, ng, 256)
+        assert (flags[:, 0] == 0).all()
+        assert (flags[:, 1:] == 1).all()
+        assert (counts[:, 1:] > 256).all()
+        return out, ids[:, 1:].clone()
+
+    out, ids = run()
+    assert torch.isfinite(out).all()
+    for _ in range(12):
+        again, again_ids = run()
+        assert torch.equal(out, again)
+        assert torch.equal(ids, again_ids)
+    assert torch.equal(out, ck.sol_attn(q, k, v, tau=4.0, token_aug=256,
+                                       q_offset=prefix, sink_q=[0, 2]))
+    ref = _dense(q, k, v)
+    without_tokens = _rel(ck.sol_attn(q, k, v, tau=4.0, q_offset=prefix, sink_q=[0, 2]), ref)
+    assert _rel(out, ref) < 0.15 * without_tokens
+
+
 def test_token_aug_chunked_matches_direct():
     """The chunked path runs the same token stage."""
     c = _chunked_case(seed=13, rot=96, v_scale=0.02)
