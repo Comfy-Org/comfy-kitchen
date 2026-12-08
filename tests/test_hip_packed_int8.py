@@ -3,7 +3,7 @@ import torch
 
 from comfy_kitchen.backends import hip
 from comfy_kitchen.tensor import QuantizedTensor, TensorWiseINT8Layout
-from .conftest import skip_unless_gfx12_wmma
+from .conftest import skip_unless_big_tiled_int8, skip_unless_gfx12_wmma
 
 
 @pytest.mark.parametrize('m', [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 64, 127, 128, 129, 256, 511, 512, 1024, 1025])
@@ -12,7 +12,7 @@ from .conftest import skip_unless_gfx12_wmma
 @pytest.mark.parametrize('bias', [False, True])
 @pytest.mark.parametrize('scale_stride', [0, 1])
 def test_packed_int8_exact(m, n, dtype, bias, scale_stride):
-    skip_unless_gfx12_wmma()
+    skip_unless_big_tiled_int8()
     torch.manual_seed(211)
     k = 1792
     a = torch.randint(-127, 128, ((m + 127) // 128 * 128, k), dtype=torch.int8, device='cuda')
@@ -40,7 +40,7 @@ def test_packed_int8_exact(m, n, dtype, bias, scale_stride):
 
 
 def test_packed_linear_decompositions_do_not_untile(monkeypatch):
-    skip_unless_gfx12_wmma()
+    skip_unless_big_tiled_int8()
     torch.manual_seed(7)
     weight = QuantizedTensor.from_float(torch.randn(512, 1792, device='cuda', dtype=torch.bfloat16),
                                        'TensorWiseINT8Layout', per_channel=True, convrot=True)
@@ -65,7 +65,7 @@ def test_packed_linear_decompositions_do_not_untile(monkeypatch):
 
 @pytest.mark.parametrize(("per_channel", "convrot"), [(False, False), (True, False), (True, True)])
 def test_packed_embedding_reads_logical_rows(per_channel, convrot):
-    skip_unless_gfx12_wmma()
+    skip_unless_big_tiled_int8()
     torch.manual_seed(211)
     weight = QuantizedTensor.from_float(
         torch.randn(512, 512, device="cuda", dtype=torch.bfloat16),

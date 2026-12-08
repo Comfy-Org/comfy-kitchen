@@ -641,7 +641,8 @@ static void launch_int8_tiled_a(
     }
     if constexpr (std::is_same_v<OutT, __bf16>) {
         dim3 grid((N + 255) / 256, (M + 255) / 256);
-        if (use_nonduplicated_wmma_schedule() && M >= kBigTiledMinM &&
+        // The big-tile kernel is only built for gfx12.
+        if (cached_device_query<select_gfx12>() && M >= kBigTiledMinM &&
             grid.x * grid.y >= kBigTiledMinRounds * device_wgp_count()) {
             gemm_int8_big_tiled_kernel<false, Epi><<<grid, 1024, 0, stream>>>(
                 A, B, C, M, N, K, ldc, epi);

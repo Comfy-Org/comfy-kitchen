@@ -24,7 +24,7 @@ from comfy_kitchen.registry import registry
 from comfy_kitchen.tensor import AsymW4A8Int8Layout, QuantizedTensor, TensorWiseINT8Layout
 from comfy_kitchen.tensor.int8_utils import _build_hadamard
 
-from .conftest import skip_unless_gfx12_wmma
+from .conftest import skip_unless_big_tiled_int8, skip_unless_gfx12_wmma
 
 
 def _unavailable_reason() -> str | None:
@@ -451,7 +451,7 @@ def test_int8_generic_tiled_a_is_exact(hip, m, n, k):
 
     assert torch.equal(row_major, reference)
 
-    if n % 256 == 0 and hip._has_nonduplicated_wmma():
+    if n % 256 == 0 and hip._gfx_arch() in hip._ARCH_WMMA_GFX12:
         # B in the large-M kernel's [N/256][K/64][256][64] order, taken by every M,
         # with and without a bias column.
         tiled_b = b.reshape(n // 256, 256, k // 64, 64).permute(0, 2, 1, 3).contiguous()
@@ -476,7 +476,7 @@ def test_int8_gemm_optimization_roundtrip():
     # the layout computes the same linear for every M (the big-tile kernel takes the
     # GEMV rows too), dequantizes to the same values, refuses to serialize the
     # tiled form, and leaves ineligible shapes alone.
-    skip_unless_gfx12_wmma()
+    skip_unless_big_tiled_int8()
     torch.manual_seed(5)
     n, k = 1024, 1792
     weight = QuantizedTensor.from_float(
