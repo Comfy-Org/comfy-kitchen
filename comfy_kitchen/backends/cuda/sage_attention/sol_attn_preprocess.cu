@@ -123,7 +123,7 @@ __global__ void prep_pooled_quant(const float* __restrict__ kc,
     const size_t o = ((size_t)bh * NPAD + n) * HD + d;
     const bool live = n < NTB;
     const float x = live ? (kc[o] - kmean[(size_t)bh * HD + d]) : 0.f;
-    const float sc = fmaxf(block_max128(fabsf(x), sred) / 127.0f, 1e-12f);
+    const float sc = fmaxf(block_max(fabsf(x), sred) / 127.0f, 1e-12f);
     if (d == 0) kcs[(size_t)bh * NPAD + n] = live ? sc : 0.f;
     kciP[((size_t)bh * NPAD + n) * HD + perm_d(d)] = live ? q8(x, 1.f / sc) : (int8_t)0;
 }
@@ -166,9 +166,9 @@ __global__ void prep_summary(const int8_t* __restrict__ kiP, const float2* __res
     if (d < BLK) sks[d] = ksb[row0 + d].x;
     __syncthreads();
     const float* a = anchor + (size_t)bh * HD;
-    // row scores: warp w takes stored rows w, w + 4, ..; lane l channels l, l + 32, l + 64, l + 96
+    // row scores: warp w takes stored rows w, w + HD / 32, ..; lane l channels l, l + 32, ..
     const int warp = d >> 5, lane = d & 31;
-    for (int p = warp; p < BLK; p += 4) {
+    for (int p = warp; p < BLK; p += HD / 32) {
         float dot = 0.f;
         #pragma unroll
         for (int ch = lane; ch < HD; ch += 32) dot = fmaf(a[ch], (float)sK[p * HD + perm_d(ch)], dot);
@@ -201,8 +201,8 @@ __global__ void prep_summary(const int8_t* __restrict__ kiP, const float2* __res
     for (int j = 0; j < BLK; ++j) sv = fmaf(sw[j], (float)vrow[perm_d(j)], sv);
     sk /= wden; sv /= wden;
     __syncthreads();   // every thread has read (wmax, wden) before the reductions reuse sred
-    const float adot = block_sum128(a[d] * sk, sred);
-    const float sc = fmaxf(block_max128(fabsf(sk), sred) / 127.0f, 1e-12f);
+    const float adot = block_sum(a[d] * sk, sred);
+    const float sc = fmaxf(block_max(fabsf(sk), sred) / 127.0f, 1e-12f);
     skiP[krow + c] = q8(sk, 1.f / sc);
     if (d == 0) sksb[(size_t)bh * NPAD + n] = make_float2(sc, wmax + log2f(wden) - adot * log2s);
     svT[vcol] = q8(sv, 1.f);
@@ -237,7 +237,7 @@ __global__ void reorder_q(const int8_t* __restrict__ qiP, const float* __restric
     const float mean = sum / (float)len;
     const size_t qrow = (size_t)bh * NQ + qb;
     qmean[qrow * HD + d] = mean;
-    const float csc = fmaxf(block_max128(fabsf(mean), sred) / 127.0f, 1e-8f);
+    const float csc = fmaxf(block_max(fabsf(mean), sred) / 127.0f, 1e-8f);
     cen8[qrow * HD + c] = q8(mean, 1.f / csc);
     if (d == 0) cens[qrow] = csc;
 }
@@ -371,6 +371,7 @@ __global__ void group_features(const int8_t* __restrict__ kiP, const float2* __r
 #endif
 }
 
+#if SOL_HEAD_DIM == 128   // works on the 16 features: no head width in it
 // ---- row-order planner: the last levels of the grouping tree, one node per thread block ----
 // feat [B*H, n + 1, 16] bf16 unit rows; perm [B*H, total] row per position, updated in place: a node per
 // `size` (<= LEAF_ROWS) positions, of which the first n hold rows. Four levels of aligned
@@ -469,6 +470,7 @@ __global__ void group_leaves(const __nv_bfloat16* __restrict__ feat, int32_t* __
     for (int p = tid; p < m; p += LEAF_ROWS / 2) out[p] = sId[sKey[p] & 1023u];
 #endif
 }
+#endif  // SOL_HEAD_DIM == 128
 
 // ---- pass 4: quantize Q, centroid, routing threshold from one staged tile ----
 template <typename E>
@@ -497,7 +499,7 @@ __global__ void prep_q(const E* __restrict__ q, const float* __restrict__ kcvar,
     const float c = centroid_quant(sQ, len, sred, cen8 + qrow * HD, cens + qrow);
     qmean[qrow * HD + threadIdx.x] = c;
     __syncthreads();                       // sred held the centroid bytes
-    const float var = block_sum128(c * c * kcvar[(size_t)bh * HD + threadIdx.x], sred);
+    const float var = block_sum(c * c * kcvar[(size_t)bh * HD + threadIdx.x], sred);
     if (threadIdx.x == 0) thr[qrow] = thr_of(var, tau, log2s);
 }
 
@@ -553,7 +555,7 @@ __global__ void prep_thr_from_cen(const int8_t* __restrict__ cen8,
     const int qb = blockIdx.x, bh = blockIdx.y, d = threadIdx.x;
     const float c = (float)cen8[((size_t)bh * NQ + qb) * HD + perm_d(d)] *
                     cens[(size_t)bh * NQ + qb];
-    const float var = block_sum128(c * c * kcvar[(size_t)bh * HD + d], sred);
+    const float var = block_sum(c * c * kcvar[(size_t)bh * HD + d], sred);
     if (d == 0) thr[(size_t)bh * NQ + qb] = thr_of(var, tau, log2s);
 }
 
@@ -652,12 +654,14 @@ void launch_sol_group_features(const void* kiP, const void* ksb, const void* dir
         (__nv_bfloat16*)feat, Tp, b0, rows1);
 }
 
+#if SOL_HEAD_DIM == 128
 // One node per thread block, one thread per pair of slots.
 void launch_sol_group_leaves(const void* feat, void* perm, int bh, int n, int size, int total,
                              cudaStream_t stream) {
     group_leaves<<<dim3(total / size, bh), LEAF_ROWS / 2, 0, stream>>>(
         (const __nv_bfloat16*)feat, (int32_t*)perm, n, size, total);
 }
+#endif
 
 // Staged raster k / v carriers (r*) -> the carriers and pooled statistics of the reordered blocks; q
 // carriers (raster) -> the reordered blocks' centroids.

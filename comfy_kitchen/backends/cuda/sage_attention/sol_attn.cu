@@ -22,7 +22,7 @@
 //   exact       walk each routed list, resuming route's online softmax
 // Entry paths: `launch_sol_attn` (post-rope q/k/v) or the chunked producer
 // (`sol_producer_begin/chunk`, then `launch_sol_attn_core`). sm_80+, tuned
-// for sm_120; tensors are (B, T, H, 128) bf16 or fp16 (the chunked producer
+// for sm_120; tensors are (B, T, H, HEAD_DIM) bf16 or fp16 (the chunked producer
 // takes bf16 only). On the q/k/v path k and v may be longer than q (seq_len
 // queries, key_len keys): the query-side stages take one, the key-side
 // stages the other.
@@ -256,14 +256,16 @@ void run_route_exact(const Plan& p, char* w, void* out,
 }  // namespace
 
 // Plan dims and slot offsets, in the order sol_attn_plan_names lists them.
+#if SOL_HEAD_DIM == 128
 extern "C" const char* const sol_attn_plan_names[] = {
-    "Tp", "NTB", "NPAD", "NQ",
+    "Tp", "NTB", "NPAD", "NQ", "HD",
     "qiP", "qs", "kiP", "ksb", "vTi", "vsc", "kciP", "kcs", "vcT", "thr", "cen8", "cens",
     "idx", "cnt", "oPart", "mPart", "lPart", "statsV", "qmean",
     "vRow", "tokIdx", "tokCnt", "tokRef", "tokHist", "tokBits", "tokTiles", "tokTileCnt",
     "gCen8", "gCens", "gRef", "gBits", "tokPartO", "tokPartM", "tokPartL",
     "skiP", "sksb", "svT", "scratch", "rkiP", "rksb", "rvRow", "stage", "total", nullptr,
 };
+#endif
 // Writes the values into out[0..count) and returns count; writes nothing if
 // cap < count, so a caller with a fixed buffer can detect a grown Plan.
 extern "C" int sol_attn_plan(int batch, int seq_len, int key_len, int num_heads, int n_tok,
@@ -272,7 +274,7 @@ extern "C" int sol_attn_plan(int batch, int seq_len, int key_len, int num_heads,
     validate_token_aug(n_tok);
     const Plan p(batch, seq_len, key_len, num_heads, n_tok);
     const int64_t v[] = {
-        p.Tp, p.NTB, p.NPAD, p.NQ,
+        p.Tp, p.NTB, p.NPAD, p.NQ, HD,
         (int64_t)p.qiP, (int64_t)p.qs, (int64_t)p.kiP, (int64_t)p.ksb, (int64_t)p.vTi,
         (int64_t)p.vsc, (int64_t)p.kciP, (int64_t)p.kcs, (int64_t)p.vcT, (int64_t)p.thr,
         (int64_t)p.cen8, (int64_t)p.cens, (int64_t)p.idx, (int64_t)p.cnt, (int64_t)p.oPart,
@@ -311,6 +313,9 @@ extern "C" void sol_producer_chunk(
     void* staging)   // sol_attn_reorder follows: k / V rows go to this buffer (Plan::stage bytes), else null
 {
     validate_token_aug(n_tok);
+    if (!split_half && HD / 32 % 2)   // norm_rope_rows: a lane must hold whole pairs
+        throw std::runtime_error("sol_producer_chunk: head_dim " + std::to_string(HD)
+                                 + " takes split-half rope pairs only");
     const Plan p(batch, seq_len, seq_len, num_heads, n_tok);
     char* w = reinterpret_cast<char*>(workspace);
     char* s = reinterpret_cast<char*>(staging);
@@ -340,6 +345,7 @@ extern "C" void sol_group_features(const void* staging, const void* dir8, const 
 }
 
 // Row-order planner: the last levels of the grouping tree, in place on perm (group_leaves).
+#if SOL_HEAD_DIM == 128
 extern "C" void sol_group_leaves(const void* feat, void* perm, int bh, int n, int size, int total,
                                  cudaStream_t stream)
 {
@@ -349,6 +355,7 @@ extern "C" void sol_group_leaves(const void* feat, void* perm, int bh, int n, in
     launch_sol_group_leaves(feat, perm, bh, n, size, total, stream);
     check_launch("sol_group_leaves");
 }
+#endif
 
 // The staged raster carriers -> the kernels' carriers and block statistics in `order`, for
 // launch_sol_attn_core with the same order; `staging` is free again once this has run.
@@ -413,7 +420,8 @@ extern "C" void launch_sol_attn(
     int topk_count)      // >= 0: top-k routing with this many key blocks beyond the sinks
 {
     if (head_dim != HD)
-        throw std::runtime_error("sol_attn supports head_dim 128, got " + std::to_string(head_dim));
+        throw std::runtime_error("sol_attn: built for head_dim " + std::to_string(HD) + ", got "
+                                 + std::to_string(head_dim));
     validate_shape(batch, seq_len, key_len, num_heads);
     validate_token_aug(n_tok);
 
