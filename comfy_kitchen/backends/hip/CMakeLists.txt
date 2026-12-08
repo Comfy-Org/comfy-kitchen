@@ -153,6 +153,7 @@ find_package(hip REQUIRED CONFIG)
 
 set(HIP_SOURCES
     ops/per_tensor_fp8.hip
+    ops/dequantize_nvfp4.hip
     ops/stochastic_round_fp8.hip
     ops/quantize_int8.hip
     ops/rms_gated_residual.hip

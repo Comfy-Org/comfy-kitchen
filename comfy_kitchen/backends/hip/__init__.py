@@ -94,6 +94,7 @@ __all__ = [
     "dequantize_convrot_w4a4_weight",
     "dequantize_int8_convrot_weight_dtype",
     "dequantize_int8_simple_dtype",
+    "dequantize_nvfp4",
     "dequantize_per_tensor_fp8",
     "dequantize_w4a8_int8_weight",
     "has_wmma",
@@ -374,6 +375,25 @@ def dequantize_per_tensor_fp8(
     _C.dequantize_per_tensor_fp8(
         _dl(x.view(torch.uint8)), _dl(scale), _dl(out),
         DTYPE_TO_CODE[x.dtype], DTYPE_TO_CODE[output_type], x.numel(), _stream(x),
+    )
+    return out
+
+
+def dequantize_nvfp4(
+    qx: torch.Tensor,
+    per_tensor_scale: torch.Tensor,
+    block_scales: torch.Tensor,
+    output_type: torch.dtype = torch.bfloat16,
+    hi_first: bool = True,
+) -> torch.Tensor:
+    qx = qx.contiguous()
+
+    rows, cols_packed = qx.shape
+    out = torch.empty((rows, cols_packed * 2), dtype=output_type, device=qx.device)
+    _C.dequantize_nvfp4(
+        _dl(qx), _dl(_scale_operand(per_tensor_scale, qx.device)),
+        _dl(block_scales.contiguous().view(torch.uint8)), _dl(out), DTYPE_TO_CODE[output_type],
+        hi_first, _stream(qx),
     )
     return out
 
@@ -3783,6 +3803,18 @@ def _build_constraints(has_wmma: bool = True) -> dict:
             params={
                 "x": ParamConstraint(dtypes=fp8s),
                 "scale": ParamConstraint(dtypes=frozenset({torch.float32})),
+                "output_type": ParamConstraint(dtypes=out_floats),
+            },
+            default_devices=dev,
+        ),
+        "dequantize_nvfp4": FunctionConstraints(
+            params={
+                "qx": ParamConstraint(
+                    dtypes=frozenset({torch.uint8}),
+                    shape_rules=(ExactDims(2), DivisibleBy(dim=0, factor=16)),
+                ),
+                "per_tensor_scale": ParamConstraint(dtypes=frozenset({torch.float32})),
+                "block_scales": ParamConstraint(dtypes=frozenset({torch.float8_e4m3fn})),
                 "output_type": ParamConstraint(dtypes=out_floats),
             },
             default_devices=dev,
