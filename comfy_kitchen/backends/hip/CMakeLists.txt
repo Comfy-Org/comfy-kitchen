@@ -243,6 +243,27 @@ target_include_directories(comfy_kitchen_hip_kernels PRIVATE
 )
 target_link_libraries(comfy_kitchen_hip_kernels PRIVATE hip::host)
 
+# Sol-Attn's head width is a compile-time constant (sol_common.h): its sources are built again for
+# every width other than 128. This list is the only one: the binding dispatches on it (SOL_WIDTHS) and
+# Python reads it back as _C.sol_attn_head_dims.
+set(SOL_ATTN_EXTRA_HEAD_DIMS 64 96 256)
+list(TRANSFORM SOL_ATTN_EXTRA_HEAD_DIMS REPLACE "(.+)" "X(\\1, name)" OUTPUT_VARIABLE SOL_WIDTHS)
+list(JOIN SOL_WIDTHS " " SOL_WIDTHS)
+file(CONFIGURE OUTPUT sol_attn_widths.h CONTENT "#define SOL_WIDTHS(X, name) ${SOL_WIDTHS}\n")
+set(SOL_ATTN_SOURCES ${HIP_SOURCES})
+list(FILTER SOL_ATTN_SOURCES INCLUDE REGEX "sol_attn")
+set(SOL_ATTN_WIDTH_OBJECTS)
+foreach(hd ${SOL_ATTN_EXTRA_HEAD_DIMS})
+    add_library(comfy_sol_attn_hd${hd} OBJECT ${SOL_ATTN_SOURCES})
+    target_compile_definitions(comfy_sol_attn_hd${hd} PRIVATE SOL_HEAD_DIM=${hd})
+    target_compile_options(comfy_sol_attn_hd${hd} PRIVATE
+        $<TARGET_PROPERTY:comfy_kitchen_hip_kernels,COMPILE_OPTIONS>)
+    target_include_directories(comfy_sol_attn_hd${hd} PRIVATE
+        $<TARGET_PROPERTY:comfy_kitchen_hip_kernels,INCLUDE_DIRECTORIES>)
+    target_link_libraries(comfy_sol_attn_hd${hd} PRIVATE hip::host)
+    list(APPEND SOL_ATTN_WIDTH_OBJECTS $<TARGET_OBJECTS:comfy_sol_attn_hd${hd}>)
+endforeach()
+
 # NOMINSIZE: nanobind_add_module() otherwise puts -Os on the whole target, which the
 # kernel object target already avoids. Keep it off the binding translation unit too.
 if(Python_VERSION VERSION_GREATER_EQUAL "3.12")
@@ -260,12 +281,14 @@ else()
 endif()
 
 target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_kitchen_hip_kernels>)
+target_sources(_C PRIVATE ${SOL_ATTN_WIDTH_OBJECTS})
 
 target_compile_definitions(_C PRIVATE NB_STATIC)
 
 target_include_directories(_C PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${_CK_HIP_GENERATED_INCLUDE_DIR}
+    ${CMAKE_CURRENT_BINARY_DIR}
 )
 
 target_link_libraries(_C PRIVATE hip::host)
