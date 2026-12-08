@@ -20,6 +20,7 @@ class TestBackendSystem:
         assert "cuda" in backends
         assert "triton" in backends
         assert "ascend" in backends
+        assert "mps" in backends
 
         # Eager backend should always be available
         assert backends["eager"]["available"] is True
