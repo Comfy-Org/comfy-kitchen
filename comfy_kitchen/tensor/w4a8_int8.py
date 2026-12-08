@@ -158,7 +158,7 @@ def w4a8_int8_linear(
 class AsymW4A8Int8Layout(QuantizedLayout):
     """Grouped W4A8 (or uniform W6A8) weights run through the selected INT8 backend."""
 
-    MIN_SM_VERSION = (8, 0)
+    MIN_SM_VERSION = (7, 5)
     QUANTIZES_INPUT = False
 
     @dataclass(frozen=True)
