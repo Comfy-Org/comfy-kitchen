@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -259,7 +260,8 @@ def validate_function_call(
 def sol_attn_common_call_rule(kwargs):
     """Shared ``sol_attn`` validation. The fused backends size everything from
     ``q`` and ``k`` and reach the tensors as bare pointers, so a mismatch becomes
-    an out-of-bounds read; head_dim 128 is baked into the kernels' layout.
+    an out-of-bounds read. The head width is each backend's own rule
+    (``sol_attn_head_dims_call_rule``): the kernels' layout is built per head_dim.
     ``k``/``v`` share one length, at least ``q``'s."""
     q = kwargs.get("q")
     if q is not None:
@@ -288,8 +290,6 @@ def sol_attn_common_call_rule(kwargs):
                 return ValidationResult.fail(
                     name, f"must be on the same device as q ({q.device}), got {other.device}"
                 )
-        if q.shape[-1] != 128:
-            return ValidationResult.fail("q", "head_dim must be 128")
         for name in ("block_len", "coarse_gate"):   # they describe query and key blocks alike
             if key_len != q.shape[1] and kwargs.get(name) is not None:
                 return ValidationResult.fail(name, "needs q and k of the same length")
@@ -333,6 +333,64 @@ def sol_attn_common_call_rule(kwargs):
     token_aug = kwargs.get("token_aug") or 0
     if token_aug < 0 or token_aug > 256 or token_aug % 64:
         return ValidationResult.fail("token_aug", f"must be 0 or a multiple of 64 up to 256, got {token_aug}")
+    return ValidationResult.ok()
+
+
+def sol_attn_head_dims_call_rule(head_dims):
+    """A ``sol_attn`` call rule for a backend built for these head widths. A
+    width no backend is built for has no capable backend: the eager reference
+    takes 128 only, so nothing falls through to its O(T^2) scores unasked."""
+    def rule(kwargs):
+        q = kwargs.get("q")
+        if q is not None and q.shape[-1] not in head_dims:
+            return ValidationResult.fail("q", f"head_dim must be one of {list(head_dims)}")
+        return ValidationResult.ok()
+    return rule
+
+
+sol_attn_head_dim_128_call_rule = sol_attn_head_dims_call_rule((128,))
+
+
+def sol_attn_no_row_order_call_rule(kwargs):
+    """For a ``sol_attn`` backend without row orders (``key_order_from``)."""
+    if kwargs.get("key_order_from") is not None:
+        return ValidationResult.fail("key_order_from", "row orders need the CUDA backend")
+    return ValidationResult.ok()
+
+
+def vsa2_attn_common_call_rule(kwargs):
+    """Shared ``vsa2_attn`` validation of the tensors against ``thw`` and ``text_len``."""
+    thw, text_len = kwargs.get("thw"), kwargs.get("text_len")
+    if thw is not None and (len(thw) != 3 or any(int(n) <= 0 for n in thw)):
+        return ValidationResult.fail("thw", f"must be three positive latent extents in tokens, got {list(thw)}")
+    if text_len is not None and text_len < 0:
+        return ValidationResult.fail("text_len", f"must be non-negative, got {text_len}")
+    q = kwargs.get("q")
+    if q is not None:
+        if q.dim() != 4 or q.shape[-1] != 128:
+            return ValidationResult.fail("q", f"must be (B, S, H, 128), got {tuple(q.shape)}")
+        for name in ("k", "v", "gate"):
+            other = kwargs.get(name)
+            if other is None:
+                continue
+            shape_ok = other.dim() == 4 and (other.shape[0], *other.shape[2:]) == (q.shape[0], *q.shape[2:]) and (
+                other.shape[1] <= q.shape[1] if name == "gate" else other.shape[1] == q.shape[1])
+            if not shape_ok or other.dtype != q.dtype or other.device != q.device:
+                return ValidationResult.fail(
+                    name, f"must match q ({tuple(q.shape)} {q.dtype} on {q.device}"
+                          f"{', or fewer rows' if name == 'gate' else ''}), "
+                          f"got {tuple(other.shape)} {other.dtype} on {other.device}")
+        if thw is not None and text_len is not None:
+            tokens = int(text_len) + math.prod(int(n) for n in thw)
+            if q.shape[1] != tokens:
+                return ValidationResult.fail(
+                    "q", f"holds {q.shape[1]} rows; text {text_len} and latent {list(thw)} make {tokens} tokens")
+        order = kwargs.get("token_order")
+        if order is not None and (order.dtype != torch.int32 or tuple(order.shape) != (q.shape[1],)
+                                  or order.device != q.device):
+            return ValidationResult.fail(
+                "token_order", f"must be int32 [{q.shape[1]}] on {q.device}, "
+                               f"got {order.dtype} {list(order.shape)} on {order.device}")
     return ValidationResult.ok()
 
 
