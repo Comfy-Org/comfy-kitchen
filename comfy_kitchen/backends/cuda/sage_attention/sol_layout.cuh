@@ -25,6 +25,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #include "math.cuh"
 #include "mma.cuh"
@@ -36,9 +38,43 @@
 #define SOL_SM80 0
 #endif
 
-namespace sol {
+// Head width of this build: CMake compiles every sol_attn*.cu once per width. A width's helpers sit in their own
+// namespace, and outside 128 the functions other translation units call carry the width in their name. What
+// does not depend on the width is the 128 build's alone (SOL_HEAD_DIM == 128 in the sources) and keeps its name.
+#ifndef SOL_HEAD_DIM
+#define SOL_HEAD_DIM 128
+#endif
+#define SOL_CAT_(a, b) a##b
+#define SOL_CAT(a, b) SOL_CAT_(a, b)
+#if SOL_HEAD_DIM != 128
+#define SOL_HD(name) SOL_CAT(name##_hd, SOL_HEAD_DIM)
+#define launch_sol_preprocess SOL_HD(launch_sol_preprocess)
+#define sol_preprocess_scratch_bytes SOL_HD(sol_preprocess_scratch_bytes)
+#define launch_sol_producer SOL_HD(launch_sol_producer)
+#define launch_sol_finish SOL_HD(launch_sol_finish)
+#define launch_sol_vtranspose SOL_HD(launch_sol_vtranspose)
+#define launch_sol_route SOL_HD(launch_sol_route)
+#define launch_sol_exact SOL_HD(launch_sol_exact)
+#define launch_sol_summary SOL_HD(launch_sol_summary)
+#define launch_sol_group_features SOL_HD(launch_sol_group_features)
+#define launch_sol_reorder SOL_HD(launch_sol_reorder)
+#define launch_sol_token SOL_HD(launch_sol_token)
+#define sol_token_splits SOL_HD(sol_token_splits)
+#define sol_attn_plan SOL_HD(sol_attn_plan)
+#define sol_producer_begin SOL_HD(sol_producer_begin)
+#define sol_producer_chunk SOL_HD(sol_producer_chunk)
+#define sol_group_features SOL_HD(sol_group_features)
+#define sol_attn_reorder SOL_HD(sol_attn_reorder)
+#define launch_sol_attn_core SOL_HD(launch_sol_attn_core)
+#define launch_sol_attn SOL_HD(launch_sol_attn)
+#endif
 
-constexpr int HEAD_DIM = 128;   // the only head_dim these kernels handle
+namespace sol {
+inline namespace SOL_CAT(hd, SOL_HEAD_DIM) {
+
+constexpr int HEAD_DIM = SOL_HEAD_DIM;
+constexpr int HEAD_POW2 = HEAD_DIM > 128 ? 256 : HEAD_DIM > 64 ? 128 : 64;   // HEAD_DIM rounded up to a power of two
+static_assert(HEAD_DIM % 32 == 0 && HEAD_DIM >= 64 && HEAD_DIM <= 256, "HEAD_DIM: a multiple of 32 in [64, 256]");
 constexpr int BLOCK    = 64;    // Sol-Attn's routing granularity, in tokens
 constexpr float NEG    = -3.0e38f;   // finite, so NEG - NEG == 0 (unlike -inf)
 constexpr int NTOK_MAX = 256;        // token routing: largest token budget
@@ -62,10 +98,15 @@ __host__ __device__ __forceinline__ int perm_key_inv(int s) {
     return 16 * (s >> 4) + 8 * ((s >> 1) & 1) + 4 * ((s >> 3) & 1) + 2 * ((s >> 2) & 1) + (s & 1);
 }
 
-// Smem XOR swizzles (K tile 64 x 128 B, V^T tile 128 x 64 B). Verify any
-// change by enumerating both 16-lane LDS.64 phases against 32 banks.
-__device__ __forceinline__ int swz_k(int row) { return (row & 3) * 2; }
-__device__ __forceinline__ int swz_v(int col) { return ((col >> 2) ^ col) & 3; }
+// Smem XOR swizzles (K tile 64 x HEAD_DIM B, V^T tile HEAD_DIM x 64 B). Both move whole 32 B sectors only: a
+// swizzle that also swaps the 16 B halves of a sector doubles the wavefronts of every cp.async into the
+// tile. Verify any change by enumerating both 16-lane LDS.64 phases against 32 banks. A 64 B K row spans
+// half the banks, so there the row pair picks the sector, as it does for V^T. A 96 B row needs none: each
+// row starts a sector off the last, and the tile stays the one run its copy reads.
+__device__ __forceinline__ int swz_k(int row) {
+    return HEAD_DIM == 96 ? 0 : HEAD_DIM == 64 ? (row & 2) : (row & 3) * 2;
+}
+__device__ __forceinline__ int swz_v(int col) { return ((col >> 2) ^ col) & 2; }
 
 // Valid tokens at the FRONT of 64-block n: the caller's per-block table
 // (zero-padded tiles, clamped to [1, rows that exist]) or the plain ragged
@@ -75,7 +116,7 @@ __device__ __forceinline__ int block_len_of(const int32_t* blen, int n, int T) {
     return blen ? min(rem, max(1, blen[n])) : rem;
 }
 
-// ---- Tile quantization: one 128-thread CTA per staged 64 x 128 16-bit tile ----
+// ---- Tile quantization: one CTA of HEAD_DIM threads per staged 64 x HEAD_DIM 16-bit tile ----
 
 constexpr int LD_TILE = HEAD_DIM + 8;   // 16-bit row stride; keeps uint4 stores aligned
 
@@ -83,26 +124,26 @@ __device__ __forceinline__ int8_t q8(float x, float inv) {
     return (int8_t)max(-127, min(127, __float2int_rn(x * inv)));
 }
 
-// 128-thread reductions, one thread per channel; every thread gets the result
+// Reductions over the CTA, one thread per channel; every thread gets the result
 // and `s` is free on return.
-__device__ __forceinline__ float block_max128(float x, float* s) {
+__device__ __forceinline__ float block_max(float x, float* s) {
     const int d = threadIdx.x;
     s[d] = x;
     __syncthreads();
-    for (int w = 64; w; w >>= 1) {
-        if (d < w) s[d] = fmaxf(s[d], s[d + w]);
+    for (int w = HEAD_POW2 / 2; w; w >>= 1) {
+        if (d < w && d + w < HEAD_DIM) s[d] = fmaxf(s[d], s[d + w]);
         __syncthreads();
     }
     const float r = s[0];
     __syncthreads();
     return r;
 }
-__device__ __forceinline__ float block_sum128(float x, float* s) {
+__device__ __forceinline__ float block_sum(float x, float* s) {
     const int d = threadIdx.x;
     s[d] = x;
     __syncthreads();
-    for (int w = 64; w; w >>= 1) {
-        if (d < w) s[d] += s[d + w];
+    for (int w = HEAD_POW2 / 2; w; w >>= 1) {
+        if (d < w && d + w < HEAD_DIM) s[d] += s[d + w];
         __syncthreads();
     }
     const float r = s[0];
@@ -131,6 +172,21 @@ __device__ __forceinline__ void stage_tile64(
         uint4 val = make_uint4(0u, 0u, 0u, 0u);
         if (t < len)
             val = *reinterpret_cast<const uint4*>(src + (int64_t)t * stride + c8);
+        *reinterpret_cast<uint4*>(tile + t * LD_TILE + c8) = val;
+    }
+}
+
+// stage_tile64 through a row table: tile row t is source row rows[t] (src points at row 0), zero for -1.
+template <typename T>
+__device__ __forceinline__ void stage_tile64_rows(
+    T* tile, const T* __restrict__ src, int64_t stride, const int32_t* __restrict__ rows, int len)
+{
+    for (int idx = threadIdx.x; idx < BLOCK * (HEAD_DIM / 8); idx += HEAD_DIM) {
+        const int t = idx / (HEAD_DIM / 8), c8 = (idx % (HEAD_DIM / 8)) * 8;
+        const int32_t row = t < len ? rows[t] : -1;
+        uint4 val = make_uint4(0u, 0u, 0u, 0u);
+        if (row >= 0)
+            val = *reinterpret_cast<const uint4*>(src + (int64_t)row * stride + c8);
         *reinterpret_cast<uint4*>(tile + t * LD_TILE + c8) = val;
     }
 }
@@ -176,7 +232,7 @@ __device__ __forceinline__ float centroid_quant(
     float c = 0.f;
     for (int t = 0; t < len; ++t) c += to_f32(tile[t * LD_TILE + d]);
     c /= (float)len;
-    const float csc = fmaxf(block_max128(fabsf(c), sred) / 127.0f, 1e-8f);
+    const float csc = fmaxf(block_max(fabsf(c), sred) / 127.0f, 1e-8f);
     char* s8 = reinterpret_cast<char*>(sred);
     s8[perm_d(d)] = (char)q8(c, 1.f / csc);
     __syncthreads();
@@ -206,72 +262,78 @@ __device__ __forceinline__ void quant_k_rows(
         const float bias = (kbias && live) ? kbias[s] : 0.f;
         ksb[p] = make_float2(live ? sc : 0.f, live ? bias : NEG);
         const float inv = 1.f / sc;
-        __align__(16) int8_t out[HEAD_DIM];
-        #pragma unroll
-        for (int d = 0; d < HEAD_DIM; ++d)
-            out[perm_d(d)] = live ? q8(to_f32(row[d]) - kmean[d], inv) : (int8_t)0;
-        #pragma unroll
-        for (int c = 0; c < HEAD_DIM; c += 16)
-            *reinterpret_cast<uint4*>(kiP + (size_t)p * HEAD_DIM + c) =
-                *reinterpret_cast<const uint4*>(out + c);
+        constexpr int G = HEAD_DIM > 128 ? 128 : HEAD_DIM;   // channels at a time: a row of 256 in registers takes 255
+        for (int c0 = 0; c0 < HEAD_DIM; c0 += G) {
+            __align__(16) int8_t out[G];
+            #pragma unroll
+            for (int d = 0; d < G; ++d)
+                out[perm_d(d)] = live ? q8(to_f32(row[c0 + d]) - kmean[c0 + d], inv) : (int8_t)0;
+            #pragma unroll
+            for (int c = 0; c < G; c += 16)
+                *reinterpret_cast<uint4*>(kiP + (size_t)p * HEAD_DIM + c0 + c) =
+                    *reinterpret_cast<const uint4*>(out + c);
+        }
     }
 }
 
 // Fused per-head RMSNorm + RoPE in place, over split-half pairs (c, c + rot/2)
 // or interleaved pairs (2c, 2c + 1). The split-half form matches
 // ops/rms_rope.cu bit-for-bit (incl. its bf16 rounding between norm and
-// rotation). One warp per token, lane owns channels 4*lane..+3.
+// rotation). One warp per token, lane owns HEAD_DIM / 32 channels in a row (interleaved pairs: an even count).
 __device__ __forceinline__ void norm_rope_rows(
     __nv_bfloat16* tile, int ld, int len, const float* __restrict__ fab_t0,
     const __nv_bfloat16* __restrict__ w, float eps, int rot, bool split_half)
 {
     // fab [T, rot, 2] is per-channel: out[c] = f.x*n[c] + f.y*n[partner(c)]
+    constexpr int CPL = HEAD_DIM / 32;   // channels per lane
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
-    const int nw = (int)(blockDim.x >> 5), c0 = lane * 4;
-    float wreg[4];
+    const int nw = (int)(blockDim.x >> 5), c0 = lane * CPL;
+    float wreg[CPL];
     #pragma unroll
-    for (int i = 0; i < 4; ++i) wreg[i] = __bfloat162float(w[c0 + i]);
+    for (int i = 0; i < CPL; ++i) wreg[i] = __bfloat162float(w[c0 + i]);
     for (int t = wp; t < len; t += nw) {
         __nv_bfloat16* row = tile + t * ld;
-        float x[4];
+        float x[CPL];
         #pragma unroll
-        for (int i = 0; i < 4; ++i) x[i] = __bfloat162float(row[c0 + i]);
-        float ss = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3];
+        for (int i = 0; i < CPL; ++i) x[i] = __bfloat162float(row[c0 + i]);
+        float ss = x[0] * x[0] + x[1] * x[1];
+        #pragma unroll
+        for (int i = 2; i < CPL; ++i) ss += x[i] * x[i];
         #pragma unroll
         for (int off = 16; off; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
         const float rrms = rsqrtf(ss / (float)HEAD_DIM + eps);
-        float n[4];
+        float n[CPL];
         #pragma unroll
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < CPL; ++i)
             n[i] = __bfloat162float(__float2bfloat16(x[i] * rrms * wreg[i]));
-        float p[4];
+        float p[CPL];
         if (split_half) {
             // Explicit source lane: shfl_xor is only correct for power-of-two
-            // offsets and rot/8 need not be one (H3 rot=96 -> 12).
-            const int poff = rot >> 3;
+            // offsets and a pair's lane distance need not be one (H3 rot=96 -> 12).
+            const int poff = (rot >> 1) / CPL;
             const int src = (c0 < (rot >> 1)) ? lane + poff
                             : (c0 < rot ? lane - poff : lane);
             #pragma unroll
-            for (int i = 0; i < 4; ++i) p[i] = __shfl_sync(0xffffffffu, n[i], src);
+            for (int i = 0; i < CPL; ++i) p[i] = __shfl_sync(0xffffffffu, n[i], src);
         } else {
-            // an interleaved lane holds both channels of its two pairs
+            // an interleaved lane holds both channels of its pairs
             #pragma unroll
-            for (int i = 0; i < 4; ++i) p[i] = n[i ^ 1];
+            for (int i = 0; i < CPL; ++i) p[i] = n[(i ^ 1) % CPL];
         }
-        float out[4];
+        float out[CPL];
         if (c0 < rot) {
             const float* fr = fab_t0 + (int64_t)t * (rot * 2) + c0 * 2;
             #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < CPL; ++i) {
                 const float2 f = *reinterpret_cast<const float2*>(fr + i * 2);
                 out[i] = f.x * n[i] + f.y * p[i];
             }
         } else {
             #pragma unroll
-            for (int i = 0; i < 4; ++i) out[i] = n[i];
+            for (int i = 0; i < CPL; ++i) out[i] = n[i];
         }
         #pragma unroll
-        for (int i = 0; i < 4; ++i) row[c0 + i] = __float2bfloat16(out[i]);
+        for (int i = 0; i < CPL; ++i) row[c0 + i] = __float2bfloat16(out[i]);
     }
 }
 
@@ -306,7 +368,7 @@ __device__ __forceinline__ void mma_bf16(float* d, const uint32_t* a, const uint
 }
 
 // ---- Shared 64-key tile body (exact kernel and token passes) ----
-// Staged K tile (64 x 128 int8) and V^T tile (128 x 64 int8), XOR-swizzled 16-byte
+// Staged K tile (64 x HEAD_DIM int8) and V^T tile (HEAD_DIM x 64 int8), XOR-swizzled 16-byte
 // chunks. One warp owns 16 rows: g = lane >> 2 picks rows g and g + 8, qd = lane & 3
 // the column pair, so every per-row array below is [2].
 
@@ -461,6 +523,21 @@ __device__ __forceinline__ uint32_t pack_bf2(float lo, float hi) {
     return *reinterpret_cast<uint32_t*>(&p);
 }
 
+// Transposed V carriers, [B*H][block][channel][64 keys]: a block's HEAD_DIM channel rows are one run, so a tile
+// copy fetches whole 128 B lines like the K tile's. Offset of (block, channel) within one (b, h).
+__host__ __device__ __forceinline__ int64_t vt_at(int64_t block, int channel) {
+    return (block * HEAD_DIM + channel) * BLOCK;
+}
+
+// Dynamic shared memory past the 48 KB a kernel may take unasked: the head_dim 256 tiles.
+template <typename K>
+__host__ inline void allow_smem(K kernel, size_t bytes) {
+    if (bytes > 48 * 1024 &&
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes) != cudaSuccess)
+        throw std::runtime_error("sol_attn: this device does not give a block the " + std::to_string(bytes)
+                                 + " bytes of shared memory head_dim " + std::to_string(HEAD_DIM) + " needs");
+}
+
 // ---- cp.async ----
 
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
@@ -487,4 +564,5 @@ template <int N> __device__ __forceinline__ void cp_wait() {
 #endif
 }
 
+}  // namespace hd<HEAD_DIM>
 }  // namespace sol

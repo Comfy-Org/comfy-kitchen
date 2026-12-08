@@ -325,10 +325,6 @@ class AsymW4A8Int8Layout(QuantizedLayout):
         codebook, decode_lut = params.codebook, None
         if codebook is not None:
             decode_lut = _w4a8_decode_lut(qdata.device, codebook)
-            # copy_ updates this buffer in place, including between graph replays.
-            # The canonical codebook may be shared by several independent weights.
-            codebook = codebook.to(device=qdata.device, dtype=torch.float32, copy=True,
-                                   memory_format=torch.contiguous_format)
         pack_w4a8_mma_weight_(dest, params.scale)
         params = dataclasses.replace(
             params, scale=params.scale.new_empty(0), mma_packed=True, codebook=codebook, decode_lut=decode_lut
