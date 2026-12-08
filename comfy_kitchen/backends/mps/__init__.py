@@ -104,9 +104,13 @@ def _mlx_fp16_conv3d(
     x_ndhwc = x.contiguous(memory_format=_CL3D).permute(0, 2, 3, 4, 1)
     w_ndhwc = weight.contiguous(memory_format=_CL3D).permute(0, 2, 3, 4, 1)
     b_c = bias.contiguous() if bias is not None else None
+    d_out = (d - kt) // sd + 1
+    h_out = (h - kh) // sh + 1
+    w_out = (w - kw) // sw + 1
+    fuse_residual = residual is not None and residual.shape == (n, c_out, d_out, h_out, w_out)
     r_ndhwc = (
         residual.contiguous(memory_format=_CL3D).permute(0, 2, 3, 4, 1)
-        if residual is not None
+        if fuse_residual
         else None
     )
 
@@ -144,7 +148,10 @@ def _mlx_fp16_conv3d(
 
     mx.eval(y)
     # Zero-copy return as a channels_last_3d MPS tensor.
-    return torch.from_dlpack(y).permute(0, 4, 1, 2, 3)
+    out = torch.from_dlpack(y).permute(0, 4, 1, 2, 3)
+    if residual is not None and not fuse_residual:
+        out = (out + residual).contiguous(memory_format=_CL3D)
+    return out
 
 
 def _torch_folded_conv3d(
@@ -276,10 +283,16 @@ def int8_linear(
     orig_shape = x.shape
     x_2d = x.reshape(-1, k).contiguous()
 
+    scales_safe_for_packed = x_2d.dtype != torch.float16 or not bool(
+        ((weight_scale.abs() > 0) & (weight_scale.abs() < torch.finfo(torch.float16).tiny))
+        .any()
+        .item()
+    )
     if (
         x_2d.dtype in (torch.float16, torch.bfloat16)
         and n % 32 == 0
         and k % 32 == 0
+        and scales_safe_for_packed
         and hasattr(torch, "_weight_int8pack_mm")
     ):
         scales_n = (
@@ -291,10 +304,8 @@ def int8_linear(
         if result.dtype != out_dtype:
             result = result.to(out_dtype)
     else:
-        w_deq = weight.to(dtype=x_2d.dtype) * weight_scale.to(dtype=x_2d.dtype).reshape(-1, 1)
-        result = functional.linear(x_2d, w_deq)
-        if result.dtype != out_dtype:
-            result = result.to(out_dtype)
+        w_deq = weight.float() * weight_scale.reshape(-1, 1)
+        result = functional.linear(x_2d.float(), w_deq).to(out_dtype)
 
     if bias is not None:
         result = result + bias.to(device=result.device, dtype=result.dtype).reshape(1, -1)

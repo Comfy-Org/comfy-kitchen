@@ -131,6 +131,22 @@ class TestMpsFp16Conv3d:
         with pytest.raises(RuntimeError):
             ck.fp16_conv3d(x, w, stride=(0, 1, 1))
 
+    @pytest.mark.parametrize("residual_shape", [(), (10,), (1, 24, 1, 1, 1)])
+    def test_conv3d_broadcast_residual(self, residual_shape):
+        torch.manual_seed(17)
+        x = torch.randn(1, 16, 5, 10, 12, device="mps", dtype=torch.float16).contiguous(
+            memory_format=CL3D
+        )
+        w = torch.randn(24, 16, 3, 3, 3, device="mps", dtype=torch.float16) * 0.05
+        r = torch.randn(residual_shape, device="mps", dtype=torch.float16) * 0.2
+
+        with ck.use_backend("eager"):
+            ref = ck.fp16_conv3d(x, w, None, r)
+
+        got = ck.fp16_conv3d(x, w, None, r)
+        assert got.is_contiguous(memory_format=CL3D)
+        torch.testing.assert_close(got.float(), ref.float(), atol=5e-3, rtol=5e-3)
+
 
 @requires_mps
 class TestMpsInt8Linear:
@@ -232,3 +248,16 @@ class TestMpsInt8Linear:
             convrot_groupsize=64,
         )
         torch.testing.assert_close(got.cpu().float(), ref.float(), atol=5e-3, rtol=5e-3)
+
+    @pytest.mark.parametrize("shape", [(32, 32), (1, 1)])
+    def test_int8_linear_preserves_tiny_fp32_scale_for_fp16(self, shape):
+        n, k = shape
+        x = torch.full((1, k), 1024.0, device="mps", dtype=torch.float16)
+        w = torch.zeros((n, k), device="mps", dtype=torch.int8)
+        w[:, 0] = 127
+        # 7.874e-9 underflows to 0.0 if cast to float16 before multiplication.
+        scale = torch.tensor(1e-6 / 127.0, device="mps", dtype=torch.float32)
+
+        got = ck.int8_linear(x, w, scale, out_dtype=torch.float16)
+        ref = torch.full((1, n), 1024.0 * 1e-6, device="mps", dtype=torch.float16)
+        torch.testing.assert_close(got.float(), ref.float(), atol=1e-4, rtol=1e-2)
