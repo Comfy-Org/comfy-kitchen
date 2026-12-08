@@ -214,6 +214,11 @@ set_property(SOURCE ops/mesh_bvh.hip APPEND PROPERTY COMPILE_OPTIONS -ffp-contra
 set_source_files_properties(ops/gemm_int8.hip PROPERTIES
     COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 
+# Both E2M1 and E4M3 encode signed zero. Preserve its sign through the
+# scale multiplication and the conversion to the requested output dtype.
+set_source_files_properties(ops/dequantize_nvfp4.hip PROPERTIES
+    COMPILE_OPTIONS "-fno-fast-math")
+
 set(CPP_SOURCES
     dlpack_bindings.cpp
     int8_decode_bindings.cpp

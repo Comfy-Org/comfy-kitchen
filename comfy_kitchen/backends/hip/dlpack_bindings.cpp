@@ -407,6 +407,12 @@ void dequantize_nvfp4(nb::ndarray<> input, nb::ndarray<> global_scale, nb::ndarr
     require_dtype(input, 3, 3, kFn, "input");
     require_dtype(block_scales, 3, 3, kFn, "block_scales");
     require_scale(global_scale, kFn);
+    for (const auto* operand : {&input, &global_scale, &block_scales, &output}) {
+        if (operand->device_type() != nb::device::rocm::value ||
+            operand->device_id() != input.device_id()) {
+            throw std::runtime_error("dequantize_nvfp4: all operands must be on the same ROCm device");
+        }
+    }
     if (input.ndim() != 2 || output.ndim() != 2) {
         throw std::runtime_error(std::string(kFn) + ": input and output must be 2-D");
     }
@@ -419,6 +425,15 @@ void dequantize_nvfp4(nb::ndarray<> input, nb::ndarray<> global_scale, nb::ndarr
     // The kernel indexes the 128x4-tiled swizzled scale layout with no bounds of its own.
     const int64_t scale_len = (rows + 127) / 128 * 128 * (((cols / 16) + 3) / 4 * 4);
     require_len(block_scales, scale_len, kFn, "block_scales");
+    if (rows && cols) {
+        require_packed_contiguous(input, kFn, "input");
+        require_packed_contiguous(block_scales, kFn, "block_scales");
+        require_packed_contiguous(output, kFn, "output");
+        // The kernel stores eight output values at a time through an aligned vector.
+        if (reinterpret_cast<uintptr_t>(output.data()) % (8 * output.itemsize()) != 0) {
+            throw std::runtime_error("dequantize_nvfp4: output must be aligned to eight elements");
+        }
+    }
 
     launch_dequantize_nvfp4_kernel(input.data(), global_scale.data(), block_scales.data(),
                                    output.data(), rows, cols, output_dtype_code, hi_first,

@@ -261,6 +261,18 @@ class TestQuantizeNVFP4:
         assert sx.device.type == "cpu"
 
 
+def _reference_dequantize_nvfp4(
+    qx, scale, sx, output_dtype, hi_first=True, *, compute_dtype=torch.float32
+):
+    rows, packed_cols = qx.shape
+    blocks_per_row = packed_cols // 8
+    block_scales = from_blocked(sx, rows, blocks_per_row).to(compute_dtype)
+    decode_scales = block_scales * scale.to(compute_dtype)
+    values = fp4_x2_to_f32(qx, hi_first=hi_first).to(compute_dtype)
+    scaled = values.reshape(rows, blocks_per_row, 16) * decode_scales.unsqueeze(-1)
+    return scaled.reshape(rows, packed_cols * 2).to(output_dtype)
+
+
 class TestDequantizeNVFP4:
     """NVFP4 dequantization tests."""
 
@@ -282,7 +294,7 @@ class TestDequantizeNVFP4:
     ):
         """Test NVFP4 dequantization across all capable backends with accuracy testing."""
         if "eager" not in capable_backends:
-            pytest.skip("Need eager backend as reference")
+            pytest.skip("Need eager backend to quantize the test input")
 
         x = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 4
         scale = torch.max(torch.abs(x)) / (F8_E4M3_MAX * F4_E2M1_MAX)
@@ -292,11 +304,13 @@ class TestDequantizeNVFP4:
         # Quantize with eager
         with ck.use_backend("eager"):
             qx, sx = ck.quantize_nvfp4(x, scale, pad_16x=needs_padding)
-            ref_result = ck.dequantize_nvfp4(qx, scale, sx, output_type=output_dtype)
-            # Unpad if needed
-            ref_result = ref_result[:m, :k]
 
         for backend_name in capable_backends:
+            # Eager multiplies in the output dtype. The kernels scale in FP32 before narrowing.
+            compute_dtype = output_dtype if backend_name == "eager" else torch.float32
+            ref_result = _reference_dequantize_nvfp4(
+                qx, scale, sx, output_dtype, compute_dtype=compute_dtype
+            )[:m, :k]
             with ck.use_backend(backend_name):
                 result = ck.dequantize_nvfp4(qx, scale, sx, output_type=output_dtype)
                 result = result[:m, :k]  # Unpad if needed
@@ -311,7 +325,7 @@ class TestDequantizeNVFP4:
                 rtol=1e-3,
                 atol=1e-2,
                 max_mismatch_ratio=0.05,
-                name=f"dequantized output ({backend_name} vs eager)"
+                name=f"dequantized output ({backend_name} vs reference)"
             )
 
 
@@ -754,12 +768,6 @@ class TestINT8Linear:
 class TestDequantizeNVFP4HIP:
     """HIP decodes NVFP4 with the CUDA backend's arithmetic: e2m1 * (fp32(block_scale) * global_scale)."""
 
-    @staticmethod
-    def _reference(qx, scale, sx, output_dtype, hi_first):
-        rows, cols = qx.shape[0], qx.shape[1] * 2
-        block = from_blocked(sx, rows, cols // 16).float().repeat_interleave(16, dim=1)
-        return (fp4_x2_to_f32(qx, hi_first=hi_first) * (block * scale)).to(output_dtype)
-
     @pytest.mark.parametrize("m,k", [(512, 4096), (3840, 15360), (129, 128)])
     @pytest.mark.parametrize("output_dtype", [torch.float32, torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("hi_first", [True, False])
@@ -771,7 +779,19 @@ class TestDequantizeNVFP4HIP:
             qx, sx = ck.quantize_nvfp4(x, scale, pad_16x=needs_padding, hi_first=hi_first)
         with ck.use_backend("hip"):
             result = ck.dequantize_nvfp4(qx, scale, sx, output_type=output_dtype, hi_first=hi_first)
-        assert torch.equal(result, self._reference(qx, scale, sx, output_dtype, hi_first))
+        expected = _reference_dequantize_nvfp4(qx, scale, sx, output_dtype, hi_first)
+        assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
+
+    @pytest.mark.parametrize("output_dtype", [torch.float32, torch.float16, torch.bfloat16])
+    def test_preserves_signed_zero(self, output_dtype):
+        qx = torch.full((16, 8), 0x28, device="cuda", dtype=torch.uint8)  # +1 and -0
+        scale = torch.tensor(1.0, device="cuda")
+        for block_scale in (0.0, -0.0, 1.0):
+            sx = torch.full((128, 4), block_scale, device="cuda").to(torch.float8_e4m3fn)
+            with ck.use_backend("hip"):
+                result = ck.dequantize_nvfp4(qx, scale, sx, output_type=output_dtype)
+            expected = _reference_dequantize_nvfp4(qx, scale, sx, output_dtype)
+            assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
 
     def test_every_byte_value_unaligned_view(self):
         # All 256 packed bytes, starting at an odd byte offset of the allocation.
@@ -781,7 +801,8 @@ class TestDequantizeNVFP4HIP:
             _, sx = ck.quantize_nvfp4(torch.ones(16, 32, device="cuda", dtype=torch.bfloat16), scale)
         with ck.use_backend("hip"):
             result = ck.dequantize_nvfp4(qx, scale, sx, output_type=torch.float32)
-        assert torch.equal(result, self._reference(qx, scale, sx, torch.float32, True))
+        expected = _reference_dequantize_nvfp4(qx, scale, sx, torch.float32)
+        assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
 
     def test_strided_inputs_match_contiguous(self):
         x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16) * 4

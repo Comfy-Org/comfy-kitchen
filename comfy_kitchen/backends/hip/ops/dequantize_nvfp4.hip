@@ -45,6 +45,9 @@ __forceinline__ __device__ T nvfp4_from_float(float v) {
 
 template <>
 __forceinline__ __device__ __half nvfp4_from_float<__half>(float v) {
+    // Materialize the fp32 product before narrowing. Otherwise clang can emit
+    // v_fma_mix*_f16 with a +0 addend, which changes a -0 product to +0.
+    asm("" : "+v"(v));
     return __float2half(v);
 }
 
@@ -74,7 +77,7 @@ __global__ __launch_bounds__(kNvfp4Threads) void dequantize_nvfp4_kernel(
     const int64_t row = first / num_cols;
     const int64_t col = first % num_cols / 16;
     const float decode_scale =
-        unpack_fp8(block_scales[nvfp4_scale_offset(row, col, blocks_per_row)]) * global_scale[0];
+        fp8_to_float(block_scales[nvfp4_scale_offset(row, col, blocks_per_row)]) * global_scale[0];
 
     const uint8_t* in = input + chunk * (kNvfp4Vals / 2);
     Nvfp4Out<OutputType> out;
