@@ -50,8 +50,8 @@ def _row_major(qdata: torch.Tensor, params) -> torch.Tensor:
     return qdata.view(n // 256, k // 64, 256, 64).transpose(1, 2).reshape(n, k)
 
 
-def _untile_off_gfx12(weight: QuantizedTensor) -> QuantizedTensor:
-    """The weight in row-major order when it is tiled but used off gfx12.
+def _untile_off_gfx12(weight: QuantizedTensor, device: torch.device) -> QuantizedTensor:
+    """The weight in row-major order when it is tiled but the GEMM runs off gfx12.
 
     Only gfx12's big-tile GEMM reads the tiled B order, but the flag survives
     .to() and copy_(). Converting before a backend is chosen also covers devices
@@ -62,7 +62,7 @@ def _untile_off_gfx12(weight: QuantizedTensor) -> QuantizedTensor:
         return weight
     from comfy_kitchen.backends.hip import _ARCH_WMMA_GFX12, _gfx_arch
 
-    if _gfx_arch(weight._qdata.device) in _ARCH_WMMA_GFX12:
+    if _gfx_arch(device) in _ARCH_WMMA_GFX12:
         return weight
     return weight._copy_with(qdata=_row_major(weight._qdata, params),
                              params=dataclasses.replace(params, tiled=False))
@@ -340,7 +340,7 @@ class TensorWiseINT8Layout(QuantizedLayout):
     def linear_input_act(cls, weight: QuantizedTensor, x: torch.Tensor, bias=None,
                          input_act=None, input_act_weight=None, input_act_eps=0.0,
                          residual=None, residual_scale=None):
-        weight = _untile_off_gfx12(weight)
+        weight = _untile_off_gfx12(weight, x.device)
         params = weight._params
         if params.transposed:
             return NotImplemented
@@ -429,7 +429,7 @@ def _handle_int8_linear_tensorwise(qt, args, kwargs):
     if isinstance(input_tensor, QuantizedTensor):
         input_tensor = input_tensor.dequantize()
 
-    weight = _untile_off_gfx12(weight)
+    weight = _untile_off_gfx12(weight, input_tensor.device)
     params = weight._params
     out_dtype = kwargs.get("out_dtype", input_tensor.dtype)
 
@@ -458,7 +458,7 @@ def _handle_int8_mm_tensorwise(qt, args, kwargs):
     if isinstance(input_tensor, QuantizedTensor):
         input_tensor = input_tensor.dequantize()
 
-    weight = _untile_off_gfx12(weight)
+    weight = _untile_off_gfx12(weight, input_tensor.device)
     params = weight._params
     weight_scale = params.scale
     out_dtype = kwargs.get("out_dtype", input_tensor.dtype)
@@ -504,7 +504,7 @@ def _handle_int8_addmm_tensorwise(qt, args, kwargs):
     if isinstance(input_tensor, QuantizedTensor):
         input_tensor = input_tensor.dequantize()
 
-    weight = _untile_off_gfx12(weight)
+    weight = _untile_off_gfx12(weight, input_tensor.device)
     params = weight._params
     weight_scale = params.scale
     out_dtype = kwargs.get("out_dtype", input_tensor.dtype)
