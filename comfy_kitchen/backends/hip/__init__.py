@@ -380,14 +380,14 @@ def dequantize_nvfp4(
     output_type: torch.dtype = torch.bfloat16,
     hi_first: bool = True,
 ) -> torch.Tensor:
-    assert qx.is_contiguous(), "Input tensor must be contiguous"
+    qx = qx.contiguous()
 
     rows, cols_packed = qx.shape
     out = torch.empty((rows, cols_packed * 2), dtype=output_type, device=qx.device)
     _C.dequantize_nvfp4(
         _dl(qx), _dl(_scale_operand(per_tensor_scale, qx.device)),
-        _dl(block_scales.view(torch.uint8)), _dl(out), DTYPE_TO_CODE[output_type], hi_first,
-        _stream(qx),
+        _dl(block_scales.contiguous().view(torch.uint8)), _dl(out), DTYPE_TO_CODE[output_type],
+        hi_first, _stream(qx),
     )
     return out
 

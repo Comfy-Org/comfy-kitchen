@@ -783,6 +783,25 @@ class TestDequantizeNVFP4HIP:
             result = ck.dequantize_nvfp4(qx, scale, sx, output_type=torch.float32)
         assert torch.equal(result, self._reference(qx, scale, sx, torch.float32, True))
 
+    def test_strided_inputs_match_contiguous(self):
+        x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16) * 4
+        scale = (torch.max(torch.abs(x)) / (F8_E4M3_MAX * F4_E2M1_MAX)).to(torch.float32)
+        with ck.use_backend("eager"):
+            qx, sx = ck.quantize_nvfp4(x, scale)
+        with ck.use_backend("hip"):
+            expected = ck.dequantize_nvfp4(qx, scale, sx, output_type=torch.float32)
+            # Same values as qx and sx, stored with a stride of 2.
+            qx_strided = torch.zeros(32, 64, device="cuda", dtype=torch.uint8)
+            qx_strided[:, ::2] = qx
+            sx_strided = torch.zeros(sx.numel() * 2, device="cuda", dtype=torch.uint8)
+            sx_strided[::2] = sx.view(torch.uint8).reshape(-1)
+            sx_strided = sx_strided[::2].view(torch.float8_e4m3fn).reshape(sx.shape)
+            assert not qx_strided[:, ::2].is_contiguous() and not sx_strided.is_contiguous()
+            result = ck.dequantize_nvfp4(
+                qx_strided[:, ::2], scale, sx_strided, output_type=torch.float32
+            )
+        assert torch.equal(result, expected)
+
     def test_rejects_block_scales_too_short_for_the_swizzled_layout(self):
         # 256 rows need two 128-row tiles of block scales; one tile would be read past its end.
         qx = torch.zeros(256, 64, device="cuda", dtype=torch.uint8)
