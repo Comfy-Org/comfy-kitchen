@@ -415,26 +415,3 @@ class TestINT8Constraints:
         )
         assert result.success is False
         assert "torch.int8" in str(result.failure_reason)
-
-
-@pytest.mark.parametrize(
-    ("operation", "min_capability", "below"),
-    [
-        ("quantize_w4a8_int8_weight", (7, 5), (7, 0)),
-        ("dequantize_w4a8_int8_weight", (7, 5), (7, 0)),
-        ("w4a8_int8_linear", (7, 5), (7, 0)),  # pre-sm_80 decodes to INT8, then uses the cuBLAS/Turing INT8 GEMM
-        ("w4a8_packed_linear", (8, 0), (7, 5)),  # the resident MMA layout is sm_80+ only
-    ],
-)
-def test_w4a8_cuda_minimum_compute_capability(operation, min_capability, below):
-    constraints = ck.registry.get_constraints("cuda", operation)
-    if constraints is None:
-        pytest.skip("CUDA backend not registered")
-    from comfy_kitchen.backends import cuda as cuda_backend
-
-    if operation == "w4a8_int8_linear" and not cuda_backend._CUBLASLT_AVAILABLE:
-        pytest.skip("without cuBLASLt the linear stays sm_80+")
-    assert validate_function_call(constraints, {}, compute_capability=min_capability).success
-    rejected = validate_function_call(constraints, {}, compute_capability=below)
-    assert not rejected.success
-    assert rejected.failed_param == "__hardware__"

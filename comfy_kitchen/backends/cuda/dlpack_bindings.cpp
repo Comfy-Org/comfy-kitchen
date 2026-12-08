@@ -2653,7 +2653,7 @@ extern "C" {
         int in_dtype_code,
         bool stochastic,
         uint64_t seed,
-        cudaStream_t stream);
+        cudaStream_t stream, int64_t rotated_first_row);
 
     void launch_pack_w4a8_mma_inplace(
         void* data, const void* scales, void* scratch,
@@ -3752,12 +3752,14 @@ bool quantize_wxa8_convrot_fused(
     nb::ndarray<int8_t, nb::ndim<2>, nb::device::cuda> packed,   // [N, K*bits/8]
     nb::ndarray<uint8_t, nb::ndim<2>, nb::device::cuda> s_rel,   // [N, K/group_size] e4m3 bits
     nb::ndarray<float, nb::ndim<1>, nb::device::cuda> s_channel, // [N]
-    int64_t bits, int64_t group_size, bool stochastic, uint64_t seed, uintptr_t stream_ptr) {
+    int64_t bits, int64_t group_size, bool stochastic, uint64_t seed, uintptr_t stream_ptr, int64_t rotated_first_row) {
     const int64_t N = weight.shape(0);
     const int64_t K = weight.shape(1);
     const int in_code = map_dtype_to_code(weight.dtype());
     if (in_code < 0 || in_code > 2)
         throw std::runtime_error("quantize_wxa8_convrot_fused: weight must be fp32/fp16/bf16");
+    if (rotated_first_row >= 0 && (in_code != 0 || bits == 4))
+        throw std::runtime_error("staged W3/W5/W6 requantization requires FP32");
     if (N <= 0) throw std::runtime_error("quantize_wxa8_convrot_fused: N must be positive");
     const bool codebook_bits = bits == 4 || bits == 3, uniform_bits = bits == 6 || bits == 5;
     if (!((codebook_bits && group_size == 16) || (uniform_bits && (group_size == 16 || group_size == 32 || group_size == 64))))
@@ -3775,7 +3777,7 @@ bool quantize_wxa8_convrot_fused(
     return launch_quantize_wxa8_convrot_fused(
         weight.data(), codebook_bits ? codebook.data() : nullptr, packed.data(), s_rel.data(), s_channel.data(),
         N, K, static_cast<int>(bits), static_cast<int>(group_size), in_code, stochastic, seed,
-        reinterpret_cast<cudaStream_t>(stream_ptr));
+        reinterpret_cast<cudaStream_t>(stream_ptr), rotated_first_row);
 }
 
 void pack_w4a8_mma_inplace(
@@ -5242,7 +5244,14 @@ NB_MODULE(_C, m) {
     m.def("quantize_wxa8_convrot_fused", &quantize_wxa8_convrot_fused,
           "Fused ConvRot + W4A8/W6A8 requant from the raw weight; false -> row too long for shared memory.",
           nb::arg("weight"), nb::arg("codebook"), nb::arg("packed"), nb::arg("s_rel"), nb::arg("s_channel"),
-          nb::arg("bits"), nb::arg("group_size"), nb::arg("stochastic"), nb::arg("seed"), nb::arg("stream_ptr"));
+          nb::arg("bits"), nb::arg("group_size"), nb::arg("stochastic"), nb::arg("seed"), nb::arg("stream_ptr"),
+          nb::arg("rotated_first_row") = -1);
+
+    m.def("quantize_wxa8_rotated_fp32", &quantize_wxa8_convrot_fused,
+          "Requantize contiguous pre-rotated FP32 rows, with the original first row for stochastic rounding.",
+          nb::arg("weight"), nb::arg("codebook"), nb::arg("packed"), nb::arg("s_rel"), nb::arg("s_channel"),
+          nb::arg("bits"), nb::arg("group_size"), nb::arg("stochastic"), nb::arg("seed"), nb::arg("stream_ptr"),
+          nb::arg("rotated_first_row"));
 
     m.def("pack_w4a8_mma_inplace", &pack_w4a8_mma_inplace,
           "In-place backwards slab expansion into tiled codes and interleaved scales",
