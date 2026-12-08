@@ -334,7 +334,7 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 #endif
 }
 
-// Streaming decode GEMM (M <= 8). A warp owns one 16-output tile over
+// Streaming decode GEMM (M <= 16). A warp owns one 16-output tile over
 // `rows` consecutive K records and streams them through a Stages-deep per-warp
 // cp.async ring in shared memory: one record is decoded + MMA'd while Stages-1 are
 // in flight, for the warp's whole life. Register rings can't do this: ptxas gives
@@ -362,14 +362,14 @@ template <int BITS> struct StreamRecord {
     static constexpr int kTableBytes = BITS == 4 ? 4096 : BITS == 3 ? 2048 : 256 * static_cast<int>(sizeof(float));
 };
 
-template <int BITS>
+template <int BITS, int TOKEN_TILES>
 __host__ __device__ constexpr int w4a8_stream_smem_bytes(int rows) {
-    return StreamRecord<BITS>::kTableBytes + 8 * (rows * 32 + 16)
+    return StreamRecord<BITS>::kTableBytes + 8 * TOKEN_TILES * (rows * 32 + 16)
         + kMmaWarps * kStreamStages * StreamRecord<BITS>::kBytes;
 }
 
 
-template <typename OutputT, int BITS>
+template <typename OutputT, int BITS, int TOKEN_TILES>
 __global__ __launch_bounds__(kMmaWarps * 32)
 void w4a8_codebook_mma_stream_kernel(
     const int8_t* __restrict__ x,
@@ -393,7 +393,7 @@ void w4a8_codebook_mma_stream_kernel(
     float* scale_table = reinterpret_cast<float*>(stream_smem);
     uint8_t* xs_s = stream_smem + StreamRecord<BITS>::kTableBytes;
     const int x_stride = rows * 32 + 16;   // +16 keeps the per-token rows off one bank pattern
-    uint8_t* stages = xs_s + 8 * x_stride;
+    uint8_t* stages = xs_s + 8 * TOKEN_TILES * x_stride;
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -443,7 +443,7 @@ void w4a8_codebook_mma_stream_kernel(
     } else {
         scale_table[threadIdx.x] = load_scale<uint8_t>(static_cast<uint8_t>(threadIdx.x));
     }
-    for (int i = threadIdx.x; i < 8 * rows * 2; i += kMmaWarps * 32) {
+    for (int i = threadIdx.x; i < 8 * TOKEN_TILES * rows * 2; i += kMmaWarps * 32) {
         const int token = i / (rows * 2), v = i % (rows * 2);
         uint4 value = make_uint4(0u, 0u, 0u, 0u);
         if (token < M) {
@@ -459,7 +459,7 @@ void w4a8_codebook_mma_stream_kernel(
     const uint8_t* xrow = xs_s + token * x_stride + thread_in_group * 4;
     const uint8_t* rec_codes = my_stages + lane * 8;   // 4-bit: the lane's 8 nibble bytes
     const uint8_t* rec_scales = my_stages + (R - 32) + token * 4;
-    int acc[4] = {};
+    int acc[TOKEN_TILES][4] = {};
 
     auto consume = [&](int stage, int i) {
         const unsigned scales = *reinterpret_cast<const unsigned*>(rec_scales + stage * R);
@@ -471,11 +471,15 @@ void w4a8_codebook_mma_stream_kernel(
             codes.load(my_stages + stage * R, lane);
             decode_record_smem<BITS>(codes, scales, stream_smem, decoded);
         }
-        const unsigned input[2] = {
-            *reinterpret_cast<const unsigned*>(xrow + i * 32),
-            *reinterpret_cast<const unsigned*>(xrow + i * 32 + 16),
-        };
-        mma_m16n8k32_s8(acc, decoded, input);
+        #pragma unroll
+        for (int tile = 0; tile < TOKEN_TILES; ++tile) {
+            const uint8_t* row = xrow + tile * 8 * x_stride + i * 32;
+            const unsigned input[2] = {
+                *reinterpret_cast<const unsigned*>(row),
+                *reinterpret_cast<const unsigned*>(row + 16),
+            };
+            mma_m16n8k32_s8(acc[tile], decoded, input);
+        }
     };
 
     // Record i is consumed once at most S-1 newer groups are pending, then its stage
@@ -501,36 +505,38 @@ void w4a8_codebook_mma_stream_kernel(
         cp_async_commit();
     }
 
-    const int token0 = thread_in_group * 2;
-    const int token1 = token0 + 1;
     const int n_top = output_tile * 16 + token;
     const int n_bottom = n_top + 8;
-    int* ws00 = &workspace[static_cast<int64_t>(token0) * N + n_top];
-    int* ws01 = &workspace[static_cast<int64_t>(token0) * N + n_bottom];
-    int* ws10 = &workspace[static_cast<int64_t>(token1) * N + n_top];
-    int* ws11 = &workspace[static_cast<int64_t>(token1) * N + n_bottom];
     // Residual operands are issued here so they are in flight behind the atomics and
     // fences below instead of on the finishing warp's dependent tail.
-    float r00 = 0.f, r01 = 0.f, r10 = 0.f, r11 = 0.f, rs_top = 0.f, rs_bottom = 0.f;
+    float res[TOKEN_TILES][4] = {};
+    float rs_top = 0.f, rs_bottom = 0.f;
     if (residual) {
         rs_top = static_cast<float>(residual_scale[n_top]);
         rs_bottom = static_cast<float>(residual_scale[n_bottom]);
+    }
+    #pragma unroll
+    for (int tile = 0; tile < TOKEN_TILES; ++tile) {
+        const int token0 = thread_in_group * 2 + tile * 8;
+        const int token1 = token0 + 1;
+        if (residual) {
+            if (token0 < M) {
+                res[tile][0] = static_cast<float>(residual[static_cast<int64_t>(token0) * N + n_top]);
+                res[tile][2] = static_cast<float>(residual[static_cast<int64_t>(token0) * N + n_bottom]);
+            }
+            if (token1 < M) {
+                res[tile][1] = static_cast<float>(residual[static_cast<int64_t>(token1) * N + n_top]);
+                res[tile][3] = static_cast<float>(residual[static_cast<int64_t>(token1) * N + n_bottom]);
+            }
+        }
         if (token0 < M) {
-            r00 = static_cast<float>(residual[static_cast<int64_t>(token0) * N + n_top]);
-            r01 = static_cast<float>(residual[static_cast<int64_t>(token0) * N + n_bottom]);
+            atomicAdd(&workspace[static_cast<int64_t>(token0) * N + n_top], acc[tile][0]);
+            atomicAdd(&workspace[static_cast<int64_t>(token0) * N + n_bottom], acc[tile][2]);
         }
         if (token1 < M) {
-            r10 = static_cast<float>(residual[static_cast<int64_t>(token1) * N + n_top]);
-            r11 = static_cast<float>(residual[static_cast<int64_t>(token1) * N + n_bottom]);
+            atomicAdd(&workspace[static_cast<int64_t>(token1) * N + n_top], acc[tile][1]);
+            atomicAdd(&workspace[static_cast<int64_t>(token1) * N + n_bottom], acc[tile][3]);
         }
-    }
-    if (token0 < M) {
-        atomicAdd(ws00, acc[0]);
-        atomicAdd(ws01, acc[2]);
-    }
-    if (token1 < M) {
-        atomicAdd(ws10, acc[1]);
-        atomicAdd(ws11, acc[3]);
     }
 
     // Publish this warp's adds, then arrive on the tile counter. The lane that sees
@@ -554,13 +560,18 @@ void w4a8_codebook_mma_stream_kernel(
         output[static_cast<int64_t>(tok) * N + n] = store_output<OutputT>(value);
         *ws = 0;
     };
-    if (token0 < M) {
-        finish(ws00, token0, n_top, r00, rs_top);
-        finish(ws01, token0, n_bottom, r01, rs_bottom);
-    }
-    if (token1 < M) {
-        finish(ws10, token1, n_top, r10, rs_top);
-        finish(ws11, token1, n_bottom, r11, rs_bottom);
+    #pragma unroll
+    for (int tile = 0; tile < TOKEN_TILES; ++tile) {
+        const int token0 = thread_in_group * 2 + tile * 8;
+        const int token1 = token0 + 1;
+        if (token0 < M) {
+            finish(&workspace[static_cast<int64_t>(token0) * N + n_top], token0, n_top, res[tile][0], rs_top);
+            finish(&workspace[static_cast<int64_t>(token0) * N + n_bottom], token0, n_bottom, res[tile][2], rs_bottom);
+        }
+        if (token1 < M) {
+            finish(&workspace[static_cast<int64_t>(token1) * N + n_top], token1, n_top, res[tile][1], rs_top);
+            finish(&workspace[static_cast<int64_t>(token1) * N + n_bottom], token1, n_bottom, res[tile][3], rs_bottom);
+        }
     }
     if (lane == 0) counters[output_tile] = 0;
 }
@@ -814,7 +825,7 @@ extern "C" bool launch_w4a8_codebook_mma(
     int out_dtype_code, cudaStream_t stream)
 {
     if (M == 0 || N == 0 || K == 0) return true;
-    if (M > 8 || ((bits == 4 || bits == 3) && !decode_lut && !codebook) || N > std::numeric_limits<int>::max()
+    if (M > 16 || ((bits == 4 || bits == 3) && !decode_lut && !codebook) || N > std::numeric_limits<int>::max()
             || (bits != 3 && bits != 4 && bits != 5 && bits != 6)
             || K > std::numeric_limits<int>::max() || N % 16 != 0
             || G != 16 || K % 256 != 0) {
@@ -830,14 +841,14 @@ extern "C" bool launch_w4a8_codebook_mma(
     }
     const int rows = K % 512 == 0 ? 16 : 8;
     const int splits = static_cast<int>(K) / 32 / rows;
-    auto launch = [&]<int BITS>() {
+    auto launch = [&]<int BITS, int TOKEN_TILES>() {
         constexpr int OutputsPerBlock = kMmaWarps * 16;
         const dim3 grid(
             static_cast<unsigned int>((N + OutputsPerBlock - 1) / OutputsPerBlock),
             static_cast<unsigned int>(splits));
         DISPATCH_FP_DTYPE(out_dtype_code, OutputT, [&] {
-            w4a8_codebook_mma_stream_kernel<OutputT, BITS>
-                <<<grid, kMmaWarps * 32, w4a8_stream_smem_bytes<BITS>(rows), stream>>>(
+            w4a8_codebook_mma_stream_kernel<OutputT, BITS, TOKEN_TILES>
+                <<<grid, kMmaWarps * 32, w4a8_stream_smem_bytes<BITS, TOKEN_TILES>(rows), stream>>>(
                 static_cast<const int8_t*>(xq),
                 static_cast<const int8_t*>(weight),
                 static_cast<const int8_t*>(decode_lut),
@@ -853,7 +864,11 @@ extern "C" bool launch_w4a8_codebook_mma(
                 static_cast<int>(M), static_cast<int>(N), static_cast<int>(K), rows);
         });
     };
-    dispatch_bits(bits, [&](auto tag) { launch.template operator()<decltype(tag)::value>(); });
+    auto dispatch = [&]<int TOKEN_TILES>() {
+        dispatch_bits(bits, [&](auto tag) { launch.template operator()<decltype(tag)::value, TOKEN_TILES>(); });
+    };
+    if (M <= 8) dispatch.template operator()<1>();
+    else dispatch.template operator()<2>();
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) {
         throw std::runtime_error(std::string("W4A8 packed MMA failed: ") + cudaGetErrorString(error));
