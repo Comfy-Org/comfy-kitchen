@@ -352,7 +352,7 @@ The library supports multiple backends:
 
 ### Automatic Backend Selection
 
-When you call a function, the registry selects the best backend by checking **constraints** in priority order. The order depends on the runtime (`hip` → `cuda` → `triton` → `eager` on ROCm builds, `ascend` → `cuda` → `triton` → `eager` otherwise), and `mps` goes first when it is available:
+When you call a function, the registry selects the best backend by checking **constraints** in priority order. The order depends on the runtime (`hip` → `cuda` → `triton` → `eager` on ROCm builds, `ascend` → `cuda` → `tilelang` → `triton` → `eager` otherwise), and `mps` goes first when it is available:
 
 ```python
 # Backend is selected automatically based on input constraints
