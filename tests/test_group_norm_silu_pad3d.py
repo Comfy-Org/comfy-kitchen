@@ -99,7 +99,9 @@ class TestGroupNormSiluPad3d:
         if not cuda_available:
             pytest.skip("CUDA required")
         x = torch.randn(1, 64, 3, 8, 8, dtype=torch.float16, device="cuda")
-        for backend in ("cuda", "eager"):
+        backends = ck.list_backends()
+        gpu = [name for name in ("cuda", "hip") if backends.get(name, {}).get("available", False)]
+        for backend in (*gpu, "eager"):
             for kwargs in ({}, {"out": torch.empty_like(x)}):
                 with ck.use_backend(backend), pytest.raises(ValueError, match="non-negative"):
                     ck.group_norm_silu_pad3d(x, None, None, 1, 0.0, (0, 0, 0, 0, -1), silu=False, **kwargs)
