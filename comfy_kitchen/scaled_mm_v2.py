@@ -95,7 +95,8 @@ def _hip_fp8_gemm(
     ):
         return None
 
-    return hip.scaled_mm_fp8(input, weight, scale_a, scale_b, bias, out_dtype)
+    return hip._op_scaled_mm_fp8(
+        input, weight, scale_a, scale_b, bias, hip.DTYPE_TO_CODE[out_dtype])
 
 
 def scaled_mm_v2(

@@ -502,6 +502,26 @@ def scaled_mm_fp8(
     return out
 
 
+# scaled_mm_v2 reaches the fp8 kernel outside the registry's custom ops; this op
+# keeps that call traceable under torch.compile instead of failing on fake tensors.
+@torch.library.custom_op("comfy_kitchen::hip_scaled_mm_fp8", mutates_args=())
+def _op_scaled_mm_fp8(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    bias: torch.Tensor | None,
+    output_dtype_code: int,
+) -> torch.Tensor:
+    return scaled_mm_fp8(a, b, scale_a, scale_b, bias, DTYPE_CODE_TO_DTYPE[output_dtype_code])
+
+
+@_op_scaled_mm_fp8.register_fake
+def _op_scaled_mm_fp8_fake(a, b, scale_a, scale_b, bias, output_dtype_code):
+    return torch.empty(
+        (a.shape[0], b.shape[1]), dtype=DTYPE_CODE_TO_DTYPE[output_dtype_code], device=a.device)
+
+
 # ---------------------------------------------------------------------------
 # INT8 quantization + GEMM (v_wmma_i32_16x16x16_iu8)
 # ---------------------------------------------------------------------------
