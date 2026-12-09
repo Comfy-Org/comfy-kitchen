@@ -1473,3 +1473,189 @@ def use_backend(name: str):
             result = comfy_kitchen.quantize_per_tensor_fp8(x, scale)
     """
     return registry.use_backend(name)
+
+
+# =============================================================================
+# Fused LLM / MoE / KV-Cache NVRTC Operations
+# =============================================================================
+
+
+def moe_prologue_fused(
+    x: torch.Tensor,
+    rms_w: torch.Tensor,
+    router_logits: torch.Tensor,
+    *,
+    top_k: int = 8,
+    eps: float = 1e-6,
+    quant_format: str = "W4A8",
+    nvfp4_global_scale: float = 1.0,
+) -> dict[str, torch.Tensor]:
+    """Fused RMSNorm + router top-K + activation quantization for MoE layers."""
+    kwargs = {
+        "x": x,
+        "rms_w": rms_w,
+        "router_logits": router_logits,
+        "top_k": top_k,
+        "eps": eps,
+        "quant_format": quant_format,
+        "nvfp4_global_scale": nvfp4_global_scale,
+    }
+    impl = registry.get_implementation("moe_prologue_fused", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def moe_swiglu_quant_fused(
+    gate_up: torch.Tensor,
+    *,
+    quant_format: str = "W4A8",
+    nvfp4_global_scale: float = 1.0,
+    m_tokens: int | None = None,
+    top_k: int = 8,
+    topk_ids: torch.Tensor | None = None,
+    topk_w: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    """Fused SwiGLU + activation quantization for MoE expert intermediates."""
+    kwargs = {
+        "gate_up": gate_up,
+        "quant_format": quant_format,
+        "nvfp4_global_scale": nvfp4_global_scale,
+        "m_tokens": m_tokens,
+        "top_k": top_k,
+        "topk_ids": topk_ids,
+        "topk_w": topk_w,
+    }
+    impl = registry.get_implementation("moe_swiglu_quant_fused", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def moe_epilogue_scatter_fused(
+    down_out: torch.Tensor,
+    down_scale: torch.Tensor,
+    topk_w: torch.Tensor,
+    *,
+    shared_out: torch.Tensor | None = None,
+    quant_format: str = "W4A8",
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Weighted MoE expert combine with optional shared-expert residual."""
+    kwargs = {
+        "down_out": down_out,
+        "down_scale": down_scale,
+        "topk_w": topk_w,
+        "shared_out": shared_out,
+        "quant_format": quant_format,
+        "out": out,
+    }
+    impl = registry.get_implementation("moe_epilogue_scatter_fused", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def kv_int8_quantize(
+    kv: torch.Tensor,
+    *,
+    group_size: int = 64,
+    finite_fp16_clamp: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-group-64 finite-fp16 clamped INT8 KV-cache quantizer."""
+    kwargs = {
+        "kv": kv,
+        "group_size": group_size,
+        "finite_fp16_clamp": finite_fp16_clamp,
+    }
+    impl = registry.get_implementation("kv_int8_quantize", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def kv_int8_dequantize(
+    q: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    group_size: int = 64,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Per-group-64 INT8 KV-cache dequantizer."""
+    kwargs = {
+        "q": q,
+        "scale": scale,
+        "group_size": group_size,
+        "out_dtype": out_dtype,
+    }
+    impl = registry.get_implementation("kv_int8_dequantize", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def router_padded_f32(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    phase: str = "decode",
+) -> torch.Tensor:
+    """Padded FP32 router GEMM (N=264 prefill / N=272 decode)."""
+    kwargs = {"hidden": hidden, "weight": weight, "phase": phase}
+    impl = registry.get_implementation("router_padded_f32", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def gdn_norm_gated(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Sigmoid-gated GDN RMSNorm: rmsnorm(x) * weight * sigmoid(gate)."""
+    kwargs = {"x": x, "gate": gate, "weight": weight, "eps": eps}
+    impl = registry.get_implementation("gdn_norm_gated", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def exact_int8_lm_head(
+    hidden: torch.Tensor,
+    weight_i8: torch.Tensor,
+    weight_scales: torch.Tensor,
+    *,
+    rescore_weights: torch.Tensor | None = None,
+    row_err_l2: torch.Tensor | None = None,
+    shortlist_k: int = 0,
+) -> torch.Tensor:
+    """Exact-INT8 lm_head scorer with optional Cauchy-Schwarz or top-K shortlist rescore."""
+    kwargs = {
+        "hidden": hidden,
+        "weight_i8": weight_i8,
+        "weight_scales": weight_scales,
+        "rescore_weights": rescore_weights,
+        "row_err_l2": row_err_l2,
+        "shortlist_k": shortlist_k,
+    }
+    impl = registry.get_implementation("exact_int8_lm_head", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def rmsnorm_f32(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """IEEE-exact FP32 RMSNorm."""
+    kwargs = {"x": x, "weight": weight, "eps": eps}
+    impl = registry.get_implementation("rmsnorm_f32", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def swiglu_residual_f32(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    residual_scale: float = 0.01,
+) -> torch.Tensor:
+    """Fused SwiGLU with scaled residual add."""
+    kwargs = {
+        "gate": gate,
+        "up": up,
+        "residual": residual,
+        "residual_scale": residual_scale,
+    }
+    impl = registry.get_implementation("swiglu_residual_f32", kwargs=kwargs)
+    return impl(**kwargs)
