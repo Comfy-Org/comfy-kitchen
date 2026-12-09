@@ -105,6 +105,7 @@ _sync_registry()
 
 # Auto-register NVRTC kernel modules.
 from . import llm_moe_kernels as _llm_moe_kernels  # noqa: E402, F401
+from . import sub4_dcc_kernels as _sub4_dcc_kernels  # noqa: E402, F401
 
 __all__ = [
     "NvrtcModuleRuntime",

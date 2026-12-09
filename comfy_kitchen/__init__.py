@@ -1659,3 +1659,79 @@ def swiglu_residual_f32(
     }
     impl = registry.get_implementation("swiglu_residual_f32", kwargs=kwargs)
     return impl(**kwargs)
+
+
+# =============================================================================
+# Optional Sub-4-Bit & DCC Codec NVRTC Operations
+# =============================================================================
+
+
+def zplane_bf16_gemv(
+    x: torch.Tensor,
+    hi12: torch.Tensor,
+    lo4: torch.Tensor,
+) -> torch.Tensor:
+    """12+4 bit-exact lossless BF16 DCC GEMV."""
+    kwargs = {"x": x, "hi12": hi12, "lo4": lo4}
+    impl = registry.get_implementation("zplane_bf16_gemv", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def e5m2_dcc_gemv(
+    x: torch.Tensor,
+    hi6: torch.Tensor,
+    lo2: torch.Tensor,
+    *,
+    row_scales: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """6+2 E5M2 DCC GEMV."""
+    kwargs = {"x": x, "hi6": hi6, "lo2": lo2, "row_scales": row_scales}
+    impl = registry.get_implementation("e5m2_dcc_gemv", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def e2m1_shift_unpack(
+    w_packed: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    group_size: int = 16,
+) -> torch.Tensor:
+    """Zero-I2F E2M1 FP4 shift-unpack to dense FP32."""
+    kwargs = {"w_packed": w_packed, "scales": scales, "group_size": group_size}
+    impl = registry.get_implementation("e2m1_shift_unpack", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def e2m1_gemv(
+    x: torch.Tensor,
+    w_packed: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    group_size: int = 16,
+) -> torch.Tensor:
+    """Zero-I2F E2M1 FP4 fused shift-unpack GEMV."""
+    kwargs = {"x": x, "w_packed": w_packed, "scales": scales, "group_size": group_size}
+    impl = registry.get_implementation("e2m1_gemv", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def llvq_tetra48_gemv(
+    x: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    codebook: torch.Tensor,
+) -> torch.Tensor:
+    """48-centroid lattice vector quantization GEMV."""
+    kwargs = {"x": x, "codes": codes, "scales": scales, "codebook": codebook}
+    impl = registry.get_implementation("llvq_tetra48_gemv", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def st16x256_trellis_gemv(
+    x: torch.Tensor,
+    tiles: torch.Tensor,
+) -> torch.Tensor:
+    """Contiguous st16x256 trellis super-tile GEMV."""
+    kwargs = {"x": x, "tiles": tiles}
+    impl = registry.get_implementation("st16x256_trellis_gemv", kwargs=kwargs)
+    return impl(**kwargs)
