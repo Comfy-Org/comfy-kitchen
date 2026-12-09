@@ -33,6 +33,19 @@ class TensorCoreNVFP4Layout(QuantizedLayout):
 
     MIN_SM_VERSION = (10, 0)
 
+    @classmethod
+    def supports_fast_matmul(cls) -> bool:
+        """Whether a fused NVFP4 GEMM exists on this device.
+
+        ROCm reports a gfx-shaped capability through torch.cuda, so the base
+        MIN_SM_VERSION check would accept parts -- and builds without the HIP
+        extension -- where no fused GEMM exists. Ask the same per-device gate
+        the handlers use there; on CUDA the upstream check still decides.
+        """
+        if getattr(torch.version, "hip", None) is not None:
+            return nvfp4_mm_has_fast_path("cuda")
+        return super().supports_fast_matmul()
+
     @dataclass(frozen=True)
     class Params(BaseLayoutParams):
         """NVFP4 layout parameters.
@@ -209,10 +222,10 @@ def _handle_nvfp4_mm(qt, args, kwargs):
 
     # The fused scaled GEMM this dispatches to does not exist on every part torch
     # reports as "cuda": PyTorch's own _scaled_mm is SM100-only for NVFP4, while
-    # this fork's HIP backend has a WMMA kernel for it on any part with matrix
-    # cores. Decline here rather than let the try/except below catch it: under
-    # torch.compile the custom op is traced into the graph, so the exception would
-    # escape instead (see nvfp4_mm_has_fast_path).
+    # this fork's HIP backend has a WMMA kernel on matrix-core parts and a VALU
+    # GEMV/tile on gfx103x. Decline here rather than let the try/except below
+    # catch it: under torch.compile the custom op is traced into the graph, so the
+    # exception would escape instead (see nvfp4_mm_has_fast_path).
     if not nvfp4_mm_has_fast_path(a._qdata.device.type):
         logger.debug("NVFP4 mm: no fused scaled GEMM here, falling back to dequantize")
         return torch.mm(*dequantize_args(args))
@@ -263,6 +276,10 @@ def _handle_nvfp4_addmm(qt, args, kwargs):
     if (
         not kwargs
         and all(isinstance(t, QuantizedTensor) and t._layout_cls == "TensorCoreNVFP4Layout" for t in (a, b))
+        # The isinstance check above has to come first: it is what makes _qdata safe
+        # to read. F.linear with a bias decomposes to this handler, so without the
+        # gate the common linear call would bypass the one in _handle_nvfp4_linear.
+        and nvfp4_mm_has_fast_path(a._qdata.device.type)
         and not isinstance(bias, QuantizedTensor)
         and a.ndim == b.ndim == 2
         and not a._params.transposed and b._params.transposed

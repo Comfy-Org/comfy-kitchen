@@ -30,7 +30,11 @@ constexpr int BK = kBlock;  // keys per routed block
 constexpr int NWAVE = BQ / 16, kThreads = NWAVE * 32;
 constexpr int DT = HD / 16;  // contraction tiles for S = K Q^T
 constexpr int KT = BK / 16;  // score key tiles
-constexpr int NT = HD / 16;  // output channel tiles
+// At 256 a full row of output accumulators spills: the grid's z halves split the channels, each
+// recomputing the scores (identical, so m and l agree) for its own 128.
+constexpr int kSplit = HD > 128 ? 2 : 1;
+constexpr int HO = HD / kSplit;  // output channels per workgroup
+constexpr int NT = HO / 16;      // output channel tiles
 
 #if defined(COMFY_MMA_GFX11)
 constexpr int kLdsPad = 16;
@@ -64,12 +68,12 @@ __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
     const uint32_t* __restrict__ sum_bits,  // [B*H,NQ,ceil(NTB/32)] unrouted blocks per query block
     int NPAD) {
     __shared__ __attribute__((aligned(16))) int8_t sK[BK * kStrideK];
-    __shared__ __attribute__((aligned(16))) int8_t sVt[HD * kStrideV];
+    __shared__ __attribute__((aligned(16))) int8_t sVt[HO * kStrideV];
     __shared__ float2 sKsb[BK];
 
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     const int r = frag_row(lane);
-    const int q_block = blockIdx.x, bh = blockIdx.y;
+    const int q_block = blockIdx.x, bh = blockIdx.y, c0 = blockIdx.z * HO;
     const int batch = bh / H, head = bh % H;
     const int64_t bh_base = static_cast<int64_t>(batch) * T * H * HD + static_cast<int64_t>(head) * HD;
     const int64_t bh_s = static_cast<int64_t>(batch) * T * H + head;
@@ -97,7 +101,7 @@ __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
     // resume route's state: one (o, m, l) per (b, h, query block)
     float o_acc[NT][8];
     {
-        const __bf16* orow = o_part + qb_s * HD;
+        const __bf16* orow = o_part + qb_s * HD + c0;
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) load_o_tile<__bf16>(orow, nt * 16, o_acc[nt], lane);
     }
@@ -179,10 +183,10 @@ __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
             *reinterpret_cast<uint2*>(sK + p * kStrideK + c8) =
                 *reinterpret_cast<const uint2*>(ki + kd_base + (k0 + p) * HD + c8);
         }
-        for (int idx = tid; idx < HD * (BK / 8); idx += kThreads) {
+        for (int idx = tid; idx < HO * (BK / 8); idx += kThreads) {
             const int c = idx / (BK / 8), part = (idx % (BK / 8)) * 8;
             *reinterpret_cast<uint2*>(sVt + c * kStrideV + part) = *reinterpret_cast<const uint2*>(
-                vT + vT_base + vt_at(my_idx[kb], c) + part);
+                vT + vT_base + vt_at(my_idx[kb], c0 + c) + part);
         }
         for (int idx = tid; idx < BK; idx += kThreads) sKsb[idx] = ksb[kp_base + k0 + idx];
         __syncthreads();
@@ -214,12 +218,12 @@ __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
             }
             // V^T wants keys contiguous per channel, so an arbitrary token set has
             // to come from the row-major copy and be scattered byte by byte
-            for (int idx = tid; idx < (HD / 16) * BK; idx += kThreads) {
+            for (int idx = tid; idx < (HO / 16) * BK; idx += kThreads) {
                 const int c16 = (idx / BK) * 16, p = idx % BK;
                 __attribute__((aligned(16))) int8_t raw[16] = {0};
                 if (p < nvalid) {
                     *reinterpret_cast<uint4*>(raw) = *reinterpret_cast<const uint4*>(
-                        vRow + (static_cast<int64_t>(bh) * Tp + my_tok[ti * BK + p]) * HD + c16);
+                        vRow + (static_cast<int64_t>(bh) * Tp + my_tok[ti * BK + p]) * HD + c0 + c16);
                 }
 #pragma unroll
                 for (int i = 0; i < 16; ++i) sVt[(c16 + i) * kStrideV + p] = raw[i];
@@ -243,10 +247,10 @@ __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
                 *reinterpret_cast<uint2*>(sK + p * kStrideK + c8) = *reinterpret_cast<const uint2*>(
                     sum_k + (static_cast<int64_t>(bh) * NPAD + base + p) * HD + c8);
             }
-            for (int idx = tid; idx < HD * (BK / 8); idx += kThreads) {
+            for (int idx = tid; idx < HO * (BK / 8); idx += kThreads) {
                 const int c = idx / (BK / 8), part = (idx % (BK / 8)) * 8;
                 *reinterpret_cast<uint2*>(sVt + c * kStrideV + part) = *reinterpret_cast<const uint2*>(
-                    sum_vT + (static_cast<int64_t>(bh) * HD + c) * NPAD + base + part);
+                    sum_vT + (static_cast<int64_t>(bh) * HD + c0 + c) * NPAD + base + part);
             }
             for (int idx = tid; idx < BK; idx += kThreads) {
                 sKsb[idx] = (((idx < 32 ? w0 : w1) >> (idx & 31)) & 1u)
@@ -262,13 +266,14 @@ __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
     // l is zero only when a row got no mass from either branch; zeros are right there
     const float inv = 1.f / fmaxf(l_r, 1e-30f);
     const int o_row = ORDERED ? ord[static_cast<int64_t>(bh) * T + q_row] : q_row;
-    TOut* orow = out + bh_base + static_cast<int64_t>(o_row) * H * HD;
+    if (o_row < 0) return;   // an empty slot of the order
+    TOut* orow = out + bh_base + static_cast<int64_t>(o_row) * H * HD + c0;
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
         float vals[8];
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            vals[e] = o_acc[nt][e] * inv * vsc[vsc_base + nt * 16 + acc_row(lane, e)];
+            vals[e] = o_acc[nt][e] * inv * vsc[vsc_base + c0 + nt * 16 + acc_row(lane, e)];
         }
         store_o_tile<TOut>(orow, nt * 16, vals, lane);
     }
@@ -287,7 +292,7 @@ void launch_sol_exact(const void* qi, const void* qs, const void* ki, const void
                       int elem, hipStream_t stream, const void* ord, const void* q_ord,
                       const void* sum_k, const void* sum_sb, const void* sum_vT,
                       const void* sum_bits, int NPAD) {
-    dim3 grid(NQ, B * H);
+    dim3 grid(NQ, B * H, kSplit);
 #define SOLX_LAUNCH(TOut, ORD)                                                               \
     sol_exact_kernel<TOut, ORD><<<grid, kThreads, 0, stream>>>(                              \
         static_cast<const int8_t*>(qi), static_cast<const float*>(qs),                       \

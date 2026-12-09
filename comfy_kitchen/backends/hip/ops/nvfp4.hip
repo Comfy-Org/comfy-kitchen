@@ -265,57 +265,6 @@ __global__ __launch_bounds__(kThreadsQuant) void quantize_nvfp4_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Dequantize
-// ---------------------------------------------------------------------------
-
-// One 16-element block per lane: a lane covers one packed uint2 (8 bytes), so a
-// wave covers 32 whole blocks. Not a uint4 -- 16 bytes is two blocks, and the
-// block's single scale would then be applied to both. And one thread per block,
-// not four as in the quantizer: there the block's absmax spans four lanes, here
-// there is nothing to reduce.
-template <typename OType, bool HI_FIRST>
-__global__ __launch_bounds__(kThreadsQuant) void dequantize_nvfp4_kernel(
-    const uint8_t* __restrict__ in, const float* __restrict__ global_scale,
-    const uint8_t* __restrict__ block_scales, OType* __restrict__ out, int rows,
-    int cols) {
-
-    __shared__ float lut[kE2m1LutSize];
-    e2m1_init_lut(lut, threadIdx.x);
-    __syncthreads();
-
-    const int group = blockIdx.x * kThreadsQuant + static_cast<int>(threadIdx.x);
-
-    const int blocks_per_row = cols / kNvfp4Block;
-    const int row = group / blocks_per_row;
-    const int col_block = group - row * blocks_per_row;
-    if (row >= rows) return;
-
-    const uint8_t scale_fp8 =
-        block_scales[nvfp4_scale_offset(row, col_block, blocks_per_row)];
-    const float gs = global_scale[0];
-    const float bs = fp8_to_float(scale_fp8);
-
-    const int col0 = col_block * kNvfp4Block;
-    const uint2 packed = *reinterpret_cast<const uint2*>(
-        in + static_cast<int64_t>(row) * (cols / 2) + col0 / 2);
-
-    float v[16];
-    e2m1x8_to_f32_lut<HI_FIRST>(packed, lut, v);
-
-    // Two multiplies, value by block scale then by global, in that order: that is
-    // the expression triton/quantization.py:597 evaluates, and it is the one whose
-    // rounding this backend is replacing. Folding them into one product first --
-    // v * (bs * gs) -- moves ~1e-4 of bf16 elements onto the other side of their
-    // rounding boundary. eager differs again (it casts both scales to the output
-    // dtype and multiplies there), so the three implementations are not bit-equal
-    // to each other; matching triton is what leaves this op's numbers on this
-    // platform unchanged.
-    OType* dst = out + static_cast<int64_t>(row) * cols + col0;
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) dst[i] = static_cast<OType>(v[i] * bs * gs);
-}
-
-// ---------------------------------------------------------------------------
 // Scaled GEMM: fp16 WMMA
 // ---------------------------------------------------------------------------
 
@@ -746,46 +695,6 @@ extern "C" void launch_quantize_nvfp4_kernel(
         throw std::runtime_error("quantize_nvfp4: unsupported input dtype");
     }
 #undef CK_NVFP4_QUANT_LAUNCH
-}
-
-extern "C" void launch_dequantize_nvfp4_kernel(
-    const void* in, const void* global_scale, const void* block_scales, void* out, int rows,
-    int cols, int output_dtype_code, bool hi_first, hipStream_t stream) {
-
-    using namespace comfy::hip_backend;
-
-    if (rows == 0 || cols == 0) {
-        return;
-    }
-    if (cols % kNvfp4Block != 0) {
-        throw std::runtime_error("dequantize_nvfp4: cols=" + std::to_string(cols) +
-                                 " must be a multiple of 16");
-    }
-
-    dim3 block(kThreadsQuant);
-    // One thread per 16-element block, so a block of threads covers kThreadsQuant
-    // of them. (The quantizer above is the opposite: four threads per block, to
-    // reduce the absmax, so it covers kThreadsQuant/4.)
-    dim3 grid((rows * (cols / kNvfp4Block) + kThreadsQuant - 1) / kThreadsQuant);
-
-#define CK_NVFP4_DEQUANT_LAUNCH(T, HF)                                                         \
-    dequantize_nvfp4_kernel<T, HF><<<grid, block, 0, stream>>>(                               \
-        static_cast<const uint8_t*>(in), static_cast<const float*>(global_scale),              \
-        static_cast<const uint8_t*>(block_scales), static_cast<T*>(out), rows, cols)
-
-    if (output_dtype_code == kF32) {
-        if (hi_first) { CK_NVFP4_DEQUANT_LAUNCH(float, true); }
-        else { CK_NVFP4_DEQUANT_LAUNCH(float, false); }
-    } else if (output_dtype_code == kF16) {
-        if (hi_first) { CK_NVFP4_DEQUANT_LAUNCH(__half, true); }
-        else { CK_NVFP4_DEQUANT_LAUNCH(__half, false); }
-    } else if (output_dtype_code == kBF16) {
-        if (hi_first) { CK_NVFP4_DEQUANT_LAUNCH(__bf16, true); }
-        else { CK_NVFP4_DEQUANT_LAUNCH(__bf16, false); }
-    } else {
-        throw std::runtime_error("dequantize_nvfp4: unsupported output dtype");
-    }
-#undef CK_NVFP4_DEQUANT_LAUNCH
 }
 
 extern "C" void launch_scaled_mm_nvfp4_kernel(

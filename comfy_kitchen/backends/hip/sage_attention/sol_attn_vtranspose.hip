@@ -16,6 +16,8 @@ namespace {
 
 constexpr int HD = kHeadDim;
 constexpr int kThreads = 256;
+// tokens per workgroup: a multiple of 64, and HD 256's rows fit LDS at 128
+constexpr int kTT = HD > 128 ? 128 : 256;
 constexpr int kLdsPad = HD + 16;  // must be a multiple of 16: phase 1 writes 16 bytes
 
 template <int TT, typename E>
@@ -34,8 +36,8 @@ __global__ __launch_bounds__(kThreads) void vquant_transpose(const E* __restrict
     for (int idx = threadIdx.x; idx < TT * (HD / 16); idx += kThreads) {
         const int t = idx / (HD / 16), c16 = (idx % (HD / 16)) * 16;
         __attribute__((aligned(16))) int8_t out[16];
-        if (t0 + t < T) {
-            const int64_t row = ord ? ord[static_cast<int64_t>(bh) * T + t0 + t] : t0 + t;
+        const int64_t row = t0 + t >= T ? -1 : ord ? ord[static_cast<int64_t>(bh) * T + t0 + t] : t0 + t;
+        if (row >= 0) {   // -1: past the end or an empty slot of the order
             const E* src = v + batch * sb + row * st + head * sh + c16;
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
@@ -88,14 +90,14 @@ using namespace comfy::hip_backend::sol;
 void launch_sol_vtranspose(const void* v, const void* vsc, void* vT, void* vRow, int B, int T,
                            int Tp, int H, int64_t sb, int64_t st, int64_t sh, int elem,
                            hipStream_t stream, const void* ord) {
-    dim3 grid((T + 255) / 256, B * H);
+    dim3 grid((T + kTT - 1) / kTT, B * H);
     if (elem == kSolFp16) {
-        vquant_transpose<256, _Float16><<<grid, kThreads, 0, stream>>>(
+        vquant_transpose<kTT, _Float16><<<grid, kThreads, 0, stream>>>(
             static_cast<const _Float16*>(v), static_cast<const float*>(vsc),
             static_cast<int8_t*>(vT), static_cast<int8_t*>(vRow), T, Tp, H, sb, st, sh,
             static_cast<const int32_t*>(ord));
     } else {
-        vquant_transpose<256, __bf16><<<grid, kThreads, 0, stream>>>(
+        vquant_transpose<kTT, __bf16><<<grid, kThreads, 0, stream>>>(
             static_cast<const __bf16*>(v), static_cast<const float*>(vsc),
             static_cast<int8_t*>(vT), static_cast<int8_t*>(vRow), T, Tp, H, sb, st, sh,
             static_cast<const int32_t*>(ord));

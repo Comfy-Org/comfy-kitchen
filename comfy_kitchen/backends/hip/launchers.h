@@ -256,8 +256,9 @@ void launch_quantize_nvfp4_kernel(const void* x, const void* global_scale, void*
 // The inverse: in is rows x cols/2 uint8, block_scales the same blocked e4m3
 // buffer, out is rows x cols in output_dtype_code 0/1/2.
 void launch_dequantize_nvfp4_kernel(const void* in, const void* global_scale,
-                                    const void* block_scales, void* out, int rows, int cols,
-                                    int output_dtype_code, bool hi_first, hipStream_t stream);
+                                    const void* block_scales, void* out, int64_t rows,
+                                    int64_t cols, int output_dtype_code, bool hi_first,
+                                    hipStream_t stream);
 
 // out[M, N] = (a[M, K] @ b[N, K]^T) with each operand's block scales folded in,
 // scaled by tsa[0] * tsb[0] and offset by bias[col]. K must be a multiple of 32.
@@ -310,11 +311,15 @@ void launch_sol_attn_core(void* workspace, void* out, const void* vscale, void* 
 void launch_sol_attn(const void* q, const void* k, const void* v, void* out, void* workspace,
                      int batch, int seq_len, int key_len, int num_heads, int head_dim, int elem,
                      float tau, float scale,
-                     const void* key_bias, const void* blen, int tail,
+                     const void* key_bias, const void* blen, int tail, int route,
                      int sink_start, int sink_end, int sink_q_start, int sink_q_end, int q_offset,
                      int64_t qs_b,
                      int64_t qs_t, int64_t qs_h, int64_t ks_b, int64_t ks_t, int64_t ks_h,
                      int64_t vs_b, int64_t vs_t, int64_t vs_h, int n_tok, hipStream_t stream,
                      const void* order, int topk_count);
+void launch_vsa2_router(const void* q, const void* k, const void* rows, const void* order,
+                        const void* start, const void* live, void* means, void* scores, int B,
+                        int T, int H, int prefix_rows, int NV, float scale_log2, int elem,
+                        hipStream_t stream);
 
 }  // extern "C"

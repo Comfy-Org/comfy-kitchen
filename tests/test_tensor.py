@@ -976,6 +976,31 @@ class TestFP8ViewOperations:
 class TestNVFP4LinearOperations:
     """Tests for NVFP4 linear and matmul operations."""
 
+    @pytest.mark.skipif(
+        torch.version.hip is None or nvfp4_mm_has_fast_path("cuda"),
+        reason="ROCm fallback only on parts without a fused NVFP4 GEMM",
+    )
+    def test_rocm_uses_dequantized_matmul(self, monkeypatch):
+        assert not nvfp4_mm_has_fast_path("cuda")
+        x = torch.randn(19, 64, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(32, device="cuda", dtype=x.dtype)
+        with comfy_kitchen.use_backend("eager"):
+            xq = QuantizedTensor.from_float(x, "TensorCoreNVFP4Layout")
+            wq = QuantizedTensor.from_float(w, "TensorCoreNVFP4Layout")
+        xd, wd = xq.dequantize(), wq.dequantize()
+
+        def unexpected_scaled_mm(*args, **kwargs):
+            pytest.fail("ROCm attempted an NVIDIA block-scaled matmul")
+
+        monkeypatch.setattr(comfy_kitchen, "scaled_mm_nvfp4", unexpected_scaled_mm)
+        assert torch.equal(torch.mm(xq, wq.t()), torch.mm(xd, wd.t()))
+        assert torch.equal(torch.addmm(bias, xq, wq.t()), torch.addmm(bias, xd, wd.t()))
+        expected = torch.nn.functional.linear(xd, wd, bias)
+        assert torch.equal(torch.nn.functional.linear(xq, wq, bias), expected)
+        compiled = torch.compile(torch.nn.functional.linear, fullgraph=True)
+        torch.testing.assert_close(compiled(xq, wq, bias), expected)
+
     def test_nvfp4_linear_both_quantized(self):
         """Test NVFP4 linear with both input and weight quantized."""
         if not TensorCoreNVFP4Layout.supports_fast_matmul():
@@ -1475,6 +1500,32 @@ class TestNVFP4LinearOperations:
             # True against False is the intended answer rather than a leak.
             assert nvfp4_mm_has_fast_path("cuda") is True
             assert quantized_mm_has_fast_path("cuda") is False
+
+    def test_nvfp4_addmm_and_linear_respect_the_fast_path_gate(self, monkeypatch):
+        """F.linear with a bias decomposes to addmm, so addmm needs the gate too.
+
+        The linear handler checks nvfp4_mm_has_fast_path, but ATen lowers the
+        biased 2-D call to addmm before the layout sees it. Without the same gate
+        there, a part with no fused GEMM would still attempt the kernel and rely
+        on catching its failure -- which torch.compile cannot do.
+        """
+        from comfy_kitchen.tensor import nvfp4 as nvfp4_module
+
+        monkeypatch.setattr(nvfp4_module, "nvfp4_mm_has_fast_path", lambda device_type: False)
+
+        x = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16) * 0.5
+        w = torch.randn(32, 128, device="cuda", dtype=torch.bfloat16) * 0.5
+        bias = torch.randn(32, device="cuda", dtype=torch.bfloat16)
+        qx = QuantizedTensor.from_float(x, "TensorCoreNVFP4Layout")
+        qw = QuantizedTensor.from_float(w, "TensorCoreNVFP4Layout")
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("the fused GEMM ran although the gate said it is unavailable")
+
+        monkeypatch.setattr(comfy_kitchen, "scaled_mm_nvfp4", unexpected)
+        expected = torch.nn.functional.linear(qx.dequantize(), qw.dequantize(), bias)
+        torch.testing.assert_close(torch.addmm(bias, qx, qw.t()), expected)
+        torch.testing.assert_close(torch.nn.functional.linear(qx, qw, bias), expected)
 
     def test_scaled_mm_pipeline_depth_is_correct(self):
         """The NVFP4 GEMM's fixed two-step K pipeline must compute the matmul.

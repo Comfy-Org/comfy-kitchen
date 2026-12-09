@@ -885,6 +885,7 @@ __device__ __forceinline__ float rq_to_float(float v) { return v; }
 __device__ __forceinline__ float rq_to_float(__half v) { return __half2float(v); }
 __device__ __forceinline__ float rq_to_float(__nv_bfloat16 v) { return __bfloat162float(v); }
 template <typename T> __device__ __forceinline__ T rq_from_float(float v);
+template <> __device__ __forceinline__ float rq_from_float<float>(float v) { return v; }
 template <> __device__ __forceinline__ __half rq_from_float<__half>(float v) { return __float2half(v); }
 template <> __device__ __forceinline__ __nv_bfloat16 rq_from_float<__nv_bfloat16>(float v) { return __float2bfloat16(v); }
 
@@ -946,7 +947,7 @@ __device__ __forceinline__ int rq_padded_index(int i) { return i + 2 * (i >> LOG
 template <int G> struct RqLog2 { static constexpr int value = G == 16 ? 4 : G == 32 ? 5 : 6; };
 
 // One W4A8 (L=16) or W3A8 (L=8) row (group 16, codebook, fp8 s_rel) from the padded smem row.
-template <typename InputType, int L = 16>
+template <typename InputType, int L, bool PADDED>
 __device__ __forceinline__ void w4_quantize_row(
     const InputType* row_buf, int K, int64_t elem_base, const float* cb,   // cb: smem [L], sorted
     int8_t* __restrict__ packed_row,   // [K/2] nibbles (L=16) or [3K/8] 2-bit plane + 1-bit plane (L=8)
@@ -957,7 +958,7 @@ __device__ __forceinline__ void w4_quantize_row(
     bool stochastic, uint64_t seed)
 {
     constexpr int G = 16;
-    auto src = [&](int i) { return rq_to_float(row_buf[rq_padded_index<4>(i)]); };
+    auto src = [&](int i) { return rq_to_float(row_buf[PADDED ? rq_padded_index<4>(i) : i]); };
     auto cbt = [&](int j) { return cb[j]; };
     const int groups = K / G;
 
@@ -1067,7 +1068,7 @@ __device__ __forceinline__ int w6_assign(float t, float s, float inv_s, int64_t 
 
 // One W6A8 (LMAX=31) or W5A8 (LMAX=15) row (uniform levels, fp8 s_rel, no scale search)
 // from the padded smem row.
-template <typename InputType, int G, int LMAX = 31>
+template <typename InputType, int G, int LMAX, bool PADDED>
 __device__ __forceinline__ void w6_quantize_row(
     const InputType* row_buf, int K, int64_t elem_base,
     int8_t* __restrict__ packed_row,   // [3K/4]: nibble plane then 2-bit plane; [5K/8]: nibble plane then 1-bit plane
@@ -1077,7 +1078,7 @@ __device__ __forceinline__ void w6_quantize_row(
     float* warp_max,                   // smem [32]
     bool stochastic, uint64_t seed)
 {
-    auto src = [&](int i) { return rq_to_float(row_buf[rq_padded_index<RqLog2<G>::value>(i)]); };
+    auto src = [&](int i) { return rq_to_float(row_buf[PADDED ? rq_padded_index<RqLog2<G>::value>(i) : i]); };
     const int groups = K / G;
 
     // --- Phase 1: per-group step (2 ALS rounds); row amax of the decoded weight ---
@@ -1202,10 +1203,14 @@ __device__ __forceinline__ void rq_rotate_group_regs(const InputType* __restrict
     #pragma unroll
     for (int q = 0; q < 4; ++q) {
         const int off = 8 * b3 + 16 * (q & 1) + 32 * b5 + 64 * (q >> 1) + 128 * b7;
-        const uint4 raw = *reinterpret_cast<const uint4*>(xg + off);   // 8 x 16-bit
-        const InputType* e = reinterpret_cast<const InputType*>(&raw);
+        constexpr int elems = sizeof(uint4) / sizeof(InputType);
         #pragma unroll
-        for (int i = 0; i < 8; ++i) v[q * 8 + i] = rq_to_float(e[i]);
+        for (int i = 0; i < 8; i += elems) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(xg + off + i);
+            const InputType* e = reinterpret_cast<const InputType*>(&raw);
+            #pragma unroll
+            for (int j = 0; j < elems; ++j) v[q * 8 + i + j] = rq_to_float(e[j]);
+        }
     }
     #pragma unroll
     for (int base = 0; base < 32; base += 4) {       // stage 0: bits (0,1), register-only
@@ -1222,17 +1227,18 @@ __device__ __forceinline__ void rq_rotate_group_regs(const InputType* __restrict
     #pragma unroll
     for (int q = 0; q < 4; ++q) {
         const int off = 8 * b3 + 16 * (q & 1) + 32 * b5 + 64 * (q >> 1) + 128 * b7;
-        InputType* dst = row_buf + rq_padded_index<LOG2G>(e_base + off);   // even index: 4-byte pairs
+        InputType* dst = row_buf + rq_padded_index<LOG2G>(e_base + off);
+        using Pair = std::conditional_t<sizeof(InputType) == 4, uint2, uint32_t>;
         #pragma unroll
         for (int i = 0; i < 8; i += 2) {
-            InputType pair[2] = {rq_from_float<InputType>(v[q * 8 + i]), rq_from_float<InputType>(v[q * 8 + i + 1])};
-            *reinterpret_cast<uint32_t*>(dst + i) = *reinterpret_cast<const uint32_t*>(pair);
+            alignas(Pair) InputType pair[2] = {rq_from_float<InputType>(v[q * 8 + i]), rq_from_float<InputType>(v[q * 8 + i + 1])};
+            *reinterpret_cast<Pair*>(dst + i) = *reinterpret_cast<const Pair*>(pair);
         }
     }
 }
 
-// Fused requant: rotate the row in registers, park it in smem, quantize (4/3-bit codebook g16 or 6/5-bit uniform).
-template <typename InputType, int BITS, int G>
+// Quantize one row. The fused kernel rotates into padded shared memory; the staged FP32 kernel reads a dense rotated row.
+template <typename InputType, int BITS, int G, bool ROTATE>
 __global__ void __launch_bounds__(512)
 quantize_wxa8_convrot_fused_kernel(
     const InputType* __restrict__ weight,   // [N, K]
@@ -1240,91 +1246,102 @@ quantize_wxa8_convrot_fused_kernel(
     int8_t* __restrict__ packed,            // [N, K*BITS/8]
     uint8_t* __restrict__ s_rel,            // [N, K/G] e4m3 bits
     float* __restrict__ s_channel,          // [N]
-    int K, bool stochastic, uint64_t seed)
+    int K, bool stochastic, uint64_t seed, int64_t first_row)
 {
     constexpr int LOG2G = RqLog2<G>::value;
     __shared__ float warp_max[32];
     __shared__ float cb[16];
     extern __shared__ float smem[];
     float* gscale = smem;                                                 // [K/G]
-    InputType* row_buf = reinterpret_cast<InputType*>(gscale + (K >> LOG2G));   // padded rotated row
     if ((BITS == 4 || BITS == 3) && threadIdx.x < (BITS == 4 ? 16 : 8)) cb[threadIdx.x] = codebook[threadIdx.x];
 
     const int64_t row = blockIdx.x;
     const InputType* wrow = weight + row * K;
-    const int clusters = blockDim.x / 8, cluster = threadIdx.x / 8, lane8 = threadIdx.x % 8;
-    const int n_groups = K / 256;
-    for (int it = 0; it < (n_groups + clusters - 1) / clusters; ++it) {   // uniform trip count (shuffles)
-        const int g = it * clusters + cluster;
-        const bool active = g < n_groups;
-        rq_rotate_group_regs<InputType, LOG2G>(wrow + (active ? g : 0) * 256, row_buf, g * 256, lane8, active);
+    const InputType* values = wrow;
+    if constexpr (ROTATE) {
+        InputType* row_buf = reinterpret_cast<InputType*>(gscale + (K >> LOG2G));
+        const int clusters = blockDim.x / 8, cluster = threadIdx.x / 8, lane8 = threadIdx.x % 8;
+        const int n_groups = K / 256;
+        for (int it = 0; it < (n_groups + clusters - 1) / clusters; ++it) {   // uniform trip count (shuffles)
+            const int g = it * clusters + cluster;
+            const bool active = g < n_groups;
+            rq_rotate_group_regs<InputType, LOG2G>(wrow + (active ? g : 0) * 256, row_buf, g * 256, lane8, active);
+        }
+        values = row_buf;
     }
     __syncthreads();
+    const int64_t elem_base = (ROTATE ? row : first_row + row) * K;
     if constexpr (BITS == 4 || BITS == 3) {
-        w4_quantize_row<InputType, (BITS == 4 ? 16 : 8)>(
-            row_buf, K, row * K, cb,
+        w4_quantize_row<InputType, (BITS == 4 ? 16 : 8), ROTATE>(
+            values, K, elem_base, cb,
             packed + row * (K * BITS / 8), s_rel + row * (K / G), s_channel + row, gscale, warp_max, stochastic, seed);
     } else {
-        w6_quantize_row<InputType, G, (BITS == 6 ? 31 : 15)>(
-            row_buf, K, row * K,
+        w6_quantize_row<InputType, G, (BITS == 6 ? 31 : 15), ROTATE>(
+            values, K, elem_base,
             packed + row * (K * BITS / 8), s_rel + row * (K / G), s_channel + row, gscale, warp_max, stochastic, seed);
     }
 }
 
 template <int BITS, int G>
 bool launch_wxa8_fused(const void* weight, const float* codebook, void* packed, void* s_rel, void* s_channel,
-                       int64_t N, int64_t K, int in_dtype_code, bool stochastic, uint64_t seed, cudaStream_t stream)
+                       int64_t N, int64_t K, int in_dtype_code, bool stochastic, uint64_t seed, cudaStream_t stream, int64_t rotated_first_row)
 {
     const bool wide = K > (BITS <= 4 ? 16384 : 8192);   // long rows: one block per SM anyway, use more warps
     // Short W4/W3 rows have at most 128 quantization groups. Avoid reserving
     // eight warps per row when most of them cannot contribute to quantization.
     const int threads = (BITS <= 4 && K <= 2048) ? ((static_cast<int>(K / G) + 31) / 32) * 32
                                                : (wide ? 512 : 256);
-    const size_t shmem = (K / G) * sizeof(float) + (static_cast<size_t>(K) + 2 * (K / G)) * 2;   // group steps + 16-bit padded row
     int dev = 0, max_shmem = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     if (cudaDeviceGetAttribute(&max_shmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess)
         return false;
-    if (shmem + 256 > static_cast<size_t>(max_shmem)) return false;
     dim3 grid(static_cast<unsigned>(N));
-    auto run = [&](auto* tag) -> bool {
-        using IT = std::remove_pointer_t<decltype(tag)>;
-        auto kern = quantize_wxa8_convrot_fused_kernel<IT, BITS, G>;
+    auto run = [&]<typename IT, bool ROTATE>() -> bool {
+        const size_t row_bytes = (static_cast<size_t>(K) + 2 * (K / G)) * sizeof(IT);
+        const size_t shmem = (K / G) * sizeof(float) + (ROTATE ? row_bytes : 0);
+        if (shmem + 256 > static_cast<size_t>(max_shmem)) return false;
+        auto kern = quantize_wxa8_convrot_fused_kernel<IT, BITS, G, ROTATE>;
         if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shmem)) != cudaSuccess) {
             (void)cudaGetLastError();
             return false;
         }
         kern<<<grid, threads, shmem, stream>>>(static_cast<const IT*>(weight), codebook, static_cast<int8_t*>(packed),
                                                static_cast<uint8_t*>(s_rel), static_cast<float*>(s_channel),
-                                               static_cast<int>(K), stochastic, stochastic ? seed : 0);
-        return true;
+                                               static_cast<int>(K), stochastic, stochastic ? seed : 0, ROTATE ? 0 : rotated_first_row);
+        return cudaGetLastError() == cudaSuccess;
     };
-    bool ok;
-    if (in_dtype_code == 0) return false;   // fp32 weights use staged requantization
-    if (in_dtype_code == 1) ok = run(static_cast<__half*>(nullptr));
-    else ok = run(static_cast<__nv_bfloat16*>(nullptr));
-    if (!ok) return false;
-    return cudaGetLastError() == cudaSuccess;
+    if (in_dtype_code == 0) {
+        if constexpr (BITS != 4) {
+            if (rotated_first_row >= 0) return run.template operator()<float, false>();
+            return run.template operator()<float, true>();
+        }
+        return false;  // W4 has its own staged FP32 kernel.
+    }
+    if (in_dtype_code == 1) return run.template operator()<__half, true>();
+    return run.template operator()<__nv_bfloat16, true>();
 }
 
 }  // namespace
 
-// weight [N,K] raw, ConvRot group 256, fp16/bf16 (fp32 declines); bits 4/3 (codebook, G=16) or
-// 6/5 (G in {16,32,64}). Returns false when the row does not fit shared memory: caller runs eager.
+// weight [N,K] raw, ConvRot group 256; bits 4/3 (codebook, G=16) or
+// 6/5 (G in {16,32,64}). A nonnegative rotated_first_row selects the pre-rotated FP32 input.
 extern "C" bool launch_quantize_wxa8_convrot_fused(
     const void* weight, const void* codebook, void* packed, void* s_rel, void* s_channel,
-    int64_t N, int64_t K, int bits, int G, int in_dtype_code, bool stochastic, uint64_t seed, cudaStream_t stream)
+    int64_t N, int64_t K, int bits, int G, int in_dtype_code, bool stochastic, uint64_t seed, cudaStream_t stream, int64_t rotated_first_row)
 {
-    if (K % 256 != 0 || K % G != 0) return false;
-    const float* cb = static_cast<const float*>(codebook);
-    if (bits == 4 && G == 16) return launch_wxa8_fused<4, 16>(weight, cb, packed, s_rel, s_channel, N, K, in_dtype_code, stochastic, seed, stream);
-    if (bits == 6 && G == 16) return launch_wxa8_fused<6, 16>(weight, nullptr, packed, s_rel, s_channel, N, K, in_dtype_code, stochastic, seed, stream);
-    if (bits == 6 && G == 32) return launch_wxa8_fused<6, 32>(weight, nullptr, packed, s_rel, s_channel, N, K, in_dtype_code, stochastic, seed, stream);
-    if (bits == 6 && G == 64) return launch_wxa8_fused<6, 64>(weight, nullptr, packed, s_rel, s_channel, N, K, in_dtype_code, stochastic, seed, stream);
-    if (bits == 3 && G == 16) return launch_wxa8_fused<3, 16>(weight, cb, packed, s_rel, s_channel, N, K, in_dtype_code, stochastic, seed, stream);
-    if (bits == 5 && G == 16) return launch_wxa8_fused<5, 16>(weight, nullptr, packed, s_rel, s_channel, N, K, in_dtype_code, stochastic, seed, stream);
-    if (bits == 5 && G == 32) return launch_wxa8_fused<5, 32>(weight, nullptr, packed, s_rel, s_channel, N, K, in_dtype_code, stochastic, seed, stream);
-    if (bits == 5 && G == 64) return launch_wxa8_fused<5, 64>(weight, nullptr, packed, s_rel, s_channel, N, K, in_dtype_code, stochastic, seed, stream);
+    if (K % 256 != 0 || K % G != 0 || reinterpret_cast<uintptr_t>(weight) % alignof(uint4)) return false;
+    auto launch = [&]<int BITS, int GROUP>() {
+        return launch_wxa8_fused<BITS, GROUP>(weight, static_cast<const float*>(codebook), packed, s_rel, s_channel,
+                                               N, K, in_dtype_code, stochastic, seed, stream, rotated_first_row);
+    };
+    if (bits == 3 && G == 16) return launch.template operator()<3, 16>();
+    if (bits == 4 && G == 16) return launch.template operator()<4, 16>();
+    if (bits == 5 && G == 16) return launch.template operator()<5, 16>();
+    if (bits == 5 && G == 32) return launch.template operator()<5, 32>();
+    if (bits == 5 && G == 64) return launch.template operator()<5, 64>();
+    if (bits == 6 && G == 16) return launch.template operator()<6, 16>();
+    if (bits == 6 && G == 32) return launch.template operator()<6, 32>();
+    if (bits == 6 && G == 64) return launch.template operator()<6, 64>();
     return false;
 }
 

@@ -318,6 +318,18 @@ extern "C" {
         int64_t ks_b, int64_t ks_t, int64_t ks_h,
         int64_t vs_b, int64_t vs_t, int64_t vs_h,
         int n_tok, cudaStream_t stream, const void* order, int topk_count);
+    // The same entries at the other head widths: CMake builds the Sol-Attn sources once per width and
+    // writes the list, SOL_WIDTHS(X, name) = X(64, name) ..., to this header.
+#include "sol_attn_widths.h"
+#define SOL_DECLARE(hd, name) decltype(name) name##_hd##hd;
+    SOL_WIDTHS(SOL_DECLARE, sol_attn_plan)
+    SOL_WIDTHS(SOL_DECLARE, sol_producer_begin)
+    SOL_WIDTHS(SOL_DECLARE, sol_producer_chunk)
+    SOL_WIDTHS(SOL_DECLARE, sol_attn_reorder)
+    SOL_WIDTHS(SOL_DECLARE, sol_group_features)
+    SOL_WIDTHS(SOL_DECLARE, launch_sol_attn_core)
+    SOL_WIDTHS(SOL_DECLARE, launch_sol_attn)
+#undef SOL_DECLARE
 
     // VSA2 router — see sage_attention/vsa2_router.cu.
     void launch_vsa2_router(
@@ -1722,15 +1734,28 @@ static void need_elems(const nb::ndarray<nb::device::cuda>& a, int64_t n, const 
         throw std::runtime_error(std::string(who) + ": " + what + " must have " + std::to_string(n)
                                  + " elements, got " + std::to_string(a.size()));
 }
+// A Sol-Attn entry as built for the `head_dim` in scope.
+#define SOL_PICK(hd, name) head_dim == hd ? name##_hd##hd :
+#define SOL_FN(name) (SOL_WIDTHS(SOL_PICK, name) head_dim == 128 ? name :                                 \
+                      throw std::runtime_error("sol_attn: no build for head_dim " + std::to_string(head_dim)))
 // staging: `ws` is a row order's staging buffer (the Plan's "stage" bytes), not the workspace
 static void need_workspace(const nb::ndarray<nb::device::cuda>& ws, int64_t batch, int64_t seq_len,
-                           int64_t key_len, int64_t num_heads, int64_t token_aug, const char* who,
-                           bool staging = false) {
+                           int64_t key_len, int64_t num_heads, int64_t head_dim, int64_t token_aug,
+                           const char* who, bool staging = false) {
     int64_t v[64];
-    const int n = sol_attn_plan((int)batch, (int)seq_len, (int)key_len, (int)num_heads, (int)token_aug, v, 64);
+    const int n = SOL_FN(sol_attn_plan)((int)batch, (int)seq_len, (int)key_len, (int)num_heads, (int)token_aug,
+                                        v, 64);
+    const std::string what = std::string(who) + (staging ? ": staging buffer" : ": workspace");
     if (n > 64 || (int64_t)ws.size() < v[n - (staging ? 2 : 1)])   // the last two slots are "stage" and "total"
-        throw std::runtime_error(std::string(who) + (staging ? ": staging buffer" : ": workspace")
-                                 + " too small for this shape");
+        throw std::runtime_error(what + " too small for this shape");
+    if (ws.dtype() != nb::dtype<uint8_t>())   // the Plan's offsets are bytes
+        throw std::runtime_error(what + " must be a uint8 array");
+}
+// A sink is a [start, end) block range: a negative start becomes that many extra entries in each routed
+// list, with block ids wrapped through uint16_t.
+static void need_sinks(int64_t start, int64_t end, const char* who, const char* what) {
+    if (start < 0 || end < start)
+        throw std::runtime_error(std::string(who) + ": " + what + " must be a [start, end) range with 0 <= start <= end");
 }
 // q/k/v/out element code for launch_sol_attn: 0 = bfloat16, 1 = float16, -1 = neither
 static int sol_elem_code(const nb::ndarray<nb::device::cuda>& a) {
@@ -1785,10 +1810,10 @@ static int64_t row_stride_3d(const A& a, const char* who, const char* what) {
 // Workspace dims and slot byte offsets, from the C++ Plan (the one definition).
 // key_len < 0: k/v as long as q.
 nb::dict sol_attn_plan_py(int64_t batch, int64_t seq_len, int64_t num_heads, int64_t token_aug = 0,
-                          int64_t key_len = -1) {
+                          int64_t key_len = -1, int64_t head_dim = 128) {
     int64_t v[64];
-    const int n = sol_attn_plan((int)batch, (int)seq_len, (int)(key_len < 0 ? seq_len : key_len),
-                                (int)num_heads, (int)token_aug, v, 64);
+    const int n = SOL_FN(sol_attn_plan)((int)batch, (int)seq_len, (int)(key_len < 0 ? seq_len : key_len),
+                                        (int)num_heads, (int)token_aug, v, 64);
     if (n > 64)
         throw std::runtime_error("sol_attn_plan: Plan grew past the binding's buffer");
     nb::dict d;
@@ -1816,7 +1841,9 @@ void sol_attn(
     // k and v may be longer than q (seq_len is q's length)
     const int64_t key_len = k.ndim() == 4 ? (int64_t)k.shape(1) : seq_len;
     // first: the plan rejects non-positive extents, which would size nothing below
-    need_workspace(workspace, batch, seq_len, key_len, num_heads, token_aug, "sol_attn");
+    need_workspace(workspace, batch, seq_len, key_len, num_heads, head_dim, token_aug, "sol_attn");
+    need_sinks(sink_start, sink_end, "sol_attn", "sink_blocks");
+    need_sinks(sink_q_start, sink_q_end, "sol_attn", "sink_q");
     if (block_len && key_len != seq_len)
         throw std::runtime_error("sol_attn: block_len needs q and k of the same length");
     if (block_len) check_block_len(*block_len, seq_len, "sol_attn");
@@ -1833,13 +1860,15 @@ void sol_attn(
     need_staging_layout(v, "sol_attn", "v");
     need_contiguous(out, "sol_attn", "out");
     if (key_bias) need_elems(*key_bias, batch * key_len, "sol_attn", "key_bias");
+    if (key_bias && key_bias->dtype() != nb::dtype<float>())
+        throw std::runtime_error("sol_attn: key_bias must be float32");
     if (order) {
         if (key_len != seq_len || q_offset != 0 || block_len || key_bias)
             throw std::runtime_error("sol_attn: order needs q and k of one length and no q_offset, block_len or key_bias");
         need_order(*order, batch, seq_len, num_heads, "sol_attn");
     }
     // Explicit strides: only the last dim must be contiguous (BHND views go in as-is).
-    launch_sol_attn(
+    SOL_FN(launch_sol_attn)(
         q.data(), k.data(), v.data(), out.data(), workspace.data(),
         (int)batch, (int)seq_len, (int)key_len, (int)num_heads, (int)head_dim, elem,
         tau, scale,
@@ -1854,9 +1883,10 @@ void sol_attn(
 
 void sol_producer_begin_py(nb::ndarray<nb::device::cuda> workspace,
                            int64_t batch, int64_t seq_len, int64_t num_heads,
-                           uintptr_t stream_ptr, int64_t token_aug = 0) {
-    sol_producer_begin(workspace.data(), (int)batch, (int)seq_len,
-                       (int)num_heads, (int)token_aug, reinterpret_cast<cudaStream_t>(stream_ptr));
+                           uintptr_t stream_ptr, int64_t token_aug = 0, int64_t head_dim = 128) {
+    need_workspace(workspace, batch, seq_len, seq_len, num_heads, head_dim, token_aug, "sol_producer_begin");
+    SOL_FN(sol_producer_begin)(workspace.data(), (int)batch, (int)seq_len,
+                               (int)num_heads, (int)token_aug, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
 void sol_producer_chunk_py(
@@ -1868,38 +1898,41 @@ void sol_producer_chunk_py(
     int64_t batch, int64_t seq_len, int64_t num_heads,
     uintptr_t stream_ptr,
     std::optional<nb::ndarray<nb::device::cuda>> block_len = std::nullopt, int64_t token_aug = 0,
-    bool split_half = true, std::optional<nb::ndarray<nb::device::cuda>> staging = std::nullopt) {
+    bool split_half = true, std::optional<nb::ndarray<nb::device::cuda>> staging = std::nullopt,
+    int64_t head_dim = 128) {
     if (batch != 1)
         throw std::runtime_error("sol_producer_chunk: the producer path is B=1 only");
-    if (rot_dim <= 0 || rot_dim > 128 || rot_dim % 8)
-        throw std::runtime_error("sol_producer_chunk: rot_dim must be a multiple of 8 in (0, 128]");
     if (t0 < 0 || m < 0 || t0 + m > seq_len || (m && t0 % 64))
         throw std::runtime_error("sol_producer_chunk: chunk [t0, t0 + m) must lie in [0, seq_len] with a 64-aligned start");
     if (block_len) check_block_len(*block_len, seq_len, "sol_producer_chunk");
-    need_workspace(workspace, batch, seq_len, seq_len, num_heads, token_aug, "sol_producer_chunk");
-    if (staging) need_workspace(*staging, batch, seq_len, seq_len, num_heads, 0, "sol_producer_chunk", true);
-    need_elems(qkv, m * 3 * num_heads * 128, "sol_producer_chunk", "qkv");
+    need_workspace(workspace, batch, seq_len, seq_len, num_heads, head_dim, token_aug, "sol_producer_chunk");
+    if (staging)
+        need_workspace(*staging, batch, seq_len, seq_len, num_heads, head_dim, 0, "sol_producer_chunk", true);
+    if (rot_dim <= 0 || rot_dim > head_dim || rot_dim % (head_dim / 16))
+        throw std::runtime_error("sol_producer_chunk: rot_dim must be a multiple of head_dim / 16 in (0, head_dim]");
+    need_elems(qkv, m * 3 * num_heads * head_dim, "sol_producer_chunk", "qkv");
     need_elems(fab, seq_len * rot_dim * 2, "sol_producer_chunk", "fab");
-    need_elems(qw, 128, "sol_producer_chunk", "qw");
-    need_elems(kw, 128, "sol_producer_chunk", "kw");
-    need_elems(kmean, batch * num_heads * 128, "sol_producer_chunk", "kmean");
-    need_elems(vscale, batch * num_heads * 128, "sol_producer_chunk", "vscale");
-    sol_producer_chunk(workspace.data(), qkv.data(), fab.data(), qw.data(),
-                       kw.data(), kmean.data(), vscale.data(),
-                       block_len ? block_len->data() : nullptr,
-                       rope_eps, (int)rot_dim, split_half, (int)t0, (int)m,
-                       (int)batch, (int)seq_len, (int)num_heads, (int)token_aug,
-                       reinterpret_cast<cudaStream_t>(stream_ptr), staging ? staging->data() : nullptr);
+    need_elems(qw, head_dim, "sol_producer_chunk", "qw");
+    need_elems(kw, head_dim, "sol_producer_chunk", "kw");
+    need_elems(kmean, batch * num_heads * head_dim, "sol_producer_chunk", "kmean");
+    need_elems(vscale, batch * num_heads * head_dim, "sol_producer_chunk", "vscale");
+    SOL_FN(sol_producer_chunk)(workspace.data(), qkv.data(), fab.data(), qw.data(),
+                               kw.data(), kmean.data(), vscale.data(),
+                               block_len ? block_len->data() : nullptr,
+                               rope_eps, (int)rot_dim, split_half, (int)t0, (int)m,
+                               (int)batch, (int)seq_len, (int)num_heads, (int)token_aug,
+                               reinterpret_cast<cudaStream_t>(stream_ptr), staging ? staging->data() : nullptr);
 }
 
 void sol_group_features_py(
     nb::ndarray<nb::device::cuda> staging, nb::ndarray<nb::device::cuda> dir8,
     nb::ndarray<nb::device::cuda> dsc, nb::ndarray<nb::device::cuda> doff, nb::ndarray<nb::device::cuda> feat,
-    int64_t batch, int64_t seq_len, int64_t num_heads, int64_t b0, int64_t nblocks, uintptr_t stream_ptr) {
-    need_workspace(staging, batch, seq_len, seq_len, num_heads, 0, "sol_group_features", true);
+    int64_t batch, int64_t seq_len, int64_t num_heads, int64_t b0, int64_t nblocks, uintptr_t stream_ptr,
+    int64_t head_dim = 128) {
+    need_workspace(staging, batch, seq_len, seq_len, num_heads, head_dim, 0, "sol_group_features", true);
     const int64_t bh = batch * num_heads;
-    if (dir8.dtype() != nb::dtype<int8_t>() || (int64_t)dir8.size() != bh * 16 * 128)
-        throw std::runtime_error("sol_group_features: dir8 must be int8 [B*H, 16, 128]");
+    if (dir8.dtype() != nb::dtype<int8_t>() || (int64_t)dir8.size() != bh * 16 * head_dim)
+        throw std::runtime_error("sol_group_features: dir8 must be int8 [B*H, 16, D]");
     if (dsc.dtype() != nb::dtype<float>() || (int64_t)dsc.size() != bh * 16 ||
         doff.dtype() != nb::dtype<float>() || (int64_t)doff.size() != bh * 16)
         throw std::runtime_error("sol_group_features: dsc and doff must be float32 [B*H, 16]");
@@ -1909,9 +1942,9 @@ void sol_group_features_py(
     need_contiguous(dsc, "sol_group_features", "dsc");
     need_contiguous(doff, "sol_group_features", "doff");
     need_contiguous(feat, "sol_group_features", "feat");
-    sol_group_features(staging.data(), dir8.data(), dsc.data(), doff.data(), feat.data(),
-                       (int)batch, (int)seq_len, (int)num_heads, (int)b0, (int)nblocks,
-                       reinterpret_cast<cudaStream_t>(stream_ptr));
+    SOL_FN(sol_group_features)(staging.data(), dir8.data(), dsc.data(), doff.data(), feat.data(),
+                               (int)batch, (int)seq_len, (int)num_heads, (int)b0, (int)nblocks,
+                               reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
 void sol_group_leaves_py(
@@ -1933,18 +1966,19 @@ void sol_attn_reorder_py(
     nb::ndarray<nb::device::cuda> order,
     nb::ndarray<nb::device::cuda> kmean, nb::ndarray<nb::device::cuda> vscale,
     int64_t batch, int64_t seq_len, int64_t num_heads, uintptr_t stream_ptr,
-    std::optional<nb::ndarray<nb::device::cuda>> vfac = std::nullopt, int64_t vfac_rows = 0) {
-    need_workspace(workspace, batch, seq_len, seq_len, num_heads, 0, "sol_attn_reorder");
-    need_workspace(staging, batch, seq_len, seq_len, num_heads, 0, "sol_attn_reorder", true);
+    std::optional<nb::ndarray<nb::device::cuda>> vfac = std::nullopt, int64_t vfac_rows = 0,
+    int64_t head_dim = 128) {
+    need_workspace(workspace, batch, seq_len, seq_len, num_heads, head_dim, 0, "sol_attn_reorder");
+    need_workspace(staging, batch, seq_len, seq_len, num_heads, head_dim, 0, "sol_attn_reorder", true);
     if (vfac && (vfac_rows <= 0 || vfac->dtype() != nb::dtype<float>() ||
-                 (int64_t)vfac->size() != ((seq_len + vfac_rows - 1) / vfac_rows) * batch * num_heads * 128))
-        throw std::runtime_error("sol_attn_reorder: vfac must be float32 [ceil(T / vfac_rows), B*H, 128]");
+                 (int64_t)vfac->size() != ((seq_len + vfac_rows - 1) / vfac_rows) * batch * num_heads * head_dim))
+        throw std::runtime_error("sol_attn_reorder: vfac must be float32 [ceil(T / vfac_rows), B*H, D]");
     need_order(order, batch, seq_len, num_heads, "sol_attn_reorder");
-    need_elems(kmean, batch * num_heads * 128, "sol_attn_reorder", "kmean");
-    need_elems(vscale, batch * num_heads * 128, "sol_attn_reorder", "vscale");
-    sol_attn_reorder(workspace.data(), staging.data(), order.data(), kmean.data(), vscale.data(),
-                     (int)batch, (int)seq_len, (int)num_heads,
-                     reinterpret_cast<cudaStream_t>(stream_ptr), vfac ? vfac->data() : nullptr, (int)vfac_rows);
+    need_elems(kmean, batch * num_heads * head_dim, "sol_attn_reorder", "kmean");
+    need_elems(vscale, batch * num_heads * head_dim, "sol_attn_reorder", "vscale");
+    SOL_FN(sol_attn_reorder)(workspace.data(), staging.data(), order.data(), kmean.data(), vscale.data(),
+                             (int)batch, (int)seq_len, (int)num_heads, reinterpret_cast<cudaStream_t>(stream_ptr),
+                             vfac ? vfac->data() : nullptr, (int)vfac_rows);
 }
 
 void sol_attn_core_py(
@@ -1958,16 +1992,20 @@ void sol_attn_core_py(
     std::optional<nb::ndarray<nb::device::cuda>> block_len = std::nullopt,
     int64_t tail = 1, int64_t token_aug = 0,   // tail: 0 none, 1 per query block, 2 per row
     std::optional<nb::ndarray<nb::device::cuda>> order = std::nullopt,
-    int64_t topk_count = -1) {                 // >= 0: top-k routing with this many key blocks beyond the sinks
-    const int64_t stats = batch * num_heads * 128;
+    int64_t topk_count = -1,                   // >= 0: top-k routing with this many key blocks beyond the sinks
+    int64_t head_dim = 128) {
+    const int64_t stats = batch * num_heads * head_dim;
     if ((int64_t)vscale.size() != stats || (int64_t)kmean_next.size() != stats ||
         (int64_t)vamax_out.size() != stats)
-        throw std::runtime_error("sol_attn_core: vscale/kmean_next/vamax_out must have B*H*128 elements");
+        throw std::runtime_error("sol_attn_core: vscale/kmean_next/vamax_out must have B*H*D elements");
     if (block_len) check_block_len(*block_len, seq_len, "sol_attn_core");
-    need_workspace(workspace, batch, seq_len, seq_len, num_heads, token_aug, "sol_attn_core");
-    need_elems(out, batch * seq_len * num_heads * 128, "sol_attn_core", "out");
+    need_workspace(workspace, batch, seq_len, seq_len, num_heads, head_dim, token_aug, "sol_attn_core");
+    need_sinks(sink_start, sink_end, "sol_attn_core", "sink_blocks");
+    need_sinks(sink_q_start, sink_q_end, "sol_attn_core", "sink_q");
+    need_elems(out, batch * seq_len * num_heads * head_dim, "sol_attn_core", "out");
+    if (sol_elem_code(out) != 0) throw std::runtime_error("sol_attn_core: out must be bfloat16");
     if (order) need_order(*order, batch, seq_len, num_heads, "sol_attn_core");
-    launch_sol_attn_core(
+    SOL_FN(launch_sol_attn_core)(
         workspace.data(), out.data(), vscale.data(), kmean_next.data(), vamax_out.data(),
         block_len ? block_len->data() : nullptr, (int)tail,
         (int)batch, (int)seq_len, (int)num_heads,
@@ -2028,7 +2066,7 @@ void vsa2_fine(
     need_staging_layout(k, "vsa2_fine", "k");
     need_staging_layout(v, "vsa2_fine", "v");
     need_contiguous(out, "vsa2_fine", "out");
-    need_workspace(workspace, 1, S, S, H, 0, "vsa2_fine");
+    need_workspace(workspace, 1, S, S, H, 128, 0, "vsa2_fine");
     check_block_len(block_len, S, "vsa2_fine");
     need_order(order, 1, S, H, "vsa2_fine");
     launch_sol_attn(
@@ -2615,7 +2653,7 @@ extern "C" {
         int in_dtype_code,
         bool stochastic,
         uint64_t seed,
-        cudaStream_t stream);
+        cudaStream_t stream, int64_t rotated_first_row);
 
     void launch_pack_w4a8_mma_inplace(
         void* data, const void* scales, void* scratch,
@@ -3714,12 +3752,14 @@ bool quantize_wxa8_convrot_fused(
     nb::ndarray<int8_t, nb::ndim<2>, nb::device::cuda> packed,   // [N, K*bits/8]
     nb::ndarray<uint8_t, nb::ndim<2>, nb::device::cuda> s_rel,   // [N, K/group_size] e4m3 bits
     nb::ndarray<float, nb::ndim<1>, nb::device::cuda> s_channel, // [N]
-    int64_t bits, int64_t group_size, bool stochastic, uint64_t seed, uintptr_t stream_ptr) {
+    int64_t bits, int64_t group_size, bool stochastic, uint64_t seed, uintptr_t stream_ptr, int64_t rotated_first_row) {
     const int64_t N = weight.shape(0);
     const int64_t K = weight.shape(1);
     const int in_code = map_dtype_to_code(weight.dtype());
     if (in_code < 0 || in_code > 2)
         throw std::runtime_error("quantize_wxa8_convrot_fused: weight must be fp32/fp16/bf16");
+    if (rotated_first_row >= 0 && (in_code != 0 || bits == 4))
+        throw std::runtime_error("staged W3/W5/W6 requantization requires FP32");
     if (N <= 0) throw std::runtime_error("quantize_wxa8_convrot_fused: N must be positive");
     const bool codebook_bits = bits == 4 || bits == 3, uniform_bits = bits == 6 || bits == 5;
     if (!((codebook_bits && group_size == 16) || (uniform_bits && (group_size == 16 || group_size == 32 || group_size == 64))))
@@ -3737,7 +3777,7 @@ bool quantize_wxa8_convrot_fused(
     return launch_quantize_wxa8_convrot_fused(
         weight.data(), codebook_bits ? codebook.data() : nullptr, packed.data(), s_rel.data(), s_channel.data(),
         N, K, static_cast<int>(bits), static_cast<int>(group_size), in_code, stochastic, seed,
-        reinterpret_cast<cudaStream_t>(stream_ptr));
+        reinterpret_cast<cudaStream_t>(stream_ptr), rotated_first_row);
 }
 
 void pack_w4a8_mma_inplace(
@@ -5204,7 +5244,14 @@ NB_MODULE(_C, m) {
     m.def("quantize_wxa8_convrot_fused", &quantize_wxa8_convrot_fused,
           "Fused ConvRot + W4A8/W6A8 requant from the raw weight; false -> row too long for shared memory.",
           nb::arg("weight"), nb::arg("codebook"), nb::arg("packed"), nb::arg("s_rel"), nb::arg("s_channel"),
-          nb::arg("bits"), nb::arg("group_size"), nb::arg("stochastic"), nb::arg("seed"), nb::arg("stream_ptr"));
+          nb::arg("bits"), nb::arg("group_size"), nb::arg("stochastic"), nb::arg("seed"), nb::arg("stream_ptr"),
+          nb::arg("rotated_first_row") = -1);
+
+    m.def("quantize_wxa8_rotated_fp32", &quantize_wxa8_convrot_fused,
+          "Requantize contiguous pre-rotated FP32 rows, with the original first row for stochastic rounding.",
+          nb::arg("weight"), nb::arg("codebook"), nb::arg("packed"), nb::arg("s_rel"), nb::arg("s_channel"),
+          nb::arg("bits"), nb::arg("group_size"), nb::arg("stochastic"), nb::arg("seed"), nb::arg("stream_ptr"),
+          nb::arg("rotated_first_row"));
 
     m.def("pack_w4a8_mma_inplace", &pack_w4a8_mma_inplace,
           "In-place backwards slab expansion into tiled codes and interleaved scales",
@@ -5588,13 +5635,16 @@ NB_MODULE(_C, m) {
           nb::arg("proj"), nb::arg("proj_buf"), nb::arg("conv_state"), nb::arg("conv_w"), nb::arg("conv_b") = nb::none(),
           nb::arg("qkv_buf"), nb::arg("ctl"), nb::arg("stream_ptr"));
 
+#define SOL_LIST(hd, name) hd,
+    m.attr("sol_attn_head_dims") = nb::make_tuple(SOL_WIDTHS(SOL_LIST, _) 128);   // the widths built in
+#undef SOL_LIST
     m.def("sol_attn_plan", &sol_attn_plan_py,
           "Workspace dims, slot byte offsets and total bytes for this shape and token budget",
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("token_aug") = 0,
-          nb::arg("key_len") = -1);
+          nb::arg("key_len") = -1, nb::arg("head_dim") = 128);
 
     m.def("sol_attn", &sol_attn,
-          "Sol-Attn training-free sparse attention (BF16 or FP16 in/out, head_dim 128)",
+          "Sol-Attn training-free sparse attention (BF16 or FP16 in/out, head_dim in sol_attn_head_dims)",
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("out"),
           nb::arg("workspace"),
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"),
@@ -5610,19 +5660,19 @@ NB_MODULE(_C, m) {
 
     m.def("sol_producer_begin", &sol_producer_begin_py,
           nb::arg("workspace"), nb::arg("batch"), nb::arg("seq_len"),
-          nb::arg("num_heads"), nb::arg("stream_ptr"), nb::arg("token_aug") = 0);
+          nb::arg("num_heads"), nb::arg("stream_ptr"), nb::arg("token_aug") = 0, nb::arg("head_dim") = 128);
     m.def("sol_producer_chunk", &sol_producer_chunk_py,
           nb::arg("workspace"), nb::arg("qkv"), nb::arg("fab"), nb::arg("qw"),
           nb::arg("kw"), nb::arg("kmean"), nb::arg("vscale"),
           nb::arg("rope_eps"), nb::arg("rot_dim"), nb::arg("t0"), nb::arg("m"),
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"),
           nb::arg("stream_ptr"), nb::arg("block_len") = nb::none(), nb::arg("token_aug") = 0,
-          nb::arg("split_half") = true, nb::arg("staging") = nb::none());
+          nb::arg("split_half") = true, nb::arg("staging") = nb::none(), nb::arg("head_dim") = 128);
     m.def("sol_group_features", &sol_group_features_py,
           "Sol-Attn producer path: row-order planner features of the staged int8 keys",
           nb::arg("staging"), nb::arg("dir8"), nb::arg("dsc"), nb::arg("doff"), nb::arg("feat"),
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("b0"), nb::arg("nblocks"),
-          nb::arg("stream_ptr"));
+          nb::arg("stream_ptr"), nb::arg("head_dim") = 128);
     m.def("sol_group_leaves", &sol_group_leaves_py,
           "Sol-Attn row-order planner: the last levels of the grouping tree, in place on perm",
           nb::arg("feat"), nb::arg("perm"), nb::arg("bh"), nb::arg("n"), nb::arg("size"), nb::arg("stream_ptr"));
@@ -5630,7 +5680,7 @@ NB_MODULE(_C, m) {
           "Sol-Attn producer path: regroup the staged raster carriers into a per-head row order",
           nb::arg("workspace"), nb::arg("staging"), nb::arg("order"), nb::arg("kmean"), nb::arg("vscale"),
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("stream_ptr"),
-          nb::arg("vfac") = nb::none(), nb::arg("vfac_rows") = 0);
+          nb::arg("vfac") = nb::none(), nb::arg("vfac_rows") = 0, nb::arg("head_dim") = 128);
     m.def("sol_attn_core", &sol_attn_core_py,
           nb::arg("workspace"), nb::arg("out"), nb::arg("vscale"),
           nb::arg("kmean_next"), nb::arg("vamax_out"),
@@ -5640,7 +5690,7 @@ NB_MODULE(_C, m) {
           nb::arg("sink_q_start"), nb::arg("sink_q_end"), nb::arg("stream_ptr"),
           nb::arg("block_len") = nb::none(),
           nb::arg("tail") = 1, nb::arg("token_aug") = 0, nb::arg("order") = nb::none(),
-          nb::arg("topk_count") = -1);
+          nb::arg("topk_count") = -1, nb::arg("head_dim") = 128);
 
     m.def("vsa2_router", &vsa2_router,
           "VSA2 router scores: window means, then each query window's softmax over every key window, pooled to tile pairs",

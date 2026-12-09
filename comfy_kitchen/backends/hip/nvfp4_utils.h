@@ -42,10 +42,6 @@ constexpr int kNvfp4Block = 16;
 // The dtype code for e4m3, matching eager's DTYPE_TO_CODE and fp8_utils.h.
 constexpr int kFp8E4M3CodeLocal = 5;
 
-// Entries in the decode table. One per E2M1 code, including the sign codes 8..15,
-// so the table lookup carries the sign and no separate negation is needed.
-constexpr int kE2m1LutSize = 16;
-
 // ---------------------------------------------------------------------------
 // Nibble decode
 // ---------------------------------------------------------------------------
@@ -67,13 +63,6 @@ __forceinline__ __device__ uint32_t e2m1_code_to_f32_bits(uint32_t code) {
 
 __forceinline__ __device__ float e2m1_code_to_f32(uint32_t code) {
     return __uint_as_float(e2m1_code_to_f32_bits(code));
-}
-
-// Fill a 16-entry table. Called once per block; 16 threads write, then the caller
-// barriers. Cheap enough that it never shows up, and it keeps the table derived
-// from the format instead of spelled out a second time.
-__forceinline__ __device__ void e2m1_init_lut(float* lut, int tid) {
-    if (tid < kE2m1LutSize) lut[tid] = e2m1_code_to_f32(tid);
 }
 
 // ---------------------------------------------------------------------------
@@ -118,50 +107,8 @@ __forceinline__ __device__ int nvfp4_scale_offset(int row, int col, int col_leng
 // Vector decode through the table
 // ---------------------------------------------------------------------------
 
-// 8 packed bytes -> 16 floats of E2M1 values, HIGH nibble of byte i at even
-// element 2i. This is the unit of the block-quantized layout: one 16-element block
-// is exactly 8 bytes, so this is what the dequantizer and any one-block-per-lane
-// path wants. e2m1x16_to_f32_lut below is the 32-element form, for a lane that
-// spans two blocks.
-template <bool HI_FIRST>
-__forceinline__ __device__ void e2m1x8_to_f32_lut(const uint2 packed, const float* lut,
-                                                  float* out) {
-    const uint32_t words[2] = {packed.x, packed.y};
-    #pragma unroll
-    for (int w = 0; w < 2; ++w) {
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const uint32_t byte = (words[w] >> (8 * b)) & 0xFFu;
-            const uint32_t hi = byte >> 4;
-            const uint32_t lo = byte & 0xFu;
-            out[8 * w + 2 * b + (HI_FIRST ? 0 : 1)] = lut[hi];
-            out[8 * w + 2 * b + (HI_FIRST ? 1 : 0)] = lut[lo];
-        }
-    }
-}
-
-// 16 packed bytes -> 32 floats of E2M1 values, HIGH nibble of byte i at even
-// element 2i. HI_FIRST=false swaps the two, which is the only difference between
-// the packing orders (ck.swap_nibbles converts between them without requantizing).
-template <bool HI_FIRST>
-__forceinline__ __device__ void e2m1x16_to_f32_lut(const uint4 packed, const float* lut,
-                                                   float* out) {
-    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-    #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const uint32_t byte = (words[w] >> (8 * b)) & 0xFFu;
-            const uint32_t hi = byte >> 4;
-            const uint32_t lo = byte & 0xFu;
-            out[8 * w + 2 * b + (HI_FIRST ? 0 : 1)] = lut[hi];
-            out[8 * w + 2 * b + (HI_FIRST ? 1 : 0)] = lut[lo];
-        }
-    }
-}
-
-// As above but writing half, scaled by s0 for the first 16 elements and s1 for
-// the second 16, as 4 uint4 of 8 halves each. The two scales are the block scales
+// 16 packed bytes -> 32 half values, scaled by s0 for the first 16 elements and
+// s1 for the second 16, as 4 uint4 of 8 halves each. The two scales are the block scales
 // of the two NVFP4 blocks a 32-element chunk spans, and folding them in here is
 // what lets the WMMA accumulate straight into an fp32 total with no per-block
 // rescale: the staged value is (e2m1 x e4m3), which needs at most 4 mantissa bits
@@ -259,8 +206,8 @@ __forceinline__ __device__ void e2m1_init_byte_lut(uint32_t* lut, int tid, int t
 // The GEMM has no such parameter -- the NVFP4 format is hi-first and this is the
 // only caller -- so the lo-first instantiation was dead, and dead in the wrong
 // direction: it inverted an order that was already as arbitrary as this one.
-// e2m1x8_to_f32_lut still takes HI_FIRST, because the dequantizer is reached through
-// dequantize_nvfp4's hi_first argument and genuinely has both orders to serve.
+// The standalone dequantizer has both orders to serve and does the nibble choice
+// itself, in ops/dequantize_nvfp4.hip.
 __forceinline__ __device__ void e2m1x16_to_half_scaled(const uint4 packed,
                                                        const uint32_t* lut, __half s0,
                                                        __half s1, uint4* out) {
