@@ -1735,3 +1735,62 @@ def st16x256_trellis_gemv(
     kwargs = {"x": x, "tiles": tiles}
     impl = registry.get_implementation("st16x256_trellis_gemv", kwargs=kwargs)
     return impl(**kwargs)
+
+
+# =============================================================================
+# Blackwell (sm_120) NVRTC Operations
+# =============================================================================
+
+
+def bf16_hc_zerofence_proj(
+    xn: torch.Tensor,
+    w_dn: torch.Tensor,
+    w_inj: torch.Tensor,
+    *,
+    scale: float = 0.25,
+    splits: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-fence split-K native BF16 hyper-connection projection."""
+    kwargs = {"xn": xn, "w_dn": w_dn, "w_inj": w_inj, "scale": scale, "splits": splits}
+    impl = registry.get_implementation("bf16_hc_zerofence_proj", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def prefill_moe_16kb_gemm(
+    x_sorted: torch.Tensor,
+    weights: torch.Tensor,
+    expert_counts: list[int] | tuple[int, ...] | torch.Tensor,
+    *,
+    tile_m: int = 16,
+) -> torch.Tensor:
+    """16 KB-SMEM tile-scheduled prefill MoE GEMM."""
+    kwargs = {
+        "x_sorted": x_sorted,
+        "weights": weights,
+        "expert_counts": expert_counts,
+        "tile_m": tile_m,
+    }
+    impl = registry.get_implementation("prefill_moe_16kb_gemm", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+def sliding_window_splitkv_attn(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    *,
+    base_pos: int = 0,
+    sw_window: int = 2048,
+    use_ring: bool = False,
+) -> torch.Tensor:
+    """Split-KV online-softmax sliding-window attention."""
+    kwargs = {
+        "q": q,
+        "k_cache": k_cache,
+        "v_cache": v_cache,
+        "base_pos": base_pos,
+        "sw_window": sw_window,
+        "use_ring": use_ring,
+    }
+    impl = registry.get_implementation("sliding_window_splitkv_attn", kwargs=kwargs)
+    return impl(**kwargs)
