@@ -103,6 +103,9 @@ def register_nvrtc_op(
 
 _sync_registry()
 
+# Auto-register NVRTC kernel modules.
+from . import llm_moe_kernels as _llm_moe_kernels  # noqa: E402, F401
+
 __all__ = [
     "NvrtcModuleRuntime",
     "assert_same_cuda_device",
