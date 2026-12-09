@@ -94,6 +94,7 @@ __all__ = [
     "dequantize_convrot_w4a4_weight",
     "dequantize_int8_convrot_weight_dtype",
     "dequantize_int8_simple_dtype",
+    "dequantize_mxfp8",
     "dequantize_nvfp4",
     "dequantize_per_tensor_fp8",
     "dequantize_w4a8_int8_weight",
@@ -395,6 +396,22 @@ def dequantize_nvfp4(
             _dl(qx), _dl(_scale_operand(per_tensor_scale, qx.device)),
             _dl(block_scales.contiguous().view(torch.uint8)), _dl(out), DTYPE_TO_CODE[output_type],
             hi_first, _stream(qx),
+        )
+    return out
+
+
+def dequantize_mxfp8(
+    qx: torch.Tensor,
+    block_scales: torch.Tensor,
+    output_type: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    qx = qx.contiguous()
+
+    out = torch.empty(qx.shape, dtype=output_type, device=qx.device)
+    with torch.cuda.device(qx.device):
+        _C.dequantize_mxfp8(
+            _dl(qx.view(torch.uint8)), _dl(block_scales.contiguous().view(torch.uint8)), _dl(out),
+            DTYPE_TO_CODE[output_type], _stream(qx),
         )
     return out
 
@@ -3804,6 +3821,17 @@ def _build_constraints(has_wmma: bool = True) -> dict:
             params={
                 "x": ParamConstraint(dtypes=fp8s),
                 "scale": ParamConstraint(dtypes=frozenset({torch.float32})),
+                "output_type": ParamConstraint(dtypes=out_floats),
+            },
+            default_devices=dev,
+        ),
+        "dequantize_mxfp8": FunctionConstraints(
+            params={
+                "qx": ParamConstraint(
+                    dtypes=frozenset({torch.float8_e4m3fn}),
+                    shape_rules=(ExactDims(2), DivisibleBy(dim=1, factor=32)),
+                ),
+                "block_scales": ParamConstraint(dtypes=frozenset({torch.float8_e8m0fnu})),
                 "output_type": ParamConstraint(dtypes=out_floats),
             },
             default_devices=dev,

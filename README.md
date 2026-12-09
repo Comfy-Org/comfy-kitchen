@@ -13,7 +13,7 @@ Fast kernel library for Diffusion inference with multiple compute backends.
 | `dequantize_nvfp4`          | ✓     | ✓    | ✓      | ✓   |     |
 | `scaled_mm_nvfp4`           | ✓     | ✓    |        |     |     |
 | `quantize_mxfp8`            | ✓     | ✓    | ✓      |     |     |
-| `dequantize_mxfp8`          | ✓     |      |        |     |     |
+| `dequantize_mxfp8`          | ✓     |      |        | ✓   |     |
 | `scaled_mm_mxfp8`           | ✓     |      |        |     |     |
 | `adaln`                     | ✓     | ✓    | ✓      | ✓   |     |
 | `rms_adaln`                 | ✓     | ✓    | ✓      | ✓   |     |
@@ -153,9 +153,8 @@ tensor's own device.
 A request outside a kernel's domain (swizzled operands, scaling other than
 tensor-wise, a K that is not a multiple of 16) falls back to torch or eager.
 RDNA has neither fp4 WMMA nor microscaling hardware, so NVFP4 and MXFP8 layouts
-dequantize and run a regular matmul. NVFP4 dequantizes in a HIP kernel; the
-other NVFP4 and MXFP8 ops stay on eager. Set `COMFY_KITCHEN_DISABLE_HIP=1` to
-remove the backend from dispatch.
+dequantize in HIP kernels and run a regular matmul; their quantizers stay on
+eager. Set `COMFY_KITCHEN_DISABLE_HIP=1` to remove the backend from dispatch.
 
 ### Building
 

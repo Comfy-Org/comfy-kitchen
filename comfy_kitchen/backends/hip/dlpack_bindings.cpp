@@ -63,6 +63,8 @@ void launch_dequantize_per_tensor_fp8_kernel(const void*, const void*, void*, in
 void launch_stochastic_round_fp8_kernel(void*, const void*, int64_t, int, int, int, hipStream_t);
 void launch_dequantize_nvfp4_kernel(const void*, const void*, const void*, void*, int64_t, int64_t,
                                     int, bool, hipStream_t);
+void launch_dequantize_mxfp8_kernel(const void*, const void*, void*, int64_t, int64_t, int,
+                                    hipStream_t);
 
 void launch_scaled_mm_fp8_kernel(const void*, const void*, void*, const void*, const void*,
                                  const void*, int, int, int, int, int, hipStream_t);
@@ -438,6 +440,52 @@ void dequantize_nvfp4(nb::ndarray<> input, nb::ndarray<> global_scale, nb::ndarr
     launch_dequantize_nvfp4_kernel(input.data(), global_scale.data(), block_scales.data(),
                                    output.data(), rows, cols, output_dtype_code, hi_first,
                                    reinterpret_cast<hipStream_t>(stream_ptr));
+    check_hip_launch();
+}
+
+void dequantize_mxfp8(nb::ndarray<> input, nb::ndarray<> block_scales, nb::ndarray<> output,
+                      int output_dtype_code, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "dequantize_mxfp8";
+    require_code(output_dtype_code, 0, 2, kFn, "output dtype");
+    if (map_dtype_to_code(output.dtype()) != output_dtype_code) {
+        throw std::runtime_error(std::string(kFn) + ": output dtype does not match its code");
+    }
+    // The e4m3 values and the e8m0 block scales both cross as uint8.
+    require_dtype(input, 3, 3, kFn, "input");
+    require_dtype(block_scales, 3, 3, kFn, "block_scales");
+    for (const auto* operand : {&input, &block_scales, &output}) {
+        if (operand->device_type() != nb::device::rocm::value ||
+            operand->device_id() != input.device_id()) {
+            throw std::runtime_error("dequantize_mxfp8: all operands must be on the same ROCm device");
+        }
+    }
+    if (input.ndim() != 2 || output.ndim() != 2) {
+        throw std::runtime_error(std::string(kFn) + ": input and output must be 2-D");
+    }
+    const int64_t rows = static_cast<int64_t>(input.shape(0));
+    const int64_t cols = static_cast<int64_t>(input.shape(1));
+    if (static_cast<int64_t>(output.shape(0)) != rows ||
+        static_cast<int64_t>(output.shape(1)) != cols) {
+        throw std::runtime_error(std::string(kFn) + ": output shape does not match input");
+    }
+    if (cols % 32 != 0) {
+        throw std::runtime_error(std::string(kFn) + ": columns must be divisible by 32");
+    }
+    // The kernel indexes the 128x4-tiled swizzled scale layout with no bounds of its own.
+    const int64_t scale_len = (rows + 127) / 128 * 128 * (((cols / 32) + 3) / 4 * 4);
+    require_len(block_scales, scale_len, kFn, "block_scales");
+    if (rows && cols) {
+        require_packed_contiguous(input, kFn, "input");
+        require_packed_contiguous(block_scales, kFn, "block_scales");
+        require_packed_contiguous(output, kFn, "output");
+        // The kernel stores eight output values at a time through an aligned vector.
+        if (reinterpret_cast<uintptr_t>(output.data()) % (8 * output.itemsize()) != 0) {
+            throw std::runtime_error("dequantize_mxfp8: output must be aligned to eight elements");
+        }
+    }
+
+    launch_dequantize_mxfp8_kernel(input.data(), block_scales.data(), output.data(), rows, cols,
+                                   output_dtype_code, reinterpret_cast<hipStream_t>(stream_ptr));
     check_hip_launch();
 }
 
@@ -3666,6 +3714,7 @@ NB_MODULE(_C, m) {
     m.def("quantize_per_tensor_fp8", &quantize_per_tensor_fp8);
     m.def("dequantize_per_tensor_fp8", &dequantize_per_tensor_fp8);
     m.def("dequantize_nvfp4", &dequantize_nvfp4);
+    m.def("dequantize_mxfp8", &dequantize_mxfp8);
     m.def("stochastic_round_fp8", &stochastic_round_fp8);
     m.def("scaled_mm_fp8", &scaled_mm_fp8);
     m.def("int8_gemm", &int8_gemm);

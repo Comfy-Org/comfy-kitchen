@@ -154,6 +154,7 @@ find_package(hip REQUIRED CONFIG)
 set(HIP_SOURCES
     ops/per_tensor_fp8.hip
     ops/dequantize_nvfp4.hip
+    ops/dequantize_mxfp8.hip
     ops/stochastic_round_fp8.hip
     ops/quantize_int8.hip
     ops/rms_gated_residual.hip
@@ -218,6 +219,10 @@ set_source_files_properties(ops/gemm_int8.hip PROPERTIES
 # scale multiplication and narrowing, and match CUDA FTZ for fp32 products.
 set_source_files_properties(ops/dequantize_nvfp4.hip PROPERTIES
     COMPILE_OPTIONS "-fno-fast-math;-fgpu-flush-denormals-to-zero")
+
+# Eager keeps signed zero and fp32 subnormal products; match it bit for bit.
+set_source_files_properties(ops/dequantize_mxfp8.hip PROPERTIES
+    COMPILE_OPTIONS "-fno-fast-math")
 
 set(CPP_SOURCES
     dlpack_bindings.cpp
