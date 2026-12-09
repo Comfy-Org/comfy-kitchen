@@ -793,6 +793,20 @@ class TestDequantizeNVFP4HIP:
             expected = _reference_dequantize_nvfp4(qx, scale, sx, output_dtype)
             assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
 
+    @pytest.mark.parametrize("global_scale,block_scale", [(2.0**-127, 4.0), (2.0**-125, 0.25)])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    def test_flushes_subnormal_scales_with_sign(self, global_scale, block_scale, dtype):
+        # A subnormal input or intermediate scale must stay zero even when the
+        # next multiplication by 4 or 6 would otherwise produce a normal fp32.
+        qx = torch.full((16, 8), 0x7f, device="cuda", dtype=torch.uint8)  # +6, -6
+        scale = torch.tensor(global_scale, device="cuda", dtype=torch.float32)
+        sx = torch.full((128, 4), block_scale, device="cuda").to(torch.float8_e4m3fn)
+        with ck.use_backend("hip"):
+            out = ck.dequantize_nvfp4(qx, scale, sx, output_type=dtype, hi_first=True)
+        assert torch.all(out == 0)
+        assert not torch.any(out[:, ::2].signbit())
+        assert torch.all(out[:, 1::2].signbit())
+
     def test_every_byte_value_unaligned_view(self):
         # All 256 packed bytes, starting at an odd byte offset of the allocation.
         qx = torch.arange(257, device="cuda", dtype=torch.uint8)[1:].reshape(16, 16)

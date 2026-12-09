@@ -215,9 +215,9 @@ set_source_files_properties(ops/gemm_int8.hip PROPERTIES
     COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 
 # Both E2M1 and E4M3 encode signed zero. Preserve its sign through the
-# scale multiplication and the conversion to the requested output dtype.
+# scale multiplication and narrowing, and match CUDA FTZ for fp32 products.
 set_source_files_properties(ops/dequantize_nvfp4.hip PROPERTIES
-    COMPILE_OPTIONS "-fno-fast-math")
+    COMPILE_OPTIONS "-fno-fast-math;-fgpu-flush-denormals-to-zero")
 
 set(CPP_SOURCES
     dlpack_bindings.cpp
