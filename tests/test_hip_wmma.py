@@ -2374,6 +2374,22 @@ def test_int8_dtype_dequant_empty_inputs_do_not_launch_zero_grids(hip):
     torch.cuda.synchronize()
 
 
+def test_nvfp4_native_binding_checks_output_layout(hip):
+    qx = torch.zeros(16, 8, device=DEV, dtype=torch.uint8)
+    scale = torch.ones(1, device=DEV)
+    sx = torch.zeros(128, 4, device=DEV, dtype=torch.uint8)
+    storage = torch.empty(16 * 16 + 1, device=DEV, dtype=torch.float32)
+    for output, message in (
+        (storage[:-1].view(16, 16).T, "contiguous"),
+        (storage[1:].view(16, 16), "aligned"),
+    ):
+        with pytest.raises(RuntimeError, match=message):
+            hip._C.dequantize_nvfp4(
+                hip._dl(qx), hip._dl(scale), hip._dl(sx), hip._dl(output),
+                hip.DTYPE_TO_CODE[output.dtype], True, hip._stream(qx),
+            )
+
+
 def test_fp8_quantize_dequantize_roundtrip():
     torch.manual_seed(0)
     x = torch.randn(128, 256, device=DEV, dtype=torch.bfloat16)

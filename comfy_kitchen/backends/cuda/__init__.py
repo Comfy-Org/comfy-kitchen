@@ -18,6 +18,7 @@ import importlib.util
 import os
 import sys
 import weakref
+from dataclasses import replace
 from functools import cache
 from typing import NamedTuple
 
@@ -384,8 +385,15 @@ def _cuda_device_should_use_turing_kernels(device_index: int) -> bool:
     )
 
 
-def _prefer_turing_fused_int8(m: int, n: int, k: int) -> bool:
+def _prefer_turing_fused_int8(m: int, n: int, k: int, *, wxa8: bool = False) -> bool:
     """Use fused SM75 kernels for latency shapes and feed-forward expansions."""
+    if wxa8:
+        # On Turing the fused epilogue pays off again at large M. cuBLASLt
+        # wins the middle batch sizes for projections wide in both dimensions.
+        if m >= 1024:
+            return True
+        if m >= 96 and min(n, k) >= 4096:
+            return False
     return m <= 128 or n >= 2 * k
 
 
@@ -585,13 +593,17 @@ def _aligned16(t: torch.Tensor) -> bool:
     return t.data_ptr() % 16 == 0
 
 
+def _contiguous_aligned16(t: torch.Tensor) -> torch.Tensor:
+    t = t.contiguous()
+    return t if _aligned16(t) else t.clone()
+
+
 def _gemm_vector_arg(v: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     """A per-channel vector as the CUTLASS epilogues read it: on device, in dtype,
     contiguous and 16-byte aligned (the row-broadcast visitors load 16-byte vectors)."""
     if v.device == device and v.dtype == dtype and v.is_contiguous() and _aligned16(v):
         return v
-    v = v.to(device=device, dtype=dtype).contiguous()
-    return v if _aligned16(v) else v.clone()
+    return _contiguous_aligned16(v.to(device=device, dtype=dtype))
 
 
 def _int8_weight_scale_arg(weight_scale: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -1014,6 +1026,8 @@ def _int4_linear_via_int8_values(
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None,
     out_dtype: torch.dtype,
+    *,
+    wxa8: bool = False,
 ) -> torch.Tensor:
     if x_int8.dim() != 2 or weight_int8.dim() != 2:
         raise ValueError("INT4 fallback INT8 GEMM expects 2D activation and weight tensors")
@@ -1047,7 +1061,7 @@ def _int4_linear_via_int8_values(
         return output
 
     if (
-        _prefer_turing_fused_int8(m, n, k)
+        _prefer_turing_fused_int8(m, n, k, wxa8=wxa8)
         and _cuda_device_should_use_turing_kernels(x_int8.get_device())
         and hasattr(_C, "cutlass_turing_int8_dequant")
     ):
@@ -1474,6 +1488,8 @@ def quantize_int8_rowwise_convrot(
 
 def rotate_int8_convrot_weight(weight: torch.Tensor, group_size: int) -> torch.Tensor:
     """ConvRot weight rotation using the CUDA FHT kernel."""
+    if group_size != 256:
+        return _rotate_weight(weight, _build_hadamard(group_size, weight.device, weight.dtype), group_size)
     output = torch.empty_like(weight)
     stream_ptr = torch.cuda.current_stream(weight.device).cuda_stream
     _C.rotate_int8_convrot_weight(
@@ -1546,8 +1562,12 @@ def _fused_quantize_wxa8(weight, bits, group_size, convrot_groupsize, codebook, 
     """One launch: ConvRot + requant from the raw weight (fp8 s_rel, no scale search). None when
     the kernel declines the dtype or shape; the caller selects a staged fallback."""
     n, k = weight.shape
-    if (not _WXA8_FUSED_QUANT or weight.dtype not in (torch.float16, torch.bfloat16)
-            or convrot_groupsize != 256 or k % 256 != 0 or k % group_size != 0):
+    if (not _WXA8_FUSED_QUANT or convrot_groupsize != 256 or n == 0 or k == 0
+            or k % 256 != 0 or k % group_size != 0):
+        return None
+    if weight.dtype not in (torch.float16, torch.bfloat16) and not (
+        weight.dtype == torch.float32 and bits != 4 and _cuda_device_is_turing(weight.get_device())
+    ):
         return None
     if bits in (3, 4):
         cb = codebook.to(device=weight.device, dtype=torch.float32).contiguous()
@@ -1569,7 +1589,22 @@ def _fused_quantize_wxa8(weight, bits, group_size, convrot_groupsize, codebook, 
         torch.cuda.current_stream(weight.device).cuda_stream,
     )
     if not ok:
-        return None
+        if weight.dtype != torch.float32 or not hasattr(_C, "quantize_wxa8_rotated_fp32"):
+            return None
+        # A wide FP32 row can exceed SM75 shared memory. Rotate bounded row
+        # blocks in global memory and keep only per-group scales in shared memory.
+        block = max(1, _QUANT_ROW_ELEM_BUDGET // k)
+        stream = torch.cuda.current_stream(weight.device).cuda_stream
+        for start in range(0, n, block):
+            rows = slice(start, start + block)
+            rotated = rotate_int8_convrot_weight(_contiguous_aligned16(weight[rows]), convrot_groupsize)
+            if not _C.quantize_wxa8_rotated_fp32(
+                _wrap_for_dlpack(rotated), _wrap_for_dlpack(cb), _wrap_for_dlpack(packed[rows]),
+                _wrap_for_dlpack(s_rel[rows].view(torch.uint8)), _wrap_for_dlpack(s_channel[rows]),
+                bits, group_size, stochastic_rounding > 0, int(stochastic_rounding), stream, start,
+            ):
+                return None
+            del rotated
     return packed, s_rel, s_channel, None, (cb if bits in (3, 4) else None)
 
 
@@ -2449,7 +2484,7 @@ def _dequant_int4_grouped_to_int8(
 ) -> torch.Tensor:
     """Native decode of packed INT4/INT6 storage to the grouped INT8 grid the GEMM consumes
     (bit-exact with the eager decode). Shared by dequantize and the 2-pass linear."""
-    qdata = qdata.contiguous()
+    qdata = _contiguous_aligned16(qdata)
     s_rel = s_rel.contiguous()
     n, k, _bits = _w4a8_geometry(qdata, s_rel, group_size)
     out = torch.empty(n, k, dtype=torch.int8, device=qdata.device)
@@ -2565,13 +2600,21 @@ def w4a8_int8_linear(
             residual,
             residual_scale,
         )
+    turing = _cuda_device_is_turing(x.get_device())
+    if convrot_groupsize != 256 or (turing and (correction is not None or not _CUBLASLT_AVAILABLE)):
+        # The native quantizer only rotates groups of 256. Asymmetric Turing weights
+        # keep the floating linear, including its full-precision accumulation.
+        return eager_w4a8_int8_linear(
+            x, qdata, s_rel, s_channel, codebook, correction, bias, group_size,
+            convrot_groupsize, out_dtype, input_act, input_act_weight, input_act_eps,
+        )
     chunked = (
         _W4A8_CHUNKED
+        and not turing
         and correction is None
         and s_rel.dtype == torch.float8_e4m3fn
     )
-    fuse_act = chunked and _w4a8_chunked_act_fusable(x, input_act, convrot_groupsize)
-    if not fuse_act:
+    if input_act is not None and not (chunked and _w4a8_chunked_act_fusable(x, input_act, convrot_groupsize)):
         x = _apply_input_act(x, input_act, input_act_weight, input_act_eps)
         input_act = None
     n, k, _bits = validate_w4a8_operands(
@@ -2586,17 +2629,16 @@ def w4a8_int8_linear(
     if x.shape[-1] != k * _input_act_width(input_act):
         raise ValueError(f"Input K={x.shape[-1]} does not match qdata K={k}")
     groups = k // group_size
-    x_2d = x.reshape(-1, x.shape[-1]).contiguous()
+    x_2d = x if x.ndim == 2 else x.reshape(-1, x.shape[-1])
+    x_2d = x_2d.contiguous()
     m = x_2d.shape[0]
     output_dtype_code = DTYPE_TO_CODE[out_dtype]
     stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
 
-    def wrap_codebook():
-        return _wrap_for_dlpack(codebook) if codebook is not None else None
-
-    xq = torch.empty(m, k, dtype=torch.int8, device=x.device)
-    xs = torch.empty(m, 1, dtype=torch.float32, device=x.device)
-    out = torch.empty(m, n, dtype=out_dtype, device=x.device)
+    if turing:
+        if m == 0 or n == 0:
+            return x.new_empty((*x.shape[:-1], n), dtype=out_dtype)
+        s_channel = _contiguous_aligned16(s_channel)
     # both the chunked kernels and the 2-pass CUTLASS fallback read bias in the output dtype
     bias_arg = _gemm_vector_arg(bias, x.device, out_dtype) if bias is not None else None
 
@@ -2611,13 +2653,21 @@ def w4a8_int8_linear(
         and group_size >= 16
         and group_size % 16 == 0
     ):
+        if turing:
+            qdata = _contiguous_aligned16(qdata)
+            s_rel = s_rel.contiguous()
+            if codebook is not None:
+                codebook = codebook.contiguous()
+        xq = torch.empty(m, k, dtype=torch.int8, device=x.device)
+        xs = torch.empty(m, 1, dtype=torch.float32, device=x.device)
+        out = torch.empty(m, n, dtype=out_dtype, device=x.device)
         used = _C.w4a8_codebook_gemv(
             _wrap_for_dlpack(x_2d),
             _wrap_for_dlpack(xq),
             _wrap_for_dlpack(xs),
             _wrap_for_dlpack(qdata),
             _wrap_for_dlpack(s_rel.view(torch.uint8)),
-            wrap_codebook(),
+            _wrap_for_dlpack(codebook) if codebook is not None else None,
             _wrap_for_dlpack(s_channel),
             _wrap_for_dlpack(bias_arg) if bias_arg is not None else None,
             _wrap_for_dlpack(out),
@@ -2629,6 +2679,16 @@ def w4a8_int8_linear(
         if used:
             return out.reshape(*x.shape[:-1], n)
 
+    if turing:
+        quantize = quantize_int8_rowwise_convrot if _w4a8_fused_quant_fits(x_2d, k) else quantize_int8_convrot_staged
+        xq, xs = quantize(x_2d, convrot_groupsize)
+        weight = _dequant_int4_grouped_to_int8(qdata, s_rel, codebook, group_size)
+        out = _int4_linear_via_int8_values(xq, weight, xs, s_channel, bias_arg, out_dtype, wxa8=True)
+        return out.reshape(*x.shape[:-1], n)
+
+    xq = torch.empty(m, k, dtype=torch.int8, device=x.device)
+    xs = torch.empty(m, 1, dtype=torch.float32, device=x.device)
+    out = torch.empty(m, n, dtype=out_dtype, device=x.device)
     if chunked:
         used, xq, xs = _w4a8_linear_chunked(
             x_2d, qdata, s_rel, s_channel, codebook, bias_arg, xq, xs, out,
@@ -5408,7 +5468,7 @@ def _build_constraints() -> dict:
                 "codebook": ParamConstraint(dtypes=frozenset({bool})),
             },
             default_devices=cuda_devices,
-            min_compute_capability=(8, 0),
+            min_compute_capability=(7, 5),
         ),
         "dequantize_w4a8_int8_weight": FunctionConstraints(
             params={
@@ -5439,7 +5499,7 @@ def _build_constraints() -> dict:
                 ),
             },
             default_devices=cuda_devices,
-            min_compute_capability=(8, 0),
+            min_compute_capability=(7, 5),
         ),
         "w4a8_int8_linear": FunctionConstraints(
             params={
@@ -5762,6 +5822,9 @@ def _build_constraints() -> dict:
         if name in constraints:
             constraints[name + "_out"] = with_out_param(constraints[name])
     constraints["w4a8_packed_linear"] = with_w4a8_packed_storage(constraints["w4a8_int8_linear"])
+    if _CUBLASLT_AVAILABLE:
+        # Only canonical weights can be decoded for the SM75 INT8 GEMM.
+        constraints["w4a8_int8_linear"] = replace(constraints["w4a8_int8_linear"], min_compute_capability=(7, 5))
     return constraints
 
 

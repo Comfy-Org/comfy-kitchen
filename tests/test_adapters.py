@@ -21,7 +21,7 @@ import comfy_kitchen as ck
 from comfy_kitchen.registry import registry
 
 try:
-    from comfy_kitchen.backends.triton.adapters.tuning import set_mode
+    from comfy_kitchen.backends.triton.adapters.tuning import device_info, set_mode, time_candidates
 except ImportError:
     set_mode = None
 
@@ -34,6 +34,20 @@ _TOL = {
     torch.float16: (2e-2, 4e-3),
     torch.bfloat16: (5e-2, 2e-2),
 }
+
+
+@pytest.mark.skipif(set_mode is None or not torch.version.cuda, reason="CUDA adapter tuner required")
+def test_async_allocator_candidate_timing(monkeypatch):
+    if not torch.cuda.is_available() or torch.cuda.get_allocator_backend() != "cudaMallocAsync":
+        pytest.skip("requires the cudaMallocAsync allocator")
+
+    def unexpected_pool():
+        pytest.fail("async candidate timing requested a shared graph pool")
+
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", unexpected_pool)
+    x = torch.ones(128, device="cuda")
+    times = time_candidates([lambda _: lambda: x + 1], 2, device_info(x.device))
+    assert 0 < times[0] < float("inf")
 
 
 def _device() -> str:

@@ -74,6 +74,7 @@ __global__ __launch_bounds__(HD) void prep_reduce_kv(
     float sk = 0.f, sv = 0.f, av = 0.f;
     for (int i = 0; i < len; ++i) {
         const int64_t row = ord ? ord[static_cast<size_t>(bh) * T + t0 + i] : t0 + i;
+        if (row < 0) continue;   // an empty slot of the order: a zero row
         const int64_t koff = batch * sb + row * st + head * sh + d;
         const int64_t voff = batch * vb + row * vt + head * vh + d;
         const float kk = static_cast<float>(k[koff]);
@@ -122,7 +123,7 @@ __global__ __launch_bounds__(HD) void prep_pooled_quant(const float* __restrict_
     const size_t o = (static_cast<size_t>(bh) * NPAD + n) * HD + d;
     const bool live = n < NTB;
     const float x = live ? (kc[o] - kmean[static_cast<size_t>(bh) * HD + d]) : 0.f;
-    const float sc = fmaxf(block_max128(fabsf(x), sred) / 127.0f, 1e-12f);
+    const float sc = fmaxf(block_max(fabsf(x), sred) / 127.0f, 1e-12f);
     if (d == 0) kcs[static_cast<size_t>(bh) * NPAD + n] = live ? sc : 0.f;
     kci[(static_cast<size_t>(bh) * NPAD + n) * HD + d] = live ? q8(x, 1.f / sc)
                                                               : static_cast<int8_t>(0);
@@ -172,7 +173,7 @@ __global__ __launch_bounds__(HD) void prep_summary(
     if (d < BLK) sks[d] = ksb[row0 + d].x;
     __syncthreads();
     const float* a = anchor + static_cast<size_t>(bh) * HD;
-    // row scores: wave w takes rows w, w + 4, ..; lane l channels l, l + 32, l + 64, l + 96
+    // row scores: wave w takes rows w, w + HD / 32, ..; lane l channels l, l + 32, ..
     const int wave = d >> 5, lane = d & 31;
     for (int p = wave; p < BLK; p += HD / 32) {
         float dot = 0.f;
@@ -211,8 +212,8 @@ __global__ __launch_bounds__(HD) void prep_summary(
     sk /= wden;
     sv /= wden;
     __syncthreads();   // every thread has read (wmax, wden) before the reductions reuse sred
-    const float adot = block_sum128(a[d] * sk, sred);
-    const float sc = fmaxf(block_max128(fabsf(sk), sred) / 127.0f, 1e-12f);
+    const float adot = block_sum(a[d] * sk, sred);
+    const float sc = fmaxf(block_max(fabsf(sk), sred) / 127.0f, 1e-12f);
     ski[krow + d] = q8(sk, 1.f / sc);
     if (d == 0) {
         sksb[static_cast<size_t>(bh) * NPAD + n] =
@@ -255,7 +256,7 @@ __global__ __launch_bounds__(HD) void reorder_q(const int8_t* __restrict__ qi,
     const float mean = sum / static_cast<float>(len);
     const size_t qrow = static_cast<size_t>(bh) * NQ + qb;
     qmean[qrow * HD + d] = mean;
-    const float csc = fmaxf(block_max128(fabsf(mean), sred) / 127.0f, 1e-8f);
+    const float csc = fmaxf(block_max(fabsf(mean), sred) / 127.0f, 1e-8f);
     cen8[qrow * HD + d] = q8(mean, 1.f / csc);
     if (d == 0) cens[qrow] = csc;
 }
@@ -529,7 +530,7 @@ __global__ __launch_bounds__(HD) void prep_q(const E* __restrict__ q,
     const float c = centroid_quant(sQ, len, sred, cen8 + qrow * HD, cens + qrow);
     qmean[qrow * HD + threadIdx.x] = c;
     __syncthreads();  // sred held the centroid bytes
-    const float var = block_sum128(c * c * kcvar[static_cast<size_t>(bh) * HD + threadIdx.x], sred);
+    const float var = block_sum(c * c * kcvar[static_cast<size_t>(bh) * HD + threadIdx.x], sred);
     if (threadIdx.x == 0) thr[qrow] = thr_of(var, tau, log2s);
 }
 
@@ -589,7 +590,7 @@ __global__ __launch_bounds__(HD) void prep_thr_from_cen(const int8_t* __restrict
     const int qb = blockIdx.x, bh = blockIdx.y, d = threadIdx.x;
     const float c = static_cast<float>(cen8[(static_cast<size_t>(bh) * NQ + qb) * HD + d]) *
                     cens[static_cast<size_t>(bh) * NQ + qb];
-    const float var = block_sum128(c * c * kcvar[static_cast<size_t>(bh) * HD + d], sred);
+    const float var = block_sum(c * c * kcvar[static_cast<size_t>(bh) * HD + d], sred);
     if (d == 0) thr[static_cast<size_t>(bh) * NQ + qb] = thr_of(var, tau, log2s);
 }
 
@@ -692,12 +693,14 @@ void launch_sol_group_features(const void* ki, const void* ksb, const void* dir8
         static_cast<const float*>(doff), static_cast<__bf16*>(feat), Tp, b0, rows1);
 }
 
+#if SOL_HEAD_DIM == 128
 // One node per workgroup, one thread per pair of slots.
 void launch_sol_group_leaves(const void* feat, void* perm, int bh, int n, int size, int total,
                              hipStream_t stream) {
     group_leaves<<<dim3(total / size, bh), kLeafThreads, 0, stream>>>(
         static_cast<const __bf16*>(feat), static_cast<int32_t*>(perm), n, size, total);
 }
+#endif
 
 // Staged raster k / v carriers (r*) -> the carriers and pooled statistics of the reordered
 // blocks; q carriers (raster) -> the reordered blocks' centroids.

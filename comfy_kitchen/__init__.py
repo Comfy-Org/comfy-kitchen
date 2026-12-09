@@ -314,10 +314,10 @@ def memmove(dst: torch.Tensor, src: torch.Tensor):
 
 def sol_attn_is_available(device: torch.device | None = None, head_dim: int = 128) -> bool:
     """Whether the compiled Sol-Attn kernels can run on ``device`` at this head
-    width: the CUDA backend on sm_80+ at the widths it is built for
-    (``backends.cuda.SOL_ATTN_HEAD_DIMS``), or the HIP backend on a GPU with matrix
-    cores at 128. Any other width has no capable backend. The per-call rules
-    (bf16/fp16, matching q/k/v) still apply."""
+    width: the CUDA backend on sm_80+ or the HIP backend on a GPU with matrix
+    cores, at the widths it is built for (``SOL_ATTN_HEAD_DIMS`` of the backend).
+    Any other width has no capable backend. The per-call rules (bf16/fp16,
+    matching q/k/v) still apply."""
     if device is not None and device.type != "cuda":
         return False
     if not torch.cuda.is_available():
@@ -325,7 +325,7 @@ def sol_attn_is_available(device: torch.device | None = None, head_dim: int = 12
     if getattr(torch.version, "hip", None):
         # torch.cuda is the ROCm API here; the HIP backend advertises sol_attn
         # only on WMMA parts, so its registration is the answer
-        return (head_dim == 128 and registry.is_available("hip")
+        return (registry.is_available("hip") and head_dim in _hip_backend.SOL_ATTN_HEAD_DIMS
                 and registry.get_constraints("hip", "sol_attn") is not None)
     rules = registry.get_constraints("cuda", "sol_attn")
     ext = getattr(_cuda_backend, "_C", None)
@@ -335,9 +335,11 @@ def sol_attn_is_available(device: torch.device | None = None, head_dim: int = 12
 
 
 def vsa2_attn_is_available(device: torch.device | None = None) -> bool:
-    """Whether ``vsa2_attn`` has its fused path on ``device``: the CUDA backend on sm_80+. Elsewhere the op is the
-    eager definition, which scores every pair."""
-    return not getattr(torch.version, "hip", None) and sol_attn_is_available(device)
+    """Whether ``vsa2_attn`` has its fused path on ``device``: the CUDA backend on sm_80+, or the HIP backend on a
+    GPU with matrix cores. Elsewhere the op is the eager definition, which scores every pair."""
+    if getattr(torch.version, "hip", None):
+        return sol_attn_is_available(device) and registry.get_constraints("hip", "vsa2_attn") is not None
+    return sol_attn_is_available(device)
 
 
 def na3d(
