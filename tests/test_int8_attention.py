@@ -1562,7 +1562,7 @@ requires_paged_int8_decode = pytest.mark.skipif(
 
 
 @requires_paged_int8_decode
-@pytest.mark.parametrize("seq", [1, 6, 7])
+@pytest.mark.parametrize("seq", [1, 6, 7, 8, 16])
 @pytest.mark.parametrize("circular", [False, True])
 def test_int8_decode_graph_growing_prefix_and_rollback(seq, circular):
     from comfy_kitchen.int8_decode import Int8DecodeCache

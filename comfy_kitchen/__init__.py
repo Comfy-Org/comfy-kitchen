@@ -6,7 +6,10 @@ from .backends import cuda as _cuda_backend
 # Import backends to trigger auto-registration
 from .backends import ascend as _ascend_backend  # noqa: F401
 from .backends import eager as _eager_backend  # noqa: F401
+from .backends import tilelang as _tilelang_backend  # noqa: F401
 from .backends import triton as _triton_backend  # noqa: F401
+# The adapters API imports eager ops and tensor layouts, which need the CUDA module in place.
+from . import adapters
 from .backends.cuda import sol_attn_chunked  # chunked-producer form of sol_attn (HIP's below)
 from .backends.cuda import memmove_ as _memmove_
 from .backends.eager.quantization import DTYPE_TO_CODE
@@ -98,6 +101,8 @@ __all__ = [
     "sol_attn",
     "sol_attn_chunked",
     "sol_attn_is_available",
+    "vsa2_attn",
+    "vsa2_attn_is_available",
     # Quantization / dequantization
     "quantize_per_tensor_fp8",
     "dequantize_per_tensor_fp8",
@@ -149,6 +154,8 @@ __all__ = [
     "connected_components",
     "edge_collapse_checks",
     "min_cut",
+    # Weight adapters (LoRA, LoHa, LoKr, OFT, DoRA, IA3)
+    "adapters",
     # Utilities
     "swap_nibbles",
     "to_blocked",
@@ -196,6 +203,7 @@ def sol_attn(
     coarse_gate: torch.Tensor | None = None,
     token_aug: int = 0,
     q_offset: int = 0,
+    key_order_from: int | None = None,
 ) -> torch.Tensor:
     """Sol-Attn training-free sparse attention (arXiv 2607.24027).
 
@@ -239,6 +247,15 @@ def sol_attn(
             keys before it are a prefix (cover them with ``sink_blocks`` to
             keep them exact). It only places the band of always-exact key
             blocks around each query block. At most ``Tk - T``.
+        key_order_from: Spark-Attn key grouping (arXiv 2611.24256): from this
+            row on (a multiple of 64; earlier rows stay in place) each head's
+            rows are regrouped so that every 64-token block holds similar keys,
+            and the blocks a query block leaves out reach each of its rows as
+            one weighted summary key per block. Pairs with ``topk_ratio``.
+            ``sink_blocks`` and ``sink_q`` count blocks after the regrouping,
+            so they hold their original rows only below this row. CUDA and HIP;
+            needs k and v as long as q and no ``q_offset``, ``block_len``,
+            ``key_bias``, ``coarse_gate`` or ``token_aug``.
 
     Returns:
         ``(B, T, H, 128)`` attention output, one row per query.
@@ -254,7 +271,37 @@ def sol_attn(
         coarse_gate,
         int(token_aug),
         int(q_offset),
+        None if key_order_from is None else int(key_order_from),
     )
+
+
+def vsa2_attn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor | None,
+    thw: list[int],
+    text_len: int,
+    topk: int,
+    scale: float | None = None,
+    token_order: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """VSA2 sparse attention (Zhang et al., ICML 2026) over a joint text and video sequence, as FastVideo runs it;
+    backends/eager/vsa2_attn.py is the definition.
+
+    Args:
+        q, k, v: ``(B, T, H, 128)`` over the ``text_len + t * h * w`` tokens: the text, then the ``thw`` video
+            latent in raster order, unless ``token_order`` says otherwise.
+        gate: ``(B, T', H, 128)``, T' <= T, the coarse branch's gate (a layer's ``to_gate_compress``) for the
+            first T' input rows. Only video rows take it; None drops the branch.
+        thw: the latent's extent in tokens.
+        topk: tiles a query tile keeps on average: per head the router's top ``N_v * topk`` tile pairs are
+            attended exactly, plus every tile with itself.
+        scale: score scale; None means ``head_dim ** -0.5``.
+        token_order: int32 ``[T]`` permutation, the token each input row holds. The output keeps the input's rows.
+    """
+    return torch.ops.comfy_kitchen.vsa2_attn(q, k, v, gate, [int(x) for x in thw], int(text_len), int(topk), scale,
+                                             token_order)
 
 
 def memmove(dst: torch.Tensor, src: torch.Tensor):
@@ -281,6 +328,12 @@ def sol_attn_is_available(device: torch.device | None = None) -> bool:
     return (registry.is_available("cuda") and _cuda_backend._EXT_AVAILABLE and hasattr(ext, "sol_attn")
             and rules is not None
             and torch.cuda.get_device_capability(device) >= rules.min_compute_capability)
+
+
+def vsa2_attn_is_available(device: torch.device | None = None) -> bool:
+    """Whether ``vsa2_attn`` has its fused path on ``device``: the CUDA backend on sm_80+. Elsewhere the op is the
+    eager definition, which scores every pair."""
+    return not getattr(torch.version, "hip", None) and sol_attn_is_available(device)
 
 
 def na3d(
