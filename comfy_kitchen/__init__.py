@@ -6,6 +6,7 @@ from .backends import cuda as _cuda_backend
 # Import backends to trigger auto-registration
 from .backends import ascend as _ascend_backend  # noqa: F401
 from .backends import eager as _eager_backend  # noqa: F401
+from .backends import nvrtc as _nvrtc_backend  # noqa: F401
 from .backends import tilelang as _tilelang_backend  # noqa: F401
 from .backends import triton as _triton_backend  # noqa: F401
 # The adapters API imports eager ops and tensor layouts, which need the CUDA module in place.
