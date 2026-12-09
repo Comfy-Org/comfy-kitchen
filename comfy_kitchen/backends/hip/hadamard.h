@@ -286,6 +286,33 @@ __forceinline__ __device__ float load_input_act(
     }
 }
 
+template <int ACT, bool FIRST = false>
+__forceinline__ __device__ float convrot_ordered_stage(
+    int digit, float x0, float x1, float x2, float x3) {
+    // Preserve the generic producer's FP32 association, including its fused
+    // activation's first stage. Algebraic reassociation changes INT8 rounding.
+    #pragma clang fp reassociate(off)
+    #pragma clang fp contract(off)
+    float y0, y1, y2, y3;
+    if constexpr (FIRST && ACT != kActNone) {
+        y0 = (x2 - x3) + (x0 + x1);
+        y1 = (x3 - x2) + (x0 + x1);
+        y2 = ((x2 + x3) - x1) + x0;
+        y3 = ((x2 + x3) + x1) - x0;
+    } else {
+        y0 = ((x1 + x0) + x2) - x3;
+        y1 = ((x1 + x0) - x2) + x3;
+        if constexpr (FIRST) {
+            y2 = ((x3 + x2) + x0) - x1;
+            y3 = ((x3 + x2) - x0) + x1;
+        } else {
+            y2 = (x0 - x1) + (x3 + x2);
+            y3 = (x1 - x0) + (x3 + x2);
+        }
+    }
+    return 0.5f * (digit == 0 ? y0 : digit == 1 ? y1 : digit == 2 ? y2 : y3);
+}
+
 __forceinline__ __device__ void load_input_act4_bf16(
     const void* x, int64_t in_row, int col, float& o0, float& o1, float& o2, float& o3) {
     const __bf16* row = static_cast<const __bf16*>(x) + in_row + col;
@@ -496,10 +523,17 @@ __global__ __launch_bounds__(GROUPS_PER_BLOCK* 64) void convrot_rotate_groups64_
             xv3 = load_input_act<ACT>(x, in_row_offset, col + 3, K, in_dtype);
         }
     }
-    buf1[base] = 0.5f * (xv0 + xv1 + xv2 - xv3);
-    buf1[base + 1] = 0.5f * (xv0 + xv1 - xv2 + xv3);
-    buf1[base + 2] = 0.5f * (xv0 - xv1 + xv2 + xv3);
-    buf1[base + 3] = 0.5f * (-xv0 + xv1 + xv2 + xv3);
+    if constexpr (ACT == kActNone) {
+        buf1[base] = 0.5f * (xv0 + xv1 + xv2 - xv3);
+        buf1[base + 1] = 0.5f * (xv0 + xv1 - xv2 + xv3);
+        buf1[base + 2] = 0.5f * (xv0 - xv1 + xv2 + xv3);
+        buf1[base + 3] = 0.5f * (-xv0 + xv1 + xv2 + xv3);
+    } else {
+        // Same FP32 order as the transposed producer, so both round alike.
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            buf1[base + j] = convrot_ordered_stage<ACT, true>(j, xv0, xv1, xv2, xv3);
+    }
     __syncthreads();
 
     convrot_fht_stage64<4>(buf1, buf0, lane);
@@ -676,10 +710,17 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
                 xv3 = load_input_act<ACT>(x, in_row_offset, col + 3, K, in_dtype);
             }
         }
-        buf1[base] = 0.5f * (xv0 + xv1 + xv2 - xv3);
-        buf1[base + 1] = 0.5f * (xv0 + xv1 - xv2 + xv3);
-        buf1[base + 2] = 0.5f * (xv0 - xv1 + xv2 + xv3);
-        buf1[base + 3] = 0.5f * (-xv0 + xv1 + xv2 + xv3);
+        if constexpr (ACT == kActNone || ACT == kActRmsNorm) {
+            buf1[base] = 0.5f * (xv0 + xv1 + xv2 - xv3);
+            buf1[base + 1] = 0.5f * (xv0 + xv1 - xv2 + xv3);
+            buf1[base + 2] = 0.5f * (xv0 - xv1 + xv2 + xv3);
+            buf1[base + 3] = 0.5f * (-xv0 + xv1 + xv2 + xv3);
+        } else {
+            // Same FP32 order as the transposed producer, so both round alike.
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                buf1[base + j] = convrot_ordered_stage<ACT, true>(j, xv0, xv1, xv2, xv3);
+        }
         __syncthreads();
 
         convrot_fht_stage64<4>(buf1, buf0, lane);
@@ -1280,32 +1321,6 @@ inline bool convrot_512x2_supported(int K) {
         static_cast<size_t>(lds_bytes);
 }
 
-template <int ACT, bool FIRST = false>
-__forceinline__ __device__ float convrot_ordered_stage(
-    int digit, float x0, float x1, float x2, float x3) {
-    // Preserve the generic producer's FP32 association, including its fused
-    // activation's first stage. Algebraic reassociation changes INT8 rounding.
-    #pragma clang fp reassociate(off)
-    #pragma clang fp contract(off)
-    float y0, y1, y2, y3;
-    if constexpr (FIRST && ACT != kActNone) {
-        y0 = (x2 - x3) + (x0 + x1);
-        y1 = (x3 - x2) + (x0 + x1);
-        y2 = ((x2 + x3) - x1) + x0;
-        y3 = ((x2 + x3) + x1) - x0;
-    } else {
-        y0 = ((x1 + x0) + x2) - x3;
-        y1 = ((x1 + x0) - x2) + x3;
-        if constexpr (FIRST) {
-            y2 = ((x3 + x2) + x0) - x1;
-            y3 = ((x3 + x2) - x0) + x1;
-        } else {
-            y2 = (x0 - x1) + (x3 + x2);
-            y3 = (x1 - x0) + (x3 + x2);
-        }
-    }
-    return 0.5f * (digit == 0 ? y0 : digit == 1 ? y1 : digit == 2 ? y2 : y3);
-}
 
 template <int SHIFT>
 __device__ __forceinline__ void convrot_transpose4(float (&v)[4], int lane) {
