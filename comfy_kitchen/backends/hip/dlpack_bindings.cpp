@@ -2302,7 +2302,7 @@ static void sage_attend(const nb::ndarray<>& q_int8, const nb::ndarray<>& k_int8
 
     const int padded_k = sage_padded_k(kv_len, cta_k);
     // int8 V is the only PV this backend has. The 16-bit-V variant that used to live
-    // here (int8_bf16sv.hip) measured 1.48x slower over benchmark_attn.py's 18 shapes
+    // here measured 1.48x slower over the 18 attention shapes the benchmark covers
     // and no public API could reach it, so a non-int8 V is refused rather than misread.
     const int v_dtype_code = map_dtype_to_code(v_int8.dtype());
     if (v_dtype_code != 4) {
@@ -3874,7 +3874,7 @@ NB_MODULE(_C, m) {
     m.def("stochastic_round_fp8", &stochastic_round_fp8);
     m.def("scaled_mm_fp8", &scaled_mm_fp8);
     m.def("int8_gemm", &int8_gemm);
-m.def("int4_gemm", &int4_gemm);
+    m.def("int4_gemm", &int4_gemm);
     m.def("rms_gated_residual_bf16", &rms_gated_residual_bf16);
     m.def("int8_gemm_a_tiled128", &int8_gemm_a_tiled128,
           nb::arg("a"), nb::arg("b"), nb::arg("c"), nb::arg("scale_a"),

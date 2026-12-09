@@ -102,6 +102,8 @@ class TestFp16Conv3d:
 
         if not ck.list_backends().get("hip", {}).get("available", False):
             pytest.skip("compiled HIP backend required")
+        if not hip_backend._is_small_igpu():
+            pytest.skip("the small-launch envelope is gfx1103-only")
         x, weight, bias, _ = _inputs(c, k, d, h, w, ksize)
         # The fused kernel computes a valid convolution, so the input carries
         # the pad the callers add.

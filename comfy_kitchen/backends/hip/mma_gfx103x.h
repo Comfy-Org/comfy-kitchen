@@ -299,8 +299,6 @@ __global__ __attribute__((amdgpu_waves_per_eu(2))) __launch_bounds__(BM, 1) void
     int64_t o_stride_b, int64_t o_stride_n, int64_t o_stride_h,
     int64_t qs_stride_b, int64_t qs_stride_h,
     int64_t ks_stride_b, int64_t ks_stride_h,
-    int diag,
-    int kscale_hoist,
     const void* __restrict__ q_fp, int q_src_bf16, float sm_scale_log2e,
     const void* __restrict__ mask = nullptr,
     int64_t mask_stride_b = 0, int64_t mask_stride_h = 0,
@@ -308,11 +306,6 @@ __global__ __attribute__((amdgpu_waves_per_eu(2))) __launch_bounds__(BM, 1) void
     int64_t mask_batch = 1, int64_t mask_heads = 1, int64_t mask_q_tiles = 1,
     int64_t mask_k_tiles = 1, int64_t mask_k_row_pitch = 0) {
 #if defined(__GFX10__)
-    const int diag_qk = diag & 1;
-    const int diag_sm = (diag >> 1) & 1;
-    const int diag_pv = (diag >> 2) & 1;
-    const int diag_st = (diag >> 3) & 1;
-    const int diag_wb = (diag >> 4) & 1;
     constexpr bool kMasked = MASK != MaskMode::kNone;
     constexpr int QUADS = HD / 4;
     constexpr int NTHREAD = BM;
@@ -466,7 +459,7 @@ __global__ __attribute__((amdgpu_waves_per_eu(2))) __launch_bounds__(BM, 1) void
         const int buf = static_cast<int>((kb / BN) & 1);
         const int64_t nb = kb + BN;
 
-        if ((nb < kb_lim) && !diag_st) {
+        if (nb < kb_lim) {
             stage_kv(buf ^ 1, nb);
         }
 
@@ -492,7 +485,7 @@ __global__ __attribute__((amdgpu_waves_per_eu(2))) __launch_bounds__(BM, 1) void
         const bool ks_full = (kb + BN) <= kv_len;
         const int ks_grp0 = static_cast<int>(kb / MIN_BLK_K);
         float ks_c0 = 0.0f, ks_c1 = 0.0f;
-        if (kscale_hoist && ks_full) {
+        if (ks_full) {
             ks_c0 = k_scale[b * ks_stride_b + kvh * ks_stride_h + ks_grp0];
             if (BN > MIN_BLK_K) ks_c1 = k_scale[b * ks_stride_b + kvh * ks_stride_h + ks_grp0 + 1];
         }
@@ -500,7 +493,6 @@ __global__ __attribute__((amdgpu_waves_per_eu(2))) __launch_bounds__(BM, 1) void
             #pragma unroll
             for (int j0 = 0; j0 < BN; j0 += 4) {
                 int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-                if (!diag_qk)
                 #pragma unroll
                 for (int dq = 0; dq < QUADS; dq += 4) {
                     const int4 k0 = *reinterpret_cast<const int4*>(&k_buf[buf][(j0 + 0) * K_STRIDE + dq * 4]);
@@ -538,7 +530,7 @@ __global__ __attribute__((amdgpu_waves_per_eu(2))) __launch_bounds__(BM, 1) void
                         // multiple of BN and BN a multiple of MIN_BLK_K, so this
                         // is the original expression's value exactly.
                         const int g = (j0 + tj) / MIN_BLK_K;
-                        const float ksj = (kscale_hoist && ks_full)
+                        const float ksj = ks_full
                             ? (g == 0 ? ks_c0 : ks_c1)
                             : k_scale[b * ks_stride_b + kvh * ks_stride_h + ks_grp0 + g];
                         // The product is formed and rounded on its own, then the
@@ -571,7 +563,7 @@ __global__ __attribute__((amdgpu_waves_per_eu(2))) __launch_bounds__(BM, 1) void
         }
 
         float P_al = 1.0f;
-        if (!diag_sm) {
+        {
             // A dropped key must not raise the running maximum: the max is what
             // the exponentials are normalized against, so a sentinel leaking in
             // would push every real score to -inf and the whole row to zero.
@@ -604,16 +596,13 @@ __global__ __attribute__((amdgpu_waves_per_eu(2))) __launch_bounds__(BM, 1) void
                 ps += __half2float(p16);
             }
             row_l += ps;
-        } else {
-            #pragma unroll
-            for (int j = 0; j < BN; ++j) p_buf[j * BM + mloc] = __float2half(scr[j]);
         }
         alpha_buf[mloc] = P_al;
         l_buf[mloc] = row_l;
 
         __syncthreads();
 
-        if (!diag_pv) {
+        {
             const int rg = tid % NROWG;
             const int dgo = tid / NROWG;
             const int r0 = rg * TM;
@@ -649,7 +638,7 @@ __global__ __attribute__((amdgpu_waves_per_eu(2))) __launch_bounds__(BM, 1) void
         __syncthreads();
     }
 
-    if (!diag_wb) {
+    {
         const int rg = tid % NROWG;
         const int dgo = tid / NROWG;
         const int r0 = rg * TM;

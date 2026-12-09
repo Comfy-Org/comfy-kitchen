@@ -334,11 +334,17 @@ def _handle_nvfp4_linear(qt, args, kwargs):
     # weight is (out_features, in_features), so its row count is N; the small-iGPU
     # kernel indexes the padded one. Two variables, deliberately: `bias` stays the
     # caller's and every fallback below must use it, while `kernel_bias` is the
-    # padded form only the fused kernel accepts.
+    # padded form only the fused kernel accepts. Outside the small iGPU the kernel
+    # still indexes the physical width, so a bias of any other length or rank has
+    # to fall back here -- _bias_operand raises ValueError, which the except below
+    # does not catch, so it would escape instead of returning the dequantized answer.
     kernel_bias = bias
-    if _is_small_igpu_bias(input_tensor):
-        kernel_bias = _bias_for_kernel(bias, weight.shape[0], weight_qdata.shape[0])
-        if bias is not None and kernel_bias is None:
+    if bias is not None:
+        if _is_small_igpu_bias(input_tensor):
+            kernel_bias = _bias_for_kernel(bias, weight.shape[0], weight_qdata.shape[0])
+        elif bias.dim() != 1 or bias.numel() != weight_qdata.shape[0]:
+            kernel_bias = None
+        if kernel_bias is None:
             return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
 
     try:

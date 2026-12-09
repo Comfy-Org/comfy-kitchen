@@ -116,12 +116,6 @@ struct AttnLaunchCtx {
     hipStream_t stream;
     int mask_mode;
     int mask_dtype;
-    // Which stage of the kernel body to drop, bit 0 QK / 1 softmax / 2 PV /
-    // 3 staging / 4 writeback. Zero on every real launch.
-    int diag;
-    // Whether the QK inner loop may hoist the per-key k_scale load to once per
-    // key tile.
-    int kscale_hoist;
 };
 
 // Dispatches one kernel instantiation. MASK and MASK_DTYPE are template
@@ -144,8 +138,7 @@ void launch_attn(const AttnLaunchCtx& c) {
         a.q, a.k, a.v, static_cast<ODT*>(a.out), a.q_scale, a.k_scale, a.batch, a.qo_len,
         a.kv_len, a.q_heads, a.kv_heads, qi_b, qi_n, qi_h, a.k_stride_b, a.k_stride_n,
         a.k_stride_h, a.v_stride_b, a.v_stride_n, a.v_stride_h, a.o_stride_b, a.o_stride_n,
-        a.o_stride_h, a.qs_stride_b, a.qs_stride_h, a.ks_stride_b, a.ks_stride_h, c.diag,
-        c.kscale_hoist, a.q_fp,
+        a.o_stride_h, a.qs_stride_b, a.qs_stride_h, a.ks_stride_b, a.ks_stride_h, a.q_fp,
         a.q_src_bf16, a.sm_scale_log2e, a.mask, a.mask_sb, a.mask_sh, a.mask_sq, a.mask_sk,
         a.mask_batch, a.mask_heads, a.mask_q_tiles, a.mask_k_tiles, a.mask_k_row_pitch);
 }
@@ -619,24 +612,12 @@ void gfx103x_launch_attn(const AttnArgs& in, hipStream_t stream) {
     AttnLaunchCtx ctx{};
     ctx.ops = a;
 
-    // The diag bitfield drops one stage of the kernel body (bit 0 QK, 1 softmax,
-    // 2 PV, 3 staging, 4 writeback). It exists in the ported kernel as a
-    // development aid and is always 0 on this path; it produces wrong output by
-    // construction, so nothing may default to non-zero.
-    const int diag = 0;
-
-    // The per-key k_scale load is hoisted out of the QK inner loop. It is
-    // bit-identical to loading it per key.
-    const int kscale_hoist = 1;
-
     ctx.block = dim3(128);
     ctx.grid = dim3(static_cast<unsigned>((in.qo_len + 127) / 128),
                     static_cast<unsigned>(in.q_heads), static_cast<unsigned>(in.batch));
     ctx.stream = stream;
     ctx.mask_mode = gmask;
     ctx.mask_dtype = in.mask_dtype;
-    ctx.diag = diag;
-    ctx.kscale_hoist = kscale_hoist;
 
     // One launcher covers every combination the old macro set spelled out. The
     // tile shape (head dim, causal, key tile, rows per thread, in-kernel Q

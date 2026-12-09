@@ -328,8 +328,8 @@ __global__ void prepare_dense_bool_bits_kernel(
 //
 // Without this, a fully dropped tile makes tile_m -inf and exp2(score - tile_m)
 // is NaN; see the note at the top of this file. The kernel is built -ffast-math
-// for every AMD arch, so this is a correctness fix for all of them, not a
-// per-device tuning choice.
+// for every AMD arch, and the sentinel form keeps every tile finite with one
+// select, so it is used on every arch rather than kept to one device pass.
 //
 // The sentinel is kDroppedBias rather than the base-two form of kMaskedScore, and
 // that single choice is what makes the rest of the dropped-key handling free: the bias is *added* to the
@@ -462,7 +462,7 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
     //
     // So the largest masked prefill wins by the most and the unmasked HD=64 path
     // (the 0.89x above) stays off. Output is unchanged either way, so these are
-    // performance results and not correctness ones: ck_attn_check.py shows the
+    // performance results and not correctness ones: the attention check shows the
     // relative error against a float32 SDPA unchanged (0.01370 at HD=64) when the
     // HD=64 arm is enabled.
 #if defined(COMFY_MMA_GFX12) || defined(COMFY_MMA_GFX1103)
@@ -953,12 +953,10 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
                     tile_sum += p;
 #endif
                     // Normalize with the same quantized probabilities the PV matmul
-                    // consumes. Summing the float p instead leaves the numerator
-                    // rounded to U8 and the denominator not, so even a row whose
-                    // values are all equal comes out a few 1e-4 low instead of
-                    // exactly right. The bytes are summed once per tile below --
-                    // in integer on the architecture where that measured faster,
-                    // in float elsewhere, keeping upstream's behaviour there.
+                    // consumes: summing the float p rounds the numerator to U8 but
+                    // not the denominator. The integer sum below is the exact form;
+                    // every other architecture keeps upstream's float sum, which is
+                    // a few 1e-4 low on a row whose values are all equal.
 #endif
                 }
 #if defined(COMFY_MMA_GFX1103)

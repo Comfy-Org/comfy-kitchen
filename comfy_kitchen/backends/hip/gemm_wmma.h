@@ -19,7 +19,6 @@
 #pragma once
 
 #include <atomic>
-#include <cstdlib>  // strtol, for the experiment knob below
 #include <type_traits>
 
 #include "device_arch.h"
@@ -236,7 +235,7 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
 
     const int row = frag_row(lane);
 
-TileStager<BM, BKB, kThreads, kPad, COALESCED_STAGING> sa;
+    TileStager<BM, BKB, kThreads, kPad, COALESCED_STAGING> sa;
     TileStager<BN, BKB, kThreads, kPad, COALESCED_STAGING> sb;
 
     if constexpr (TILED_A) {
@@ -394,13 +393,12 @@ TileStager<BM, BKB, kThreads, kPad, COALESCED_STAGING> sa;
 // Tile selection, shared by the fp8 and int8 launchers.
 // ---------------------------------------------------------------------------
 //
-// Do not retune these numbers without re-running the sweeps in ck_tools/; three
+// Do not retune these numbers without a same-process interleaved sweep; three
 // separate attempts to do better all measured worse on the gfx1103 iGPU, and the
-// kernel is at the machine's limit rather than short of one. All three used
-// ck_tools/ck_tile_ab.py, which A/Bs every candidate against this heuristic in a
-// single process with forward *and* reverse rotation (the first candidate in a
-// rotation is otherwise systematically slow and invents ~1.4x on shapes that
-// change nothing).
+// kernel is at the machine's limit rather than short of one. All three compared
+// every candidate against this heuristic in a single process with forward *and*
+// reverse rotation (the first candidate in a rotation is otherwise systematically
+// slow and invents ~1.4x on shapes that change nothing).
 //
 //   1. Wider tiles. 128x128 has 2*BM*BN/(BM+BN) = 128 ops per byte of global
 //      traffic, and the kernel moves that at ~100 GB/s, which accounts for the
@@ -408,8 +406,8 @@ TileStager<BM, BKB, kThreads, kPad, COALESCED_STAGING> sa;
 //      256x128 (170 ops/byte) and 256x256 (256 ops/byte) measured 0.49x-0.92x.
 //      TM/TN doubles with the tile, and the accumulators alone reach 64-128 VGPRs,
 //      which spills. Arithmetic intensity is bought with the register file here.
-//   2. More independent WMMA chains. ck_tools/wmma_peak.hip issues MMAs from a
-//      fixed accumulator set with no memory traffic and finds 1/2/4 accumulators
+//   2. More independent WMMA chains. A microbenchmark issuing MMAs from a
+//      fixed accumulator set with no memory traffic finds 1/2/4 accumulators
 //      all plateau at 7.9 TOPS while 8 reach 31 and 16 reach 62, so TM*TN = 4
 //      looked like a stall. Reshaping the warp grid to 8 chains at the same tile
 //      (TM=4,TN=2 or TM=2,TN=4) measured 0.88x-0.94x. The microkernel stalls
@@ -531,11 +529,15 @@ void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbyte
     // half the arithmetic intensity (64 vs 128 ops/byte), so the narrower grid has to
     // save more than that before it wins -- hence the 115/100. A row just under a tile
     // boundary (M=100) pads to the same area either way and correctly keeps 128x128.
-    const int padded64 = ((M + 63) / 64) * 64 * ((N + 63) / 64) * 64;
-    const int padded128 = ((M + 127) / 128) * 128 * ((N + 127) / 128) * 128;
-    const bool padding_waste =
-        static_cast<int64_t>(padded64) * 115 < static_cast<int64_t>(padded128) * 100;
-    const bool skinny = (M <= 64 || N <= 64) || (comfy_small_igpu() && padding_waste);
+    bool padding_waste = false;
+    if (comfy_small_igpu()) {
+        const int64_t padded64 = static_cast<int64_t>((M + 63) / 64) * 64 *
+                                 ((N + 63) / 64) * 64;
+        const int64_t padded128 = static_cast<int64_t>((M + 127) / 128) * 128 *
+                                  ((N + 127) / 128) * 128;
+        padding_waste = padded64 * 115 < padded128 * 100;
+    }
+    const bool skinny = (M <= 64 || N <= 64) || padding_waste;
 
 
     // The gfx1103-only branch, keyed on the architecture rather than a WGP

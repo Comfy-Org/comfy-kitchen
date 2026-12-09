@@ -135,9 +135,8 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
     // Hadamard groups the row has**: BLOCK_THREADS/64 subgroups each own one
     // group, so a block wider than the row's group count leaves threads idle.
     //
-    // Measured on the gfx1103 iGPU, same-process interleaved (ck_tools/
-    // ck_convrot_ab.py), M in {512, 2048, 8192, 18432}; the best block per K was
-    // the same at every M:
+    // Measured on the gfx1103 iGPU, same-process interleaved, M in
+    // {512, 2048, 8192, 18432}; the best block per K was the same at every M:
     //
     //   K=1280 (5 groups)   64   1.14x .. 1.88x   -> 44-51 GB/s, was 23-31
     //   K=2048 (8 groups)   64   1.02x .. 1.26x   -> 45-47 GB/s
@@ -150,8 +149,8 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
     // short row asks for tens of kilobytes of LDS to move a couple. This is the
     // **activation** quantizer, 7-56% of every convrot=True int8_linear call.
     //
-    // Re-measure with ck_tools/ck_convrot_ab.py before changing it, and in one
-    // process: a rebuild-per-width sweep cannot be trusted here, because the
+    // Re-measure same-process, interleaved, before changing it: a
+    // rebuild-per-width sweep cannot be trusted here, because the
     // first GEMM after a rebuild runs on cold clocks (measured 1.9x), which is
     // larger than the differences being chased.
     if (comfy_small_igpu()) {
@@ -281,9 +280,9 @@ inline int convrot_pick_fused_block_threads_upstream(int M, int K, int in_dtype)
 // gets.
 //
 // Measured on the gfx1103 iGPU, the fork's widths against upstream's on the same
-// rows, one process, interleaved and order-rotated (benchmark/
-// ab_convrot_block.py), fork/upstream: 0.26x-0.38x at K=1280-2048, 0.51x-0.65x
-// at K=5120-8192, 0.84x-0.86x at K=10240-12288, and 0.80x-0.82x at K=16384.
+// rows, one process, interleaved and order-rotated, fork/upstream: 0.26x-0.38x at
+// K=1280-2048, 0.51x-0.65x at K=5120-8192, 0.84x-0.86x at K=10240-12288, and
+// 0.80x-0.82x at K=16384.
 inline int convrot_pick_fused_block_threads(int M, int K, int in_dtype) {
     const int upstream_pick = convrot_pick_fused_block_threads_upstream(M, K, in_dtype);
     if (upstream_pick == 0) {
@@ -883,8 +882,8 @@ void launch_convrot_quant_global_managed(
 // One block per row; the rotated row stays in shared memory as RowT.
 //
 // **The LDS round-trip below is worth keeping. PR 183 removes it -- do not.**
-// Measured on gfx1103, M=16384 (benchmark_attn/bench_convrot_split.py, the
-// production swiglu-fused entry, i.e. exactly this kernel):
+// Measured on gfx1103, M=16384 (the production swiglu-fused entry, i.e. exactly
+// this kernel):
 //
 //   K=4096    2.394 ms   201 MB moved    84.1 GB/s
 //   K=12288   6.570 ms   604 MB moved    91.9 GB/s

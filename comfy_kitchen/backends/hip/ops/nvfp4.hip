@@ -146,7 +146,12 @@ __global__ __launch_bounds__(kThreadsQuant) void quantize_nvfp4_kernel(
     const int blocks_per_row = cols / kNvfp4Block;
     const int row = group / blocks_per_row;
     const int col_block = group - row * blocks_per_row;
-    if (row >= rows) return;
+    // Four lanes form a group and share `row`, so an unpadded tail drops whole
+    // groups rather than single lanes. The ballot runs before any return, and
+    // `active` is the only set of lanes the shuffles below may name.
+    const bool live = row < rows;
+    const uint64_t active = __ballot_sync(0xffffffffffffffffull, live);
+    if (!live) return;
 
     const int col0 = col_block * kNvfp4Block + in_block * 4;
 
@@ -194,21 +199,19 @@ __global__ __launch_bounds__(kThreadsQuant) void quantize_nvfp4_kernel(
     #pragma unroll
     for (int i = 1; i < 4; ++i) absmax = fmaxf(absmax, fabsf(v[i]));
 
-    // 4 lanes -> 1 block. The mask is 64-bit because HIP's warp intrinsics require
-    // it, and every lane of the wave is active here: `group` is shared by the four
-    // lanes of a group, so the early return above is wave-uniform.
-    constexpr uint64_t kFullMask = 0xffffffffffffffffull;
+    // 4 lanes -> 1 block, reduced inside the group: `active` names the groups
+    // that have work, and width 4 keeps every exchange in its own group.
     #pragma unroll
     for (int off = 2; off >= 1; off >>= 1) {
-        absmax = fmaxf(absmax, __shfl_down_sync(kFullMask, absmax, off, kWave));
+        absmax = fmaxf(absmax, __shfl_down_sync(active, absmax, off, 4));
     }
     // Back over the group, so all four lanes encode against the same scale. The
     // source has to be the group's FIRST lane: __shfl_sync's srcLane names one lane
-    // of the whole wave, so passing `in_block` broadcasts four unrelated lanes'
-    // maxima to the entire wave and hands all eight of its groups a scale taken
-    // from the first four lanes. The wave is 32 lanes and a group is 4, so tid & ~3
-    // and lane & ~3 name the same lane.
-    absmax = __shfl_sync(kFullMask, absmax, tid & ~3, kWave);
+    // of the shuffle segment, so passing `in_block` broadcasts four unrelated lanes'
+    // maxima to the entire segment and hands all eight of its groups a scale taken
+    // from the first four lanes. The segment is kWave = 32 lanes and a group is 4,
+    // so lane & ~3 names that lane within the segment.
+    absmax = __shfl_sync(active, absmax, lane & ~3, kWave);
 
     // Reference (eager/quantization.py:143-147): decode_scale = absmax / 6 /
     // global_scale, clamped at 448, rounded to e4m3 -- and the ROUNDED value is
@@ -453,8 +456,9 @@ template <typename OutT, int BM, int BN, int BKB, int WARPS_M, int WARPS_N, int 
 // __launch_bounds__'s second argument is meant to be that lever (min blocks per
 // SM: 4 for a 128-thread tile, 2 for a 256-thread one), but it is ignored on this
 // target: with it the allocation stayed at 142. So PIPE is the lever instead, and
-// whether it pays is measured rather than argued -- hipisa.ps1 then isa_analyze.py
-// report the VGPR count and any spill, and the sweep below reports the time.
+// whether it pays is measured rather than argued -- a disassembly of the compiled
+// kernel reports the VGPR count and any spill, and a same-process sweep reports
+// the time.
 __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void nvfp4_gemm_kernel(
     const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, OutT* __restrict__ C,
     const uint8_t* __restrict__ sa, const uint8_t* __restrict__ sb, int M, int N, int K,
@@ -538,10 +542,10 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void nvfp4_gemm_kernel(
         // 3 waves and 128 costs 4. At depth 2 the fragments alone are
         // 2*(TM+TN) fragments -- 32 VGPRs at TM=TN=2 -- so dropping to depth 1 is
         // what a tile would try to reach the fourth wave. Which way it lands is
-        // measured, not argued: hipisa.ps1 + isa_analyze.py give the VGPR count and
-        // any spill, and the sweep gives the time.
+        // measured, not argued: the compiled kernel's VGPR count and spills come
+        // out of its disassembly, and a same-process sweep gives the time.
         typename MmaF16::Frag af[PIPE][TM];
-typename MmaF16::Frag bf[PIPE][TN];
+        typename MmaF16::Frag bf[PIPE][TN];
 
 // Step 0's fragments, so the depth-2 loop has something to issue the step-1
         // loads against. Depth 1 loads step kk inside the loop and needs no
@@ -982,5 +986,11 @@ extern "C" void launch_scaled_mm_nvfp4_kernel(
         throw std::runtime_error("scaled_mm_nvfp4: unsupported output dtype");
     }
 #undef CK_NVFP4_DISPATCH_OUT
+#undef CK_NVFP4_DISPATCH_DEFAULT
+#undef CK_NVFP4_DISPATCH_GFX10
+#undef CK_NVFP4_TILED_GFX10_LAUNCH
+#undef CK_NVFP4_DISPATCH_GFX11
+#undef CK_NVFP4_GEMV_LAUNCH
+#undef CK_NVFP4_GEMM_LAUNCH_P
 #undef CK_NVFP4_GEMM_LAUNCH
 }

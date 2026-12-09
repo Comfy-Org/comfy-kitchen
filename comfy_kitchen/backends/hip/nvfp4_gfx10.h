@@ -575,8 +575,7 @@ __global__ __launch_bounds__(kGemvThreads) void nvfp4_gemv_valu_kernel(
         // loop above because the store goes through OutT*, which the compiler must
         // assume aliases the scale pointer, so every load in the loop would be
         // re-issued per output element. Passing 1.0f here instead is a silent
-        // ~1e5x under-report of the result, which is what the first run of
-        // nvfp4_gfx10_check.py caught.
+        // ~1e5x under-report of the result.
         const float rs = epi.row_scale(0);
         const float cs = epi.col_scale(0);
         // THE CROSS-LANE REDUCTION

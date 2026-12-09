@@ -12,8 +12,8 @@
 //
 // This file used to also carry a port of the *ported int8* schedule
 // (attn_kernel_impl_t and its 32-query twin) for gfx110x. It was removed after
-// measuring it against upstream's int8_attn.hip on the 18 shapes
-// benchmark_attn.py exercises, interleaved in one process with min-of-rounds
+// measuring it against upstream's int8_attn.hip on the 18 attention shapes the
+// benchmark exercises, interleaved in one process with min-of-rounds
 // sampling and a ~1% null control: it was 1.10x-1.40x SLOWER on every case it
 // served, 0 wins / 11 losses / 7 ties overall. The direct kernel below was kept
 // because it wins 0.64x on the six SDXL cross-attention cases (kv=77, where the
@@ -437,6 +437,9 @@ extern "C" void launch_sage_direct_attn(
         reinterpret_cast<uintptr_t>(v) % 16 != 0 || reinterpret_cast<uintptr_t>(o) % 16 != 0) {
         throw std::runtime_error(
             "sage direct attention: q, k, v and o base pointers must be 16-byte aligned");
+    }
+    if (head_dim != 64 && head_dim != 128) {
+        throw std::runtime_error("sage direct attention: head_dim must be 64 or 128");
     }
     sm_scale *= kLog2e;
 

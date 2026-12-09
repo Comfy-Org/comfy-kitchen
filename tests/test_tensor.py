@@ -1369,6 +1369,15 @@ class TestNVFP4LinearOperations:
             pytest.skip("no fused NVFP4 GEMM on this hardware")
 
         import comfy_kitchen as ck
+        from comfy_kitchen.backends import hip as hip_backend
+
+        # A logical-width bias reaches the fused kernel everywhere except HIP
+        # outside gfx1103: that kernel indexes the physical padded width and the
+        # handler falls back to dequantization for any other bias length.
+        fused_takes_logical_bias = not (
+            getattr(torch.version, "hip", None) is not None
+            and not hip_backend._is_small_igpu()
+        )
 
         torch.manual_seed(0)
         x = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16) * 0.5
@@ -1382,18 +1391,19 @@ class TestNVFP4LinearOperations:
         # 1. the reachable unpadded-N case: a bias of out_features, a weight padded
         #    to 32. The bias has to be zero-extended for the kernel and the answer
         #    still has to match the dequantized reference.
-        w20 = torch.randn(20, 128, device="cuda", dtype=torch.bfloat16) * 0.5
-        b20 = torch.randn(20, device="cuda", dtype=torch.bfloat16)
         qx = QuantizedTensor.from_float(x, "TensorCoreNVFP4Layout")
-        qw20 = QuantizedTensor.from_float(w20, "TensorCoreNVFP4Layout")
-        ck.scaled_mm_nvfp4 = spy
-        try:
-            out = torch.nn.functional.linear(qx, qw20, b20)
-        finally:
-            ck.scaled_mm_nvfp4 = real_mm
-        assert calls, "an out_features=20 linear lost the fused path"
-        expected = torch.nn.functional.linear(qx.dequantize(), qw20.dequantize(), b20)
-        assert torch.allclose(out.float(), expected.float(), rtol=0.3, atol=0.3)
+        if fused_takes_logical_bias:
+            w20 = torch.randn(20, 128, device="cuda", dtype=torch.bfloat16) * 0.5
+            b20 = torch.randn(20, device="cuda", dtype=torch.bfloat16)
+            qw20 = QuantizedTensor.from_float(w20, "TensorCoreNVFP4Layout")
+            ck.scaled_mm_nvfp4 = spy
+            try:
+                out = torch.nn.functional.linear(qx, qw20, b20)
+            finally:
+                ck.scaled_mm_nvfp4 = real_mm
+            assert calls, "an out_features=20 linear lost the fused path"
+            expected = torch.nn.functional.linear(qx.dequantize(), qw20.dequantize(), b20)
+            assert torch.allclose(out.float(), expected.float(), rtol=0.3, atol=0.3)
 
         # 2. the linear handler directly, because F.linear cannot reach it. Called
         #    through the dispatch table the same way ATen would, so this covers the
@@ -1405,12 +1415,13 @@ class TestNVFP4LinearOperations:
         ]
         w = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16) * 0.5
         qw = QuantizedTensor.from_float(w, "TensorCoreNVFP4Layout")
+        calls.clear()
         ck.scaled_mm_nvfp4 = spy
         try:
             out = handler(qx, (qx, qw, None), {})
         finally:
             ck.scaled_mm_nvfp4 = real_mm
-        assert len(calls) == 2, "the bias-free linear handler fell back"
+        assert len(calls) == 1, "the bias-free linear handler fell back"
         expected = torch.nn.functional.linear(qx.dequantize(), qw.dequantize())
         assert torch.allclose(out.float(), expected.float(), rtol=0.3, atol=0.3)
 

@@ -59,11 +59,11 @@ static void launch_w4a4(const uint8_t* A, const uint8_t* B, OutT* C, int M, int 
         //   M=2048  K=8192  N=2048    1.342x
         //   M=16384 K=8192  N=2048    1.369x
         //
-        // benchmark_attn/ab_w4a4_deepk2.py is the version to re-run: it fixes the
-        // control arm, adds a positive control at kbytes < 2048 where both arms
-        // run the same tile (1.000x / 1.003x), and covers the two points the
-        // int8 heuristic's own failed retune missed -- K=5120 at 1.116x and
-        // M=18432 at 1.343x. 20 of 20 shapes bit-identical, no shape slower.
+        // The wider sweep this came from pinned the control arm, added a
+        // positive control at kbytes < 2048 where both arms run the same tile
+        // (1.000x / 1.003x), and covered the two points the int8 heuristic's own
+        // failed retune missed -- K=5120 at 1.116x and M=18432 at 1.343x.
+        // 20 of 20 shapes bit-identical, no shape slower.
         //
         // So the switch is on kbytes, and the threshold sits between K=2048 (one
         // BKB=128 tile is most of the row) and K=4096 (eight tiles); 2048 is the
