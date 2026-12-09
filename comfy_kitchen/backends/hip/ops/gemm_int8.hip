@@ -517,6 +517,10 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
             if (t + 1 < nk) kblock(t + 1, IC<1>{}, livec);
         }
     };
+    // The live/dead split below lets the compiler copy ra and rb into new registers,
+    // which would read them before the K-block 1 loads land. Drain those first.
+    asm volatile("s_wait_loadcnt 0x0" ::"v"(ra.x), "v"(ra.y), "v"(ra.z), "v"(ra.w),
+                 "v"(rb.x), "v"(rb.y), "v"(rb.z), "v"(rb.w) : "memory");
     if (live) kloop(std::true_type{}); else kloop(std::false_type{});
     // The stale tail refills are still in flight and the compiler believes their
     // registers are free: drain them while they are pinned as asm inputs.
