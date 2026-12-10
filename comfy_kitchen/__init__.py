@@ -1794,3 +1794,41 @@ def sliding_window_splitkv_attn(
     }
     impl = registry.get_implementation("sliding_window_splitkv_attn", kwargs=kwargs)
     return impl(**kwargs)
+
+
+# =============================================================================
+# Optional Blackwell (sm_120) Speculative Verification Operation
+# =============================================================================
+
+
+def zero_mat_spec_verify(
+    target_logits: torch.Tensor,
+    draft_logits: torch.Tensor,
+    draft_tok_ids: torch.Tensor,
+    *,
+    q_is_sparse_miss: torch.Tensor | None = None,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    seed: int | None = None,
+) -> dict[str, torch.Tensor]:
+    """Zero-materialization fused stochastic speculative verification.
+
+    When ``seed`` is ``None``, a fresh non-constant 63-bit random seed is drawn via
+    ``torch.randint`` so callers never accidentally reuse identical Philox uniforms
+    across verification steps. When all ``K`` draft tokens are accepted,
+    ``resampled_tok`` is set to ``-1`` (the caller samples the bonus token from the
+    next-position logits).
+    """
+    if seed is None:
+        seed = int(torch.randint(0, (1 << 63) - 1, (1,)).item())
+    kwargs = {
+        "target_logits": target_logits,
+        "draft_logits": draft_logits,
+        "draft_tok_ids": draft_tok_ids,
+        "q_is_sparse_miss": q_is_sparse_miss,
+        "temperature": temperature,
+        "top_p": top_p,
+        "seed": seed,
+    }
+    impl = registry.get_implementation("zero_mat_spec_verify", kwargs=kwargs)
+    return impl(**kwargs)
