@@ -32,9 +32,16 @@ def test_spec_verify_source_static_audit_clean() -> None:
 
 
 def test_spec_verify_host_side_compute_120_ptx_compile_and_audit() -> None:
+    import ctypes
+    from comfy_kitchen.backends.nvrtc.runtime import _load_nvrtc_lib
+
     ok, reason = probe_nvrtc_available()
     if not ok:
         pytest.skip(f"NVRTC unavailable on host: {reason}")
+    maj, minor = ctypes.c_int(0), ctypes.c_int(0)
+    lib = _load_nvrtc_lib()
+    if lib.nvrtcVersion(ctypes.byref(maj), ctypes.byref(minor)) == 0 and (maj.value, minor.value) < (12, 8):
+        pytest.skip(f"Host libnvrtc {maj.value}.{minor.value} < 12.8 does not support compute_120")
     ptx, _ = nvrtc_compile_to_ptx(SPEC_VERIFY_NVRTC_KERNELS_SRC, "spec_verify_sm120_ops.cu", "compute_120")
     for kname in SPEC_VERIFY_KERNEL_NAMES:
         assert f".entry {kname}" in ptx, f"Missing kernel entry {kname} in compute_120 PTX"
