@@ -56,9 +56,10 @@ When it is unset, the build uses the available logical CPU count.
 
 An application that manages its own build workspace can set
 `COMFY_KITCHEN_NATIVE_BUILD_DIR` to an absolute path. CMake configuration and
-objects for CUDA and HIP are kept in separate subdirectories. Wheel staging
-remains in setuptools' build directory. Use a fresh wheel staging directory
-after a source change to avoid packaging files removed from the source tree.
+objects and linked extensions for CUDA and HIP are kept in separate
+subdirectories. Setuptools copies each linked extension into fresh wheel
+staging after CMake succeeds. Use a fresh setuptools build directory after a
+source change to avoid packaging files removed from the source tree.
 
 The application must serialize use of each native directory and invalidate it
 when the source directory, toolchain, build dependencies, ABI, generator or
