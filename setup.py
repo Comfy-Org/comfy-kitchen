@@ -23,6 +23,32 @@ from setuptools.command.build_ext import build_ext
 # build requirements and caller-selected native toolchain.
 LOCAL_BUILD_INPUTS_VERSION = 1
 
+def native_build_directory(build_temp: str, backend: str) -> pathlib.Path:
+    root = os.environ.get("COMFY_KITCHEN_NATIVE_BUILD_DIR")
+    if not root:
+        return pathlib.Path(build_temp).resolve() / backend
+    directory = pathlib.Path(root)
+    if not directory.is_absolute():
+        raise ValueError("COMFY_KITCHEN_NATIVE_BUILD_DIR must be an absolute path")
+    return directory.resolve() / backend
+
+
+def cmake_build_args(config: str) -> list[str]:
+    args = ["--config", config]
+    if not os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL"):
+        args.extend(["--parallel", str(os.cpu_count() or 1)])
+    return args
+
+
+def native_extension_name() -> str:
+    if sys.version_info >= (3, 12):
+        return "_C.abi3.pyd" if os.name == "nt" else "_C.abi3.so"
+    suffix = sysconfig.get_config_var("EXT_SUFFIX")
+    if not suffix:
+        raise RuntimeError("Python does not report its native extension suffix")
+    return f"_C{suffix}"
+
+
 # Parse command-line early to check for --no-cuda flag
 # This needs to happen before get_extensions() is called
 # Usage: python setup.py install --no-cuda
@@ -60,32 +86,6 @@ for _i, _arg in enumerate(sys.argv):
 def cmake_path(path: str | os.PathLike[str]) -> str:
     """Return a CMake-safe path with forward slashes on every platform."""
     return os.fspath(path).replace("\\", "/")
-
-
-def native_build_directory(build_temp: str, backend: str) -> pathlib.Path:
-    root = os.environ.get("COMFY_KITCHEN_NATIVE_BUILD_DIR")
-    if not root:
-        return pathlib.Path(build_temp).resolve() / backend
-    directory = pathlib.Path(root)
-    if not directory.is_absolute():
-        raise ValueError("COMFY_KITCHEN_NATIVE_BUILD_DIR must be an absolute path")
-    return directory.resolve() / backend
-
-
-def cmake_build_args(config: str) -> list[str]:
-    args = ["--config", config]
-    if not os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL"):
-        args.extend(["--parallel", str(os.cpu_count() or 1)])
-    return args
-
-
-def native_extension_name() -> str:
-    if sys.version_info >= (3, 12):
-        return "_C.abi3.pyd" if os.name == "nt" else "_C.abi3.so"
-    suffix = sysconfig.get_config_var("EXT_SUFFIX")
-    if not suffix:
-        raise RuntimeError("Python does not report its native extension suffix")
-    return f"_C{suffix}"
 
 
 class CMakeExtension(Extension):
