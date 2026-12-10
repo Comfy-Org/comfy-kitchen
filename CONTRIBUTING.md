@@ -66,3 +66,9 @@ when the source directory, toolchain, build dependencies, ABI, generator or
 build settings become incompatible. A fresh native directory is the default
 when the application creates a fresh checkout without setting this variable.
 
+`LOCAL_BUILD_INPUTS_VERSION = 1` declares that a local wheel build consumes
+the source tree, resolved build dependencies, the Python ABI and the selected
+toolchain and its options. Build-system changes that add inputs such as Git
+metadata, files from outside those locations, or network-generated sources
+must update this declaration and define how callers identify the new inputs.
+

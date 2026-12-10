@@ -19,6 +19,10 @@ import setuptools
 from setuptools import Extension
 from setuptools.command.build_ext import build_ext
 
+# Set only while source-wheel inputs are confined to the source tree, resolved
+# build requirements and caller-selected native toolchain.
+LOCAL_BUILD_INPUTS_VERSION = 1
+
 # Parse command-line early to check for --no-cuda flag
 # This needs to happen before get_extensions() is called
 # Usage: python setup.py install --no-cuda
