@@ -111,7 +111,9 @@ def test_int8_attention_cta_k_selection(monkeypatch, head_dim, length, masked, s
 
 
 @requires_int8_attention
-@pytest.mark.skipif(torch.version.hip, reason="CUDA tile selection")
+# bool(), not the bare version string: pytest evals a str condition as source, and
+# "7.15.26333" is a SyntaxError, so on ROCm this errored instead of skipping.
+@pytest.mark.skipif(bool(torch.version.hip), reason="CUDA tile selection")
 @pytest.mark.parametrize(("q_length", "kv_length"), [(1, 1), (129, 16385)])
 def test_int8_attention_64k_shared_memory(monkeypatch, q_length, kv_length):
     monkeypatch.setattr(
