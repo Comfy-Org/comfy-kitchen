@@ -1282,7 +1282,7 @@ SageAttentionMask parse_sage_attention_mask(
     }
     // The frontend expands ordinary masks to 4D; only prepared buffers are 3D.
     if (mask.ndim() == 3) {
-        if ((D != 64 && D != 128 && D != 256) || cta_k != (D == 64 ? 64 : 128)) {
+        if (D != 256 && D != cta_k) {
             throw std::runtime_error("sage_sdpa: incompatible head dimension or tile size for prepared mask");
         }
         validate_prepared_key_mask(mask, B, H, Lk);
