@@ -710,7 +710,14 @@ def setup_cuda_extension() -> CMakeExtension | None:
 def get_extensions() -> list[setuptools.Extension]:
     extensions = []
 
-    if not BUILD_NO_CUDA:
+    # A ROCm PyTorch cannot load a CUDA extension, so when the interpreter itself
+    # is a ROCm build the CUDA backend is skipped even if a stray CUDA toolkit
+    # (nvcc on PATH) sits next to the ROCm one: that configure needs MSVC and
+    # cannot succeed here, and the module could never load anyway. A CUDA PyTorch
+    # still reports "cuda" and keeps the CUDA-only default, and an isolated build
+    # environment without torch reports None and keeps it too, so the wheel jobs
+    # are unaffected.
+    if not BUILD_NO_CUDA and get_torch_gpu_runtime() != "hip":
         try:
             cuda_ext = setup_cuda_extension()
             if cuda_ext is not None:
@@ -734,7 +741,8 @@ def get_extensions() -> list[setuptools.Extension]:
     # A CUDA source build stays CUDA-only unless HIP was explicitly requested.
     # This prevents an incidental ROCm SDK from multiplying build time and failure
     # surface on NVIDIA workstations. ROCm-only hosts still auto-select HIP after
-    # the missing-CUDA path above, and combined-wheel CI opts in explicitly.
+    # the missing-CUDA path above or the ROCm-PyTorch skip, and combined-wheel CI
+    # opts in explicitly.
     build_hip_extension = BUILD_HIP or (not BUILD_NO_CUDA and not extensions)
     if build_hip_extension:
         hip_ext = setup_hip_extension()

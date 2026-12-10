@@ -158,8 +158,10 @@ from dispatch.
 
 ### Building
 
-On a ROCm-only host, the backend is selected automatically when CUDA's `nvcc`
-is absent. Both a system ROCm install and the pip `rocm-sdk` layout (which a
+On a host running a ROCm PyTorch build, the HIP backend is selected
+automatically even when a CUDA toolkit is installed alongside it; on any other
+host it is selected when CUDA's `nvcc` is absent. Both a system ROCm install and
+the pip `rocm-sdk` layout (which a
 ROCm PyTorch build already pulls in) are detected, so on Linux and Windows alike
 the usual build is:
 
@@ -176,9 +178,11 @@ against them and CMake compiles a resource file with the SDK's `rc.exe`, which
 the build locates itself rather than expecting on `PATH`. Use the Visual Studio
 2022 v143 toolset; newer MSVC toolsets are not yet reliable with ROCm.
 
-When CUDA and ROCm toolchains are both installed, the source build defaults to
-CUDA only. This avoids compiling an unused multi-architecture HIP binary on an
-NVIDIA workstation. Request a combined build explicitly:
+When CUDA and ROCm toolchains are both installed, the source build follows the
+PyTorch runtime: a CUDA PyTorch builds CUDA only, which avoids compiling an
+unused multi-architecture HIP binary on an NVIDIA workstation, while a ROCm
+PyTorch builds HIP and skips CUDA even though `nvcc` is present. Request a
+combined build explicitly:
 
 ```bash
 COMFY_KITCHEN_BUILD_HIP=1 pip install .
