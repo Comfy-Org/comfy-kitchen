@@ -57,6 +57,23 @@ def cmake_path(path: str | os.PathLike[str]) -> str:
     return os.fspath(path).replace("\\", "/")
 
 
+def native_build_directory(build_temp: str, backend: str) -> pathlib.Path:
+    root = os.environ.get("COMFY_KITCHEN_NATIVE_BUILD_DIR")
+    if not root:
+        return pathlib.Path(build_temp).resolve() / backend
+    directory = pathlib.Path(root)
+    if not directory.is_absolute():
+        raise ValueError("COMFY_KITCHEN_NATIVE_BUILD_DIR must be an absolute path")
+    return directory.resolve() / backend
+
+
+def cmake_build_args(config: str) -> list[str]:
+    args = ["--config", config]
+    if not os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL"):
+        args.extend(["--parallel", str(os.cpu_count() or 1)])
+    return args
+
+
 class CMakeExtension(Extension):
     def __init__(self, name: str, source_dir: str = "", backend: str = "cuda",
                  hip_archs: str = ""):
@@ -131,7 +148,7 @@ class CMakeBuildExt(build_ext):
         # share self.build_temp, and CMake refuses to reuse a cache generated for a
         # different source dir ("does not match the source ... used to generate
         # cache"), so configuring the second one into the first one's directory fails.
-        build_temp = pathlib.Path(self.build_temp).resolve() / ext.backend
+        build_temp = native_build_directory(self.build_temp, ext.backend)
         build_temp.mkdir(parents=True, exist_ok=True)
 
         # All options have been set in finalize_options with proper defaults
@@ -244,10 +261,7 @@ class CMakeBuildExt(build_ext):
                 cmake_args.append(f"-DCUDA_CUDART={cmake_path(arm64_cudart)}")
                 cmake_args.append("-DCOMFY_MSVC_PERMISSIVE=ON")
 
-        build_args = ["--config", config]
-
-        max_jobs = os.cpu_count() or 1
-        build_args.extend(["--parallel", str(max_jobs)])
+        build_args = cmake_build_args(config)
 
         # Run CMake configure
         source_dir = cmake_path(ext.source_dir if ext.source_dir else os.path.dirname(os.path.abspath(__file__)))

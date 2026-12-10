@@ -49,3 +49,19 @@ By making a contribution to this project, I certify that:
     this project or the open source license(s) involved.
 ```
 
+# Local source-wheel builds
+
+`CMAKE_BUILD_PARALLEL_LEVEL` sets the number of concurrent native build jobs.
+When it is unset, the build uses the available logical CPU count.
+
+An application that manages its own build workspace can set
+`COMFY_KITCHEN_NATIVE_BUILD_DIR` to an absolute path. CMake configuration and
+objects for CUDA and HIP are kept in separate subdirectories. Wheel staging
+remains in setuptools' build directory. Use a fresh wheel staging directory
+after a source change to avoid packaging files removed from the source tree.
+
+The application must serialize use of each native directory and invalidate it
+when the source directory, toolchain, build dependencies, ABI, generator or
+build settings become incompatible. A fresh native directory is the default
+when the application creates a fresh checkout without setting this variable.
+
