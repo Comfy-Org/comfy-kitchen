@@ -69,6 +69,10 @@ endfunction()
 
 _ck_make_arch_condition(COMFY_HIP_GFX11_CONDITION ${COMFY_HIP_WMMA_GFX11_ARCHS})
 _ck_make_arch_condition(COMFY_HIP_GFX12_CONDITION ${COMFY_HIP_WMMA_GFX12_ARCHS})
+# The small iGPU tuning is a gfx1103-only subset of wmma_gfx11, so it
+# gets its own manifest-generated device-pass macro rather than a hardcoded
+# defined(__gfx1103__) scattered in the sources.
+_ck_make_arch_condition(COMFY_HIP_GFX1103_CONDITION gfx1103)
 set(_CK_HIP_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${_CK_HIP_GENERATED_INCLUDE_DIR}")
 configure_file(
@@ -165,10 +169,12 @@ set(HIP_SOURCES
     ops/adaln.hip
     ops/rms_convrot_quant.hip
     ops/group_norm_pad3d.hip
+    ops/ndhwc_transpose.hip
     ops/na3d.hip
     sage_attention/quant_qk_int8.hip
     sage_attention/quant_v_int8.hip
     sage_attention/int8_attn.hip
+    sage_attention/sage_attn_port.hip
     sage_attention/sol_attn.hip
     sage_attention/sol_attn_preprocess.hip
     sage_attention/sol_attn_vtranspose.hip
@@ -186,6 +192,7 @@ set(HIP_SOURCES
     ops/w4a8_gemv.hip
     ops/w4a8_requant.hip
     ops/gated_delta.hip
+    ops/nvfp4.hip
     ops/memmove.hip
     ops/delaunay3d.hip
     ops/mesh_bvh.hip
@@ -221,6 +228,7 @@ set_source_files_properties(ops/dequantize_nvfp4.hip PROPERTIES
 
 set(CPP_SOURCES
     dlpack_bindings.cpp
+    dlpack_bindings_gfx103x.cpp
     int8_decode_bindings.cpp
 )
 
@@ -248,6 +256,40 @@ target_include_directories(comfy_kitchen_hip_kernels PRIVATE
     ${_CK_HIP_GENERATED_INCLUDE_DIR}
 )
 target_link_libraries(comfy_kitchen_hip_kernels PRIVATE hip::host)
+
+# The RDNA2 attention kernel gets its own object library because it is built with a
+# different flag set, not because it needs a different module. The kernels target
+# above adds -mno-wavefrontsize64 and compiles as gnu++20; this kernel was tuned and
+# measured under neither, and per-source options cannot remove a target's options --
+# the first attempt at this merge left both in and every masked int8-attention test
+# failed while the unmasked ones passed. The flag list below is the one the kernel
+# shipped with, reproduced exactly.
+#
+# Its objects still land in _C through target_sources below, like the WMMA kernels',
+# so a gfx1035 build produces one extension and nothing here can affect what a
+# gfx1103 or gfx1201 build emits.
+add_library(comfy_kitchen_hip_kernels_gfx103x OBJECT
+    sage_attention/sage_attn_gfx103x.hip
+)
+target_compile_options(comfy_kitchen_hip_kernels_gfx103x PRIVATE
+    $<$<COMPILE_LANGUAGE:HIP>:-O3>
+    $<$<COMPILE_LANGUAGE:HIP>:-std=c++17>
+    $<$<COMPILE_LANGUAGE:HIP>:-ffast-math>
+    $<$<COMPILE_LANGUAGE:HIP>:-fgpu-flush-denormals-to-zero>
+    $<$<COMPILE_LANGUAGE:HIP>:-fno-offload-uniform-block>
+    $<$<COMPILE_LANGUAGE:HIP>:-mllvm=--lsr-drop-solution=1>
+    $<$<COMPILE_LANGUAGE:HIP>:-mllvm=-enable-post-misched=1>
+    $<$<COMPILE_LANGUAGE:HIP>:-mllvm=-amdgpu-early-inline-all=true>
+    $<$<COMPILE_LANGUAGE:HIP>:-mllvm=-amdgpu-function-calls=false>
+    $<$<COMPILE_LANGUAGE:HIP>:-mllvm=-amdgpu-max-memory-clause=32>
+    $<$<COMPILE_LANGUAGE:HIP>:-mllvm=-amdgpu-vgpr-index-mode=1>
+)
+target_include_directories(comfy_kitchen_hip_kernels_gfx103x PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/sage_attention
+    ${_CK_HIP_GENERATED_INCLUDE_DIR}
+)
+target_link_libraries(comfy_kitchen_hip_kernels_gfx103x PRIVATE hip::host)
 
 # Sol-Attn's head width is a compile-time constant (sol_common.h): its sources are built again for
 # every width other than 128. This list is the only one: the binding dispatches on it (SOL_WIDTHS) and
@@ -287,6 +329,7 @@ else()
 endif()
 
 target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_kitchen_hip_kernels>)
+target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_kitchen_hip_kernels_gfx103x>)
 target_sources(_C PRIVATE ${SOL_ATTN_WIDTH_OBJECTS})
 
 target_compile_definitions(_C PRIVATE NB_STATIC)

@@ -14,6 +14,7 @@ from .base import (
     QuantizedLayout,
     QuantizedTensor,
     dequantize_args,
+    nvfp4_mm_has_fast_path,
     register_layout_op,
 )
 
@@ -34,8 +35,16 @@ class TensorCoreNVFP4Layout(QuantizedLayout):
 
     @classmethod
     def supports_fast_matmul(cls) -> bool:
-        # ROCm also exposes its architecture through torch.cuda.get_device_capability().
-        return torch.version.hip is None and super().supports_fast_matmul()
+        """Whether a fused NVFP4 GEMM exists on this device.
+
+        ROCm reports a gfx-shaped capability through torch.cuda, so the base
+        MIN_SM_VERSION check would accept parts -- and builds without the HIP
+        extension -- where no fused GEMM exists. Ask the same per-device gate
+        the handlers use there; on CUDA the upstream check still decides.
+        """
+        if getattr(torch.version, "hip", None) is not None:
+            return nvfp4_mm_has_fast_path("cuda")
+        return super().supports_fast_matmul()
 
     @dataclass(frozen=True)
     class Params(BaseLayoutParams):
@@ -100,7 +109,7 @@ class TensorCoreNVFP4Layout(QuantizedLayout):
 
     @classmethod
     def state_dict_tensors(cls, qdata: torch.Tensor, params: Params) -> dict[str, torch.Tensor]:
-        """Return key suffix → tensor mapping for serialization."""
+        """Return key suffix -> tensor mapping for serialization."""
         return {
             "": qdata,
             "_scale": params.block_scale,
@@ -151,6 +160,33 @@ def _handle_nvfp4_transpose(qt, args, kwargs):
 
 # ==================== NVFP4 Matmul Operations ====================
 
+def _is_small_igpu_bias(t: QuantizedTensor) -> bool:
+    """Whether the fused NVFP4 kernel indexes the physical (padded) N for bias.
+
+    Only the small-iGPU HIP kernel does; every other backend takes upstream's
+    bias unchanged.
+    """
+    if getattr(torch.version, "hip", None) is None:
+        return False
+    from ..backends.hip import _is_small_igpu
+
+    return _is_small_igpu(t._qdata.device)
+
+
+def _bias_for_kernel(bias: torch.Tensor | None, logical_n: int, padded_n: int) -> torch.Tensor | None:
+    """The bias zero-extended to the padded N the small-iGPU epilogue indexes.
+
+    Returns ``None`` when there is no bias or when the bias cannot be indexed
+    that way; callers must keep those two cases apart from the caller's original
+    bias so a fallback never receives the padded form.
+    """
+    if bias is None:
+        return None
+    if bias.dim() != 1 or bias.numel() != logical_n:
+        return None
+    return torch.nn.functional.pad(bias, (0, padded_n - logical_n))
+
+
 def _slice_to_original_shape(
     result: torch.Tensor,
     orig_m: int,
@@ -170,7 +206,7 @@ def _handle_nvfp4_mm(qt, args, kwargs):
     with scaled_mm_nvfp4 since that kernel computes a @ b_phys.T, which equals
     a @ b_logical when b_logical = b_phys.T.
 
-    This handles the common torch.compile decomposition: linear(x, w) → mm(x, w.t())
+    This handles the common torch.compile decomposition: linear(x, w) -> mm(x, w.t())
     """
     a, b = args[0], args[1]
 
@@ -178,8 +214,20 @@ def _handle_nvfp4_mm(qt, args, kwargs):
     if not (isinstance(a, QuantizedTensor) and isinstance(b, QuantizedTensor)):
         return torch.mm(*dequantize_args(args))
 
-    # The scaled kernel takes 2D operands and requires NVIDIA block scaling.
-    if torch.version.hip is not None or a._qdata.dim() != 2:
+    # NVFP4 only supports 2D tensors. Both operands -- `b._params.orig_shape[1]` below
+    # is an index into a 2-tuple, so a 1-D b would raise IndexError rather than the
+    # RuntimeError eager gives for the same call.
+    if a._qdata.dim() != 2 or b._qdata.dim() != 2:
+        return torch.mm(*dequantize_args(args))
+
+    # The fused scaled GEMM this dispatches to does not exist on every part torch
+    # reports as "cuda": PyTorch's own _scaled_mm is SM100-only for NVFP4, while
+    # this fork's HIP backend has a WMMA kernel on matrix-core parts and a VALU
+    # GEMV/tile on gfx103x. Decline here rather than let the try/except below
+    # catch it: under torch.compile the custom op is traced into the graph, so the
+    # exception would escape instead (see nvfp4_mm_has_fast_path).
+    if not nvfp4_mm_has_fast_path(a._qdata.device.type):
+        logger.debug("NVFP4 mm: no fused scaled GEMM here, falling back to dequantize")
         return torch.mm(*dequantize_args(args))
 
     a_transposed = getattr(a._params, "transposed", False)
@@ -218,10 +266,20 @@ def _handle_nvfp4_mm(qt, args, kwargs):
 def _handle_nvfp4_addmm(qt, args, kwargs):
     """Fuse the default addmm form of linear when the native bias is safe."""
     bias, a, b = args
+    # The small-iGPU HIP kernel derives N from the padded weight rows and indexes
+    # the bias with it, so a bias sized to the logical out_features is
+    # zero-extended there. Every other backend consumes the physical width.
+    small_igpu = (
+        isinstance(a, QuantizedTensor)
+        and _is_small_igpu_bias(a)
+    )
     if (
-        torch.version.hip is None
-        and not kwargs
+        not kwargs
         and all(isinstance(t, QuantizedTensor) and t._layout_cls == "TensorCoreNVFP4Layout" for t in (a, b))
+        # The isinstance check above has to come first: it is what makes _qdata safe
+        # to read. F.linear with a bias decomposes to this handler, so without the
+        # gate the common linear call would bypass the one in _handle_nvfp4_linear.
+        and nvfp4_mm_has_fast_path(a._qdata.device.type)
         and not isinstance(bias, QuantizedTensor)
         and a.ndim == b.ndim == 2
         and not a._params.transposed and b._params.transposed
@@ -231,8 +289,12 @@ def _handle_nvfp4_addmm(qt, args, kwargs):
         and bias.dtype == a.dtype == b.dtype
         and bias.dtype in (torch.float16, torch.bfloat16)
         # cuBLAS consumes the physical output width, including padding.
-        and bias.shape[0] == b.shape[1] == b._qdata.shape[0]
+        and (bias.shape[0] == b.shape[1] == b._qdata.shape[0]
+             or (small_igpu and bias.shape[0] == b.shape[1]))
     ):
+        kernel_bias = bias
+        if small_igpu:
+            kernel_bias = _bias_for_kernel(bias, b.shape[1], b._qdata.shape[0])
         try:
             result = ck.scaled_mm_nvfp4(
                 a._qdata, b._qdata,
@@ -240,12 +302,13 @@ def _handle_nvfp4_addmm(qt, args, kwargs):
                 tensor_scale_b=b._params.scale,
                 block_scale_a=a._params.block_scale,
                 block_scale_b=b._params.block_scale,
-                bias=bias, out_dtype=a.dtype,
+                bias=kernel_bias, out_dtype=a.dtype,
             )
             return _slice_to_original_shape(result, a.shape[0], b.shape[1])
         except (RuntimeError, TypeError):
             pass
     return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
+
 
 
 @register_layout_op(torch.ops.aten.linear.default, TensorCoreNVFP4Layout)
@@ -262,8 +325,17 @@ def _handle_nvfp4_linear(qt, args, kwargs):
     if not (isinstance(input_tensor, QuantizedTensor) and isinstance(weight, QuantizedTensor)):
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
 
-    # The scaled kernel takes 2D operands and requires NVIDIA block scaling.
-    if torch.version.hip is not None or input_tensor._qdata.dim() != 2:
+    # NVFP4 only supports 2D tensors. Both operands: checking only the input left a
+    # 1-D weight to reach an indexing expression that raises IndexError, where
+    # eager raises a RuntimeError about the rank.
+    if input_tensor._qdata.dim() != 2 or weight._qdata.dim() != 2:
+        return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
+
+    # See _handle_nvfp4_mm: PyTorch's own NVFP4 GEMM is NVIDIA-only, so the gate has
+    # to accept this fork's HIP kernel, and it still has to be a Python decision
+    # dynamo can trace rather than a caught exception.
+    if not nvfp4_mm_has_fast_path(input_tensor._qdata.device.type):
+        logger.debug("NVFP4 linear: no fused scaled GEMM here, falling back to dequantize")
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
 
     input_transposed = getattr(input_tensor._params, "transposed", False)
@@ -276,6 +348,22 @@ def _handle_nvfp4_linear(qt, args, kwargs):
     weight_qdata, scale_b, block_scale_b = TensorCoreNVFP4Layout.get_plain_tensors(weight)
     out_dtype = kwargs.get("out_dtype", input_tensor._params.orig_dtype)
 
+    # weight is (out_features, in_features), so its row count is N; the small-iGPU
+    # kernel indexes the padded one. Two variables, deliberately: `bias` stays the
+    # caller's and every fallback below must use it, while `kernel_bias` is the
+    # padded form only the fused kernel accepts. Outside the small iGPU the kernel
+    # still indexes the physical width, so a bias of any other length or rank has
+    # to fall back here -- _bias_operand raises ValueError, which the except below
+    # does not catch, so it would escape instead of returning the dequantized answer.
+    kernel_bias = bias
+    if bias is not None:
+        if _is_small_igpu_bias(input_tensor):
+            kernel_bias = _bias_for_kernel(bias, weight.shape[0], weight_qdata.shape[0])
+        elif bias.dim() != 1 or bias.numel() != weight_qdata.shape[0]:
+            kernel_bias = None
+        if kernel_bias is None:
+            return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
+
     try:
         # scaled_mm_nvfp4 computes (a @ b.T) * scale, which is linear semantics
         result = ck.scaled_mm_nvfp4(
@@ -285,7 +373,7 @@ def _handle_nvfp4_linear(qt, args, kwargs):
             tensor_scale_b=scale_b,
             block_scale_a=block_scale_a,
             block_scale_b=block_scale_b,
-            bias=bias,
+            bias=kernel_bias,
             out_dtype=out_dtype,
         )
 
