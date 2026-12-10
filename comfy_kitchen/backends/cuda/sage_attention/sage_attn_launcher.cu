@@ -272,8 +272,7 @@ extern "C" void launch_sage_attn_kernel(
   }
 
   if (mask_tile_bias != nullptr) {
-    if ((head_dim != 64 && head_dim != 128 && head_dim != 256) ||
-        cta_k != (head_dim == 64 ? 64 : 128)) {
+    if (head_dim != 256 && head_dim != cta_k) {
       throw std::runtime_error("sage_attn: incompatible head dimension or tile size for prepared mask");
     }
     if (head_dim == 64) {
@@ -281,7 +280,11 @@ extern "C" void launch_sage_attn_kernel(
       return;
     }
     if (head_dim == 256) {
-      DISPATCH_PREPARED(256, 128, 128);
+      if (cta_k == 64) {
+        DISPATCH_PREPARED(256, 64, 128);
+      } else {
+        DISPATCH_PREPARED(256, 128, 128);
+      }
       return;
     }
     // Q scales retain their original 128-row groups for either query tile.

@@ -55,12 +55,15 @@ def _pad_to_cta_k(length: int, cta_k: int = CTA_K) -> int:
 
 
 def _select_cta_k(
-    kernel_head_dim: int,
-    kv_length: int,
+    k: torch.Tensor,
     *,
     has_mask: bool,
 ) -> int:
+    kv_length, kernel_head_dim = k.shape[-2:]
     if not has_mask and kernel_head_dim >= 128 and kv_length > 1024:
+        # A 128-key tile at D=256 needs 96 KiB for Q, K and V.
+        if kernel_head_dim == 256 and _cuda_backend._max_dynamic_shared_memory_per_block(k) < 96 * 1024:
+            return CTA_K
         return LARGE_CTA_K
     return CTA_K
 
@@ -252,8 +255,7 @@ def _int8_attention_cuda(
     batch, q_heads, q_length, _ = q.shape
     _, kv_heads, kv_length, _ = k.shape
     cta_k = _select_cta_k(
-        kernel_head_dim,
-        kv_length,
+        k,
         has_mask=attn_mask is not None and attn_mask.ndim == 4,
     )
     padded_k_length = _pad_to_cta_k(kv_length, cta_k)
@@ -385,8 +387,7 @@ def prequantize_int8_attention(
     batch, q_heads, q_length, _ = q.shape
     _, kv_heads, kv_length, _ = k.shape
     cta_k = _select_cta_k(
-        kernel_head_dim,
-        kv_length,
+        k,
         has_mask=attn_mask is not None and attn_mask.ndim == 4,
     )
     padded_k_length = _pad_to_cta_k(kv_length, cta_k)

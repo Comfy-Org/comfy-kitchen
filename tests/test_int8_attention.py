@@ -37,11 +37,39 @@ def test_int8_attention_availability_is_bool():
     assert isinstance(ck.int8_attention_is_available(), bool)
 
 
-def test_int8_attention_cta_k_selection():
-    select = sage_attention_module._select_cta_k
-    assert select(128, 1025, has_mask=False) == 128
-    assert select(64, 1025, has_mask=False) == 64
-    assert select(128, 1025, has_mask=True) == 64
+@pytest.mark.parametrize(("head_dim", "length", "masked", "smem_kib", "expected"), [
+    (128, 1025, False, 64, 128),
+    (64, 1025, False, 64, 64),
+    (128, 1025, True, 64, 64),
+    (256, 1024, False, 96, 64),
+    (256, 1025, False, 64, 64),
+    (256, 1025, False, 96, 128),
+])
+def test_int8_attention_cta_k_selection(monkeypatch, head_dim, length, masked, smem_kib, expected):
+    monkeypatch.setattr(sage_attention_module._cuda_backend, "_max_dynamic_shared_memory_per_block",
+                        lambda k: smem_kib * 1024)
+    k = torch.empty(1, 1, length, head_dim, device="meta")
+    assert sage_attention_module._select_cta_k(k, has_mask=masked) == expected
+
+
+@requires_int8_attention
+@pytest.mark.skipif(torch.version.hip, reason="CUDA tile selection")
+@pytest.mark.parametrize(("q_length", "kv_length"), [(1, 1), (129, 16385)])
+def test_int8_attention_64k_shared_memory(monkeypatch, q_length, kv_length):
+    monkeypatch.setattr(
+        sage_attention_module._cuda_backend, "_max_dynamic_shared_memory_per_block", lambda k: 65536
+    )
+    torch.manual_seed(18334)
+    q, k, v = _qkv(1, 4, 4, q_length, kv_length, 256, torch.float16)
+    mask = torch.arange(kv_length, device=q.device) % 7 != 2
+    for bias in (None, mask):
+        packed = ck.prequantize_int8_attention(q, k, v, attn_mask=bias)
+        assert packed.cta_k == 64
+        actual = ck.int8_attention_from_prequantized(packed)
+        direct = ck.int8_attention(q, k, v, attn_mask=bias)
+        expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=bias)
+        assert torch.equal(actual, direct)
+        assert _nrmse(actual, expected) < 0.03
 
 
 def test_prequantized_attention_rejects_cpu_tensors():
@@ -555,7 +583,6 @@ def test_int8_attention_prepared_key_bias(dtype, bias_kind, head_dim):
     )
 
     if not getattr(torch.version, "hip", None):
-        assert packed.cta_k == (64 if head_dim <= 64 else 128)
         assert packed.attn_mask.shape == (1, 1, 33928)
     else:
         assert packed.cta_k == 64
