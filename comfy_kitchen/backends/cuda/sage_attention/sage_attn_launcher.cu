@@ -5,7 +5,8 @@
 // d1a57a546c3d395b1ffcbeecc66d81db76f3b4b5. DLPack-compatible launcher for the
 // Pure integer attention kernel: signed INT8 Q/K/V, unsigned INT8 softmax
 // probabilities, INT32 tensor-core P*V accumulation, and FP32 online-softmax
-// state. V scaling is fused and LSE is not returned.
+// state. V scaling is fused. Unmasked launches can also return the base-2
+// log-sum-exp of the kernel's effective (key-anchor-shifted) logits.
 
 #include "qk_int_sv_i8_cuda.cuh"
 #include <math_constants.h>
@@ -17,8 +18,8 @@ namespace {
 
 template <int HEAD_DIM, int CTA_K, MaskMode mask_mode, typename DTypeOut,
           bool fuse_fp32_probabilities = true, int CTA_Q = 128,
-          typename Offset = uint32_t>
-void launch_impl(int8_t *q, int8_t *k, int8_t *v, DTypeOut *o, float *q_scale,
+          typename Offset = uint32_t, bool return_lse = false>
+void launch_impl(float *lse, int8_t *q, int8_t *k, int8_t *v, DTypeOut *o, float *q_scale,
                  float *k_scale, float *v_scale, const void *mask,
                  int64_t mask_stride_b, int64_t mask_stride_h,
                  int64_t mask_stride_q, int64_t mask_stride_k,
@@ -44,7 +45,7 @@ void launch_impl(int8_t *q, int8_t *k, int8_t *v, DTypeOut *o, float *q_scale,
   auto kernel = qk_int_sv_i8_attn_kernel<
       CTA_Q, CTA_K, WARP_Q, WARP_K, HEAD_DIM, DataType::kInt8,
       QuantGranularity::kPerThread, QuantGranularity::kPerThread, float, false,
-      DTypeOut, ComputeUnit::kCudaCore, mask_mode, false, true, false, false,
+      DTypeOut, ComputeUnit::kCudaCore, mask_mode, return_lse, true, false, false,
       fuse_fp32_probabilities, Offset>;
 
   cudaError_t error = cudaFuncSetAttribute(
@@ -60,7 +61,7 @@ void launch_impl(int8_t *q, int8_t *k, int8_t *v, DTypeOut *o, float *q_scale,
   dim3 block(32, (CTA_Q / WARP_Q) * (CTA_K / WARP_K));
 
   kernel<<<grid, block, smem_max, stream>>>(
-      q, k, v, o, nullptr, q_scale, k_scale, v_scale, nullptr, mask,
+      q, k, v, o, lse, q_scale, k_scale, v_scale, nullptr, mask,
       mask_stride_b, mask_stride_h, mask_stride_q, mask_stride_k,
       mask_dtype_code, qo_len, kv_len, num_kv_groups, stride_bz_q,
       stride_seq_q, stride_h_q, stride_bz_k, stride_seq_k, stride_h_k,
@@ -95,6 +96,23 @@ int current_device_sm() {
 
 bool is_ampere(int sm) { return sm >= 80 && sm < 89; }
 
+// Instantiate the LSE epilogue only for unmasked kernels, the only launches
+// that accept an LSE buffer. Every other launch keeps its existing kernel.
+template <int HEAD_DIM, int CTA_K, MaskMode mask_mode, typename DTypeOut,
+          bool fuse_fp32_probabilities, int CTA_Q, typename Offset,
+          typename... Args>
+void launch_maybe_lse(float *lse, Args... args) {
+  if constexpr (mask_mode == MaskMode::kNone) {
+    if (lse != nullptr) {
+      launch_impl<HEAD_DIM, CTA_K, mask_mode, DTypeOut, fuse_fp32_probabilities,
+                  CTA_Q, Offset, true>(lse, args...);
+      return;
+    }
+  }
+  launch_impl<HEAD_DIM, CTA_K, mask_mode, DTypeOut, fuse_fp32_probabilities,
+              CTA_Q, Offset, false>(nullptr, args...);
+}
+
 } // anonymous namespace
 
 extern "C" void launch_sage_attn_kernel(
@@ -108,13 +126,17 @@ extern "C" void launch_sage_attn_kernel(
     int stride_seq_k, int64_t stride_h_k, int64_t stride_bz_v, int64_t stride_h_v,
     int stride_d_v, int64_t stride_bz_o, int stride_seq_o, int64_t stride_h_o,
     float sm_scale, int output_dtype_code, cudaStream_t stream,
-    const float *mask_tile_bias) {
+    const float *mask_tile_bias, float *lse) {
   if (cta_k != 64 && cta_k != 128) {
     throw std::runtime_error("sage_attn: cta_k must be 64 or 128");
   }
   if (cta_k == 128 && (head_dim == 64 || (mask != nullptr && mask_tile_bias == nullptr))) {
     throw std::runtime_error(
         "sage_attn: cta_k 128 requires unmasked head_dim 128/256 or a prepared key mask");
+  }
+  // lse, when given, is a contiguous FP32 [batch, num_qo_heads, qo_len] buffer.
+  if (lse != nullptr && (mask != nullptr || mask_tile_bias != nullptr)) {
+    throw std::runtime_error("sage_attn: LSE output requires an unmasked launch");
   }
   // Only the per-head tile iterators require 32-bit offsets. Batch/head bases
   // can use 64-bit arithmetic, so the head count must not reduce this limit.
@@ -146,8 +168,8 @@ extern "C" void launch_sage_attn_kernel(
   auto vs_ = const_cast<float *>(static_cast<const float *>(v_scale));
 
 #define LAUNCH_IMPL_Q(HD, CK, MM, DT, FUSE_FP32, CQ, OFFSET)                                     \
-  launch_impl<HD, CK, MM, DT, FUSE_FP32, CQ, OFFSET>(                                    \
-                          q_, k_, v_, static_cast<DT *>(o), qs_, ks_, vs_,     \
+  launch_maybe_lse<HD, CK, MM, DT, FUSE_FP32, CQ, OFFSET>(                               \
+                          lse, q_, k_, v_, static_cast<DT *>(o), qs_, ks_, vs_, \
                           mask, mask_stride_b, mask_stride_h, mask_stride_q,   \
                           mask_stride_k, mask_dtype_code, qo_len, kv_len,      \
                           num_qo_heads, num_kv_groups,                         \

@@ -1194,3 +1194,219 @@ def test_int8_decode_graph_growing_prefix_and_rollback(seq, circular):
         assert _nrmse(out, expected) < 0.025
         torch.testing.assert_close(lse, scores.logsumexp(-1), rtol=0, atol=0.04)
         previous = n
+
+
+# ---------------------------------------------------------------------------
+# return_lse: natural-log LSE of the original logits, for merging key partitions
+# ---------------------------------------------------------------------------
+
+
+def _reference_attention(q, k, v, scale=None):
+    groups = q.shape[1] // k.shape[1]
+    scale = q.shape[-1] ** -0.5 if scale is None else scale
+    keys = k.repeat_interleave(groups, dim=1).double()
+    values = v.repeat_interleave(groups, dim=1).double()
+    logits = q.double() @ keys.transpose(-1, -2) * scale
+    return logits.softmax(-1) @ values, logits.logsumexp(-1)
+
+
+def test_int8_attention_lse_rejects_mask():
+    with pytest.raises(NotImplementedError, match="attn_mask"):
+        ck.int8_attention(None, None, None, attn_mask=torch.ones(1), return_lse=True)
+
+
+@pytest.mark.parametrize("scale", [0.0, -0.125, 1e-50, 1e-20, 1e-13, 1e39, float("nan"), float("inf")])
+def test_int8_attention_lse_rejects_unsupported_scale(scale):
+    with pytest.raises(ValueError, match="finite positive scale"):
+        ck.int8_attention(None, None, None, scale=scale, return_lse=True)
+    # Direct custom-op callers must not bypass validation in the public wrapper.
+    q = torch.empty(1, 1, 1, 64)
+    with pytest.raises(ValueError, match="finite positive scale"):
+        torch.ops.comfy_kitchen.int8_attention_lse(q, q, q, scale)
+
+
+@pytest.mark.parametrize("scale", [None, 1e-12, 0.01, 0.125, 1e38])
+def test_lse_scale_guard_accepts_supported_values(scale):
+    sage_attention_module._validate_lse_scale(scale)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_natural_lse_restores_key_anchor_shift(monkeypatch, dtype):
+    # CPU check of the frontend conversion: a base-2 LSE of anchor-shifted
+    # logits becomes the natural-log LSE of the original logits.
+    monkeypatch.setattr(sage_attention_module, "_LSE_OFFSET_CHUNK", 64)
+    generator = torch.Generator().manual_seed(5)
+    q = torch.randn(2, 7, 4, 16, generator=generator).to(dtype).transpose(1, 2)
+    k = (torch.randn(2, 2, 9, 16, generator=generator) * 3 + 20).to(dtype)
+    anchors = torch.tensor([[3, -1], [0, 8]], dtype=torch.int32)
+    scale = 0.3
+
+    keys = k.double().repeat_interleave(2, dim=1)
+    anchor = torch.stack(
+        [
+            torch.stack([k[b, h, i].double() if i >= 0 else torch.zeros(16, dtype=torch.float64)
+                         for h, i in enumerate(anchors[b].tolist())])
+            for b in range(2)
+        ]
+    ).repeat_interleave(2, dim=1)
+    shifted = q.double() @ (keys - anchor.unsqueeze(2)).transpose(-1, -2) * scale
+    lse_base2 = (shifted.logsumexp(-1) / torch.log(torch.tensor(2.0, dtype=torch.float64))).float()
+
+    actual = sage_attention_module._natural_lse(lse_base2.clone(), q, k, anchors, scale)
+    expected = (q.double() @ keys.transpose(-1, -2) * scale).logsumexp(-1)
+
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(actual.double(), expected, rtol=1e-6, atol=1e-4)
+
+
+@requires_int8_attention
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("head_dim", [64, 80, 128, 256])
+def test_int8_attention_lse_matches_reference(dtype, head_dim):
+    if getattr(torch.version, "hip", None):
+        pytest.skip("LSE output is CUDA-only")
+    torch.manual_seed(41)
+    q, k, v = _qkv(2, 8, 4, 191, 257, head_dim, dtype)
+
+    output, lse = ck.int8_attention(q, k, v, return_lse=True)
+    expected_output, expected_lse = _reference_attention(q, k, v)
+
+    assert torch.equal(output, ck.int8_attention(q, k, v))
+    assert lse.shape == (2, 8, 191) and lse.dtype == torch.float32 and lse.is_contiguous()
+    assert _nrmse(output, expected_output) < 0.03
+    error = (lse.double() - expected_lse).abs()
+    assert error.max() < 0.05 and error.mean() < 0.01
+
+
+@requires_int8_attention
+@pytest.mark.parametrize(
+    "kv_length", [1, 63, 64, 65, 127, 128, 129, 511, 512, 513, 1024, 1025, 4097]
+)
+def test_int8_attention_lse_tile_boundaries(kv_length):
+    if getattr(torch.version, "hip", None):
+        pytest.skip("LSE output is CUDA-only")
+    torch.manual_seed(42)
+    q, k, v = _qkv(1, 4, 4, 129, kv_length, 128)
+
+    output, lse = ck.int8_attention(q, k, v, scale=0.05, return_lse=True)
+    _, expected_lse = _reference_attention(q, k, v, 0.05)
+
+    assert torch.equal(output, ck.int8_attention(q, k, v, scale=0.05))
+    assert (lse.double() - expected_lse).abs().max() < 0.05
+
+
+@requires_int8_attention
+@pytest.mark.parametrize("scale", [1e-12, 0.01, 0.125])
+def test_int8_attention_lse_small_and_larger_scale(scale):
+    if getattr(torch.version, "hip", None):
+        pytest.skip("LSE output is CUDA-only")
+    torch.manual_seed(43)
+    q, k, v = _qkv(1, 4, 4, 65, 1025, 128)
+
+    _, lse = ck.int8_attention(q, k, v, scale=scale, return_lse=True)
+    _, expected_lse = _reference_attention(q, k, v, scale)
+
+    # Logit quantization error grows with the scale. 1025 keys leave a padded
+    # last tile, which must not contribute at a small positive scale.
+    tolerance = 0.05 * max(1.0, scale * 128**0.5)
+    assert (lse.double() - expected_lse).abs().max() < tolerance
+
+
+@requires_int8_attention
+def test_int8_attention_lse_restores_key_anchor(monkeypatch):
+    if getattr(torch.version, "hip", None):
+        pytest.skip("LSE output is CUDA-only")
+    torch.manual_seed(44)
+    q, k, v = _qkv(1, 16, 16, 513, 513, 128)
+    common_key = torch.randn(1, 16, 1, 128, device="cuda", dtype=torch.float32)
+    common_key.mul_(40.0 / common_key.square().mean(-1, keepdim=True).sqrt())
+    k.add_(common_key.to(k.dtype))
+    anchors = []
+    original = sage_attention_module._natural_lse
+
+    def record(lse, q_, k_, anchor_indices, scale):
+        anchors.append(anchor_indices.clone())
+        return original(lse, q_, k_, anchor_indices, scale)
+
+    monkeypatch.setattr(sage_attention_module, "_natural_lse", record)
+    _, lse = ck.int8_attention(q, k, v, return_lse=True)
+    _, expected_lse = _reference_attention(q, k, v)
+
+    # The common key component makes the kernel subtract an anchor key, which
+    # shifts its logits by tens of nats; the returned LSE must undo that shift.
+    assert (anchors[0] >= 0).any()
+    assert (lse.double() - expected_lse).abs().max() < 0.05
+
+
+@requires_int8_attention
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_int8_attention_lse_merges_key_partitions(dtype):
+    if getattr(torch.version, "hip", None):
+        pytest.skip("LSE output is CUDA-only")
+    torch.manual_seed(45)
+    # Krea-like head layout, joint (batch, sequence, heads, dim) storage, a
+    # short text-like partition and a long image-like partition; one partition
+    # carries a large common key component so only it uses an anchor key.
+    joint = torch.randn(2, 900, 3, 48, 128, device="cuda", dtype=dtype)
+    joint[:, :77, 1].add_(30.0 * torch.randn(1, 1, 48, 128, device="cuda", dtype=dtype))
+    q, k, v = (joint[:, :, i].transpose(1, 2) for i in range(3))
+    queries = q[:, :, 77:]
+    bounds = [(0, 77), (77, 400), (400, 900)]
+
+    parts = [ck.int8_attention(queries, k[:, :, a:b], v[:, :, a:b], return_lse=True)
+             for a, b in bounds]
+    lses = torch.stack([lse for _, lse in parts])
+    total = lses.logsumexp(0)
+    merged = sum(out.float() * (lse - total).exp().unsqueeze(-1) for out, lse in parts)
+    expected_output, expected_lse = _reference_attention(queries, k, v)
+
+    assert _nrmse(merged, expected_output) < 0.03
+    assert (total.double() - expected_lse).abs().max() < 0.05
+    # Partition masses: sigmoid of LSE differences, as used by guidance methods.
+    text_mass = torch.sigmoid(lses[0] - lses[1:].logsumexp(0)).double()
+    _, ref_text = _reference_attention(queries, k[:, :, :77], v[:, :, :77])
+    _, ref_image = _reference_attention(queries, k[:, :, 77:], v[:, :, 77:])
+    assert (text_mass - torch.sigmoid(ref_text - ref_image)).abs().max() < 0.02
+
+
+@requires_int8_attention
+def test_int8_attention_lse_small_query_tile_shape():
+    # Unmasked 4096-4608 square shapes use 64-row query tiles on some GPUs.
+    if getattr(torch.version, "hip", None):
+        pytest.skip("LSE output is CUDA-only")
+    torch.manual_seed(46)
+    q, k, v = _qkv(1, 30, 30, 4224, 4224, 128)
+
+    output, lse = ck.int8_attention(q, k, v, return_lse=True)
+    _, expected_lse = _reference_attention(q[:, :, :512], k, v)
+
+    assert torch.equal(output, ck.int8_attention(q, k, v))
+    assert (lse[:, :, :512].double() - expected_lse).abs().max() < 0.05
+
+
+@requires_int8_attention
+def test_int8_attention_lse_torch_compile_and_cuda_graph():
+    if getattr(torch.version, "hip", None):
+        pytest.skip("LSE output is CUDA-only")
+    q, k, v = _qkv(1, 4, 4, 129, 129, 64)
+    expected_output, expected_lse = ck.int8_attention(q, k, v, return_lse=True)
+    compiled = torch.compile(
+        lambda q_, k_, v_: ck.int8_attention(q_, k_, v_, return_lse=True),
+        backend="eager",
+        fullgraph=True,
+    )
+    output, lse = compiled(q, k, v)
+    torch.testing.assert_close(output, expected_output)
+    torch.testing.assert_close(lse, expected_lse)
+
+    warmup_stream = torch.cuda.Stream()
+    warmup_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup_stream):
+        ck.int8_attention(q, k, v, return_lse=True)
+    torch.cuda.current_stream().wait_stream(warmup_stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output, lse = ck.int8_attention(q, k, v, return_lse=True)
+    graph.replay()
+    torch.testing.assert_close(output, expected_output)
+    torch.testing.assert_close(lse, expected_lse)

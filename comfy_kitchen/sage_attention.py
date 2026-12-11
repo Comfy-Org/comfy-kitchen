@@ -22,6 +22,22 @@ CTA_K = 64
 LARGE_CTA_K = 128
 _SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _NATIVE_MINIMUM_CAPABILITY = (7, 5)
+# FP32 elements per temporary chunk when restoring the key-anchor LSE offset.
+_LSE_OFFSET_CHUNK = 1 << 24
+# The unmasked tail masks raw scores with -1e30 before scaling. Each
+# Q/K dequantization scale is >= 1e-7, so this lower bound keeps even the
+# smallest scaled padding sentinel below -1e4 in the base-two domain.
+# The upper bound leaves room for the FP32 conversion to base-two scale.
+_LSE_MIN_SCALE = 1e-12
+_LSE_MAX_SCALE = 1e38
+
+
+def _validate_lse_scale(scale: float | None) -> None:
+    if scale is not None and not (_LSE_MIN_SCALE <= scale <= _LSE_MAX_SCALE):
+        raise ValueError(
+            f"INT8 attention LSE requires a finite positive scale in "
+            f"[{_LSE_MIN_SCALE:g}, {_LSE_MAX_SCALE:g}], got {scale}"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,6 +224,40 @@ def _validate_inputs(
         ) from error
 
 
+def _natural_lse(
+    lse_base2: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    anchor_indices: torch.Tensor,
+    attention_scale: float,
+) -> torch.Tensor:
+    """Convert the kernel's LSE to the natural-log LSE of ``scale * q @ k.T``.
+
+    The kernel reports ``log2(sum(exp2(l')))`` for the logits ``l'`` it
+    evaluated, which are the logits of the keys minus the per-(batch, KV-head)
+    anchor key (``anchor_indices`` holds absolute key positions, or -1 when no
+    key was subtracted). Subtracting a key shifts every logit of a query row by
+    ``scale * <q, k_anchor>``; this adds that shift back in FP32 from the
+    original inputs. The update is in place and needs no host synchronization.
+    """
+    batch, q_heads, q_length, head_dim = q.shape
+    kv_heads = k.shape[1]
+    index = anchor_indices.long()
+    batch_index = torch.arange(batch, device=k.device).unsqueeze(1)
+    head_index = torch.arange(kv_heads, device=k.device).unsqueeze(0)
+    anchor = k[batch_index, head_index, index.clamp_min(0)].float()
+    anchor.mul_((index >= 0).unsqueeze(-1) * attention_scale)
+    anchor = anchor.repeat_interleave(q_heads // kv_heads, dim=1).unsqueeze(2)
+    lse = lse_base2.mul_(math.log(2.0))
+    # Multiply-and-sum keeps the shift in FP32 (a matmul could use TF32); the
+    # FP32 anchor promotes each Q chunk without a separate FP32 copy.
+    step = max(1, _LSE_OFFSET_CHUNK // max(1, batch * q_heads * head_dim))
+    for start in range(0, q_length, step):
+        stop = min(q_length, start + step)
+        lse[:, :, start:stop] += (q[:, :, start:stop] * anchor).sum(-1)
+    return lse
+
+
 def _int8_attention_cuda(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -215,8 +265,15 @@ def _int8_attention_cuda(
     *,
     scale: float | None = None,
     attn_mask: torch.Tensor | None = None,
-) -> torch.Tensor:
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    if return_lse:
+        if attn_mask is not None:
+            raise NotImplementedError("INT8 attention returns LSE only without attn_mask")
+        _validate_lse_scale(scale)
     attn_mask = _validate_inputs(q, k, v, attn_mask)
+    if return_lse and _hip_backend is not None:
+        raise NotImplementedError("INT8 attention LSE output is not implemented for HIP")
 
     original_head_dim = q.shape[-1]
     if original_head_dim <= 64:
@@ -293,6 +350,11 @@ def _int8_attention_cuda(
         batch, kv_heads, dtype=torch.int32, device=q.device
     )
     anchor_indices_ptr = anchor_indices.data_ptr()
+    lse = None
+    lse_arguments = ()
+    if return_lse:
+        lse = torch.empty(batch, q_heads, q_length, dtype=torch.float32, device=q.device)
+        lse_arguments = (_cuda_backend._wrap_for_dlpack(lse),)
 
     stream_ptr = torch.cuda.current_stream(q.device).cuda_stream
     _cuda_backend._C.sage_sdpa(
@@ -313,10 +375,14 @@ def _int8_attention_cuda(
         anchor_indices_ptr,
         _cuda_backend._wrap_for_dlpack(attn_mask) if attn_mask is not None else None,
         cta_k,
+        *lse_arguments,
     )
 
     output = output[..., :original_head_dim]
-    return output.float() if q.dtype == torch.float32 else output
+    output = output.float() if q.dtype == torch.float32 else output
+    if lse is None:
+        return output
+    return output, _natural_lse(lse, q, k, anchor_indices, attention_scale)
 
 
 def prequantize_int8_attention(
@@ -567,6 +633,33 @@ def _op_int8_attention_fake(
     return q.new_empty(q.shape)
 
 
+@torch.library.custom_op("comfy_kitchen::int8_attention_lse", mutates_args=())
+def _op_int8_attention_lse(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    scale: float | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _int8_attention_cuda(
+        q,
+        k,
+        v,
+        scale=scale,
+        return_lse=True,
+    )
+
+
+@_op_int8_attention_lse.register_fake
+def _op_int8_attention_lse_fake(
+    q,
+    k,
+    v,
+    scale,
+):
+    _validate_lse_scale(scale)
+    return q.new_empty(q.shape), q.new_empty(q.shape[:-1], dtype=torch.float32)
+
+
 @torch.library.custom_op("comfy_kitchen::int8_attention_masked", mutates_args=())
 def _op_int8_attention_masked(
     q: torch.Tensor,
@@ -602,7 +695,8 @@ def int8_attention(
     *,
     scale: float | None = None,
     attn_mask: torch.Tensor | None = None,
-) -> torch.Tensor:
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Compute inference SDPA with signed INT8 Q/K/V and unsigned INT8 P.
 
     Inputs use ``[batch, heads, sequence, head_dim]`` layout. Grouped-query
@@ -620,7 +714,37 @@ def int8_attention(
     Softmax score, maximum, exponential, denominator, reciprocal, and V-scale
     arithmetic is FP32. This path does not allocate FP8 tensors or execute FP8
     MMA instructions.
+
+    With ``return_lse=True`` (CUDA, no ``attn_mask``) the call returns
+    ``(output, lse)``. ``lse`` is a contiguous FP32 ``[batch, q_heads,
+    q_sequence]`` tensor holding the natural-log log-sum-exp over keys of
+    ``scale * q @ k.T`` for the original inputs: the kernel's base-2 value is
+    converted, and the key-anchor shift is added back in FP32. Up to the
+    output's rounding, ``output * exp(lse)`` is the kernel's unnormalized
+    ``P @ V`` in the kernel's effective score domain, so disjoint partitions
+    can be merged using ``logsumexp`` weights. Independently quantized
+    partitions and rounded probabilities need not reproduce a single joint
+    INT8 call or full-precision attention. The output uses the same kernel
+    arithmetic as without the option.
+
+    ``return_lse`` supports scales in ``[1e-12, 1e38]`` (including the
+    default ``head_dim ** -0.5``). The unmasked kernel masks raw padded
+    scores before scaling; zero or sufficiently tiny positive scales can
+    give padded keys nonzero mass, and negative scales select the wrong
+    maximum. The upper bound avoids overflow when converting the scale to
+    base two in FP32. These bounds do not guarantee finite logits for
+    arbitrarily large input activations. Ordinary non-LSE calls are unchanged.
     """
+    if return_lse:
+        if attn_mask is not None:
+            raise NotImplementedError("INT8 attention returns LSE only without attn_mask")
+        _validate_lse_scale(scale)
+        return torch.ops.comfy_kitchen.int8_attention_lse(
+            q,
+            k,
+            v,
+            scale,
+        )
     if attn_mask is None:
         return torch.ops.comfy_kitchen.int8_attention(
             q,
