@@ -31,6 +31,10 @@ inline int cached_device_attribute(int fallback) {
     }
     return values[dev];
 }
+inline bool device_is_turing() {
+    return cached_device_attribute<cudaDevAttrComputeCapabilityMajor>(0) == 7
+        && cached_device_attribute<cudaDevAttrComputeCapabilityMinor>(0) == 5;
+}
 inline int device_sm_count() { return cached_device_attribute<cudaDevAttrMultiProcessorCount>(1); }
 inline int device_l2_bytes() { return cached_device_attribute<cudaDevAttrL2CacheSize>(1 << 30); }
 

@@ -49,7 +49,50 @@ def test_int8_attention_cta_k_selection(monkeypatch, head_dim, length, masked, s
     monkeypatch.setattr(sage_attention_module._cuda_backend, "_max_dynamic_shared_memory_per_block",
                         lambda k: smem_kib * 1024)
     k = torch.empty(1, 1, length, head_dim, device="meta")
-    assert sage_attention_module._select_cta_k(k, has_mask=masked) == expected
+    assert sage_attention_module._select_cta_k(k, k, has_mask=masked) == expected
+
+
+@pytest.mark.parametrize(("capability", "heads", "queries", "keys", "tile"), [
+    ((8, 0), 4, 129, 16385, 64),
+    ((8, 0), 4, 63, 16385, 128),
+    ((8, 0), 8, 256, 32768, 128),  # split scratch exceeds 32 MiB
+    ((8, 0), 32, 129, 16385, 128),
+    ((8, 9), 4, 129, 16385, 128),
+    ((12, 0), 4, 129, 16385, 128),
+])
+def test_short_d256_tile_selection(monkeypatch, capability, heads, queries, keys, tile):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    monkeypatch.setattr(sage_attention_module._cuda_backend, "_max_dynamic_shared_memory_per_block",
+                        lambda tensor: 164 * 1024)
+    q = torch.empty(1, heads, queries, 256, device="meta")
+    k = torch.empty(1, heads, keys, 256, device="meta")
+    assert sage_attention_module._select_cta_k(q, k, has_mask=False) == tile
+
+
+@requires_int8_attention
+@pytest.mark.skipif(torch.version.hip, reason="CUDA split attention")
+def test_two_query_long_d128_cache():
+    q, k, v = _qkv(1, 16, 4, 2, 8191, 128)
+    actual = ck.int8_attention(q, k, v)
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.float(), k.float().repeat_interleave(4, dim=1), v.float().repeat_interleave(4, dim=1),
+    )
+    assert _nrmse(actual, expected) < 0.03
+
+
+@requires_int8_attention
+@pytest.mark.skipif(torch.version.hip, reason="CUDA split attention")
+def test_short_d256_cross_attention_with_empty_key_splits():
+    q, k, v = _qkv(2, 4, 2, 129, 8193, 256)
+    # Empty leading splits and a single live key in the ragged final split.
+    mask = torch.zeros(2, 1, 1, 8193, device="cuda", dtype=torch.bool)
+    mask[1, ..., -1] = True
+    direct = ck.int8_attention(q, k, v, attn_mask=mask)
+    packed = ck.prequantize_int8_attention(q, k, v, attn_mask=mask)
+    torch.testing.assert_close(ck.int8_attention_from_prequantized(packed), direct, rtol=0, atol=0)
+    assert direct[0].count_nonzero() == 0
+    expected = v[1, :, -1:, :].repeat_interleave(2, dim=0).expand_as(direct[1])
+    assert _nrmse(direct[1], expected) < 0.03
 
 
 @requires_int8_attention
@@ -70,6 +113,26 @@ def test_int8_attention_64k_shared_memory(monkeypatch, q_length, kv_length):
         expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         assert torch.equal(actual, direct)
         assert _nrmse(actual, expected) < 0.03
+
+
+@requires_int8_attention
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_turing_cross_attention_empty_splits_and_tail(dtype):
+    if torch.cuda.get_device_capability() != (7, 5):
+        pytest.skip("requires Turing")
+    torch.manual_seed(3108)
+    q, k, v = _qkv(2, 4, 2, 65, 4097, 256, dtype)
+    # Each row selects only the last key, except for one entirely masked head.
+    mask = torch.zeros(2, 4, 1, 4097, device=q.device, dtype=torch.bool)
+    mask[..., -1] = True
+    mask[0, 0] = False
+    actual = ck.int8_attention(q, k, v, attn_mask=mask)
+    packed = ck.prequantize_int8_attention(q, k, v, attn_mask=mask)
+    assert torch.equal(actual, ck.int8_attention_from_prequantized(packed))
+    assert torch.count_nonzero(actual[0, 0]) == 0
+    expected = v[:, :, -1:].repeat_interleave(2, dim=1).expand_as(actual).clone()
+    expected[0, 0] = 0
+    assert _nrmse(actual, expected) < 0.03
 
 
 def test_prequantized_attention_rejects_cpu_tensors():
@@ -127,19 +190,30 @@ def test_int8_attention_hip_dispatch_follows_matrix_cores(monkeypatch, has_wmma)
 
 @requires_int8_attention
 def test_int8_attention_allocates_only_integer_8bit_scratch(monkeypatch):
-    q, k, v = _qkv(1, 4, 4, 129, 129, 64)
+    q, k, v = _qkv(1, 4, 4, 129, 129, 64, torch.float16)
     allocated_dtypes = []
+    workspace_sizes = []
     original_empty = torch.empty
 
     def recording_empty(*args, **kwargs):
         allocated_dtypes.append(kwargs.get("dtype"))
-        return original_empty(*args, **kwargs)
+        result = original_empty(*args, **kwargs)
+        if result.dtype == torch.uint8:
+            workspace_sizes.append(result.numel())
+        return result
 
     monkeypatch.setattr(torch, "empty", recording_empty)
     ck.int8_attention(q, k, v)
 
-    assert allocated_dtypes.count(torch.int8) == 3
-    assert allocated_dtypes.count(torch.int32) == 1
+    extension = getattr(sage_attention_module._cuda_backend, "_C", None)
+    if not torch.version.hip and hasattr(extension, "sage_sdpa_workspace"):
+        # Q, K and padded V bytes followed by Q/K/V scales and four anchor indices.
+        expected_bytes = 2 * q.numel() + 4 * 64 * 192 + 4 * (4 * 2 * 32 + 4 * 3 * 4 + 4 * 64 + 4)
+        assert workspace_sizes == [expected_bytes]
+        assert allocated_dtypes == [torch.float16, torch.uint8]
+    else:
+        assert allocated_dtypes.count(torch.int8) == 3
+        assert allocated_dtypes.count(torch.int32) == 1
     assert torch.float8_e4m3fn not in allocated_dtypes
 
 
@@ -488,8 +562,13 @@ def test_int8_attention_long_sequence_and_partial_tile(scale):
     torch.manual_seed(31)
     q, k, v = _qkv(1, 4, 4, 129, 8193, 128)
     actual = ck.int8_attention(q, k, v, scale=scale)
-    expected = torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=scale)
+    # Some fused BF16 SDPA implementations produce NaNs for a nonpositive
+    # scale. Compute the reference definition in FP32 for all three cases.
+    logits = q.float() @ k.float().transpose(-2, -1)
+    expected = (logits * (q.shape[-1] ** -0.5 if scale is None else scale)).softmax(-1) @ v.float()
 
+    packed = ck.prequantize_int8_attention(q, k, v, scale=scale)
+    torch.testing.assert_close(ck.int8_attention_from_prequantized(packed), actual, rtol=0, atol=0)
     assert torch.isfinite(actual).all()
     assert _nrmse(actual, expected) < 0.03
 

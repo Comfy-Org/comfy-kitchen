@@ -61,6 +61,10 @@ cublasLtHandle_t get_cublas_lt_handle_int8() {
   return cached_int8_handle;
 }
 
+struct UnsupportedInt8Gemm : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 struct Int8GemmKey {
   int64_t M;
   int64_t N;
@@ -158,7 +162,7 @@ CachedInt8GemmPlan& get_int8_gemm_plan(
     if (plan.Bdesc) runtime.cublasLtMatrixLayoutDestroy(plan.Bdesc);
     if (plan.Adesc) runtime.cublasLtMatrixLayoutDestroy(plan.Adesc);
     if (plan.operationDesc) runtime.cublasLtMatmulDescDestroy(plan.operationDesc);
-    throw std::runtime_error("INT8 GEMM not supported on this GPU for these dimensions (requires SM >= 7.5, and dimensions multiple of 4).");
+    throw UnsupportedInt8Gemm("INT8 GEMM not supported on this GPU for these dimensions (requires SM >= 7.5, and dimensions multiple of 4).");
   }
   if (status != CUBLAS_STATUS_SUCCESS) {
     if (plan.Cdesc) runtime.cublasLtMatrixLayoutDestroy(plan.Cdesc);
@@ -226,6 +230,16 @@ void cublas_gemm_int8_impl(
 
 // C interface for DLPack bindings
 extern "C" {
+
+bool cublas_gemm_int8_supports_shape(int64_t m, int64_t n, int64_t k, int64_t workspace_size) {
+  if (!comfy::CublasLtRuntime::instance().is_available()) return false;
+  try {
+    comfy::get_int8_gemm_plan(comfy::get_cublas_lt_handle_int8(), m, n, k, workspace_size);
+    return true;
+  } catch (const comfy::UnsupportedInt8Gemm&) {
+    return false;
+  }
+}
 
 void launch_cublas_gemm_int8_kernel(
     const void* A_ptr,

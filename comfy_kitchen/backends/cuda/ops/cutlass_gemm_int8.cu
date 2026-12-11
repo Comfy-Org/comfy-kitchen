@@ -387,6 +387,9 @@ bool launch_cutlass_int8_dequant(
     }
 }
 
+bool launch_cutlass_turing_int8_dequant_strided(const void*, const void*, const void*, const void*,
+    const void*, void*, int64_t, int64_t, int64_t, int64_t, int, bool, cudaStream_t);
+
 bool launch_cutlass_int8_dequant_strided(
     const void* A, const void* B, const void* xs, const void* ws, const void* bias,
     void* D, int64_t M, int64_t N, int64_t K, int64_t output_stride, int out_dtype_code,
@@ -394,6 +397,9 @@ bool launch_cutlass_int8_dequant_strided(
 {
     if (M == 0 || N == 0 || K == 0) return true;
     if (output_stride < N) return false;
+    if (comfy_cutlass::device_is_turing())
+        return launch_cutlass_turing_int8_dequant_strided(
+            A, B, xs, ws, bias, D, M, N, K, output_stride, out_dtype_code, false, stream);
     const int8_t* a = static_cast<const int8_t*>(A);
     const int8_t* b = static_cast<const int8_t*>(B);
     const float* x = static_cast<const float*>(xs);

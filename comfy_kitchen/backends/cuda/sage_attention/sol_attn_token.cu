@@ -146,7 +146,7 @@ __global__ void SOL_TOKEN_BOUNDS sol_token_kernel(
     int Tp, int NQ, int NTB, int n_tok, int tail,       // NQ: rows = groups of TOK_GROUP query blocks
     int NQB, int sink_q_start, int sink_q_end, float scale_log2)   // NQB: query blocks
 {
-#if SOL_SM80
+#if SOL_SUPPORTED_ARCH
     extern __shared__ __align__(16) int8_t smem[];
     const int W = (NTB + 31) >> 5;
     int8_t* sK = smem;
@@ -377,7 +377,7 @@ __global__ void SOL_TOKEN_BOUNDS sol_token_kernel(
     }
 #undef SK
 #undef SVT
-#endif  // SOL_SM80
+#endif  // SOL_SUPPORTED_ARCH
 }
 
 #if SOL_HEAD_DIM == 128   // token ids only: no head width in it

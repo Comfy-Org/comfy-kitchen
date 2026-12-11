@@ -352,7 +352,7 @@ mma_sync_m16n16k16_row_col_f16f16f16(uint32_t *C, uint32_t *A, uint32_t *B) {
  */
 template <MMAMode mma_mode = MMAMode::kInplaceUpdate>
 __device__ __forceinline__ void
-mma_sync_m16n8k32_row_col_s8s8s32(int32_t *C, uint32_t *A, uint32_t *B) {
+mma_sync_m16n8k32_row_col_s8s8s32(int32_t *C, const uint32_t *A, const uint32_t *B) {
 #ifdef MMA_S8S8S32_M16N8K32_ENABLED
   if constexpr (mma_mode == MMAMode::kInplaceUpdate) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
@@ -448,7 +448,7 @@ mma_sync_m16n16k32_row_col_s8s8s32(int32_t *C, uint32_t *A, uint32_t *B) {
 
 template <MMAMode mma_mode = MMAMode::kInplaceUpdate>
 __device__ __forceinline__ void
-mma_sync_m16n8k32_row_col_u8s8s32(int32_t *C, uint32_t *A, uint32_t *B) {
+mma_sync_m16n8k32_row_col_u8s8s32(int32_t *C, const uint32_t *A, const uint32_t *B) {
 #ifdef MMA_S8S8S32_M16N8K32_ENABLED
   if constexpr (mma_mode == MMAMode::kInplaceUpdate) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "

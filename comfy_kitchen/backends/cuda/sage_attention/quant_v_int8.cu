@@ -182,6 +182,100 @@ quant_v_int8_kernel(const T *__restrict__ v, int8_t *__restrict__ out,
   }
 }
 
+// At 2K keys the values of an eight-channel tile fit in registers.
+// Quantize the saved rows after the block-wide maximum, avoiding a second
+// global read and a partial-max workspace for the medium D128 cache.
+template <typename T>
+__global__ void quant_v_2048(const T *v, int8_t *out, float *scales, int heads,
+                            int64_t sb, int64_t sh, int64_t sn) {
+  constexpr int threads = 256, count = 2048 / threads;
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const int bh = blockIdx.x / 16, d0 = (blockIdx.x % 16) * kDTile;
+  v += (bh / heads) * sb + (bh % heads) * sh + d0;
+  out += (int64_t(bh) * 128 + d0) * 2048;
+  float values[count][kDTile], maxima[kDTile] = {};
+#pragma unroll
+  for (int i = 0; i < count; ++i) {
+    load_tile(v + int64_t(i * threads + tid) * sn, values[i]);
+#pragma unroll
+    for (int d = 0; d < kDTile; ++d) maxima[d] = fmaxf(maxima[d], fabsf(values[i][d]));
+  }
+  __shared__ float partial[kDTile][8], inverse[kDTile];
+#pragma unroll
+  for (int d = 0; d < kDTile; ++d) {
+    const float mx = comfy::warp_reduce_fmax(maxima[d]);
+    if (!lane) partial[d][warp] = mx;
+  }
+  __syncthreads();
+  if (tid < kDTile) {
+    float mx = partial[tid][0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) mx = fmaxf(mx, partial[tid][w]);
+    const float scale = fmaxf(mx * (1.f / 127.f), 1e-12f);
+    scales[int64_t(bh) * 128 + d0 + tid] = scale;
+    inverse[tid] = 1.f / scale;
+  }
+  __syncthreads();
+  const int shuffled = (tid & ~15) | inv_perm16(tid & 15);
+#pragma unroll
+  for (int d = 0; d < kDTile; ++d) {
+    const float inv = inverse[d];
+#pragma unroll
+    for (int i = 0; i < count; ++i)
+      out[d * 2048 + i * threads + shuffled] = comfy::float_to_int8_rn(values[i][d] * inv);
+  }
+}
+
+// Tile sequence and channels so both the BTHD input and the transposed output
+// have coalesced transactions. Reduce absolute maxima over sequence tiles first.
+constexpr int v_rows = 128;
+constexpr int v_cols = 32;
+template <typename T, bool emit>
+__global__ void quant_v_turing(const T* v, int8_t* out, float* scales, float* partial,
+    int heads, int length, int padded, int dim, int64_t sb, int64_t sh, int64_t sn) {
+  const int lane = threadIdx.x % v_cols, warp = threadIdx.x / v_cols;
+  const int bh = blockIdx.y, d0 = blockIdx.z * v_cols, first = blockIdx.x * v_rows;
+  const int d = d0 + lane;
+  const T* src = v + (bh / heads) * sb + (bh % heads) * sh + d;
+  float mx = 0.f;
+  if constexpr (emit) {
+    for (int tile = warp; tile < gridDim.x; tile += 8)
+      mx = fmaxf(mx, partial[(int64_t(bh) * gridDim.x + tile) * dim + d]);
+  } else {
+    for (int i = warp; i < v_rows && first + i < length; i += 8)
+      mx = fmaxf(mx, fabsf(float(src[int64_t(first + i) * sn])));
+  }
+  __shared__ float maxima[8][v_cols];
+  maxima[warp][lane] = mx;
+  __syncthreads();
+  if (warp == 0) {
+    for (int w = 1; w < 8; ++w) mx = fmaxf(mx, maxima[w][lane]);
+    if constexpr (emit) {
+      const float s = fmaxf(mx * (1.f / 127.f), 1e-12f);
+      if (blockIdx.x == 0) scales[int64_t(bh) * dim + d] = s;
+      maxima[0][lane] = 1.f / s;
+    } else {
+      partial[(int64_t(bh) * gridDim.x + blockIdx.x) * dim + d] = mx;
+    }
+  }
+  if constexpr (emit) {
+    __syncthreads();
+    const float inv = maxima[0][lane];
+    __shared__ int8_t tile[v_cols][v_rows + 4];
+    for(int i = warp; i < v_rows; i += 8) {
+      const float x = first + i < length ? float(src[int64_t(first + i) * sn]) : 0.f;
+      tile[lane][(i & ~15) | inv_perm16(i & 15)] = comfy::float_to_int8_rn(x * inv);
+    }
+    __syncthreads();
+    if (first + lane * 4 < padded) {
+      for (int ch = warp; ch < v_cols; ch += 8) {
+        int8_t* dst = out + (int64_t(bh) * dim + d0 + ch) * padded + first;
+        reinterpret_cast<int*>(dst)[lane] = reinterpret_cast<const int*>(tile[ch])[lane];
+      }
+    }
+  }
+}
+
 } // namespace
 
 extern "C" void launch_quant_v_int8_kernel(const void *v, void *out, void *scale,
@@ -204,6 +298,52 @@ extern "C" void launch_quant_v_int8_kernel(const void *v, void *out, void *scale
   }
   if (D <= 0 || D % kDTile != 0) {
     throw std::runtime_error("quant_v_int8: head_dim must be a positive multiple of 8");
+  }
+
+  // A single CTA per channel tile can scan medium FP16 D128 caches faster
+  // than writing partial maxima and rereading the input in a second launch.
+  if (N == 2048 && padded_N == N && D == 128) {
+    int device, major, minor;
+    if (cudaGetDevice(&device) == cudaSuccess &&
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major == 7 &&
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess && minor == 5) {
+      DISPATCH_FP_DTYPE(input_dtype_code, T, [&] {
+        quant_v_2048<T><<<B * H * 16, 256, 0, stream>>>(
+            static_cast<const T *>(v), static_cast<int8_t *>(out), static_cast<float *>(scale), H, sb, sh, sn);
+      });
+      const auto err = cudaGetLastError();
+      if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+      return;
+    }
+  }
+  const bool single_pass = input_dtype_code == 1 && N <= 2048 && D == 128;
+  if (N >= 1024 && !single_pass &&
+      D % v_cols == 0 && int64_t(B) * H <= 65535) {
+    int device = 0, major = 0;
+    if (cudaGetDevice(&device) == cudaSuccess &&
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major == 7) {
+      const int tiles = (padded_N + v_rows - 1) / v_rows;
+      float* partial = nullptr;
+      const size_t bytes = size_t(B) * H * tiles * D * sizeof(float);
+      if (cudaMallocAsync(&partial, bytes, stream) == cudaSuccess) {
+        const dim3 grid(tiles, B * H, D / v_cols);
+        DISPATCH_FP_DTYPE(input_dtype_code, T, [&] {
+          quant_v_turing<T, false><<<grid, 256, 0, stream>>>(
+              static_cast<const T*>(v), static_cast<int8_t*>(out), static_cast<float*>(scale),
+              partial, H, N, padded_N, D, sb, sh, sn);
+          quant_v_turing<T, true><<<grid, 256, 0, stream>>>(
+              static_cast<const T*>(v), static_cast<int8_t*>(out), static_cast<float*>(scale),
+              partial, H, N, padded_N, D, sb, sh, sn);
+        });
+        const cudaError_t status = cudaGetLastError();
+        const cudaError_t released = cudaFreeAsync(partial, stream);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        if (released != cudaSuccess) throw std::runtime_error(cudaGetErrorString(released));
+        return;
+      }
+      // A workspace allocation can decline under memory pressure.
+      cudaGetLastError();
+    }
   }
 
   const int blocks = B * H * (D / kDTile);

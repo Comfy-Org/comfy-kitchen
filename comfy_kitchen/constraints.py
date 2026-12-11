@@ -186,8 +186,18 @@ def validate_param(
     Returns:
         ValidationResult indicating success or failure with details
     """
+    failure = _validate_param_error(name, value, constraint, default_devices)
+    return failure if failure is not None else ValidationResult.ok()
+
+
+def _validate_param_error(
+    name: str,
+    value: torch.Tensor | torch.dtype | None,
+    constraint: ParamConstraint,
+    default_devices: frozenset[str],
+) -> ValidationResult | None:
     if value is None:
-        return ValidationResult.ok()
+        return None
 
     if not constraint.check_dtype(value):
         if isinstance(value, torch.Tensor):
@@ -200,7 +210,7 @@ def validate_param(
             )
 
     if not isinstance(value, torch.Tensor):
-        return ValidationResult.ok()
+        return None
 
     if not constraint.check_device(value, default_devices):
         allowed = constraint.devices if constraint.devices is not None else default_devices
@@ -212,7 +222,7 @@ def validate_param(
         if not rule.check(value):
             return ValidationResult.fail(name, f"shape {list(value.shape)} fails: {rule.describe()}")
 
-    return ValidationResult.ok()
+    return None
 
 
 def validate_function_call(
@@ -245,8 +255,8 @@ def validate_function_call(
 
     for param_name, param_constraint in constraints.params.items():
         value = kwargs.get(param_name)
-        result = validate_param(param_name, value, param_constraint, constraints.default_devices)
-        if not result.success:
+        result = _validate_param_error(param_name, value, param_constraint, constraints.default_devices)
+        if result is not None:
             return result
 
     for rule in constraints.call_rules:

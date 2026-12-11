@@ -54,8 +54,8 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
     int sink_s, int sink_e, int sink_qs, int sink_qe,
     int diag_lo, int diag_span,         // always-exact band: diag_lo <= b - q <= diag_lo + diag_span
     float scale_log2,
-    int scores_only) {                  // top-k pass 1: only write each row's pooled scores (fp16) into blk_idx
-#if SOL_SM80
+    int scores_only, const __half* precise_scores) {                  // top-k pass 1: only write each row's pooled scores (fp16) into blk_idx
+#if SOL_SUPPORTED_ARCH
 #if SOL_HEAD_DIM > 128
     extern __shared__ __align__(16) int8_t sKc[];
     __nv_bfloat16* const sVcT = reinterpret_cast<__nv_bfloat16*>(sKc + BN * LDK);
@@ -185,8 +185,13 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
                     score[cc] = valid[cc]
                         ? (float)s_acc[nt][rr * 2 + cc] * qsc[rr] * (cc ? ks1 : ks0)
                         : NEG;
+                    float rank = score[cc];
+#if __CUDA_ARCH__ == 750
+                    if (precise_scores && valid[cc])
+                        rank = __half2float(precise_scores[((size_t)bh * NQ + qr[rr]) * NTB + b]);
+#endif
                     const bool routed = valid[cc] &&
-                        ((score[cc] >= thr[rr]) || (unsigned)(b - qr[rr] - diag_lo) <= (unsigned)diag_span);
+                        ((rank >= thr[rr]) || (unsigned)(b - qr[rr] - diag_lo) <= (unsigned)diag_span);
                     cand[cc] = !pre[cc] && (q_in_sink[rr] ? valid[cc] : routed);
                 }
 
@@ -400,7 +405,7 @@ void launch_sol_route(
     const void* blen, int tail,
     int B, int T, int H, int NTB, int NPAD, int NQ,
     int sink_s, int sink_e, int sink_qs, int sink_qe, int diag_lo, int diag_span,
-    float scale_log2, cudaStream_t stream, int scores_only)
+    float scale_log2, cudaStream_t stream, int scores_only, const void* precise_scores)
 {
     dim3 grid((NQ + BQ - 1) / BQ, B * H);
     allow_smem(sol_route_kernel, SMEM);
@@ -411,5 +416,5 @@ void launch_sol_route(
         (uint16_t*)blk_idx, (int32_t*)blk_cnt, (__nv_bfloat16*)o_part,
         (float*)m_part, (float*)l_part, (float*)tok_ref, (uint32_t*)cand_bits, (const int32_t*)blen, tail,
         T, NTB, NPAD, NQ, sink_s, sink_e, sink_qs, sink_qe, diag_lo, diag_span,
-        scale_log2, scores_only);
+        scale_log2, scores_only, static_cast<const __half*>(precise_scores));
 }
