@@ -105,6 +105,7 @@ _sync_registry()
 
 # Auto-register NVRTC kernel modules.
 from . import blackwell_kernels as _blackwell_kernels  # noqa: E402, F401
+from . import dp4a_dense_kernels as _dp4a_dense_kernels  # noqa: E402, F401
 from . import dyn2tier_moe_kernels as _dyn2tier_moe_kernels  # noqa: E402, F401
 from . import llm_moe_kernels as _llm_moe_kernels  # noqa: E402, F401
 from . import spec_verify_kernels as _spec_verify_kernels  # noqa: E402, F401
