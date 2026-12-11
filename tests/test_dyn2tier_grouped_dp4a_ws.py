@@ -25,6 +25,8 @@ from comfy_kitchen.backends.nvrtc.dyn2tier_moe_kernels import (
     dyn2tier_moe_grouped_dp4a_ws_cuda,
     quant_act_k128_grouped_i8_cpu,
     quant_act_k128_grouped_i8_cuda,
+    swiglu_quant_k128_grouped_i8_cpu,
+    swiglu_quant_k128_grouped_i8_cuda,
 )
 from comfy_kitchen.registry import registry
 
@@ -100,6 +102,7 @@ def test_grouped_quant_act_k128_parity_and_edges(in_dtype: torch.dtype, k_w4: in
 @pytest.mark.parametrize(
     "K,N,ms,k_w4,use_ids",
     [
+        (256, 64, [0, 1, 2, 3, 5, 9], 3, True),  # K=256 half-warp uint4 partial-lane guard
         (512, 64, [0, 1, 2, 3, 4, 5, 7, 16], 4, False),
         (2048, 64, [0, 1, 2, 3, 4, 7, 16, 0], 4, True),
         (512, 64, [1, 2, 3, 16], 0, False),  # k_w4 == 0
@@ -171,7 +174,7 @@ def test_grouped_100_randomized_variable_me_cases_parity():
     rng = random.Random(20261211)
     max_rel = 0.0
     for idx in range(100):
-        K = rng.choice([512, 1024, 2048])
+        K = rng.choice([256, 512, 1024, 2048])
         N = rng.choice([32, 48, 64, 128])
         E_uniq = rng.randint(1, 12)
         k_w4 = rng.randint(0, E_uniq)
@@ -275,9 +278,120 @@ def test_grouped_50x_bitwise_determinism_and_cuda_graph_safety():
     assert torch.equal(y0, y_graph), "CUDA Graph output diverged from eager!"
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("in_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("K_down", [128, 512, 1024])
+@pytest.mark.parametrize("k_w4", [0, 2, 5])
+def test_swiglu_quant_k128_grouped_parity_and_edges(in_dtype: torch.dtype, K_down: int, k_w4: int):
+    dev = torch.device("cuda:0")
+    eoff = _build_offsets([0, 3, 1, 5, 2], dev)
+    T = int(eoff[-1].item())
+    torch.manual_seed(77 + K_down + k_w4)
+    gu = torch.randn(T, 2 * K_down, device=dev, dtype=torch.float32)
+    gu[0, :] = 0.0
+    gu[-1, :] = 0.0
+    gu[1, 5] = -100.0  # large negative gate -> silu == 0, finite (no NaN)
+    gu[1, K_down + 5] = 1e4
+    gu[2, 19] = 100.0  # large positive gate -> silu == gate
+    gu[2, K_down + 19] = -2.5
+    gu[4, :] *= 1e-6
+    gu_in = gu.to(in_dtype)
+
+    q_fused, s_fused = swiglu_quant_k128_grouped_i8_cuda(gu_in, eoff, k_w4=k_w4)
+    q_cpu, s_cpu = swiglu_quant_k128_grouped_i8_cpu(gu_in.cpu(), eoff.cpu(), k_w4=k_w4)
+
+    # Separate FP32 SwiGLU + quant_act_k128_grouped_i8 GPU reference
+    g_sep, u_sep = gu_in.float().chunk(2, dim=-1)
+    mid_sep = torch.nn.functional.silu(g_sep) * u_sep
+    q_sep, s_sep = quant_act_k128_grouped_i8_cuda(mid_sep, eoff, k_w4=k_w4)
+
+    assert q_fused.shape == (T, K_down // 4) and s_fused.shape == (T, K_down // 128)
+    assert torch.isfinite(s_fused).all()
+    assert (s_fused[0] == 0.0).all() and (q_fused[0] == 0).all()
+    assert (s_fused[-1] == 0.0).all() and (q_fused[-1] == 0).all()
+
+    # Exact parity vs separate GPU SwiGLU + quant_act_k128_grouped_i8 (max_rel <= 1e-5)
+    sc_rel_sep = float((s_fused - s_sep).norm().item() / max(s_sep.norm().item(), 1e-8))
+    assert sc_rel_sep <= 1e-5, f"scale rel vs separate={sc_rel_sep}"
+    deq_fused = q_fused.view(torch.int8).reshape(T, K_down // 128, 128).float() * s_fused.unsqueeze(-1)
+    deq_sep = q_sep.view(torch.int8).reshape(T, K_down // 128, 128).float() * s_sep.unsqueeze(-1)
+    deq_rel = float((deq_fused - deq_sep).norm().item() / max(deq_sep.norm().item(), 1e-8))
+    assert deq_rel <= 1e-5, f"deq rel vs separate={deq_rel}"
+    assert int((q_fused.view(torch.int8).to(torch.int32) - q_sep.view(torch.int8).to(torch.int32)).abs().max().item()) <= 1
+
+    # Exact parity vs CPU reference
+    assert torch.allclose(s_fused.cpu(), s_cpu, rtol=1e-4, atol=1e-6)
+    assert int((q_fused.cpu().view(torch.int8).to(torch.int32) - q_cpu.view(torch.int8).to(torch.int32)).abs().max().item()) <= 1
+
+    # Empty T == 0 guard
+    empty_gu = torch.empty((0, 2 * K_down), device=dev, dtype=in_dtype)
+    empty_off = torch.zeros((4,), dtype=torch.int32, device=dev)
+    qe, se = swiglu_quant_k128_grouped_i8_cuda(empty_gu, empty_off, k_w4=2)
+    assert qe.shape == (0, K_down // 4) and se.shape == (0, K_down // 128)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("io_dtype", [torch.float32, torch.bfloat16])
+def test_swiglu_quant_bridge_end_to_end_parity_50x_det_and_cuda_graph(io_dtype: torch.dtype):
+    dev = torch.device("cuda:0")
+    ms = [15, 7, 4, 2, 1, 0, 1, 2, 5]
+    k_w4, D_model, K_down = 5, 512, 512
+    eoff = _build_offsets(ms, dev)
+    T = int(eoff[-1].item())
+    eids = torch.tensor([0, 1, 2, 3, 4, 0, 1, 2, 3], dtype=torch.int32, device=dev)
+
+    w4_gu = _make_valid_nvfp4(6, 2 * K_down, D_model, dev, seed=801)
+    st_gu = _make_valid_st16_tiles(5, 2 * K_down, D_model, dev, seed=802)
+    w4_dn = _make_valid_nvfp4(6, D_model, K_down, dev, seed=803)
+    st_dn = _make_valid_st16_tiles(5, D_model, K_down, dev, seed=804)
+
+    torch.manual_seed(805)
+    x = (torch.randn(T, D_model, device=dev) * 0.25).to(io_dtype)
+
+    def run_fused():
+        gu = dyn2tier_moe_grouped_dp4a_ws_cuda(
+            x, eoff, *w4_gu, st_gu, k_w4, expert_ids=eids, out_dtype=io_dtype
+        )
+        xi, xs = swiglu_quant_k128_grouped_i8_cuda(gu, eoff, k_w4=k_w4)
+        return dyn2tier_moe_grouped_dp4a_ws_cuda(
+            gu, eoff, *w4_dn, st_dn, k_w4, expert_ids=eids, x_i8x4=xi, x_sc=xs, out_dtype=torch.float32
+        )
+
+    def run_separate():
+        gu = dyn2tier_moe_grouped_dp4a_ws_cuda(
+            x, eoff, *w4_gu, st_gu, k_w4, expert_ids=eids, out_dtype=io_dtype
+        )
+        gm, um = gu.float().chunk(2, dim=-1)
+        mid = torch.nn.functional.silu(gm) * um
+        xi, xs = quant_act_k128_grouped_i8_cuda(mid, eoff, k_w4=k_w4)
+        return dyn2tier_moe_grouped_dp4a_ws_cuda(
+            mid, eoff, *w4_dn, st_dn, k_w4, expert_ids=eids, x_i8x4=xi, x_sc=xs, out_dtype=torch.float32
+        )
+
+    y_fused = run_fused()
+    y_sep = run_separate()
+    assert torch.isfinite(y_fused).all()
+    rel = float((y_fused - y_sep).norm().item() / max(y_sep.norm().item(), 1e-8))
+    assert rel <= 1e-5, f"Bridge parity failed ({io_dtype}): rel={rel}"
+
+    # 50/50 bitwise determinism
+    for _ in range(50):
+        assert torch.equal(y_fused, run_fused()), "Non-deterministic bitwise drift in SwiGLU-quant bridge!"
+
+    # CUDA Graph capture safety & bitwise match with eager
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        y_graph = run_fused()
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(y_fused, y_graph), "CUDA Graph bridge output diverged from eager!"
+
+
 def test_grouped_ops_registered_in_comfy_kitchen():
     assert registry.get_constraints("nvrtc_cpu", "quant_act_k128_grouped_i8") is not None
+    assert registry.get_constraints("nvrtc_cpu", "swiglu_quant_k128_grouped_i8") is not None
     assert registry.get_constraints("nvrtc_cpu", "dyn2tier_moe_grouped_dp4a_ws") is not None
     if torch.cuda.is_available():
         assert registry.get_constraints("nvrtc_cuda", "quant_act_k128_grouped_i8") is not None
+        assert registry.get_constraints("nvrtc_cuda", "swiglu_quant_k128_grouped_i8") is not None
         assert registry.get_constraints("nvrtc_cuda", "dyn2tier_moe_grouped_dp4a_ws") is not None
