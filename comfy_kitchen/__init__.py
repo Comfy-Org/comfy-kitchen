@@ -60,7 +60,7 @@ if getattr(torch.version, "hip", None):
     # The HIP backend registers only on a supported AMD device (RDNA2/3/3.5/4),
     # and advertises only the ops that device can run; prefer it where it registers.
     if registry.is_available("hip"):
-        registry.set_priority(["hip", "cuda", "triton", "eager"])
+        registry.set_priority(["hip", "triton", "eager"])
         sol_attn_chunked = _hip_backend.sol_attn_chunked
         _memmove_ = _hip_backend.memmove_
 else:
@@ -477,11 +477,13 @@ def fp16_conv3d(
     stride: int | tuple[int, int, int] = 1,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """fp16-accumulate conv3d with bias and residual fused into the epilogue.
+    """fp16 conv3d with bias and residual fused into the epilogue.
 
-    x [N, C, D, H, W], weight [K, C, T, R, S], zero padding only. Same opt-in
-    numerics as fp16_linear; shapes the kernel declines run torch's conv. x and out may be
-    NDHWC-ordered views of larger tensors, so a tiled conv needs no per-tile copies.
+    x [N, C, D, H, W], weight [K, C, T, R, S], zero padding only. Same opt-in as
+    fp16_linear; on CUDA it accumulates in fp16 except for deep reductions, which take an
+    fp32-accumulate kernel, and on ROCm always in fp32. Shapes the kernel declines run
+    torch's conv. x and out may be NDHWC-ordered views of larger tensors, so a tiled
+    conv needs no per-tile copies.
     """
     stride = [stride] * 3 if isinstance(stride, int) else list(stride)
     if out is None:
@@ -1147,10 +1149,11 @@ def fp16_linear(
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """fp16-accumulate linear, optionally with ``residual + residual_scale * out`` fused.
+    """fp16 linear, optionally with ``residual + residual_scale * out`` fused.
 
-    Same numerics as ``torch.backends.cuda.matmul.allow_fp16_accumulation``, so
-    route here only when the user opted into that mode.
+    On CUDA it accumulates in fp16, the same numerics as
+    ``torch.backends.cuda.matmul.allow_fp16_accumulation``, so route here only when
+    the user opted into that mode. On ROCm it accumulates in fp32 and needs no opt-in.
     """
     if not _fp16_linear_fills_gpu(x.shape[:-1].numel(), weight.shape[0], weight.shape[1]):
         # cuBLAS (already fp16-accumulate when the caller opted in) wins outright

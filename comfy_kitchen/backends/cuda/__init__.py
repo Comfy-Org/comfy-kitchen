@@ -5834,6 +5834,11 @@ def _register():
         registry.mark_unavailable("cuda", _EXT_ERROR)
         return
 
+    # A combined wheel also ships this extension; ROCm tensors cannot enter it.
+    if getattr(torch.version, "hip", None):
+        registry.mark_unavailable("cuda", "PyTorch ROCm/HIP build")
+        return
+
     if not torch.cuda.is_available():
         registry.mark_unavailable("cuda", "CUDA not available on this system")
         return

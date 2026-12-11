@@ -94,6 +94,7 @@ __all__ = [
     "dequantize_convrot_w4a4_weight",
     "dequantize_int8_convrot_weight_dtype",
     "dequantize_int8_simple_dtype",
+    "dequantize_mxfp8",
     "dequantize_nvfp4",
     "dequantize_per_tensor_fp8",
     "dequantize_w4a8_int8_weight",
@@ -399,6 +400,22 @@ def dequantize_nvfp4(
     return out
 
 
+def dequantize_mxfp8(
+    qx: torch.Tensor,
+    block_scales: torch.Tensor,
+    output_type: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    qx = qx.contiguous()
+
+    out = torch.empty(qx.shape, dtype=output_type, device=qx.device)
+    with torch.cuda.device(qx.device):
+        _C.dequantize_mxfp8(
+            _dl(qx.view(torch.uint8)), _dl(block_scales.contiguous().view(torch.uint8)), _dl(out),
+            DTYPE_TO_CODE[output_type], _stream(qx),
+        )
+    return out
+
+
 def stochastic_rounding_fp8(
     x: torch.Tensor,
     rng: torch.Tensor,
@@ -483,6 +500,26 @@ def scaled_mm_fp8(
         m, n, k, DTYPE_TO_CODE[out_dtype], _stream(a),
     )
     return out
+
+
+# scaled_mm_v2 reaches the fp8 kernel outside the registry's custom ops; this op
+# keeps that call traceable under torch.compile instead of failing on fake tensors.
+@torch.library.custom_op("comfy_kitchen::hip_scaled_mm_fp8", mutates_args=())
+def _op_scaled_mm_fp8(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    bias: torch.Tensor | None,
+    output_dtype_code: int,
+) -> torch.Tensor:
+    return scaled_mm_fp8(a, b, scale_a, scale_b, bias, DTYPE_CODE_TO_DTYPE[output_dtype_code])
+
+
+@_op_scaled_mm_fp8.register_fake
+def _op_scaled_mm_fp8_fake(a, b, scale_a, scale_b, bias, output_dtype_code):
+    return torch.empty(
+        (a.shape[0], b.shape[1]), dtype=DTYPE_CODE_TO_DTYPE[output_dtype_code], device=a.device)
 
 
 # ---------------------------------------------------------------------------
@@ -3804,6 +3841,17 @@ def _build_constraints(has_wmma: bool = True) -> dict:
             params={
                 "x": ParamConstraint(dtypes=fp8s),
                 "scale": ParamConstraint(dtypes=frozenset({torch.float32})),
+                "output_type": ParamConstraint(dtypes=out_floats),
+            },
+            default_devices=dev,
+        ),
+        "dequantize_mxfp8": FunctionConstraints(
+            params={
+                "qx": ParamConstraint(
+                    dtypes=frozenset({torch.float8_e4m3fn}),
+                    shape_rules=(ExactDims(2), DivisibleBy(dim=1, factor=32)),
+                ),
+                "block_scales": ParamConstraint(dtypes=frozenset({torch.float8_e8m0fnu})),
                 "output_type": ParamConstraint(dtypes=out_floats),
             },
             default_devices=dev,

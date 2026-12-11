@@ -29,7 +29,7 @@ def restore_backend_selection():
 
     Both are process-global, so a test that changes one and does not restore it
     re-routes every later test in the session. The failure is silent, and worst on
-    ROCm: the default order is ["hip", "cuda", "triton", "eager"], so a list
+    ROCm: the default order is ["hip", "triton", "eager"], so a list
     written without "hip" leaves the HIP backend registered but unreachable, and
     later dispatch assertions get triton or eager instead of failing on the
     backend that actually changed it.

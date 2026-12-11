@@ -37,6 +37,11 @@ class TensorCoreMXFP8Layout(QuantizedLayout):
 
     MIN_SM_VERSION = (10, 0)
 
+    @classmethod
+    def supports_fast_matmul(cls) -> bool:
+        # ROCm also exposes its architecture through torch.cuda.get_device_capability().
+        return torch.version.hip is None and super().supports_fast_matmul()
+
     @dataclass(frozen=True)
     class Params(BaseLayoutParams):
         """MXFP8 layout parameters.
@@ -153,7 +158,8 @@ def _handle_mxfp8_mm(qt, args, kwargs):
 
     if not (isinstance(a, QuantizedTensor) and isinstance(b, QuantizedTensor)):
         return torch.mm(*dequantize_args(args))
-    if a._qdata.dim() != 2:
+    # The scaled kernel takes 2D operands and the cuBLAS-swizzled block scales.
+    if torch.version.hip is not None or a._qdata.dim() != 2:
         return torch.mm(*dequantize_args(args))
 
     a_transposed = getattr(a._params, "transposed", False)
@@ -181,7 +187,7 @@ def _handle_mxfp8_addmm(qt, args, kwargs):
 
     if not (isinstance(mat1, QuantizedTensor) and isinstance(mat2, QuantizedTensor)):
         return torch.addmm(*dequantize_args((bias, mat1, mat2)))
-    if mat1._qdata.dim() != 2:
+    if torch.version.hip is not None or mat1._qdata.dim() != 2:
         return torch.addmm(*dequantize_args((bias, mat1, mat2)))
 
     input_transposed = getattr(mat1._params, "transposed", False)
@@ -212,7 +218,7 @@ def _handle_mxfp8_linear(qt, args, kwargs):
 
     if not (isinstance(input_tensor, QuantizedTensor) and isinstance(weight, QuantizedTensor)):
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
-    if input_tensor._qdata.dim() != 2:
+    if torch.version.hip is not None or input_tensor._qdata.dim() != 2:
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
 
     if getattr(input_tensor._params, "transposed", False) or getattr(weight._params, "transposed", False):
