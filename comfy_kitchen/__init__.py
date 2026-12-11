@@ -69,6 +69,7 @@ else:
 __all__ = [
     # Normalization
     "adaln",
+    "gated_residual_adaln",
     "rms_gated_residual",
     "fp16_conv3d",
     "group_norm_silu_pad3d",
@@ -1117,6 +1118,26 @@ def dequantize_int8_simple(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor
 def mm_int8(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """INT8 matrix multiplication: C[M,N] = A[M,K] @ B[K,N]."""
     return _mm_int8(a, b)
+
+
+def gated_residual_adaln(
+    x: torch.Tensor,
+    update: torch.Tensor,
+    gate: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply a gated update, then AdaLN, and return both results.
+
+    The reference is ``r = torch.addcmul(x, gate, update)`` followed by
+    ``layer_norm(r) * (1 + scale) + shift`` with PyTorch's normal rounding.
+    The CUDA fast path supports BF16 single-frame inputs with 2048 channels.
+    """
+    return _call_backend(
+        "gated_residual_adaln",
+        {"x": x, "update": update, "gate": gate, "scale": scale, "shift": shift, "eps": eps},
+    )
 
 
 def rms_gated_residual(
