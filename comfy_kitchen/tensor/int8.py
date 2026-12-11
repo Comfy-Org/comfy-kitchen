@@ -50,6 +50,24 @@ def _row_major(qdata: torch.Tensor, params) -> torch.Tensor:
     return qdata.view(n // 256, k // 64, 256, 64).transpose(1, 2).reshape(n, k)
 
 
+def _untile_off_gfx12(weight: QuantizedTensor, device: torch.device) -> QuantizedTensor:
+    """The weight in row-major order when it is tiled but the GEMM runs off gfx12.
+
+    Only gfx12's big-tile GEMM reads the tiled B order, but the flag survives
+    .to() and copy_(). Converting before a backend is chosen also covers devices
+    without a tiled GEMM.
+    """
+    params = weight._params
+    if not params.tiled:
+        return weight
+    from comfy_kitchen.backends.hip import _ARCH_WMMA_GFX12, _gfx_arch
+
+    if _gfx_arch(device) in _ARCH_WMMA_GFX12:
+        return weight
+    return weight._copy_with(qdata=_row_major(weight._qdata, params),
+                             params=dataclasses.replace(params, tiled=False))
+
+
 def _has_native_fusion(func_name: str, kwargs: dict) -> bool:
     """Whether ``func_name`` would dispatch to a native kernel for ``kwargs``.
 
@@ -253,9 +271,10 @@ class TensorWiseINT8Layout(QuantizedLayout):
             or not qdata.is_contiguous()
         ):
             return weight
-        from comfy_kitchen.backends.hip import _has_nonduplicated_wmma
+        from comfy_kitchen.backends.hip import _ARCH_WMMA_GFX12, _gfx_arch
 
-        if not _has_nonduplicated_wmma(qdata.device):
+        # The tiled B order is only consumed by the gfx12 big-tile GEMM.
+        if _gfx_arch(qdata.device) not in _ARCH_WMMA_GFX12:
             return weight
         if storage.dtype != torch.uint8 or storage.ndim != 1 or not storage.is_contiguous() or storage.device != qdata.device:
             raise ValueError("resident storage must be a contiguous byte buffer on the weight's device")
@@ -321,9 +340,10 @@ class TensorWiseINT8Layout(QuantizedLayout):
     def linear_input_act(cls, weight: QuantizedTensor, x: torch.Tensor, bias=None,
                          input_act=None, input_act_weight=None, input_act_eps=0.0,
                          residual=None, residual_scale=None):
-        params = weight._params
-        if params.transposed:
+        if weight._params.transposed:
             return NotImplemented
+        weight = _untile_off_gfx12(weight, x.device)
+        params = weight._params
         return ck.int8_linear(
             x, weight._qdata, params.scale, bias, x.dtype,
             convrot=params.convrot, convrot_groupsize=params.convrot_groupsize,
@@ -409,6 +429,7 @@ def _handle_int8_linear_tensorwise(qt, args, kwargs):
     if isinstance(input_tensor, QuantizedTensor):
         input_tensor = input_tensor.dequantize()
 
+    weight = _untile_off_gfx12(weight, input_tensor.device)
     params = weight._params
     out_dtype = kwargs.get("out_dtype", input_tensor.dtype)
 
@@ -447,6 +468,8 @@ def _handle_int8_mm_tensorwise(qt, args, kwargs):
     if params.transposed:
         # Common decomposition: linear(x, W) -> mm(x, W.t()). Storage is still
         # W [N, K], and logical RHS is W.T [K, N].
+        weight = _untile_off_gfx12(weight, input_tensor.device)
+        params = weight._params
         int8_weight = weight._qdata.contiguous()
     elif weight_scale.numel() == 1 and not convrot:
         # A directly quantized RHS [K, N] with a scalar scale can be represented
@@ -490,6 +513,8 @@ def _handle_int8_addmm_tensorwise(qt, args, kwargs):
     convrot_groupsize = getattr(weight._params, "convrot_groupsize", 256)
 
     if params.transposed:
+        weight = _untile_off_gfx12(weight, input_tensor.device)
+        params = weight._params
         int8_weight = weight._qdata.contiguous()
     elif weight_scale.numel() == 1 and not convrot:
         int8_weight = TensorWiseINT8Layout.get_plain_tensors(weight)[0].t().contiguous()
