@@ -32,7 +32,8 @@ class PrequantizedInt8Attention:
     attention mask in its active layout: expanded 4D values or a prepared 3D
     buffer containing key values and tile metadata, or a HIP 5D dense tile
     buffer. Prepared masks replace the original mask. Instances never retain
-    the floating-point Q, K, or V inputs.
+    the floating-point Q, K, or V inputs. On HIP gfx12, where unmasked head
+    dimensions up to 128 run the FP8 PV kernel, ``v`` is float8_e4m3fn.
     Create instances with :func:`prequantize_int8_attention` rather than
     constructing them directly.
     """
@@ -369,7 +370,13 @@ def prequantize_int8_attention(
         hip_cta_k = _hip_backend._sage_cta_k(
             kernel_head_dim, k.shape[2], attn_mask is not None
         )
-        packed = _hip_backend.sage_int8_quantize(q, k, v, cta_k=hip_cta_k)
+        packed = _hip_backend.sage_int8_quantize(
+            q,
+            k,
+            v,
+            cta_k=hip_cta_k,
+            fp8_v=_hip_backend._sage_use_fp8pv(q, attn_mask, attention_scale),
+        )
         return PrequantizedInt8Attention(
             q=packed["q_int8"],
             k=packed["k_int8"],
@@ -619,7 +626,9 @@ def int8_attention(
     softmax-invariant and uses one int32 of temporary storage per batch/KV-head.
     Softmax score, maximum, exponential, denominator, reciprocal, and V-scale
     arithmetic is FP32. This path does not allocate FP8 tensors or execute FP8
-    MMA instructions.
+    MMA instructions, except on HIP gfx12 (RDNA4) for unmasked head dimensions up
+    to 128 with a positive scale, where P and V run as FP8 e4m3 on the native FP8
+    WMMA into an FP32 accumulator.
     """
     if attn_mask is None:
         return torch.ops.comfy_kitchen.int8_attention(
