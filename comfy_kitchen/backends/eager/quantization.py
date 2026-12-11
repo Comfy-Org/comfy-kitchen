@@ -1061,8 +1061,16 @@ def int8_linear(
     x_8, x_scale = quantize_int8_rowwise(x_2d)
 
     # Compute: x_8 @ weight.T using fast int8 matmul when shape constraints allow it.
-    # weight is [N, K], we need [K, N] for matmul so transpose
-    result = _int8_matmul_accumulate(x_8, weight.T.contiguous())
+    # weight is [N, K], we need [K, N] for matmul so transpose. On CPU the
+    # transpose copies the whole weight on every call, which dominates
+    # token-by-token generation (M == 1); swap the operands instead and only
+    # transpose the small input: x @ W^T == (W @ x^T)^T. A K that is not a
+    # multiple of 8 would make the swapped path pad (copy) the weight, so keep
+    # the original form there.
+    if not weight.is_cuda and weight.shape[-1] % 8 == 0:
+        result = _int8_matmul_accumulate(weight, x_8.T.contiguous()).T.contiguous()
+    else:
+        result = _int8_matmul_accumulate(x_8, weight.T.contiguous())
 
     # Scale back efficiently: result * (weight_scale * x_scale)
     # Process in chunks to avoid materializing large float32 tensor
