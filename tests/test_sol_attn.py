@@ -372,8 +372,11 @@ def test_key_bias_wrong_device_rejected():
 def test_direct_backend_validates_like_the_public_path():
     """The backend-direct entry runs the same shared rule as the registry."""
     q, k, v = _qkv(1, 512, 4)
-    with pytest.raises(ValueError, match="bfloat16"):
-        backend.sol_attn(q.float(), k.float(), v.float(), tau=1.4)
+    if backend is cuda_backend and torch.cuda.get_device_capability(q.device) in ((7, 5), (8, 0)):
+        assert backend.sol_attn(q.float(), k.float(), v.float(), tau=1.4).dtype == torch.float32
+    else:
+        with pytest.raises(ValueError, match="bfloat16"):
+            backend.sol_attn(q.float(), k.float(), v.float(), tau=1.4)
     with pytest.raises(ValueError, match="shape"):
         backend.sol_attn(q, k[:, :256].contiguous(), v, tau=1.4)
 
@@ -394,8 +397,8 @@ def test_incapable_device_rejected_at_the_wrapper(monkeypatch):
         monkeypatch.setattr(backend, "has_wmma", lambda: False)
         match = "WMMA"
     else:
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (7, 5))
-        match = "sm_80"
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (7, 0))
+        match = "sm_75"
     with pytest.raises(RuntimeError, match=match):
         backend.sol_attn(q, k, v, tau=1.4)
     # The chunked entry runs the same check, ahead of planning a workspace or
@@ -558,6 +561,8 @@ def test_is_available_tracks_the_device(monkeypatch):
     if backend is not cuda_backend:
         pytest.skip("the compute-capability floor belongs to the CUDA backend")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 5))
+    assert ck.sol_attn_is_available()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 0))
     assert not ck.sol_attn_is_available()
 
 
@@ -1272,6 +1277,32 @@ def test_public_key_order_from():
         backend.sol_attn(q, k, v, order=order, key_order_from=64, **kw)
     with pytest.raises(NoCapableBackendError, match="key_order_from"):
         ck.sol_attn(*(x[:, :256].cpu() for x in (q, k, v)), key_order_from=0, **kw)
+
+
+@pytest.mark.skipif(
+    backend is not cuda_backend or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((7, 5), (8, 0)),
+    reason="native FP32 Sol attention requires SM75 or SM80",
+)
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_native_fp32_sol_and_spark(d):
+    if d not in cuda_backend.SOL_ATTN_HEAD_DIMS:
+        pytest.skip("head width was omitted from this build")
+    rng = torch.Generator(device="cuda").manual_seed(47)
+    q, k, v = (torch.randn(1, 513, 2, d, device="cuda", generator=rng) for _ in range(3))
+    q *= 131072
+    k /= 131072
+    dense = _dense(q, k, v)
+    full = ck.sol_attn(q, k, v, tau=-1e9)
+    assert full.dtype == torch.float32
+    assert _rel(full, dense) < 0.04
+
+    order = cuda_backend.sol_key_order(q, k, 0)
+    spark = ck.sol_attn(q, k, v, topk_ratio=0.25, key_order_from=0)
+    expected = cuda_backend.sol_attn(q, k, v, topk_ratio=0.25, order=order)
+    assert spark.dtype == torch.float32
+    assert torch.isfinite(spark).all()
+    assert torch.equal(spark, expected)
 
 
 def test_key_order_rejects_bad_start():

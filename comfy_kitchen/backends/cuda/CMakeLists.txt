@@ -150,6 +150,7 @@ set(CUDA_SOURCES
     ops/w4a8_gemm.cu
     ops/memmove.cu
     ops/adaln.cu
+    ops/turing_cache_decode.cu
     ops/flash_decode.cu
     ops/gated_delta.cu
     ops/delaunay3d.cu
@@ -159,6 +160,9 @@ set(CUDA_SOURCES
     ops/min_cut.cu
     sage_attention/quant_v_int8.cu
     sage_attention/quant_qk_int8.cu
+    sage_attention/turing_cross.cu
+    sage_attention/turing_dense.cu
+    sage_attention/turing_decode.cu
     sage_attention/sage_attn_launcher.cu
     sage_attention/int8_decode.cu
 )

@@ -633,7 +633,14 @@ def _wrap_for_dlpack(tensor: torch.Tensor):
 
     Returns a PyCapsule containing the DLTensor that nanobind can import.
     """
-    # stream=-1 tells PyTorch to skip synchronization (DLPack spec)
+    # The native capsule exporter is the last step of Tensor.__dlpack__.
+    # For plain, strided tensors on the current CUDA device it can be called
+    # directly, with the same storage lifetime and without stream negotiation.
+    if (type(tensor) is torch.Tensor and tensor.is_cuda and tensor.layout == torch.strided
+            and tensor.get_device() == torch.cuda.current_device() and not tensor.is_conj()
+            and not torch.overrides.has_torch_function_unary(tensor)):
+        return torch.utils.dlpack.to_dlpack(tensor)
+    # Keep subclass overrides and PyTorch's diagnostics for other layouts.
     if tensor.requires_grad:
         tensor = tensor.detach()
     return tensor.__dlpack__(stream=-1)
@@ -2083,6 +2090,12 @@ def fp16_linear(
     m = x_2d.shape[0]
     n = weight.shape[0]
 
+    # cuBLAS fills the T4 more efficiently on wide, short FP16 projections.
+    # GTX 16-series cards get better throughput from the fused SM75 tile.
+    if (128 <= m <= 512 and n >= 4096 and x.shape[-1] >= 2048
+            and x.is_cuda and _cuda_device_should_use_turing_kernels(x.get_device())):
+        return _apply_residual(torch.nn.functional.linear(x, weight, bias), residual, residual_scale)
+
     supported = (
         x.dtype == torch.float16
         and weight.dtype == torch.float16
@@ -2106,7 +2119,9 @@ def fp16_linear(
     out = torch.empty((m, n), dtype=torch.float16, device=x.device)
     bias_arg = (_gemm_vector_arg(bias, x.device, torch.float16) if bias is not None
                 else _empty_cuda_tensor(x.device, torch.float16))
-    resid_2d = None if residual is None else residual.reshape(m, n).contiguous()
+    resid_2d = residual
+    if residual is not None and (residual.shape != (m, n) or not residual.is_contiguous()):
+        resid_2d = residual.reshape(m, n).contiguous()
     if resid_2d is None or not _C.cutlass_fp16_linear_residual(
         _wrap_for_dlpack(x_2d),
         _wrap_for_dlpack(weight),
@@ -2338,6 +2353,18 @@ def int8_linear(
     else:
         x_qdata = torch.empty((m, k), dtype=torch.int8, device=x.device)
         x_scale = torch.empty((m, 1), dtype=torch.float32, device=x.device)
+        if (2 < m <= 128 and n % 16 == 0 and k % 16 == 0 and _cuda_device_is_turing(x.get_device())
+                and (_cuda_device_should_use_turing_kernels(x.get_device()) or n * k <= 1024 * 1024)
+                and hasattr(_C, "quantize_turing_int8_linear")):
+            out = torch.empty((m, n), dtype=out_dtype, device=x.device)
+            ws = _int8_weight_scale_arg(weight_scale, x.device)
+            bias_arg = _gemm_vector_arg(bias, x.device, out_dtype) if bias is not None else None
+            used = _C.quantize_turing_int8_linear(
+                _wrap_for_dlpack(x_2d), _wrap_for_dlpack(weight), _wrap_for_dlpack(ws),
+                _wrap_for_dlpack(bias_arg) if bias_arg is not None else None,
+                _wrap_for_dlpack(x_qdata), _wrap_for_dlpack(x_scale), _wrap_for_dlpack(out), stream_ptr)
+            if used:
+                return _finish(out)
         _C.quantize_int8_rowwise(
             _wrap_for_dlpack(x_2d),
             _wrap_for_dlpack(x_qdata),
@@ -2679,9 +2706,29 @@ def w4a8_int8_linear(
         if used:
             return out.reshape(*x.shape[:-1], n)
 
+    # On Turing, combine ConvRot, weight decode and GEMM in one native call
+    # for short prefill. Large GTX projections use the faster cuBLASLt path.
+    if (turing and 8 < m <= 128 and _W4A8_CHUNKED and s_rel.dtype == torch.float8_e4m3fn
+            and n % 16 == 0 and k % 256 == 0 and _w4a8_fused_quant_fits(x_2d, k)
+            and _prefer_turing_fused_int8(m, n, k, wxa8=True)
+            and (_cuda_device_should_use_turing_kernels(x.get_device()) or n * k <= 1024 * 1024)):
+        xq = torch.empty((m, k), dtype=torch.int8, device=x.device)
+        xs = torch.empty((m, 1), dtype=torch.float32, device=x.device)
+        out = torch.empty((m, n), dtype=out_dtype, device=x.device)
+        used, _, _ = _w4a8_linear_chunked(
+            x_2d, _contiguous_aligned16(qdata), s_rel.contiguous(), s_channel,
+            codebook.contiguous() if codebook is not None else None, bias_arg,
+            xq, xs, out, convrot_groupsize, group_size, False)
+        if used:
+            return out.reshape(*x.shape[:-1], n)
+
     if turing:
-        quantize = quantize_int8_rowwise_convrot if _w4a8_fused_quant_fits(x_2d, k) else quantize_int8_convrot_staged
-        xq, xs = quantize(x_2d, convrot_groupsize)
+        if (m >= 1024 or k >= 4096) and _w4a8_fast_act_ok(x_2d, m, k, convrot_groupsize):
+            xq, xs = quantize_int8_rowwise_convrot64(x_2d, convrot_groupsize)
+        elif _w4a8_fused_quant_fits(x_2d, k):
+            xq, xs = quantize_int8_rowwise_convrot(x_2d, convrot_groupsize)
+        else:
+            xq, xs = quantize_int8_convrot_staged(x_2d, convrot_groupsize)
         weight = _dequant_int4_grouped_to_int8(qdata, s_rel, codebook, group_size)
         out = _int4_linear_via_int8_values(xq, weight, xs, s_channel, bias_arg, out_dtype, wxa8=True)
         return out.reshape(*x.shape[:-1], n)
@@ -2812,6 +2859,32 @@ def w4a8_packed_linear(
             residual,
             residual_scale,
         )
+    # GTX 16-series prefill is faster in cuBLASLt. Decode directly from the
+    # records when the existing scratch budget covers the weight, and bound
+    # the additional int32 accumulator to 16 MiB on these memory-limited cards.
+    if (
+        m > 16 and n * k >= 1024 * 1024 and m * n <= 4 * 1024 * 1024
+        and _cuda_device_is_nvidia_16_series(x.get_device())
+        and _CUBLASLT_AVAILABLE and hasattr(_C, "dequant_w4a8_mma_to_int8")
+        and _w4a8_weight_chunk_cols(m, n, x.get_device()) >= n and _aligned16(qdata)
+    ):
+        if input_act is not None or _w4a8_fast_act_ok(x_2d, m, k, convrot_groupsize):
+            xq, xs = quantize_int8_rowwise_convrot64(
+                x_2d, convrot_groupsize, input_act=input_act,
+                input_act_weight=input_act_weight, input_act_eps=input_act_eps)
+        elif _w4a8_fused_quant_fits(x_2d, k):
+            xq, xs = quantize_int8_rowwise_convrot(x_2d, convrot_groupsize)
+        else:
+            xq, xs = quantize_int8_convrot_staged(x_2d, convrot_groupsize)
+        if bits in (3, 4) and codebook is None:
+            codebook = _w4a8_fixed_codebook(x.device, 1 << bits)
+        weight = torch.empty((n, k), device=x.device, dtype=torch.int8)
+        _C.dequant_w4a8_mma_to_int8(
+            _wrap_for_dlpack(qdata.contiguous()),
+            _wrap_for_dlpack(codebook.contiguous()) if codebook is not None else None,
+            _wrap_for_dlpack(weight), torch.cuda.current_stream(x.device).cuda_stream)
+        out = _int4_linear_via_int8_values(xq, weight, xs, s_channel, bias, out_dtype, wxa8=True)
+        return out.reshape(*x.shape[:-1], n)
     xq = torch.empty(m, k, dtype=torch.int8, device=x.device)
     xs = torch.empty(m, 1, dtype=torch.float32, device=x.device)
     out = torch.empty(m, n, dtype=out_dtype, device=x.device)
@@ -3041,6 +3114,17 @@ def window_attention(
 
 # head widths the extension's Sol-Attn kernels are built for (the CMake list)
 SOL_ATTN_HEAD_DIMS = tuple(sorted(getattr(_C, "sol_attn_head_dims", ())))
+
+
+def _sol_input_dtype_rule(kwargs):
+    q = kwargs.get("q")
+    if q is not None and q.dtype == torch.float32 and (
+        not q.is_cuda or torch.cuda.get_device_capability(q.device) not in ((7, 5), (8, 0))
+    ):
+        return ValidationResult.fail("q", "q/k/v must be bfloat16 or float16 on this device; SM75 and SM80 also support float32")
+    return ValidationResult.ok()
+
+
 _sol_attn_head_dims_rule = sol_attn_head_dims_call_rule(SOL_ATTN_HEAD_DIMS)
 _SOL_VSCALE_MARGIN = 1.1   # clip headroom on last step's V absmax
 
@@ -3098,14 +3182,14 @@ def _sink_pair(value):
 
 def _check_sol_args(device, sink_blocks, sink_q, topk_ratio, **tensors):
     """Shared by both CUDA entries (callers may bypass the registry): the
-    registry rule plus a per-device sm_80 check -- the registry gate caches the
-    CURRENT device's capability, and sub-sm_80 cubins return garbage."""
+    registry rule plus a per-device sm_75 check -- the registry gate caches the
+    CURRENT device's capability, and sub-sm_75 cubins return garbage."""
     cap = torch.cuda.get_device_capability(device)
-    if cap < (8, 0):
+    if cap < (7, 5):
         raise RuntimeError(
-            f"sol_attn: requires sm_80+ (cp.async, INT8 MMA); {device} is "
+            f"sol_attn: requires sm_75+; {device} is "
             f"sm_{cap[0]}{cap[1]}")
-    for rule in (sol_attn_common_call_rule, _sol_attn_head_dims_rule):
+    for rule in (sol_attn_common_call_rule, _sol_attn_head_dims_rule, _sol_input_dtype_rule):
         check = rule({"sink_blocks": sink_blocks, "sink_q": sink_q, "topk_ratio": topk_ratio, **tensors})
         if not check.success:
             raise ValueError(f"sol_attn: {check.failed_param}: {check.failure_reason}")
@@ -3178,8 +3262,8 @@ def sol_attn(
     The eager reference ignores it.
     """
     batch, t, h, d = q.shape
-    if q.dtype not in (torch.bfloat16, torch.float16):
-        raise ValueError(f"sol_attn: q/k/v must be bfloat16 or float16, got {q.dtype}")
+    if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"sol_attn: unsupported q/k/v dtype {q.dtype}")
     _check_sol_args(q.device, sink_blocks, sink_q, topk_ratio, q=q, k=k, v=v,
                     block_len=block_len, coarse_gate=coarse_gate, q_offset=q_offset)
     tk = k.shape[1]
@@ -3480,8 +3564,8 @@ def vsa2_attn(
     """VSA2 (see backends/eager/vsa2_attn.py): the router kernel's scores, then the fine branch on sol's preprocess
     and exact stages over the router's lists, read and written through the layout's row order."""
     cap = torch.cuda.get_device_capability(q.device)
-    if cap < (8, 0):   # the registry gate holds the current device's capability, and sub-sm_80 kernels are empty
-        raise RuntimeError(f"vsa2_attn: requires sm_80+ (cp.async, MMA); {q.device} is sm_{cap[0]}{cap[1]}")
+    if cap < (7, 5):
+        raise RuntimeError(f"vsa2_attn: requires sm_75+; {q.device} is sm_{cap[0]}{cap[1]}")
     batch, t, h, d = q.shape
     lay = vsa2_layout(tuple(int(x) for x in thw), int(text_len), q.device)
     if scale is None:
@@ -4689,6 +4773,7 @@ def apply_rope_split_half_(
 # ---------------------------------------------------------------------------
 
 _SVDQUANT_W4A4_GROUP_SIZE = 64
+_SVDQUANT_MIN_SM = (8, 0)
 _SVDQUANT_W4A4_BLOCK_N = 128
 _SVDQUANT_WORKSPACE_CACHE: dict[tuple[object, ...], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
@@ -4751,6 +4836,8 @@ def quantize_svdquant_w4a4(
     model-topology concern kept out of the kernel API. Pass lora_x=raw_x when
     x was pre-shifted (LoRA operates on pre-quantization, pre-shift activations).
     """
+    if _cuda_device_capability(x.get_device()) < _SVDQUANT_MIN_SM:
+        raise RuntimeError("CUDA SVDQuant W4A4 requires SM80 or newer")
     assert x.dim() == 2 and x.is_contiguous(), "x must be 2D contiguous"
     m, k = x.shape
     r = lora_down.shape[1]
@@ -4845,6 +4932,8 @@ def scaled_mm_svdquant_w4a4(
     Set COMFY_KITCHEN_SVDQUANT_FAST_ACCUM=1 to use the experimental packed
     half2/bfloat162 accumulator instead of the default fp32 accumulator.
     """
+    if _cuda_device_capability(act.get_device()) < _SVDQUANT_MIN_SM:
+        raise RuntimeError("CUDA SVDQuant W4A4 requires SM80 or newer")
     m = act.shape[0]
     n = _svdquant_out_features_from_weight(wgt)
     out = torch.empty(m, n, dtype=lora_up.dtype, device=act.device)
@@ -4970,7 +5059,17 @@ def gemv_awq_w4a16(
     if qweight.shape[1] * 2 != k:
         raise ValueError(f"qweight K//2={qweight.shape[1]} inconsistent with x K={k}")
 
-    if m > _AWQ_W4A16_MMA_M_LIMIT:
+    if (m >= 128 and 0 < n * k <= 16 * 1024 * 1024 and group_size % 2 == 0
+            and wscales.dtype == torch.float16 and _cuda_device_is_turing(x.get_device())
+            and not _cuda_device_is_nvidia_16_series(x.get_device()) and hasattr(_C, "unpack_awq_fp16")):
+        weight = torch.empty((n, k), dtype=torch.float16, device=x.device)
+        _C.unpack_awq_fp16(
+            _wrap_for_dlpack(qweight.contiguous().view(torch.uint8)), _wrap_for_dlpack(wscales.contiguous()),
+            _wrap_for_dlpack(wzeros.contiguous()), _wrap_for_dlpack(weight), group_size,
+            torch.cuda.current_stream(x.device).cuda_stream,
+        )
+        out2d = x2d.to(weight.dtype).matmul(weight.t())
+    elif m > _AWQ_W4A16_MMA_M_LIMIT:
         out2d = _awq_w4a16_dequant_then_matmul(
             x2d.contiguous().to(wscales.dtype), qweight, wscales, wzeros, group_size,
         )
@@ -5027,21 +5126,21 @@ def _build_constraints() -> dict:
         "sol_attn": FunctionConstraints(
             params={
                 "q": ParamConstraint(
-                    dtypes=frozenset({torch.bfloat16, torch.float16}),
+                    dtypes=frozenset({torch.bfloat16, torch.float16, torch.float32}),
                     shape_rules=(ExactDims(4),),
                 ),
                 "k": ParamConstraint(
-                    dtypes=frozenset({torch.bfloat16, torch.float16}),
+                    dtypes=frozenset({torch.bfloat16, torch.float16, torch.float32}),
                     shape_rules=(ExactDims(4),),
                 ),
                 "v": ParamConstraint(
-                    dtypes=frozenset({torch.bfloat16, torch.float16}),
+                    dtypes=frozenset({torch.bfloat16, torch.float16, torch.float32}),
                     shape_rules=(ExactDims(4),),
                 ),
             },
             default_devices=cuda_devices,
-            min_compute_capability=(8, 0),
-            call_rules=(sol_attn_common_call_rule, _sol_attn_head_dims_rule),
+            min_compute_capability=(7, 5),
+            call_rules=(sol_attn_common_call_rule, _sol_attn_head_dims_rule, _sol_input_dtype_rule),
         ),
         "vsa2_attn": FunctionConstraints(
             params={
@@ -5052,7 +5151,7 @@ def _build_constraints() -> dict:
                 for name in ("q", "k", "v")
             },
             default_devices=cuda_devices,
-            min_compute_capability=(8, 0),
+            min_compute_capability=(7, 5),
             call_rules=(vsa2_attn_common_call_rule,),
         ),
         "na3d": FunctionConstraints(
@@ -5071,7 +5170,7 @@ def _build_constraints() -> dict:
                 ),
             },
             default_devices=cuda_devices,
-            min_compute_capability=(8, 0),
+            min_compute_capability=(7, 5),
             call_rules=(_na3d_call_rule,),
         ),
         "window_attention": FunctionConstraints(
@@ -5090,7 +5189,7 @@ def _build_constraints() -> dict:
                 ),
             },
             default_devices=cuda_devices,
-            min_compute_capability=(8, 0),
+            min_compute_capability=(7, 5),
             call_rules=(_window_attention_call_rule,),
         ),
         "delaunay3d": FunctionConstraints(
@@ -5633,7 +5732,7 @@ def _build_constraints() -> dict:
                 ),
             },
             default_devices=cuda_devices,
-            min_compute_capability=(8, 0),
+            min_compute_capability=_SVDQUANT_MIN_SM,
         ),
         "scaled_mm_svdquant_w4a4": FunctionConstraints(
             params={
@@ -5647,7 +5746,7 @@ def _build_constraints() -> dict:
                 "lora_up": ParamConstraint(dtypes=frozenset({torch.float16, torch.bfloat16})),
             },
             default_devices=cuda_devices,
-            min_compute_capability=(8, 0),
+            min_compute_capability=_SVDQUANT_MIN_SM,
         ),
         "quantize_convrot_w4a4_weight": FunctionConstraints(
             params={
@@ -5729,7 +5828,7 @@ def _build_constraints() -> dict:
                 ),
             },
             default_devices=cuda_devices,
-            min_compute_capability=(8, 0),
+            min_compute_capability=(7, 5),
         ),
     }
 
@@ -5748,7 +5847,7 @@ def _build_constraints() -> dict:
             "residual_scale": ParamConstraint(dtypes=frozenset({torch.float16})),
         },
         default_devices=cuda_devices,
-        min_compute_capability=(8, 0),
+        min_compute_capability=(7, 5),
     )
 
     if _CUBLASLT_AVAILABLE:
@@ -5821,10 +5920,9 @@ def _build_constraints() -> dict:
     for name in ("fp16_conv3d", "group_norm_silu_pad3d"):
         if name in constraints:
             constraints[name + "_out"] = with_out_param(constraints[name])
-    constraints["w4a8_packed_linear"] = with_w4a8_packed_storage(constraints["w4a8_int8_linear"])
     if _CUBLASLT_AVAILABLE:
-        # Only canonical weights can be decoded for the SM75 INT8 GEMM.
         constraints["w4a8_int8_linear"] = replace(constraints["w4a8_int8_linear"], min_compute_capability=(7, 5))
+    constraints["w4a8_packed_linear"] = with_w4a8_packed_storage(constraints["w4a8_int8_linear"])
     return constraints
 
 

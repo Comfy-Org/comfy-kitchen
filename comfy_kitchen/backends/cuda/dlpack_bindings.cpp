@@ -197,7 +197,8 @@ extern "C" {
         int64_t sb, int64_t sh, int64_t sn,
         int input_dtype_code, cudaStream_t stream);
 
-    void launch_sage_attn_kernel(
+    void launch_sage_expand_bf16(const void*, float*, size_t, cudaStream_t);
+    bool launch_sage_attn_kernel(
         const void* q, const void* k, const void* v, void* o,
         const void* q_scale, const void* k_scale, const void* v_scale,
         const void* mask, int64_t mask_stride_b, int64_t mask_stride_h,
@@ -207,7 +208,7 @@ extern "C" {
         int64_t k_st_bz, int k_st_n, int64_t k_st_h,
         int64_t v_st_bz, int64_t v_st_h, int v_st_d,
         int64_t o_st_bz, int o_st_n, int64_t o_st_h,
-        float sm_scale, int output_dtype_code, cudaStream_t stream, const float *mask_tile_bias = nullptr);
+        float sm_scale, int output_dtype_code, cudaStream_t stream, const float *mask_tile_bias = nullptr, float *expanded_output = nullptr);
 
     void launch_sage_prepare_key_mask(
         const void *mask, float *packed, int batch, int heads, int length,
@@ -254,6 +255,7 @@ extern "C" {
 
     // AWQ W4A16 — see ops/awq_w4a16.cu. Internal M-routing picks
     // gemv (M ≤ 8) vs gemm path; bias / LoRA-up are applied externally.
+    void launch_unpack_awq_fp16(const uint8_t*, const void*, const void*, void*, int, int, int, cudaStream_t);
     void launch_awq_w4a16_kernel(
         const void* x,
         const void* qweight,
@@ -1461,24 +1463,24 @@ void sage_attn(
 
 // Fused SageAttention SDPA: quant_qk + quant_v + sage_attn in one C++ call.
 // All scratch buffers are pre-allocated by the caller (Python frontend).
-void sage_sdpa(
+static void launch_sage_sdpa(
     nb::ndarray<nb::device::cuda> q,
     nb::ndarray<nb::device::cuda> k,
     nb::ndarray<nb::device::cuda> v,
     nb::ndarray<nb::device::cuda> o,
-    nb::ndarray<nb::device::cuda> q_int8,
-    nb::ndarray<nb::device::cuda> q_scale,
-    nb::ndarray<nb::device::cuda> k_int8,
-    nb::ndarray<nb::device::cuda> k_scale,
-    nb::ndarray<nb::device::cuda> v_int8,
-    nb::ndarray<nb::device::cuda> v_scale,
+    void *q_int8,
+    void *q_scale,
+    void *k_int8,
+    void *k_scale,
+    void *v_int8,
+    void *v_scale,
     float sm_scale,
     int input_dtype_code,
     int output_dtype_code,
     uintptr_t stream_ptr,
     uintptr_t anchor_indices_ptr,
     std::optional<nb::ndarray<nb::device::cuda>> attn_mask,
-    int cta_k)
+    int cta_k, void* staging = nullptr)
 {
     if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || o.ndim() != 4) {
         throw std::runtime_error("sage_sdpa: q, k, v, o must be 4D [B,H,L,D]");
@@ -1514,8 +1516,8 @@ void sage_sdpa(
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
 
     launch_quant_qk_per_thread_int8(
-        q.data(), q_int8.data(), q_scale.data(),
-        k.data(), k_int8.data(), k_scale.data(),
+        q.data(), q_int8, q_scale,
+        k.data(), k_int8, k_scale,
         B, H_q, Lq, H_kv, Lk, D,
         BLKQ, WARPQ, BLKK, WARPK,
         q.stride(0), q.stride(1), q.stride(2),
@@ -1524,7 +1526,7 @@ void sage_sdpa(
         reinterpret_cast<void *>(anchor_indices_ptr), stream);
 
     launch_quant_v_int8_kernel(
-        v.data(), v_int8.data(), v_scale.data(),
+        v.data(), v_int8, v_scale,
         B, H_kv, Lk, D, padded_Lk,
         v.stride(0), v.stride(1), v.stride(2),
         input_dtype_code, stream);
@@ -1543,9 +1545,10 @@ void sage_sdpa(
     const int64_t v_st_h = static_cast<int64_t>(D) * padded_Lk;
     const int64_t v_st_bz = H_kv * v_st_h;
 
-    launch_sage_attn_kernel(
-        q_int8.data(), k_int8.data(), v_int8.data(), o.data(),
-        q_scale.data(), k_scale.data(), v_scale.data(),
+    float* expanded = staging ? static_cast<float*>(o.data()) : nullptr;
+    const bool wrote_expanded = launch_sage_attn_kernel(
+        q_int8, k_int8, v_int8, staging ? staging : o.data(),
+        q_scale, k_scale, v_scale,
         mask.data, mask.stride_b, mask.stride_h, mask.stride_q, mask.stride_k,
         mask.dtype_code, cta_k,
         B, Lq, Lk, H_q, H_kv, D,
@@ -1553,13 +1556,85 @@ void sage_sdpa(
         ki_st_bz, ki_st_n, ki_st_h,
         v_st_bz, v_st_h, v_st_d,
         o_st_bz, o_st_n, o_st_h,
-        sm_scale, output_dtype_code, stream, mask.tile_bias);
+        sm_scale, output_dtype_code, stream, mask.tile_bias, expanded);
+    if (expanded && !wrote_expanded)
+        launch_sage_expand_bf16(staging, expanded, o.size(), stream);
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         throw std::runtime_error(
             std::string("sage_sdpa kernel launch failed: ") + cudaGetErrorString(err));
     }
+}
+
+void sage_sdpa(
+    nb::ndarray<nb::device::cuda> q,
+    nb::ndarray<nb::device::cuda> k,
+    nb::ndarray<nb::device::cuda> v,
+    nb::ndarray<nb::device::cuda> o,
+    nb::ndarray<nb::device::cuda> q_int8,
+    nb::ndarray<nb::device::cuda> q_scale,
+    nb::ndarray<nb::device::cuda> k_int8,
+    nb::ndarray<nb::device::cuda> k_scale,
+    nb::ndarray<nb::device::cuda> v_int8,
+    nb::ndarray<nb::device::cuda> v_scale,
+    float sm_scale,
+    int input_dtype_code,
+    int output_dtype_code,
+    uintptr_t stream_ptr,
+    uintptr_t anchor_indices_ptr,
+    std::optional<nb::ndarray<nb::device::cuda>> attn_mask,
+    int cta_k)
+{
+    launch_sage_sdpa(q, k, v, o, q_int8.data(), q_scale.data(), k_int8.data(),
+                     k_scale.data(), v_int8.data(), v_scale.data(), sm_scale,
+                     input_dtype_code, output_dtype_code, stream_ptr,
+                     anchor_indices_ptr, attn_mask, cta_k);
+}
+
+static void sage_sdpa_workspace(
+    nb::ndarray<nb::device::cuda> q, nb::ndarray<nb::device::cuda> k,
+    nb::ndarray<nb::device::cuda> v, nb::ndarray<nb::device::cuda, nb::c_contig> o,
+    nb::ndarray<uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cuda> scratch,
+    float scale, int input_code, int output_code, uintptr_t stream,
+    std::optional<nb::ndarray<nb::device::cuda>> mask, int cta_k)
+{
+    if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || o.ndim() != 4 ||
+        (cta_k != 64 && cta_k != 128) || scratch.device_id() != q.device_id()) {
+        throw std::invalid_argument("invalid sage_sdpa workspace, tile or input shape");
+    }
+    const size_t b = q.shape(0), hq = q.shape(1), hk = k.shape(1);
+    const size_t nq = q.shape(2), nk = k.shape(2), d = q.shape(3);
+    if (!b || !hq || !hk || !nq || !nk || hq % hk || (d != 64 && d != 128 && d != 256) ||
+        k.shape(0) != b || k.shape(3) != d || q.stride(3) != 1 || k.stride(3) != 1 || v.stride(3) != 1 ||
+        q.device_id() != k.device_id() || q.device_id() != v.device_id() || q.device_id() != o.device_id() ||
+        map_dtype_to_code(q.dtype()) != input_code || q.dtype() != k.dtype() || q.dtype() != v.dtype() ||
+        map_dtype_to_code(o.dtype()) != output_code || reinterpret_cast<uintptr_t>(scratch.data()) % 16) {
+        throw std::invalid_argument("incompatible sage_sdpa tensor layout or dtype");
+    }
+    for (int axis = 0; axis < 4; ++axis) {
+        if (v.shape(axis) != k.shape(axis) || o.shape(axis) != q.shape(axis))
+            throw std::invalid_argument("incompatible sage_sdpa tensor dimensions");
+    }
+    const size_t key_tiles = (nk + cta_k - 1) / cta_k;
+    size_t offset = 0;
+    auto take = [&](size_t bytes) {
+        if (bytes > scratch.size() - offset)
+            throw std::invalid_argument("sage_sdpa workspace is too small");
+        auto *ptr = scratch.data() + offset;
+        offset += bytes;
+        return ptr;
+    };
+    void* staging = output_code == 0 ? take(sizeof(uint16_t) * q.size()) : nullptr;
+    auto *qi = take(q.size());
+    auto *ki = take(k.size());
+    auto *vi = take(b * hk * d * key_tiles * cta_k);
+    auto *qs = take(sizeof(float) * b * hq * ((nq + 127) / 128) * (d == 256 ? 64 : 32));
+    auto *ks = take(sizeof(float) * b * hk * key_tiles * 4);
+    auto *vs = take(sizeof(float) * b * hk * d);
+    auto *anchors = take(sizeof(int32_t) * b * hk);
+    launch_sage_sdpa(q, k, v, nb::ndarray<nb::device::cuda>(o), qi, qs, ki, ks, vi, vs, scale, input_code,
+                     staging ? 2 : output_code, stream, reinterpret_cast<uintptr_t>(anchors), mask, cta_k, staging);
 }
 
 // ---------------------------------------------------------------------------
@@ -1654,6 +1729,24 @@ void svdquant_scaled_mm_w4a4(
 // ---------------------------------------------------------------------------
 // AWQ W4A16 — int4 weight, fp16/bf16 activation matmul. See ops/awq_w4a16.cu.
 // ---------------------------------------------------------------------------
+using AwqMatrix = nb::ndarray<nb::device::cuda, nb::c_contig, nb::ndim<2>>;
+
+void unpack_awq_fp16(nb::ndarray<uint8_t, nb::device::cuda, nb::c_contig, nb::ndim<2>> packed,
+                     AwqMatrix scales, AwqMatrix zeros, AwqMatrix weight, int group_size, uintptr_t stream) {
+    const size_t rows = packed.shape(0), pairs = packed.shape(1), cols = 2 * pairs;
+    if (group_size < 2 || group_size % 2 || cols % group_size ||
+        scales.shape(0) != cols / group_size || scales.shape(1) != rows ||
+        zeros.shape(0) != scales.shape(0) || zeros.shape(1) != rows ||
+        weight.shape(0) != rows || weight.shape(1) != cols ||
+        map_dtype_to_code(scales.dtype()) != 1 || zeros.dtype() != scales.dtype() || weight.dtype() != scales.dtype() ||
+        scales.device_id() != packed.device_id() || zeros.device_id() != packed.device_id() ||
+        weight.device_id() != packed.device_id() || reinterpret_cast<uintptr_t>(weight.data()) % 4) {
+        throw std::invalid_argument("unpack_awq_fp16: incompatible weight, group scales or zeros");
+    }
+    launch_unpack_awq_fp16(packed.data(), scales.data(), zeros.data(), weight.data(),
+                           rows, pairs, group_size, reinterpret_cast<cudaStream_t>(stream));
+}
+
 void awq_w4a16(
     nb::ndarray<nb::device::cuda> x,         // (M, K) bf16/fp16
     nb::ndarray<nb::device::cuda> qweight,   // (N, K/2) int8 packed uint4
@@ -1758,7 +1851,8 @@ static void need_sinks(int64_t start, int64_t end, const char* who, const char* 
         throw std::runtime_error(std::string(who) + ": " + what + " must be a [start, end) range with 0 <= start <= end");
 }
 // q/k/v/out element code for launch_sol_attn: 0 = bfloat16, 1 = float16, -1 = neither
-static int sol_elem_code(const nb::ndarray<nb::device::cuda>& a) {
+static int sol_elem_code(const nb::ndarray<nb::device::cuda>& a, bool allow_float = false) {
+    if (allow_float && a.dtype() == nb::dtype<float>()) return 2;
     if (a.dtype().bits != 16) return -1;
     if (a.dtype().code == (uint8_t)nb::dlpack::dtype_code::Bfloat) return 0;
     if (a.dtype().code == (uint8_t)nb::dlpack::dtype_code::Float) return 1;
@@ -1766,10 +1860,10 @@ static int sol_elem_code(const nb::ndarray<nb::device::cuda>& a) {
 }
 static void need_bthd(const nb::ndarray<nb::device::cuda>& a, int64_t b, int64_t t, int64_t h, int64_t d,
                       int elem, const char* who, const char* what) {
-    if (a.ndim() != 4 || sol_elem_code(a) != elem ||
+    if (a.ndim() != 4 || sol_elem_code(a, elem == 2) != elem ||
         a.shape(0) != (size_t)b || a.shape(1) != (size_t)t || a.shape(2) != (size_t)h || a.shape(3) != (size_t)d)
         throw std::runtime_error(std::string(who) + ": " + what
-                                 + " must be a (B, T, H, D) array of q's dtype (bfloat16 or float16)");
+                                 + " must be a (B, T, H, D) array of q's dtype");
 }
 // The kernels stage rows with 16-byte loads: unit last stride, 16 B base, and
 // leading strides (of non-singleton dims) that keep every row 16 B aligned.
@@ -1849,8 +1943,15 @@ void sol_attn(
     if (block_len) check_block_len(*block_len, seq_len, "sol_attn");
     if (q_offset < 0 || q_offset > key_len - seq_len)   // also k shorter than q
         throw std::runtime_error("sol_attn: q_offset must leave the queries inside the keys");
-    const int elem = sol_elem_code(q);
-    if (elem < 0) throw std::runtime_error("sol_attn: q must be bfloat16 or float16");
+    const int elem = sol_elem_code(q, true);
+    if (elem < 0) throw std::runtime_error("sol_attn: q must be bfloat16, float16 or float32");
+    if (elem == 2) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, q.device_id()) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, q.device_id()) != cudaSuccess ||
+            !((major == 7 && minor == 5) || (major == 8 && minor == 0)))
+            throw std::runtime_error("sol_attn: native float32 input requires SM75 or SM80");
+    }
     need_bthd(q, batch, seq_len, num_heads, head_dim, elem, "sol_attn", "q");
     need_bthd(k, batch, key_len, num_heads, head_dim, elem, "sol_attn", "k");
     need_bthd(v, batch, key_len, num_heads, head_dim, elem, "sol_attn", "v");
@@ -2662,6 +2763,10 @@ extern "C" {
     int64_t memmove_flag_count(int64_t nbytes);
     void launch_memmove(void* dst, const void* src, int64_t nbytes, void* flags, cudaStream_t stream);
 
+    void launch_dequant_w4a8_mma_chunk(
+        const void* packed, const void* codebook, void* out, int64_t n0,
+        int64_t cols, int64_t K, int64_t bits, cudaStream_t stream);
+
     bool launch_w4a8_codebook_gemm_chunked(
         const void* xq,
         const void* weight,
@@ -2889,6 +2994,12 @@ extern "C" {
         int64_t k_batch_stride, int64_t k_row_stride, int64_t k_head_stride,
         cudaStream_t stream);
 
+    void launch_turing_tree_merge(const void*, const float*, const void*, const void*, const void*, const int*, void*,
+        int, int, int, int, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+        int64_t, int64_t, int64_t, int64_t, int, cudaStream_t);
+    void launch_turing_cache_decode(const void*, const void*, const void*, const int*, void*,
+        float*, float*, float*, int, int, int, int, int, int, int, int64_t, int64_t, int64_t,
+        int64_t, int64_t, int64_t, bool, int, cudaStream_t);
     void launch_flash_decode_gqa(
         const void* q, const void* k, const void* v, const int* kv_lengths,
         void* output, float* softmax_lse, float* softmax_lse_accum, float* output_accum,
@@ -3575,6 +3686,36 @@ bool cutlass_turing_int8_dequant(
         out_dtype_code, ws.size() == 1, stream);
 }
 
+bool quantize_turing_int8_linear(
+    nb::ndarray<nb::ndim<2>, nb::c_contig, nb::device::cuda> x,
+    nb::ndarray<int8_t, nb::ndim<2>, nb::c_contig, nb::device::cuda> weight,
+    nb::ndarray<float, nb::c_contig, nb::device::cuda> ws,
+    std::optional<nb::ndarray<nb::ndim<1>, nb::c_contig, nb::device::cuda>> bias,
+    nb::ndarray<int8_t, nb::ndim<2>, nb::c_contig, nb::device::cuda> xq,
+    nb::ndarray<float, nb::c_contig, nb::device::cuda> xs,
+    nb::ndarray<nb::ndim<2>, nb::c_contig, nb::device::cuda> out, uintptr_t stream_ptr) {
+    const int64_t m = x.shape(0), k = x.shape(1), n = weight.shape(0);
+    const int input_type = map_dtype_to_code(x.dtype()), output_type = map_dtype_to_code(out.dtype());
+    if (input_type < 0 || input_type > 2 || output_type < 0 || output_type > 2
+            || weight.shape(1) != k || xq.shape(0) != m || xq.shape(1) != k
+            || out.shape(0) != m || out.shape(1) != n || xs.size() != size_t(m)
+            || (ws.size() != 1 && ws.size() != size_t(n))
+            || (bias && (bias->size() != size_t(n) || map_dtype_to_code(bias->dtype()) != output_type)))
+        throw std::runtime_error("quantize_turing_int8_linear: incompatible operands");
+    const int device = x.device_id();
+    if (weight.device_id() != device || ws.device_id() != device || xq.device_id() != device
+            || xs.device_id() != device || out.device_id() != device || (bias && bias->device_id() != device))
+        throw std::runtime_error("quantize_turing_int8_linear: operands must share a CUDA device");
+    if (m <= 0 || n <= 0 || k <= 0 || k % 16 || n % 16
+            || reinterpret_cast<uintptr_t>(weight.data()) % 16 || reinterpret_cast<uintptr_t>(xq.data()) % 16
+            || reinterpret_cast<uintptr_t>(out.data()) % 16 || (ws.size() > 1 && reinterpret_cast<uintptr_t>(ws.data()) % 16)
+            || (bias && reinterpret_cast<uintptr_t>(bias->data()) % 16)) return false;
+    const auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    launch_quantize_int8_rowwise_kernel(x.data(), xq.data(), xs.data(), m, k, input_type, false, 0, stream);
+    return launch_cutlass_turing_int8_dequant(xq.data(), weight.data(), xs.data(), ws.data(),
+        bias ? bias->data() : nullptr, out.data(), m, n, k, output_type, ws.size() == 1, stream);
+}
+
 // INT4 GEMM + fused dequant via CUTLASS. A and B are packed signed int4 in int8 storage.
 // Returns true on success; false means caller falls back to the hand-written int4 kernel.
 bool cutlass_int4_dequant(
@@ -3793,6 +3934,23 @@ void pack_w4a8_mma_inplace(
         throw std::runtime_error("pack_w4a8_mma_inplace: invalid storage or scratch geometry");
     launch_pack_w4a8_mma_inplace(data.data(), scales.data(), scratch.data(),
         N, K, bits, reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void dequant_w4a8_mma_to_int8(
+    nb::ndarray<int8_t, nb::ndim<1>, nb::c_contig, nb::device::cuda> packed,
+    std::optional<nb::ndarray<float, nb::ndim<1>, nb::c_contig, nb::device::cuda>> codebook,
+    nb::ndarray<int8_t, nb::ndim<2>, nb::c_contig, nb::device::cuda> out,
+    uintptr_t stream_ptr) {
+    const int64_t n = out.shape(0), k = out.shape(1);
+    if (n <= 0 || n % 16 || k <= 0 || k % 256 || packed.device_id() != out.device_id()
+            || reinterpret_cast<uintptr_t>(packed.data()) % 16 || reinterpret_cast<uintptr_t>(out.data()) % 16)
+        throw std::runtime_error("dequant_w4a8_mma_to_int8: invalid packed storage or output geometry");
+    const int64_t bits = w4a8_mma_bits_from_size(packed.size(), n, k);
+    if (!bits || (bits == 3 && !codebook) || (codebook && (bits > 4
+            || codebook->size() != static_cast<size_t>(1 << bits) || codebook->device_id() != out.device_id())))
+        throw std::runtime_error("dequant_w4a8_mma_to_int8: invalid record size or codebook");
+    launch_dequant_w4a8_mma_chunk(packed.data(), codebook ? codebook->data() : nullptr, out.data(),
+        0, n, k, bits, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
 void memmove_bytes(
@@ -4678,6 +4836,7 @@ void flash_attention_decode(
 
 // GQA decode attention, head_dim 256, bottom-right causal over kv_lengths[b] slots:
 // q [B, H, S, 256], k/v [B, Hk, capacity, 256], output [B, S, H*256] (contiguous).
+template<bool Turing>
 void flash_attention_decode_gqa(
     nb::ndarray<nb::ndim<4>, nb::device::cuda> q,
     nb::ndarray<nb::ndim<4>, nb::device::cuda> k,
@@ -4690,10 +4849,10 @@ void flash_attention_decode_gqa(
     int num_splits,
     bool causal,
     uintptr_t stream_ptr) {
-    constexpr int64_t kHeadDim = 256;
+    const int64_t kHeadDim = q.shape(3);
     const int64_t batch = q.shape(0), heads = q.shape(1), query_length = q.shape(2);
     const int64_t kv_heads = k.shape(1), kv_capacity = k.shape(2);
-    if (batch <= 0 || heads <= 0 || query_length <= 0 || query_length > 64 || kv_heads <= 0 || heads % kv_heads != 0 || kv_capacity <= 0 || q.shape(3) != kHeadDim) {
+    if (batch <= 0 || heads <= 0 || query_length <= 0 || query_length > 64 || kv_heads <= 0 || heads % kv_heads != 0 || kv_capacity <= 0 || (kHeadDim != 256 && (!Turing || (kHeadDim != 64 && kHeadDim != 128)))) {
         throw std::runtime_error("Invalid Flash Attention GQA decode dimensions");
     }
     if (k.shape(0) != batch || k.shape(3) != kHeadDim || v.shape(0) != batch || v.shape(1) != kv_heads || v.shape(2) != kv_capacity || v.shape(3) != kHeadDim) {
@@ -4702,8 +4861,11 @@ void flash_attention_decode_gqa(
     if (output.shape(0) != batch || output.shape(1) != query_length || output.shape(2) != heads * kHeadDim || kv_lengths.size() != static_cast<size_t>(batch)) {
         throw std::runtime_error("Flash Attention GQA output or length shape mismatch");
     }
-    if (map_dtype_to_code(q.dtype()) != 2 || map_dtype_to_code(k.dtype()) != 2 || map_dtype_to_code(v.dtype()) != 2 || map_dtype_to_code(output.dtype()) != 2) {
-        throw std::runtime_error("Flash Attention tensors must have bfloat16 dtype");
+    const int dtype = map_dtype_to_code(q.dtype());
+    if ((Turing ? (dtype != 0 && dtype != 1) : dtype != 2) ||
+        q.dtype() != k.dtype() || q.dtype() != v.dtype() || q.dtype() != output.dtype()) {
+        throw std::runtime_error(Turing ? "Turing cache decode requires matching float16 or float32 inputs"
+                                       : "Flash Attention tensors must have bfloat16 dtype");
     }
     const size_t lse_size = static_cast<size_t>(batch) * heads * query_length;
     if (softmax_lse.size() != lse_size || num_splits < 1 || num_splits > 32 || (num_splits > 1 && (softmax_lse_accum.size() != lse_size * num_splits || output_accum.size() != lse_size * kHeadDim * num_splits))) {
@@ -4714,6 +4876,19 @@ void flash_attention_decode_gqa(
         throw std::runtime_error("Unsupported Flash Attention tensor strides");
     }
 
+    if constexpr (Turing) {
+        if (heads * query_length > 65535 || batch > 65535 || kv_lengths.stride(0) != 1 ||
+            softmax_lse.ndim() != 1 || softmax_lse.stride(0) != 1 ||
+            (num_splits > 1 && (softmax_lse_accum.ndim() != 1 || softmax_lse_accum.stride(0) != 1 ||
+                               output_accum.ndim() != 1 || output_accum.stride(0) != 1)))
+            throw std::runtime_error("Unsupported Turing cache decode launch or workspace layout");
+        launch_turing_cache_decode(q.data(), k.data(), v.data(), kv_lengths.data(), output.data(),
+            softmax_lse.data(), softmax_lse_accum.data(), output_accum.data(),
+            batch, heads, kv_heads, query_length, kv_capacity, kHeadDim, num_splits,
+            q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
+            causal, dtype, reinterpret_cast<cudaStream_t>(stream_ptr));
+        return;
+    }
     const int64_t groups = heads / kv_heads;
     if (query_length == 1) {
         // Every group head of a kv head attends the same slots: fold the groups into query rows
@@ -4743,6 +4918,7 @@ void flash_attention_decode_gqa(
 // flash_attention_decode_gqa (causal = false) over the S verify rows; q [B, H, S, 256] and
 // k/v [B, Hk, S, 256] are the rows' own rotated query/key/value and mask [S] the rows each
 // row must fold in (bit t = row t). merged [B, S, H*256] receives the result.
+template<bool Turing>
 void flash_attention_decode_tree_merge(
     nb::ndarray<nb::ndim<3>, nb::device::cuda> out,
     nb::ndarray<float, nb::ndim<3>, nb::device::cuda> lse,
@@ -4764,13 +4940,27 @@ void flash_attention_decode_tree_merge(
         || merged.shape(0) != batch || merged.shape(1) != rows || merged.shape(2) != heads * kHeadDim
         || lse.shape(0) != batch || lse.shape(1) != heads || lse.shape(2) != rows)
         throw std::runtime_error("Tree merge output or lse shape mismatch");
-    if (map_dtype_to_code(q.dtype()) != 2 || map_dtype_to_code(k.dtype()) != 2 || map_dtype_to_code(v.dtype()) != 2
-        || map_dtype_to_code(out.dtype()) != 2 || map_dtype_to_code(merged.dtype()) != 2)
-        throw std::runtime_error("Tree merge tensors must have bfloat16 dtype");
+    const int dtype = map_dtype_to_code(q.dtype());
+    if ((Turing ? (dtype != 0 && dtype != 1) : dtype != 2) ||
+        q.dtype() != k.dtype() || q.dtype() != v.dtype() || q.dtype() != out.dtype() || q.dtype() != merged.dtype())
+        throw std::runtime_error(Turing ? "Turing tree merge requires matching float16 or float32 inputs"
+                                       : "Tree merge tensors must have bfloat16 dtype");
     if (q.stride(3) != 1 || k.stride(3) != 1 || v.stride(3) != 1 || out.stride(2) != 1 || merged.stride(2) != 1
         || out.stride(1) != heads * kHeadDim || merged.stride(1) != heads * kHeadDim)
         throw std::runtime_error("Unsupported tree merge strides");
     need_contiguous(mask, "flash_attention_decode_tree_merge", "mask");
+    if constexpr (Turing) {
+        need_contiguous(lse, "turing_tree_merge", "lse");
+        launch_turing_tree_merge(
+        out.data(), lse.data(), q.data(), k.data(), v.data(), mask.data(), merged.data(),
+        static_cast<int>(batch), static_cast<int>(rows), static_cast<int>(heads), static_cast<int>(kv_heads),
+        q.stride(0), q.stride(1), q.stride(2),
+        k.stride(0), k.stride(1), k.stride(2),
+        v.stride(0), v.stride(1), v.stride(2),
+        out.stride(0), out.stride(1), merged.stride(0), merged.stride(1),
+        dtype, reinterpret_cast<cudaStream_t>(stream_ptr));
+        return;
+    }
     launch_flash_decode_tree_merge(
         out.data(), lse.data(), q.data(), k.data(), v.data(), mask.data(), merged.data(),
         static_cast<int>(batch), static_cast<int>(rows), static_cast<int>(heads), static_cast<int>(kv_heads),
@@ -5193,6 +5383,10 @@ NB_MODULE(_C, m) {
           nb::arg("iterations"),
           nb::arg("stream_ptr"));
 
+    m.def("quantize_turing_int8_linear", &quantize_turing_int8_linear,
+          nb::arg("x"), nb::arg("weight"), nb::arg("weight_scale"), nb::arg("bias").none(),
+          nb::arg("xq"), nb::arg("xs"), nb::arg("out"), nb::arg("stream_ptr"));
+
     m.def("cutlass_turing_int8_dequant", &cutlass_turing_int8_dequant,
           "Turing INT8 tensor-core GEMM with fused row/column dequantization",
           nb::arg("a"),
@@ -5256,6 +5450,9 @@ NB_MODULE(_C, m) {
     m.def("pack_w4a8_mma_inplace", &pack_w4a8_mma_inplace,
           "In-place backwards slab expansion into tiled codes and interleaved scales",
           nb::arg("data"), nb::arg("scales"), nb::arg("scratch"), nb::arg("stream_ptr"));
+
+    m.def("dequant_w4a8_mma_to_int8", &dequant_w4a8_mma_to_int8,
+          nb::arg("packed"), nb::arg("codebook").none(), nb::arg("out"), nb::arg("stream_ptr"));
 
     m.def("memmove", &memmove_bytes,
           "Overlap-safe byte move; flags is zeroed int32 scratch of nbytes // 65536 + 2 entries",
@@ -5552,6 +5749,13 @@ NB_MODULE(_C, m) {
           nb::arg("attn_mask"),
           nb::arg("cta_k"));
 
+    m.attr("sage_sdpa_fp32_output") = true;
+    m.def("sage_sdpa_workspace", &sage_sdpa_workspace,
+          "Run INT8 attention with a single allocator-owned byte workspace",
+          nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("o"), nb::arg("scratch"),
+          nb::arg("scale"), nb::arg("input_code"), nb::arg("output_code"),
+          nb::arg("stream"), nb::arg("mask"), nb::arg("cta_k"));
+
     m.def("svdquant_quantize_w4a4", &svdquant_quantize_w4a4,
           "SVDQuant W4A4: smooth + int4 quantize (LoRA-down is external). "
           "act_unsigned selects scale=max/15 + clamp [0,15] for u4 MMA downstream; "
@@ -5581,6 +5785,7 @@ NB_MODULE(_C, m) {
           nb::arg("fuse_lora"),
           nb::arg("stream_ptr"));
 
+    m.def("unpack_awq_fp16", &unpack_awq_fp16);
     m.def("awq_w4a16", &awq_w4a16,
           "AWQ W4A16: int4 weight @ fp activation (kitchen-native row-major). "
           "Internal M-routing picks gemv (M ≤ 8) vs gemm. bias / LoRA-up are "
@@ -5708,13 +5913,15 @@ NB_MODULE(_C, m) {
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("kv_lengths"),
           nb::arg("output"), nb::arg("softmax_lse"), nb::arg("softmax_lse_accum"),
           nb::arg("output_accum"), nb::arg("num_splits"), nb::arg("stream_ptr"));
-    m.def("flash_attention_decode_gqa", &flash_attention_decode_gqa,
+    m.def("turing_cache_decode", &flash_attention_decode_gqa<true>);
+    m.def("flash_attention_decode_gqa", &flash_attention_decode_gqa<false>,
           "GQA decode attention (head_dim 256) over a [batch, kv_heads, capacity, 256] cache; causal = the verify staircase",
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("kv_lengths"),
           nb::arg("output"), nb::arg("softmax_lse"), nb::arg("softmax_lse_accum"),
           nb::arg("output_accum"), nb::arg("num_splits"), nb::arg("causal"), nb::arg("stream_ptr"));
 
-    m.def("flash_attention_decode_tree_merge", &flash_attention_decode_tree_merge,
+    m.def("turing_tree_merge", &flash_attention_decode_tree_merge<true>);
+    m.def("flash_attention_decode_tree_merge", &flash_attention_decode_tree_merge<false>,
           "Fold a verify tree's own rows into a prefix-only GQA decode result using its log-sum-exp",
           nb::arg("out"), nb::arg("lse"), nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("mask"),
           nb::arg("merged"), nb::arg("stream_ptr"));

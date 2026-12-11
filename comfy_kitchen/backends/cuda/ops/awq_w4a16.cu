@@ -36,7 +36,9 @@
 // same order-of-magnitude as the W4A4 path; fp16 accumulators silently
 // overflow on Qwen-Image-Edit modulation columns. Always accumulate fp32
 // and downcast on store.
+#include "../turing_mma.cuh"
 #include <cuda_runtime.h>
+#include <stdexcept>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -121,6 +123,8 @@ __device__ __forceinline__ void mma_m16n8k16_f32<__half>(
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
           "r"(b[0]), "r"(b[1]),
           "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+#elif __CUDA_ARCH__ == 750
+    comfy::turing::mma_f16(c, a, b);
 #endif
 }
 
@@ -611,7 +615,7 @@ extern "C" void launch_awq_w4a16_kernel(
     cudaDeviceProp prop{};
     cudaGetDevice(&device);
     cudaGetDeviceProperties(&prop, device);
-    const bool supports_mma = prop.major >= 8;
+    const bool supports_mma = prop.major >= 8 || (prop.major == 7 && prop.minor == 5 && dtype_code == 1);
     const bool use_mma = supports_mma && (M > kGemvMThreshold);
 
     if (dtype_code == 2) {        // bfloat16
@@ -623,4 +627,30 @@ extern "C" void launch_awq_w4a16_kernel(
     } else {
         // Caller validates dtype before reaching here.
     }
+}
+
+// Large Turing prefills reuse every weight across many activation rows.
+// Expand one packed weight byte per lane, then let cuBLAS tile the matrix.
+namespace {
+__global__ void unpack_awq_half(const uint8_t* packed, const half* scales, const half* zeros,
+                                half2* weight, int rows, int pairs, int group_size) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= int64_t(rows) * pairs) return;
+    const int row = i / pairs, col = (i % pairs) * 2;
+    const int64_t group = int64_t(col / group_size) * rows + row;
+    const uint8_t value = packed[i];
+    const half2 codes = __floats2half2_rn(float(value & 15) - 8.f, float(value >> 4) - 8.f);
+    weight[i] = __hadd2(__hmul2(codes, __half2half2(scales[group])), __half2half2(zeros[group]));
+}
+}
+
+extern "C" void launch_unpack_awq_fp16(const uint8_t* packed, const void* scales, const void* zeros,
+                                       void* weight, int rows, int pairs, int group_size, cudaStream_t stream) {
+    const int64_t count = int64_t(rows) * pairs;
+    if (!count) return;
+    unpack_awq_half<<<(count + 255) / 256, 256, 0, stream>>>(
+        packed, static_cast<const half*>(scales), static_cast<const half*>(zeros),
+        static_cast<half2*>(weight), rows, pairs, group_size);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }

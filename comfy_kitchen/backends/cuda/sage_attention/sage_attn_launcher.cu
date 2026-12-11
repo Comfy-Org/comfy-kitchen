@@ -12,6 +12,18 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+
+extern "C" bool launch_turing_cross_int8(int8_t*, int8_t*, int8_t*, void*, float*, float*, const float*,
+    int, int, int, int, int, int, float, const float*, const float*, int64_t, int64_t, cudaStream_t);
+
+extern "C" bool launch_turing_dense_int8(const int8_t*,const int8_t*,const int8_t*,void*,
+    const float*,const float*,const float*,int,int,int,int,int,int,int,int,float,const float*,int64_t,int64_t,cudaStream_t);
+
+extern "C" void launch_turing_short_int8(const int8_t*,const int8_t*,const int8_t*,void*,
+    const float*,const float*,const float*,int,int,int,int,int,int,int,
+    int64_t,int,int64_t,int64_t,int,int64_t,int64_t,int64_t,int,int64_t,int,int64_t,
+    float,int,cudaStream_t);
 
 namespace {
 
@@ -93,11 +105,28 @@ int current_device_sm() {
   return major * 10 + minor;
 }
 
+// TU116/TU117 GeForce parts have no Tensor Cores. SM75 also covers the
+// T4 and RTX cards, on which the fused MMA path has different tradeoffs.
+bool is_gtx16() {
+  int device;
+  if (cudaGetDevice(&device) != cudaSuccess) return false;
+  static thread_local int cached_device = -1;
+  static thread_local bool cached_gtx16 = false;
+  if (device != cached_device) {
+    cudaDeviceProp properties;
+    if (cudaGetDeviceProperties(&properties, device) != cudaSuccess) return false;
+    cached_gtx16 = properties.major == 7 && properties.minor == 5 &&
+        std::string_view(properties.name).find("GTX 16") != std::string_view::npos;
+    cached_device = device;
+  }
+  return cached_gtx16;
+}
+
 bool is_ampere(int sm) { return sm >= 80 && sm < 89; }
 
 } // anonymous namespace
 
-extern "C" void launch_sage_attn_kernel(
+extern "C" bool launch_sage_attn_kernel(
     const void *q, const void *k, const void *v, void *o, const void *q_scale,
     const void *k_scale, const void *v_scale, const void *mask,
     int64_t mask_stride_b, int64_t mask_stride_h, int64_t mask_stride_q,
@@ -108,7 +137,7 @@ extern "C" void launch_sage_attn_kernel(
     int stride_seq_k, int64_t stride_h_k, int64_t stride_bz_v, int64_t stride_h_v,
     int stride_d_v, int64_t stride_bz_o, int stride_seq_o, int64_t stride_h_o,
     float sm_scale, int output_dtype_code, cudaStream_t stream,
-    const float *mask_tile_bias) {
+    const float *mask_tile_bias, float *expanded_output) {
   if (cta_k != 64 && cta_k != 128) {
     throw std::runtime_error("sage_attn: cta_k must be 64 or 128");
   }
@@ -219,6 +248,70 @@ extern "C" void launch_sage_attn_kernel(
     LAUNCH_Q(HD, CK, MaskMode::kPreparedKey, nv_bfloat16, true, CQ);             \
   }
 
+  // Bound temporary score storage to one head. The full-sequence small-head
+  // route uses the contiguous layouts issued by both DLPack entry points.
+  const bool dense_prefill = !mask && head_dim <= 128 && qo_len >= 256 && qo_len <= 4096 &&
+      qo_len % 32 == 0 && (kv_len == 512 || kv_len == 1024 || kv_len == 2048 || kv_len == 4096);
+  const bool long_cross = head_dim == 256 && qo_len >= 64 && qo_len <= 256 &&
+      kv_len >= 4096 && kv_len <= 32768 && (!mask || mask_tile_bias);
+  const int cross_sm = (dense_prefill || long_cross) ? current_device_sm() : 0;
+  const bool split_cross_sm80 = cross_sm == 80 && long_cross &&
+      int64_t(batch_size) * num_qo_heads <= 16 && cta_k == 64;
+  if ((cross_sm == 75 || split_cross_sm80) &&
+      stride_seq_q == head_dim && stride_seq_k == head_dim && stride_seq_o == head_dim &&
+      stride_d_v == int64_t(div_ceil(kv_len, cta_k)) * cta_k &&
+      stride_h_q == int64_t(qo_len) * head_dim && stride_h_o == stride_h_q &&
+      stride_h_k == int64_t(kv_len) * head_dim && stride_h_v == int64_t(stride_d_v) * head_dim &&
+      stride_bz_q == num_qo_heads * stride_h_q && stride_bz_o == stride_bz_q &&
+      stride_bz_k == num_kv_heads * stride_h_k && stride_bz_v == num_kv_heads * stride_h_v) {
+    const bool gtx16 = cross_sm == 75 && is_gtx16();
+    if (!gtx16 && long_cross && cta_k == 64 && launch_turing_cross_int8(
+        q_, k_, v_, expanded_output ? static_cast<void*>(expanded_output) : o, qs_, ks_, vs_, batch_size,
+        num_qo_heads, num_kv_heads, qo_len, kv_len, expanded_output ? 0 : output_dtype_code, sm_scale,
+        static_cast<const float*>(mask), mask_tile_bias, mask_stride_b, mask_stride_h, stream))
+      return expanded_output != nullptr;
+    if (gtx16 && launch_turing_dense_int8(q_, k_, v_, expanded_output ? static_cast<void*>(expanded_output) : o, qs_, ks_, vs_, batch_size, num_qo_heads,
+        num_kv_heads, qo_len, kv_len, head_dim, cta_k, expanded_output ? 0 : output_dtype_code, sm_scale,
+        static_cast<const float*>(mask), mask_stride_b, mask_stride_h, stream)) return expanded_output != nullptr;
+  }
+
+  // A few query rows cannot populate a full set of MMA CTAs on T4. Split
+  // the measured D128 cache lengths across CTAs and merge their softmaxes.
+  const bool tensor_core_decode = head_dim == 128 && kv_len <= 8192 &&
+      kv_len >= (output_dtype_code == 1 ? 1024 : 2048);
+  const bool short_self = head_dim == 64 && kv_len == 128 && qo_len >= 8 && qo_len <= 128;
+  const bool cache_decode = qo_len <= 4 && kv_len >= 128 && num_qo_heads <= 65535 / qo_len;
+  const int short_sm = !mask && (short_self || cache_decode) ? current_device_sm() : 0;
+  const bool turing_short = short_sm == 75 &&
+      ((short_self && num_qo_heads <= 65535 && is_gtx16()) ||
+       (cache_decode && (is_gtx16() || tensor_core_decode)));
+  // Splitting a long D128 cache pays for its extra launch on SM80 when only
+  // one or two query rows are available per head.
+  const bool sm80_decode = short_sm == 80 && head_dim == 128 && qo_len <= 2 &&
+      kv_len >= 6144 && kv_len <= 8192 && num_kv_heads >= 4 &&
+      int64_t(batch_size) * num_qo_heads <= 32;
+  if (turing_short || sm80_decode) {
+    launch_turing_short_int8(q_, k_, v_, expanded_output ? static_cast<void*>(expanded_output) : o, qs_, ks_, vs_, batch_size, qo_len, kv_len,
+        num_qo_heads, num_kv_heads, head_dim, cta_k, stride_bz_q, stride_seq_q, stride_h_q,
+        stride_bz_k, stride_seq_k, stride_h_k, stride_bz_v, stride_h_v, stride_d_v,
+        stride_bz_o, stride_seq_o, stride_h_o, sm_scale, expanded_output ? 0 : output_dtype_code, stream);
+    return expanded_output != nullptr;
+  }
+
+  // A short query against a long cache leaves few CTAs at 128 rows each.
+  // D256 on Turing uses 64-key tiles to fit its shared-memory ceiling.
+  if (head_dim == 256 && cta_k == 64 && qo_len <= 256 && kv_len >= 4096 &&
+      (!mask || mask_tile_bias) && current_device_sm() == 75) {
+    if (mask_tile_bias) {
+      DISPATCH_PREPARED(256, 64, 32);
+    } else if (output_dtype_code == 1) {
+      LAUNCH_Q(256, 64, MaskMode::kNone, half, true, 32);
+    } else {
+      LAUNCH_Q(256, 64, MaskMode::kNone, nv_bfloat16, true, 32);
+    }
+    return false;
+  }
+
   // Ampere: 64-row tiles fit two CTAs per SM, 2-4% faster on a 3080 up to 38k keys. Longer
   // sequences lose: each CTA re-reads K/V, which costs power (6-22% slower on a 300 W A6000).
   if (mask == nullptr && head_dim == 128 && cta_k == 128 && kv_len <= 40960 &&
@@ -228,7 +321,7 @@ extern "C" void launch_sage_attn_kernel(
     } else {
       LAUNCH_Q(128, 128, MaskMode::kNone, nv_bfloat16, true, 64);
     }
-    return;
+    return false;
   }
 
   // Keep smaller unmasked query tiles limited to Blackwell image shapes.
@@ -266,7 +359,7 @@ extern "C" void launch_sage_attn_kernel(
         } else {
           LAUNCH_Q(128, 128, MaskMode::kNone, nv_bfloat16, true, 64);
         }
-        return;
+        return false;
       }
     }
   }
@@ -277,7 +370,7 @@ extern "C" void launch_sage_attn_kernel(
     }
     if (head_dim == 64) {
       DISPATCH_PREPARED(64, 64, 128);
-      return;
+      return false;
     }
     if (head_dim == 256) {
       if (cta_k == 64) {
@@ -285,7 +378,7 @@ extern "C" void launch_sage_attn_kernel(
       } else {
         DISPATCH_PREPARED(256, 128, 128);
       }
-      return;
+      return false;
     }
     // Q scales retain their original 128-row groups for either query tile.
     const int sm = current_device_sm();
@@ -297,7 +390,7 @@ extern "C" void launch_sage_attn_kernel(
     } else {
       DISPATCH_PREPARED(128, 128, 128);
     }
-    return;
+    return false;
   }
 
   if (head_dim == 64) {
@@ -318,6 +411,7 @@ extern "C" void launch_sage_attn_kernel(
 #undef DISPATCH_DTYPE
 #undef DISPATCH_MASK
 #undef DISPATCH_PREPARED
+  return false;
 }
 
 namespace {

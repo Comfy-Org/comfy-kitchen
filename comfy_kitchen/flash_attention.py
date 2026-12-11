@@ -34,7 +34,10 @@ def is_available(device: torch.device | None = None) -> bool:
         or not hasattr(_cuda_backend._C, "flash_attention_decode")
     ):
         return False
-    return torch.cuda.get_device_capability(device) >= _MINIMUM_CAPABILITY
+    capability = torch.cuda.get_device_capability(device)
+    return capability >= _MINIMUM_CAPABILITY or (
+        capability == (7, 5) and hasattr(_cuda_backend._C, "turing_cache_decode")
+    )
 
 
 def _num_splits(batch_heads: int, kv_capacity: int, multiprocessors: int, block_n: int) -> int:
@@ -57,10 +60,27 @@ def _num_splits(batch_heads: int, kv_capacity: int, multiprocessors: int, block_
     )
 
 
+def _turing_cache_decode(q, k, v, kv_lengths, causal):
+    batch, heads, rows, dim = q.shape
+    splits = _num_splits(batch * heads * rows, k.shape[2],
+                         torch.cuda.get_device_properties(q.device).multi_processor_count, 128)
+    out = torch.empty((batch, rows, heads * dim), device=q.device, dtype=q.dtype)
+    lse = torch.empty(batch * heads * rows, device=q.device, dtype=torch.float32)
+    partial_lse = lse.new_empty(splits * lse.numel()) if splits > 1 else lse[:0]
+    partial_out = lse.new_empty(partial_lse.numel() * dim)
+    _cuda_backend._C.turing_cache_decode(
+        *map(_cuda_backend._wrap_for_dlpack, (q, k, v, kv_lengths, out, lse, partial_lse, partial_out)),
+        splits, causal, torch.cuda.current_stream(q.device).cuda_stream,
+    )
+    return out, lse.view(batch, heads, rows)
+
+
 def flash_attention_decode(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kv_lengths: torch.Tensor
 ) -> torch.Tensor:
-    """Decode BF16 [batch, 1, heads, head_dim] queries over a fixed KV cache.
+    """Decode [batch, 1, heads, head_dim] queries over a fixed KV cache.
+
+    Turing uses FP16 or FP32 inputs. The Ampere-or-newer and HIP kernels use BF16.
 
     CUDA and HIP support head dimensions 64, 128 and 256.
     """
@@ -71,8 +91,14 @@ def flash_attention_decode(
             "flash_attention_decode requires the HIP extension on an AMD device "
             "with bf16 support (RDNA3 or newer)"
             if _hip_backend is not None
-            else "flash_attention_decode requires the CUDA extension on SM80 or newer"
+            else "flash_attention_decode requires the CUDA extension on SM75 or newer"
         )
+
+    if _hip_backend is None and torch.cuda.get_device_capability(q.device) == (7, 5):
+        if q.shape[1] != 1:
+            raise ValueError("fixed-cache decode requires a single query token")
+        out, _ = _turing_cache_decode(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), kv_lengths, False)
+        return out.view(batch, 1, query_heads, head_dim)
 
     groups = query_heads // kv_heads
     query = (
@@ -126,14 +152,15 @@ def flash_attention_decode_gqa_is_available(
     device: torch.device | int | None = None, dtype: torch.dtype = torch.bfloat16
 ) -> bool:
     """Return whether flash_attention_decode_gqa and flash_attention_decode_tree_merge run
-    their native kernel on ``device`` for ``dtype`` inputs: BF16, head_dim 256, the CUDA
-    extension on SM80 or newer or the HIP extension on RDNA3 or newer. Both functions
-    otherwise compute the same result in torch."""
-    if dtype != torch.bfloat16:
-        return False
+    their native kernels on ``device`` for head dimension 256. Turing accepts FP16 and
+    FP32 decode inputs. Ampere-or-newer CUDA and RDNA3-or-newer HIP accept BF16."""
     if isinstance(device, int):
         device = torch.device("cuda", device)
     if not is_available(device):
+        return False
+    if _hip_backend is None and torch.cuda.get_device_capability(device) == (7, 5):
+        return dtype in (torch.float16, torch.float32) and hasattr(_cuda_backend._C, "turing_cache_decode")
+    if dtype != torch.bfloat16:
         return False
     if _hip_backend is not None:
         return _hip_backend.flash_attention_decode_gqa_is_available()
@@ -179,8 +206,8 @@ def flash_attention_decode_gqa(
     speculative verify staircase; S == 1 is plain decode). Otherwise every row attends slots <
     kv_lengths[b], which is how a verify tree reads its committed prefix. Returns
     [B, S, H*D], with the fp32 log-sum-exp of the scaled scores [B, H, S] as a second value
-    when return_lse. BF16 head_dim 256 runs the CUDA or HIP kernel; anything else the same
-    computation in torch."""
+    when return_lse. At head dimension 256 the native kernel takes FP16 or FP32 on
+    Turing and BF16 on newer CUDA devices and supported HIP devices. Other inputs use torch."""
     batch, heads, query_length, head_dim = q.shape
     _, kv_heads, kv_capacity, _ = k.shape
     if head_dim != 256 or not flash_attention_decode_gqa_is_available(q.device, q.dtype):
@@ -188,6 +215,9 @@ def flash_attention_decode_gqa(
         if return_lse:
             return output, softmax_lse
         return output
+    if _hip_backend is None and q.dtype in (torch.float16, torch.float32):
+        output, softmax_lse = _turing_cache_decode(q, k, v, kv_lengths, causal)
+        return (output, softmax_lse) if return_lse else output
     output = torch.empty((batch, query_length, heads * head_dim), dtype=q.dtype, device=q.device)
     multiprocessors = torch.cuda.get_device_properties(q.device).multi_processor_count
     rows = batch * heads * query_length
@@ -241,7 +271,9 @@ def _tree_merge_torch(out, lse, q, k, v, mask, merged):
     w = torch.exp(scores - m.unsqueeze(-1))
     denom = w_flash + w.sum(-1)
     acc = out.view(batch, rows, heads, head_dim).transpose(1, 2).float() * w_flash.unsqueeze(-1)
-    acc = acc + torch.matmul(w, vf)
+    # One verification row has a single weight per head. Expressing the scale
+    # directly also avoids compiling a batched outer-product kernel on Turing.
+    acc = acc + (w * vf if rows == 1 else torch.matmul(w, vf))
     merged.copy_((acc / denom.unsqueeze(-1)).transpose(1, 2).reshape(batch, rows, heads * head_dim))
     return merged
 
@@ -261,7 +293,9 @@ def flash_attention_decode_tree_merge(
     if _hip_backend is not None:
         _hip_backend.flash_decode_tree_merge(out, lse, q, k, v, mask, merged)
         return merged
-    _cuda_backend._C.flash_attention_decode_tree_merge(
+    kernel = (_cuda_backend._C.flash_attention_decode_tree_merge if q.dtype == torch.bfloat16
+              else _cuda_backend._C.turing_tree_merge)
+    kernel(
         *map(_cuda_backend._wrap_for_dlpack, (out, lse, q, k, v, mask, merged)),
         torch.cuda.current_stream(q.device).cuda_stream,
     )

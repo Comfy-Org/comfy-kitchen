@@ -2,6 +2,7 @@ import pytest
 import torch
 
 import comfy_kitchen as ck
+from comfy_kitchen.backends import cuda as cuda_backend
 from comfy_kitchen.float_utils import F4_E2M1_MAX, F8_E4M3_MAX
 
 
@@ -310,3 +311,30 @@ class TestCUDAGraphCompatibility:
         assert static_output.dtype == dtype
         assert static_output.shape == (m, n)
         assert not torch.isnan(static_output).any()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_dlpack_export_preserves_strides_and_lifetime():
+    view = torch.randn(8, 5, device="cuda", requires_grad=True).T[1:, ::2]
+    expected = view.detach().clone()
+    capsule = cuda_backend._wrap_for_dlpack(view)
+    strides = view.stride()
+    del view
+    exported = torch.utils.dlpack.from_dlpack(capsule)
+    assert exported.stride() == strides
+    assert torch.equal(exported, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_dlpack_export_respects_subclass_protocol():
+    calls = []
+
+    class CustomTensor(torch.Tensor):
+        def __dlpack__(self, *, stream=None):
+            calls.append(stream)
+            return super().__dlpack__(stream=stream)
+
+    source = torch.arange(6, device="cuda")
+    capsule = cuda_backend._wrap_for_dlpack(source.as_subclass(CustomTensor))
+    assert calls == [-1]
+    assert torch.equal(torch.utils.dlpack.from_dlpack(capsule), source)

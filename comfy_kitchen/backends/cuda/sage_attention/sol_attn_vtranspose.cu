@@ -97,7 +97,11 @@ void launch_sol_vtranspose(const void* v, const void* vsc, void* vT, void* vRow,
                            int64_t sb, int64_t st, int64_t sh,
                            int elem, cudaStream_t stream, const void* ord) {
     dim3 grid((T + TOKENS - 1) / TOKENS, B * H);
-    if (elem == sol::SOL_FP16)
+    if (elem == sol::SOL_FP32)
+        vquant_transpose<TOKENS, float><<<grid, NTHREADS, 0, stream>>>(
+            (const float*)v, (const float*)vsc, (int8_t*)vT, (int8_t*)vRow, T, Tp, H, sb, st, sh,
+            (const int32_t*)ord);
+    else if (elem == sol::SOL_FP16)
         vquant_transpose<TOKENS, __half><<<grid, NTHREADS, 0, stream>>>(
             (const __half*)v, (const float*)vsc, (int8_t*)vT, (int8_t*)vRow, T, Tp, H, sb, st, sh,
             (const int32_t*)ord);

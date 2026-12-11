@@ -105,7 +105,7 @@ struct TuringInt8Gemm {
         Output* output,
         int m,
         int n,
-        int k,
+        int k, int output_stride,
         cudaStream_t stream) {
         cutlass::gemm::GemmCoord problem(m, n, k);
         const auto weight_scale_args = TuringWeightScaleBroadcast<
@@ -115,7 +115,7 @@ struct TuringInt8Gemm {
                     {_1{}, _0{}, m}}, {}},
               weight_scale_args, {}},
              {const_cast<Output*>(bias), Output(0), {_0{}, _1{}, n}}, {}},
-            {output, {n, _1{}, m * n}}};
+            {output, {output_stride, _1{}, m * output_stride}}};
         typename Gemm::Arguments arguments(
             cutlass::gemm::GemmUniversalMode::kGemm,
             problem,
@@ -197,7 +197,7 @@ struct TuringInt8GemmNoBias {
         Output* output,
         int m,
         int n,
-        int k,
+        int k, int output_stride,
         cudaStream_t stream) {
         cutlass::gemm::GemmCoord problem(m, n, k);
         const auto weight_scale_args = TuringWeightScaleBroadcast<
@@ -206,7 +206,7 @@ struct TuringInt8GemmNoBias {
             {{{}, {const_cast<float*>(activation_scale), 0.f,
                    {_1{}, _0{}, m}}, {}},
              weight_scale_args, {}},
-            {output, {n, _1{}, m * n}}};
+            {output, {output_stride, _1{}, m * output_stride}}};
         typename Gemm::Arguments arguments(
             cutlass::gemm::GemmUniversalMode::kGemm,
             problem,
@@ -242,16 +242,16 @@ bool run_turing_int8_tile(
     Output* output,
     int m,
     int n,
-    int k,
+    int k, int output_stride,
     cudaStream_t stream) {
     if (bias != nullptr) {
         return TuringInt8Gemm<Output, ScalarWeightScale, TBM, TBN, WM, WN>::run(
             activation, weight, activation_scale, weight_scale, bias,
-            output, m, n, k, stream);
+            output, m, n, k, output_stride, stream);
     }
     return TuringInt8GemmNoBias<Output, ScalarWeightScale, TBM, TBN, WM, WN>::run(
         activation, weight, activation_scale, weight_scale,
-        output, m, n, k, stream);
+        output, m, n, k, output_stride, stream);
 }
 
 template <typename Output, bool ScalarWeightScale>
@@ -264,26 +264,26 @@ bool dispatch_turing_int8(
     Output* output,
     int m,
     int n,
-    int k,
+    int k, int output_stride,
     cudaStream_t stream) {
     if (m <= 32) {
         return run_turing_int8_tile<Output, ScalarWeightScale, 16, 64, 16, 32>(
             activation, weight, activation_scale, weight_scale, bias,
-            output, m, n, k, stream);
+            output, m, n, k, output_stride, stream);
     }
     if (m <= 128 && n < 8192) {
         return run_turing_int8_tile<Output, ScalarWeightScale, 32, 64, 32, 32>(
             activation, weight, activation_scale, weight_scale, bias,
-            output, m, n, k, stream);
+            output, m, n, k, output_stride, stream);
     }
     if (m <= 512) {
         return run_turing_int8_tile<Output, ScalarWeightScale, 64, 128, 32, 64>(
             activation, weight, activation_scale, weight_scale, bias,
-            output, m, n, k, stream);
+            output, m, n, k, output_stride, stream);
     }
     return run_turing_int8_tile<Output, ScalarWeightScale, 128, 256, 64, 64>(
         activation, weight, activation_scale, weight_scale, bias,
-        output, m, n, k, stream);
+        output, m, n, k, output_stride, stream);
 }
 
 template <typename Output>
@@ -296,23 +296,23 @@ bool dispatch_scale_mode(
     Output* output,
     int m,
     int n,
-    int k,
+    int k, int output_stride,
     bool scalar_weight_scale,
     cudaStream_t stream) {
     if (scalar_weight_scale) {
         return dispatch_turing_int8<Output, true>(
             activation, weight, activation_scale, weight_scale, bias,
-            output, m, n, k, stream);
+            output, m, n, k, output_stride, stream);
     }
     return dispatch_turing_int8<Output, false>(
         activation, weight, activation_scale, weight_scale, bias,
-        output, m, n, k, stream);
+        output, m, n, k, output_stride, stream);
 }
 
 }  // namespace
 #endif
 
-extern "C" bool launch_cutlass_turing_int8_dequant(
+extern "C" bool launch_cutlass_turing_int8_dequant_strided(
     const void* activation,
     const void* weight,
     const void* activation_scale,
@@ -322,12 +322,12 @@ extern "C" bool launch_cutlass_turing_int8_dequant(
     int64_t m,
     int64_t n,
     int64_t k,
-    int output_dtype_code,
+    int64_t output_stride, int output_dtype_code,
     bool scalar_weight_scale,
     cudaStream_t stream) {
 #ifdef COMFY_HAVE_CUTLASS
     if (m == 0 || n == 0 || k == 0) return true;
-    if (k % 16 != 0 || m > INT_MAX || n > INT_MAX || k > INT_MAX) return false;
+    if (k % 16 != 0 || m > INT_MAX || n > INT_MAX || k > INT_MAX || output_stride < n || output_stride > INT_MAX || m * output_stride > INT_MAX) return false;
     const auto* a = static_cast<const int8_t*>(activation);
     const auto* b = static_cast<const int8_t*>(weight);
     const auto* x_scale = static_cast<const float*>(activation_scale);
@@ -336,16 +336,16 @@ extern "C" bool launch_cutlass_turing_int8_dequant(
         case 0:
             return dispatch_scale_mode(
                 a, b, x_scale, w_scale, static_cast<const float*>(bias),
-                static_cast<float*>(output), m, n, k, scalar_weight_scale, stream);
+                static_cast<float*>(output), m, n, k, output_stride, scalar_weight_scale, stream);
         case 1:
             return dispatch_scale_mode(
                 a, b, x_scale, w_scale, static_cast<const cutlass::half_t*>(bias),
-                static_cast<cutlass::half_t*>(output), m, n, k,
+                static_cast<cutlass::half_t*>(output), m, n, k, output_stride,
                 scalar_weight_scale, stream);
         case 2:
             return dispatch_scale_mode(
                 a, b, x_scale, w_scale, static_cast<const cutlass::bfloat16_t*>(bias),
-                static_cast<cutlass::bfloat16_t*>(output), m, n, k,
+                static_cast<cutlass::bfloat16_t*>(output), m, n, k, output_stride,
                 scalar_weight_scale, stream);
         default:
             return false;
@@ -365,4 +365,21 @@ extern "C" bool launch_cutlass_turing_int8_dequant(
     (void)stream;
     return false;
 #endif
+}
+
+extern "C" bool launch_cutlass_turing_int8_dequant(
+    const void* activation,
+    const void* weight,
+    const void* activation_scale,
+    const void* weight_scale,
+    const void* bias,
+    void* output,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    int output_dtype_code,
+    bool scalar_weight_scale,
+    cudaStream_t stream) {
+    return launch_cutlass_turing_int8_dequant_strided(activation, weight, activation_scale, weight_scale,
+        bias, output, m, n, k, n, output_dtype_code, scalar_weight_scale, stream);
 }
