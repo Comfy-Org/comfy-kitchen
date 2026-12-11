@@ -53,6 +53,7 @@ __all__ = [
     "group_norm_silu_pad3d_out",
     "group_norm_stats3d",
     "rms_adaln",
+    "fp32_rms_norm",
     "apply_rope",
     "apply_rope_",
     "apply_rope1",
@@ -3733,6 +3734,33 @@ def _ws_block_means(ws, p, bh, lengths):
     return qm, _ws_ksums(ws, p, bh), vm.transpose(1, 2).float() / lengths.view(1, -1, 1)
 
 
+def fp32_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    # Flatten contiguous leading dimensions. Attention can also provide strided
+    # [1, heads, tokens, width] without requiring a full activation copy.
+    rows = x.squeeze(0) if x.ndim == 4 and x.shape[0] == 1 else x
+    if rows.is_contiguous():
+        rows = rows.reshape(1, -1, x.shape[-1])
+    out = torch.empty(rows.shape, dtype=x.dtype, device=x.device)
+    with torch.cuda.device(x.device):
+        stream = torch.cuda.current_stream(x.device)
+        _C.fp32_rms_norm(_wrap_for_dlpack(rows), _wrap_for_dlpack(weight),
+                         _wrap_for_dlpack(out), eps, stream.cuda_stream)
+    return out.reshape(x.shape)
+
+
+def _validate_fp32_rms_norm(kwargs):
+    x, weight = kwargs["x"], kwargs["weight"]
+    if (x.ndim < 1 or x.shape[-1] not in (128, 6144) or x.stride(-1) != 1
+            or not 0 < x.numel() < 2**31 or x.data_ptr() % 8
+            or any(s % 4 for n, s in zip(x.shape[:-1], x.stride()[:-1], strict=True) if n > 1)
+            or sum((n - 1) * s for n, s in zip(x.shape, x.stride(), strict=True)) >= 2**31
+            or not (x.is_contiguous() or x.ndim == 3 or (x.ndim == 4 and x.shape[0] == 1))
+            or weight.device != x.device or weight.shape != (x.shape[-1],) or not weight.is_contiguous()
+            or torch.cuda.get_device_capability(x.device) != (12, 0)):
+        return ValidationResult.fail("x", "unsupported CUDA RMSNorm input or weight layout")
+    return ValidationResult.ok()
+
+
 def _adaln_impl(kernel, x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float):
     orig_shape = x.shape
     d = x.shape[-1]
@@ -5142,6 +5170,14 @@ def _build_constraints() -> dict:
             },
             default_devices=cuda_devices,
             min_compute_capability=(7, 5),
+        ),
+        "fp32_rms_norm": FunctionConstraints(
+            params={
+                "x": ParamConstraint(dtypes=frozenset({torch.float16})),
+                "weight": ParamConstraint(dtypes=frozenset({torch.float32})),
+            },
+            default_devices=cuda_devices,
+            call_rules=(_validate_fp32_rms_norm,),
         ),
         "adaln": FunctionConstraints(
             params={

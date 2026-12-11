@@ -11,6 +11,7 @@ __all__ = [
     "sol_attn",
     "vsa2_attn",
     "rms_adaln",
+    "fp32_rms_norm",
     "apply_rope",
     "apply_rope_",
     "apply_rope1",
@@ -119,7 +120,7 @@ from .adapters import (
     weight_decompose,
     weight_decompose_backward,
 )
-from .adaln import adaln, rms_adaln
+from .adaln import adaln, fp32_rms_norm, rms_adaln
 from .awq import gemv_awq_w4a16
 from .conv3d import fp16_conv3d, fp16_conv3d_out
 from .convrot_w4a4 import (
@@ -196,6 +197,13 @@ def _build_constraints() -> dict:
                 "x": ParamConstraint(dtypes=standard_floats),
                 "scale": ParamConstraint(dtypes=standard_floats),
                 "shift": ParamConstraint(dtypes=standard_floats),
+            },
+            default_devices=all_devices,
+        ),
+        "fp32_rms_norm": FunctionConstraints(
+            params={
+                "x": ParamConstraint(dtypes=standard_floats),
+                "weight": ParamConstraint(dtypes=frozenset({torch.float32})),
             },
             default_devices=all_devices,
         ),

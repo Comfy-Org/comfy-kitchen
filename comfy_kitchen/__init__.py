@@ -74,6 +74,7 @@ __all__ = [
     "group_norm_silu_pad3d",
     "group_norm_stats3d",
     "rms_adaln",
+    "fp32_rms_norm",
     # Attention
     "PrequantizedInt8Attention",
     "int8_attention",
@@ -525,6 +526,13 @@ def group_norm_stats3d(x: torch.Tensor, num_groups: int = 32, eps: float = 1e-6)
     """Per-frame GroupNorm statistics of x [B, C, T, H, W]: float32 [B*T, num_groups, 2]
     of (mean, rstd), for group_norm_silu_pad3d's stats argument."""
     return torch.ops.comfy_kitchen.group_norm_stats3d(x, num_groups, eps)
+
+
+def fp32_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Apply weighted RMSNorm in FP32 and return a contiguous tensor in the input dtype."""
+    if torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad):
+        return torch.nn.functional.rms_norm(x.float(), (x.shape[-1],), weight, eps).to(x.dtype).contiguous()
+    return torch.ops.comfy_kitchen.fp32_rms_norm(x, weight, eps)
 
 
 def rms_adaln(
