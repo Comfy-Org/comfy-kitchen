@@ -1263,7 +1263,7 @@ def _encode_e4m3fn_pos_scalar(v: float) -> int:
     if v >= 448.0:
         return 0x7E
     if v < 2.0**-6:
-        m = int(round(v * 512.0))
+        m = round(v * 512.0)
         if m <= 0:
             return 0
         if m >= 8:
@@ -1748,7 +1748,7 @@ def _tensor_byte_range(t: torch.Tensor) -> tuple[int, int]:
     elem = int(t.element_size())
     min_off = 0
     max_off = 0
-    for sz, st in zip(t.shape, t.stride()):
+    for sz, st in zip(t.shape, t.stride(), strict=True):
         if sz > 1:
             span = (sz - 1) * st * elem
             if span >= 0:
