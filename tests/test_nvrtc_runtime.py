@@ -245,14 +245,16 @@ def test_live_cuda_compile_audit_launch_and_unload_on_failure() -> None:
         unload_calls.append(int(mod.value or 0))
         return orig_unload(mod)
 
-    with mock.patch.object(cu_lib, "cuModuleUnload", side_effect=_spy_unload):
-        with pytest.raises(RuntimeError, match="cuModuleGetFunction"):
-            NvrtcModuleRuntime(
-                0,
-                src=_SIMPLE_VECTOR_ADD_SRC,
-                kernel_names=("nonexistent_kernel_symbol",),
-                prog_name="test_unload.cu",
-            )
+    with (
+        mock.patch.object(cu_lib, "cuModuleUnload", side_effect=_spy_unload),
+        pytest.raises(RuntimeError, match="cuModuleGetFunction"),
+    ):
+        NvrtcModuleRuntime(
+            0,
+            src=_SIMPLE_VECTOR_ADD_SRC,
+            kernel_names=("nonexistent_kernel_symbol",),
+            prog_name="test_unload.cu",
+        )
     assert len(unload_calls) == 1
     assert unload_calls[0] != 0
     assert isinstance(stats["spill_audit_verified"], bool)
@@ -481,9 +483,11 @@ def test_launch_context_query_and_null_restore_guards() -> None:
     rt.cu = _FakeCuGetFail()
     rt._ctx = ctypes.c_void_p(mod_handle)
     rt.funcs = {"k": ctypes.c_void_p(0x1111)}
-    with mock.patch.object(torch.cuda, "device", side_effect=lambda _: mock.MagicMock()):
-        with pytest.raises(RuntimeError, match="cuCtxGetCurrent failed rc=201"):
-            rt.launch("k", grid=(1, 1, 1), block=(1, 1, 1), args=[], stream_ptr=0)
+    with (
+        mock.patch.object(torch.cuda, "device", side_effect=lambda _: mock.MagicMock()),
+        pytest.raises(RuntimeError, match="cuCtxGetCurrent failed rc=201"),
+    ):
+        rt.launch("k", grid=(1, 1, 1), block=(1, 1, 1), args=[], stream_ptr=0)
     assert set_calls == []
 
     # 2. Null prev_ctx is restored after launch, and restore error raises on normal exit.
@@ -514,15 +518,19 @@ def test_launch_context_query_and_null_restore_guards() -> None:
 
     cu_rest_fail = _FakeCuNullPrev(restore_rc=700, launch_rc=0)
     rt.cu = cu_rest_fail
-    with mock.patch.object(torch.cuda, "device", side_effect=lambda _: mock.MagicMock()):
-        with pytest.raises(RuntimeError, match="cuCtxSetCurrent restore failed rc=700"):
-            rt.launch("k", grid=(1, 1, 1), block=(1, 1, 1), args=[], stream_ptr=0)
+    with (
+        mock.patch.object(torch.cuda, "device", side_effect=lambda _: mock.MagicMock()),
+        pytest.raises(RuntimeError, match="cuCtxSetCurrent restore failed rc=700"),
+    ):
+        rt.launch("k", grid=(1, 1, 1), block=(1, 1, 1), args=[], stream_ptr=0)
     assert cu_rest_fail.calls == [mod_handle, None]
 
     # 3. Primary launch error is preserved even if restore fails.
     cu_both_fail = _FakeCuNullPrev(restore_rc=700, launch_rc=1)
     rt.cu = cu_both_fail
-    with mock.patch.object(torch.cuda, "device", side_effect=lambda _: mock.MagicMock()):
-        with pytest.raises(RuntimeError, match=r"cuLaunchKernel\(k\) failed rc=1"):
-            rt.launch("k", grid=(1, 1, 1), block=(1, 1, 1), args=[], stream_ptr=0)
+    with (
+        mock.patch.object(torch.cuda, "device", side_effect=lambda _: mock.MagicMock()),
+        pytest.raises(RuntimeError, match=r"cuLaunchKernel\(k\) failed rc=1"),
+    ):
+        rt.launch("k", grid=(1, 1, 1), block=(1, 1, 1), args=[], stream_ptr=0)
     assert cu_both_fail.calls == [mod_handle, None]
