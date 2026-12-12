@@ -63,7 +63,7 @@ void launch_sol_exact(const void*, const void*, const void*, const void*, const 
                       const void*, const void*, const void*, const void*, const void*,
                       const void*, const void*, const void*, const void*, int, void*,
                       int, int, int, int, int, int, float, int, cudaStream_t, const void*, const void*,
-                      const void*, const void*, const void*, const void*, int);
+                      const void*, const void*, const void*, const void*, int, float*, const float*);
 void launch_sol_summary(const void*, const void*, const void*, const void*, void*, void*, void*, void*,
                         int, int, int, int, int, int, int, float, cudaStream_t);
 void launch_sol_group_features(const void*, const void*, const void*, const void*, const void*, void*,
@@ -197,7 +197,8 @@ void run_route_exact(const Plan& p, char* w, void* out,
                      int q_offset, float scale_log2, int elem, int n_tok, cudaStream_t stream,
                      const void* ord,    // row order of the carriers (the output goes back through it), or null
                      bool q_raster,      // under ord: the q carriers are in source row order (producer path)
-                     int topk_count)     // >= 0: top-k routing with this many key blocks beyond the sinks
+                     int topk_count,     // >= 0: top-k routing with this many key blocks beyond the sinks
+                     float* lse = nullptr)
 {
     if (tail < 0 || tail > 2)
         throw std::runtime_error("sol_attn: tail must be 0, 1 or 2, got " + std::to_string(tail));
@@ -243,13 +244,16 @@ void run_route_exact(const Plan& p, char* w, void* out,
                          w + p.oPart, w + p.mPart, w + p.lPart,
                          batch, p.Tp, num_heads, p.NQ, p.NTB, n_tok, tail,
                          sink_q_start, sink_q_end, scale_log2, stream);
+    // Scratch begins with the pooled K blocks, followed by the centering vector.
+    const float* kmean = reinterpret_cast<const float*>(w + p.scratch)
+                         + (int64_t)batch * num_heads * p.NPAD * HD;
     launch_sol_exact(w + p.qiP, w + p.qs, w + p.kiP, w + p.ksb, w + p.vTi, w + p.vsc,
                      w + p.idx, w + p.cnt, w + p.oPart, w + p.mPart, w + p.lPart,
                      w + p.vRow, w + p.tokIdx, w + p.tokCnt, n_tok, out,
                      batch, seq_len, p.Tp, num_heads, p.NQ, p.NTB,
                      scale_log2, elem, stream, ord, q_raster ? ord : nullptr,
                      summary ? w + p.skiP : nullptr, summary ? w + p.sksb : nullptr,
-                     summary ? w + p.svT : nullptr, summary ? w + p.tokBits : nullptr, p.NPAD);
+                     summary ? w + p.svT : nullptr, summary ? w + p.tokBits : nullptr, p.NPAD, lse, kmean);
     check_launch("sol_attn");
 }
 
@@ -417,7 +421,8 @@ extern "C" void launch_sol_attn(
     int64_t vs_b, int64_t vs_t, int64_t vs_h,
     int n_tok, cudaStream_t stream,
     const void* order,   // [B*H, T] int32 per-head row order (source row per position, -1: empty), or nullptr
-    int topk_count)      // >= 0: top-k routing with this many key blocks beyond the sinks
+    int topk_count,     // >= 0: top-k routing with this many key blocks beyond the sinks
+    float* lse)
 {
     if (head_dim != HD)
         throw std::runtime_error("sol_attn: built for head_dim " + std::to_string(HD) + ", got "
@@ -439,5 +444,5 @@ extern "C" void launch_sol_attn(
                           vs_b, vs_t, vs_h, elem, stream, order);
     run_route_exact(p, w, out, blen, tail, route, batch, seq_len, key_len, num_heads,
                     sink_start, sink_end, sink_q_start, sink_q_end, q_offset, scale_log2, elem, n_tok, stream,
-                    order, false, topk_count);
+                    order, false, topk_count, lse);
 }

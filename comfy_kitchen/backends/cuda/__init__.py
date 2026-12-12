@@ -3153,6 +3153,9 @@ def sol_attn(
     q_offset: int = 0,
     order: torch.Tensor | None = None,
     key_order_from: int | None = None,
+    *,
+    _lse: torch.Tensor | None = None,
+    _inspect_routes=None,
 ) -> torch.Tensor:
     """Sol-Attn sparse attention over ``(B, T, H, D)`` bf16 or fp16 tensors;
     k and v may be longer than q. See sage_attention/sol_attn.cu and the
@@ -3215,7 +3218,8 @@ def sol_attn(
         elif order is not None:
             raise ValueError("sol_attn: give order or key_order_from, not both")
         else:
-            order = sol_key_order(q, k, key_order_from)
+            with _spark_profile_range("key_order"):
+                order = sol_key_order(q, k, key_order_from)
     kb = None
     if key_bias is not None:
         # exact branch only, in log2 units; biased blocks must be sink-covered
@@ -3226,22 +3230,26 @@ def sol_attn(
     workspace = torch.empty(p["total"], dtype=torch.uint8, device=q.device)
     # an order's blocks hold similar keys, not similar queries: the tail is taken per row (kernel tail 2)
     ktail = (2 if order is not None else 1) if tail else 0
-    _C.sol_attn(
-        _wrap_for_dlpack(q),
-        _wrap_for_dlpack(k),
-        _wrap_for_dlpack(v),
-        _wrap_for_dlpack(out),
-        _wrap_for_dlpack(workspace),
-        batch, t, h, d,
-        float(tau), float(scale),
-        sb[0], sb[1], sq[0], sq[1],
-        torch.cuda.current_stream(q.device).cuda_stream,
-        key_bias=None if kb is None else _wrap_for_dlpack(kb),
-        block_len=None if block_len is None else _wrap_for_dlpack(block_len),
-        tail=ktail, token_aug=int(token_aug), q_offset=int(q_offset),
-        order=None if order is None else _wrap_for_dlpack(order),
-        topk_count=_topk_budget(p, sb, topk_ratio),
-    )
+    with _spark_profile_range("native_attention"):
+        _C.sol_attn(
+            _wrap_for_dlpack(q),
+            _wrap_for_dlpack(k),
+            _wrap_for_dlpack(v),
+            _wrap_for_dlpack(out),
+            _wrap_for_dlpack(workspace),
+            batch, t, h, d,
+            float(tau), float(scale),
+            sb[0], sb[1], sq[0], sq[1],
+            torch.cuda.current_stream(q.device).cuda_stream,
+            key_bias=None if kb is None else _wrap_for_dlpack(kb),
+            block_len=None if block_len is None else _wrap_for_dlpack(block_len),
+            tail=ktail, token_aug=int(token_aug), q_offset=int(q_offset),
+            order=None if order is None else _wrap_for_dlpack(order),
+            topk_count=_topk_budget(p, sb, topk_ratio),
+            **({"lse": _wrap_for_dlpack(_lse)} if _lse is not None else {}),
+        )
+    if _inspect_routes is not None:
+        _inspect_routes(workspace, p, order)
     if coarse_gate is not None:
         lengths = _block_lengths(t, (t + 63) // 64, q.device, block_len)
         add_coarse_(out, coarse_output(*_ws_block_means(workspace, p, batch * h, lengths), scale),
@@ -3249,6 +3257,18 @@ def sol_attn(
     return out
 
 
+# Process-start diagnostic opt-in. The ranges describe host submission, not
+# elapsed GPU time. No CUDA synchronization or tensor work is added.
+_SPARK_NVTX = os.environ.get("CK_SPARK_NVTX", "") == "1"
+
+
+def _spark_profile_range(label):
+    if not _SPARK_NVTX:
+        return contextlib.nullcontext()
+    return torch.cuda.nvtx.range(f"CK/Sol/{label}")
+
+
+_SPARK_BATCHED = os.getenv("CK_SPARK_EIGH", "torch") == "batched"
 _SOL_GROUP_DIMS = 16           # feature width (principal subspace of the keys)
 _SOL_GROUP_DIRS = 4            # split directions per pass over the features = tree levels per pass
 _SOL_GROUP_SAMPLES = 1024      # tokens per tree node a split direction is estimated from
@@ -3284,14 +3304,17 @@ def sol_key_order(
     # [H, rows, D] views of one batch item: no [BH, T, D] copy of the keys
     head_rows = lambda x, b, step: x[b, start::step].transpose(0, 1)   # noqa: E731
     step = max(1, n // _SOL_GROUP_BASIS_ROWS)
-    w = _feature_basis(lambda: torch.cat([head_rows(q, b, step) for b in range(batch)]).float(),
-                       lambda: torch.cat([head_rows(k, b, step) for b in range(batch)]).float(), r).to(k.dtype)
-    feat = torch.empty(bh, n + 1, r, dtype=k.dtype, device=dev)
-    for b in range(batch):
-        torch.bmm(head_rows(k, b, 1), w[b * h:(b + 1) * h], out=feat[b * h:(b + 1) * h, :n])
-    feat[:, :n] /= torch.linalg.vector_norm(feat[:, :n], dim=-1, keepdim=True, dtype=torch.float32).clamp_(min=1e-12)
-    feat[:, n] = 0   # what padded node slots read
-    order[:, start:] = (_group_rows(feat) + start).to(torch.int32)
+    with _spark_profile_range("feature_basis"):
+        w = _feature_basis(lambda: torch.cat([head_rows(q, b, step) for b in range(batch)]).float(),
+                           lambda: torch.cat([head_rows(k, b, step) for b in range(batch)]).float(), r).to(k.dtype)
+    with _spark_profile_range("feature_projection"):
+        feat = torch.empty(bh, n + 1, r, dtype=k.dtype, device=dev)
+        for b in range(batch):
+            torch.bmm(head_rows(k, b, 1), w[b * h:(b + 1) * h], out=feat[b * h:(b + 1) * h, :n])
+        feat[:, :n] /= torch.linalg.vector_norm(feat[:, :n], dim=-1, keepdim=True, dtype=torch.float32).clamp_(min=1e-12)
+        feat[:, n] = 0   # what padded node slots read
+    with _spark_profile_range("group_rows"):
+        order[:, start:] = (_group_rows(feat) + start).to(torch.int32)
     return order.view(batch, h, t)
 
 
@@ -3301,24 +3324,38 @@ def _feature_basis(qs, ks, r: int) -> torch.Tensor:
     the key sample's unit features. qs, ks: callables returning their
     ``[BH, rows, D]`` fp32 sample as a tensor of its own; each sample is built,
     reduced in place and released before the next, so the two never coexist."""
-    qs = qs()
-    d = qs.shape[-1]
-    qs -= qs.mean(1, keepdim=True)
-    m2 = torch.bmm(qs.transpose(1, 2), qs) / qs.shape[1]
-    del qs
-    # floor: a head with constant queries (zero covariance) gets the identity metric
-    ridge = (1e-3 * m2.diagonal(dim1=1, dim2=2).mean(-1)).clamp_min(1e-12)
-    m2 = m2 + ridge[:, None, None] * torch.eye(d, device=m2.device)
-    chol = torch.linalg.cholesky_ex(m2)[0]
-    xs = torch.bmm(ks(), chol)
-    xs /= xs.norm(2.0, -1, keepdim=True).clamp_min(1e-12)   # unit rows
-    gram = torch.bmm(xs.transpose(1, 2), xs)
-    del xs
-    try:
-        vec = torch.linalg.eigh(gram)[1]
-    except torch.linalg.LinAlgError:   # fp32 can fail to converge when a head's keys span few directions
-        vec = torch.linalg.eigh(gram.double())[1].to(gram.dtype)
+    with _spark_profile_range("query_covariance"):
+        qs = qs()
+        d = qs.shape[-1]
+        qs -= qs.mean(1, keepdim=True)
+        m2 = torch.bmm(qs.transpose(1, 2), qs) / qs.shape[1]
+        del qs
+        # floor: a head with constant queries (zero covariance) gets the identity metric
+        ridge = (1e-3 * m2.diagonal(dim1=1, dim2=2).mean(-1)).clamp_min(1e-12)
+        m2 = m2 + ridge[:, None, None] * torch.eye(d, device=m2.device)
+    with _spark_profile_range("cholesky"):
+        chol = torch.linalg.cholesky_ex(m2)[0]
+    with _spark_profile_range("key_gram"):
+        xs = torch.bmm(ks(), chol)
+        xs /= xs.norm(2.0, -1, keepdim=True).clamp_min(1e-12)   # unit rows
+        gram = torch.bmm(xs.transpose(1, 2), xs)
+        del xs
+    with _spark_profile_range("basis_eigh"):
+        vec = _basis_vectors(gram, r)
     return torch.bmm(chol, vec[:, :, -r:])
+
+
+def _basis_vectors(gram, rank):
+    if _SPARK_BATCHED:
+        from ._spark_eigh import candidate
+
+        vectors = candidate(gram, rank)
+        if vectors is not None:
+            return vectors
+    try:
+        return torch.linalg.eigh(gram)[1]
+    except torch.linalg.LinAlgError:  # a head's keys may span few directions
+        return torch.linalg.eigh(gram.double())[1].to(gram.dtype)
 
 
 def _group_rows(feat: torch.Tensor) -> torch.Tensor:
@@ -3344,7 +3381,8 @@ def _group_rows(feat: torch.Tensor) -> torch.Tensor:
             cnt = (perm.view(-1, w)[:, ::stride] < n).sum(1).clamp(min=1).float()[:, None, None]
             mean = xsm.sum(1)
             gram = torch.bmm(xsm.transpose(1, 2), xsm) - (mean[:, :, None] * mean[:, None, :]) / cnt
-            dirs = torch.linalg.eigh(gram)[1][:, :, -nd:].flip(-1)
+            with _spark_profile_range("split_eigh"):
+                dirs = torch.linalg.eigh(gram)[1][:, :, -nd:].flip(-1)
             projs = torch.bmm(xg, dirs.to(xg.dtype))
             del xg   # gone before the scores widen to fp32
             projs = projs.float().mul_(_SOL_GROUP_SCORE_MAX)
@@ -3358,10 +3396,12 @@ def _group_rows(feat: torch.Tensor) -> torch.Tensor:
             del xsm, gram, projs
         else:
             score = carried.pop(0).gather(1, perm).view(-1, w)
-        perm = perm.view(-1, w).gather(1, score.argsort(1)).view(bh, total)
+        with _spark_profile_range("split_sort"):
+            perm = perm.view(-1, w).gather(1, score.argsort(1)).view(bh, total)
     out = perm.to(torch.int32)
-    _C.sol_group_leaves(_wrap_for_dlpack(feat.to(torch.bfloat16)), _wrap_for_dlpack(out), bh, n, size,
-                        torch.cuda.current_stream(dev).cuda_stream)
+    with _spark_profile_range("group_leaves"):
+        _C.sol_group_leaves(_wrap_for_dlpack(feat.to(torch.bfloat16)), _wrap_for_dlpack(out), bh, n, size,
+                            torch.cuda.current_stream(dev).cuda_stream)
     return out[:, :n].long()
 
 
