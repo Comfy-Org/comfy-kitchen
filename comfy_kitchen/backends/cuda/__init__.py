@@ -1026,6 +1026,33 @@ def _int4_weight_int8_act_gemm_dequant_chunked(
     return output
 
 
+def _cublas_int8_mm(x: torch.Tensor, weight: torch.Tensor, stream_ptr: int) -> torch.Tensor:
+    m, k = x.shape
+    n = weight.shape[0]
+    padded_m, padded_n = m, n
+    if x.is_cuda and _cuda_device_is_turing(x.get_device()):
+        padded_k = _round_up(k, 16)
+        padded_n = _round_up(n, _cublas_int8_n_alignment(x))
+        # GTX 16-series cuBLASLt handles up to 16 rows, then needs whole 32-row tiles.
+        if m > 16 and m % 32 and _cuda_device_is_nvidia_16_series(x.get_device()):
+            padded_m = _round_up(m, 32)
+        if padded_m != m or padded_k != k:
+            x = torch.nn.functional.pad(x, (0, padded_k - k, 0, padded_m - m))
+        weight = _pad_2d_rows(_pad_2d_cols(weight, padded_k), padded_n)
+
+    out = torch.empty((padded_m, padded_n), dtype=torch.int32, device=x.device)
+    _C.cublas_gemm_int8(
+        _wrap_for_dlpack(x),
+        _wrap_for_dlpack(weight),
+        _wrap_for_dlpack(out),
+        _wrap_for_dlpack(get_cublas_workspace()),
+        stream_ptr,
+    )
+    if padded_m != m or padded_n != n:
+        return out[:m, :n].contiguous()
+    return out
+
+
 def _int4_linear_via_int8_values(
     x_int8: torch.Tensor,
     weight_int8: torch.Tensor,
@@ -1109,26 +1136,7 @@ def _int4_linear_via_int8_values(
     if used_cutlass:
         return output
 
-    if _cuda_device_is_turing(x_int8.get_device()):
-        padded_k = _round_up(k, 16)
-        padded_n = _round_up(n, _cublas_int8_n_alignment(x_int8))
-        cublas_x = _pad_2d_cols(x_int8, padded_k)
-        cublas_weight = _pad_2d_rows(_pad_2d_cols(weight_int8, padded_k), padded_n)
-    else:
-        padded_n = n
-        cublas_x = x_int8
-        cublas_weight = weight_int8
-
-    out_int32 = torch.empty((m, padded_n), dtype=torch.int32, device=x_int8.device)
-    _C.cublas_gemm_int8(
-        _wrap_for_dlpack(cublas_x),
-        _wrap_for_dlpack(cublas_weight),
-        _wrap_for_dlpack(out_int32),
-        _wrap_for_dlpack(get_cublas_workspace()),
-        stream_ptr,
-    )
-    if padded_n != n:
-        out_int32 = out_int32[:, :n].contiguous()
+    out_int32 = _cublas_int8_mm(x_int8, weight_int8, stream_ptr)
     _C.dequantize_int8_linear(
         out_int32,
         x_scale_arg.reshape(m, 1),
@@ -2276,6 +2284,10 @@ def int8_linear(
         and _fused_convrot_ok
         and weight.data_ptr() % 16 == 0
         and _convrot_int8_fused_shared_memory_bytes(m, k) + k < _max_dynamic_shared_memory_per_block(x_2d)
+        # For Turing graph replay, share one quantized row across the GEMV
+        # blocks of the wide Qwen/ACE projections. Eager keeps one launch.
+        and not (k in (2048, 6144) and n >= 2048 and x.dtype == out_dtype == torch.float32
+                 and _cuda_device_is_turing(x.get_device()) and torch.cuda.is_current_stream_capturing())
     )
     nonconvrot_m1_supported = (
         m == 1
@@ -2469,27 +2481,7 @@ def int8_linear(
             )
     if not used_cutlass:
         # Fallback: cuBLAS int8 GEMM (int32) + separate dequant kernel.
-        use_turing_padding = x_qdata.is_cuda and _cuda_device_is_turing(x_qdata.get_device())
-        if use_turing_padding:
-            padded_k = _round_up(k, 16)
-            padded_n = _round_up(n, _cublas_int8_n_alignment(x_qdata))
-            cublas_x = _pad_2d_cols(x_qdata, padded_k)
-            cublas_weight = _pad_2d_rows(_pad_2d_cols(weight, padded_k), padded_n)
-        else:
-            padded_n = n
-            cublas_x = x_qdata
-            cublas_weight = weight
-
-        out_int32 = torch.empty((m, padded_n), dtype=torch.int32, device=x.device)
-        _C.cublas_gemm_int8(
-            _wrap_for_dlpack(cublas_x),
-            _wrap_for_dlpack(cublas_weight),
-            _wrap_for_dlpack(out_int32),
-            _wrap_for_dlpack(get_cublas_workspace()),
-            stream_ptr,
-        )
-        if padded_n != n:
-            out_int32 = out_int32[:, :n].contiguous()
+        out_int32 = _cublas_int8_mm(x_qdata, weight, stream_ptr)
         _C.dequantize_int8_linear(
             _wrap_for_dlpack(out_int32),
             _wrap_for_dlpack(x_scale),

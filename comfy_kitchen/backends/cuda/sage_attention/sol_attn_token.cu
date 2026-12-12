@@ -25,8 +25,8 @@
 //           listed for the exact kernel, the rest become a softmax state that
 //           replaces route's pooled tail
 // A sort makes each list's order deterministic and a merge folds the splits'
-// states into the exact kernel's handover buffers. Shared memory stays under
-// 33 KB so three CTAs fit per SM (head_dim 256: 66 KB, one).
+// states into the exact kernel's handover buffers. Pass 2 fits in 64 KiB
+// even at head_dim 256 by reusing the V staging area for thresholds.
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -61,7 +61,7 @@ constexpr int HIST_STRIDE = 1;                // pass 1 walks every tile; exact 
 __host__ size_t token_smem_bytes(int pass) {
     size_t n = (size_t)NSTAGE * BK * LDK;
     n += pass == 1 ? (size_t)BQ * NB * sizeof(uint16_t)
-                   : (size_t)NSTAGE * HD * LDV + (size_t)BQ * sizeof(float);
+                   : (size_t)NSTAGE * HD * LDV;
     return n;
 }
 
@@ -151,8 +151,8 @@ __global__ void SOL_TOKEN_BOUNDS sol_token_kernel(
     const int W = (NTB + 31) >> 5;
     int8_t* sK = smem;
     int8_t* sVt = sK + NSTAGE * BK * LDK;
-    uint32_t* hist = reinterpret_cast<uint32_t*>(PASS == 2 ? sVt + NSTAGE * HD * LDV : sVt);   // PASS 1: BQ x NB/2 words (two 16-bit counts); PASS 2: BQ thresholds
-    float* sthr = reinterpret_cast<float*>(hist);
+    uint32_t* hist = reinterpret_cast<uint32_t*>(sVt);   // pass 1: two 16-bit counts per word
+    float* sthr = reinterpret_cast<float*>(sVt);        // pass 2: BQ thresholds before staging V
     // grid (groups, splits, B*H): one head's CTAs are consecutive so its K/V stays in L2
     const int bh = blockIdx.z;
     const int split = blockIdx.y, nsplit = gridDim.y;
@@ -226,7 +226,11 @@ __global__ void SOL_TOKEN_BOUNDS sol_token_kernel(
         sthr[tid] = t;
     }
     __syncthreads();
-    if (PASS == 2) { thr[0] = sthr[rows[0]]; thr[1] = sthr[rows[1]]; }
+    if (PASS == 2) {
+        thr[0] = sthr[rows[0]];
+        thr[1] = sthr[rows[1]];
+        __syncthreads();  // all warps must read their thresholds before V overwrites them
+    }
     // candidate bitmap rows (dense rows have no candidates, so they mask out)
     const uint32_t* bmrow[2] = {bits + ((size_t)bh * NQ + min(qbr[0], NQ - 1)) * W,
                                 bits + ((size_t)bh * NQ + min(qbr[1], NQ - 1)) * W};

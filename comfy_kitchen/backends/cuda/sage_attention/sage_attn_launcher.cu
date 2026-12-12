@@ -20,7 +20,7 @@ extern "C" bool launch_turing_cross_int8(int8_t*, int8_t*, int8_t*, void*, float
 extern "C" bool launch_turing_dense_int8(const int8_t*,const int8_t*,const int8_t*,void*,
     const float*,const float*,const float*,int,int,int,int,int,int,int,int,float,const float*,int64_t,int64_t,cudaStream_t);
 
-extern "C" void launch_turing_short_int8(const int8_t*,const int8_t*,const int8_t*,void*,
+extern "C" bool launch_turing_short_int8(const int8_t*,const int8_t*,const int8_t*,void*,
     const float*,const float*,const float*,int,int,int,int,int,int,int,
     int64_t,int,int64_t,int64_t,int,int64_t,int64_t,int64_t,int,int64_t,int,int64_t,
     float,int,cudaStream_t);
@@ -290,11 +290,11 @@ extern "C" bool launch_sage_attn_kernel(
   const bool sm80_decode = short_sm == 80 && head_dim == 128 && qo_len <= 2 &&
       kv_len >= 6144 && kv_len <= 8192 && num_kv_heads >= 4 &&
       int64_t(batch_size) * num_qo_heads <= 32;
-  if (turing_short || sm80_decode) {
-    launch_turing_short_int8(q_, k_, v_, expanded_output ? static_cast<void*>(expanded_output) : o, qs_, ks_, vs_, batch_size, qo_len, kv_len,
+  if ((turing_short || sm80_decode) &&
+      launch_turing_short_int8(q_, k_, v_, expanded_output ? static_cast<void*>(expanded_output) : o, qs_, ks_, vs_, batch_size, qo_len, kv_len,
         num_qo_heads, num_kv_heads, head_dim, cta_k, stride_bz_q, stride_seq_q, stride_h_q,
         stride_bz_k, stride_seq_k, stride_h_k, stride_bz_v, stride_h_v, stride_d_v,
-        stride_bz_o, stride_seq_o, stride_h_o, sm_scale, expanded_output ? 0 : output_dtype_code, stream);
+        stride_bz_o, stride_seq_o, stride_h_o, sm_scale, expanded_output ? 0 : output_dtype_code, stream)) {
     return expanded_output != nullptr;
   }
 

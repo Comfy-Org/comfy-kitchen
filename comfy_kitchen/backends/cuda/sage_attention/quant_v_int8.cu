@@ -230,48 +230,47 @@ __global__ void quant_v_2048(const T *v, int8_t *out, float *scales, int heads,
 // have coalesced transactions. Reduce absolute maxima over sequence tiles first.
 constexpr int v_rows = 128;
 constexpr int v_cols = 32;
-template <typename T, bool emit>
-__global__ void quant_v_turing(const T* v, int8_t* out, float* scales, float* partial,
-    int heads, int length, int padded, int dim, int64_t sb, int64_t sh, int64_t sn) {
+// First reduce each 128-row tile. Then a single CTA per head/channel
+// group reduces the partial maxima, independently of the number of output tiles.
+template <typename T, bool final>
+__global__ void reduce_v_max(const T* v, float* out, int heads, int length,
+    int dim, int64_t sb, int64_t sh, int64_t sn) {
   const int lane = threadIdx.x % v_cols, warp = threadIdx.x / v_cols;
-  const int bh = blockIdx.y, d0 = blockIdx.z * v_cols, first = blockIdx.x * v_rows;
-  const int d = d0 + lane;
+  const int bh = blockIdx.y, d = blockIdx.z * v_cols + lane;
   const T* src = v + (bh / heads) * sb + (bh % heads) * sh + d;
+  const int first = blockIdx.x * v_rows;
+  const int end = final ? length : min(first + v_rows, length);
   float mx = 0.f;
-  if constexpr (emit) {
-    for (int tile = warp; tile < gridDim.x; tile += 8)
-      mx = fmaxf(mx, partial[(int64_t(bh) * gridDim.x + tile) * dim + d]);
-  } else {
-    for (int i = warp; i < v_rows && first + i < length; i += 8)
-      mx = fmaxf(mx, fabsf(float(src[int64_t(first + i) * sn])));
-  }
+  for (int i = first + warp; i < end; i += 8)
+    mx = fmaxf(mx, fabsf(float(src[int64_t(i) * sn])));
+
   __shared__ float maxima[8][v_cols];
   maxima[warp][lane] = mx;
   __syncthreads();
   if (warp == 0) {
     for (int w = 1; w < 8; ++w) mx = fmaxf(mx, maxima[w][lane]);
-    if constexpr (emit) {
-      const float s = fmaxf(mx * (1.f / 127.f), 1e-12f);
-      if (blockIdx.x == 0) scales[int64_t(bh) * dim + d] = s;
-      maxima[0][lane] = 1.f / s;
-    } else {
-      partial[(int64_t(bh) * gridDim.x + blockIdx.x) * dim + d] = mx;
-    }
+    if constexpr (final) mx = fmaxf(mx * (1.f / 127.f), 1e-12f);
+    out[(int64_t(bh) * gridDim.x + blockIdx.x) * dim + d] = mx;
   }
-  if constexpr (emit) {
-    __syncthreads();
-    const float inv = maxima[0][lane];
-    __shared__ int8_t tile[v_cols][v_rows + 4];
-    for(int i = warp; i < v_rows; i += 8) {
-      const float x = first + i < length ? float(src[int64_t(first + i) * sn]) : 0.f;
-      tile[lane][(i & ~15) | inv_perm16(i & 15)] = comfy::float_to_int8_rn(x * inv);
-    }
-    __syncthreads();
-    if (first + lane * 4 < padded) {
-      for (int ch = warp; ch < v_cols; ch += 8) {
-        int8_t* dst = out + (int64_t(bh) * dim + d0 + ch) * padded + first;
-        reinterpret_cast<int*>(dst)[lane] = reinterpret_cast<const int*>(tile[ch])[lane];
-      }
+}
+
+template <typename T>
+__global__ void quant_v_turing(const T* v, int8_t* out, const float* scales,
+    int heads, int length, int padded, int dim, int64_t sb, int64_t sh, int64_t sn) {
+  const int lane = threadIdx.x % v_cols, warp = threadIdx.x / v_cols;
+  const int bh = blockIdx.y, d0 = blockIdx.z * v_cols, first = blockIdx.x * v_rows;
+  const T* src = v + (bh / heads) * sb + (bh % heads) * sh + d0 + lane;
+  const float inv = 1.f / scales[int64_t(bh) * dim + d0 + lane];
+  __shared__ int8_t tile[v_cols][v_rows + 4];
+  for (int i = warp; i < v_rows; i += 8) {
+    const float x = first + i < length ? float(src[int64_t(first + i) * sn]) : 0.f;
+    tile[lane][(i & ~15) | inv_perm16(i & 15)] = comfy::float_to_int8_rn(x * inv);
+  }
+  __syncthreads();
+  if (first + lane * 4 < padded) {
+    for (int ch = warp; ch < v_cols; ch += 8) {
+      int8_t* dst = out + (int64_t(bh) * dim + d0 + ch) * padded + first;
+      reinterpret_cast<int*>(dst)[lane] = reinterpret_cast<const int*>(tile[ch])[lane];
     }
   }
 }
@@ -328,12 +327,13 @@ extern "C" void launch_quant_v_int8_kernel(const void *v, void *out, void *scale
       if (cudaMallocAsync(&partial, bytes, stream) == cudaSuccess) {
         const dim3 grid(tiles, B * H, D / v_cols);
         DISPATCH_FP_DTYPE(input_dtype_code, T, [&] {
-          quant_v_turing<T, false><<<grid, 256, 0, stream>>>(
-              static_cast<const T*>(v), static_cast<int8_t*>(out), static_cast<float*>(scale),
-              partial, H, N, padded_N, D, sb, sh, sn);
-          quant_v_turing<T, true><<<grid, 256, 0, stream>>>(
-              static_cast<const T*>(v), static_cast<int8_t*>(out), static_cast<float*>(scale),
-              partial, H, N, padded_N, D, sb, sh, sn);
+          reduce_v_max<T, false><<<grid, 256, 0, stream>>>(
+              static_cast<const T*>(v), partial, H, N, D, sb, sh, sn);
+          reduce_v_max<float, true><<<dim3(1, B * H, D / v_cols), 256, 0, stream>>>(
+              partial, static_cast<float*>(scale), 1, tiles, D, int64_t(tiles) * D, 0, D);
+          quant_v_turing<T><<<grid, 256, 0, stream>>>(
+              static_cast<const T*>(v), static_cast<int8_t*>(out), static_cast<const float*>(scale),
+              H, N, padded_N, D, sb, sh, sn);
         });
         const cudaError_t status = cudaGetLastError();
         const cudaError_t released = cudaFreeAsync(partial, stream);

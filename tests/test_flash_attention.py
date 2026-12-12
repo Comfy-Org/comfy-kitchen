@@ -395,6 +395,25 @@ def test_flash_attention_decode_gqa_matches_reference(query_length, causal, dtyp
     torch.testing.assert_close(lse, scores.logsumexp(-1), atol=1e-3, rtol=1e-4)
 
 
+@pytest.mark.skipif(not IS_TURING, reason="Turing split decode")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_turing_gqa_graph_growing_prefix(dtype):
+    q = torch.randn(1, 8, 1, 256, device="cuda", dtype=dtype)
+    k = torch.randn(1, 2, 9216, 256, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
+    lengths = torch.zeros(1, device="cuda", dtype=torch.int32)
+    ck.flash_attention_decode_gqa(q, k, v, lengths)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, lse = ck.flash_attention_decode_gqa(q, k, v, lengths, return_lse=True)
+    for prefix in (1024, 4097, 9216, 0, 1):
+        lengths.fill_(prefix)
+        graph.replay()
+        expected, expected_lse = flash_attention_module._decode_gqa_torch(q, k, v, lengths, True)
+        torch.testing.assert_close(out, expected, atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(lse, expected_lse, atol=1e-4, rtol=1e-4)
+
+
 def test_flash_attention_decode_gqa_native_compute_dtypes():
     native_turing = IS_TURING and ck.flash_attention_decode_is_available()
     for dtype in (torch.float16, torch.float32):

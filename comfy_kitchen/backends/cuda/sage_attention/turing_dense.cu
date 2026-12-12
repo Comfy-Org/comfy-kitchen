@@ -15,8 +15,8 @@ extern "C" void launch_cublas_gemm_int8_kernel(const void *, const void *,
 
 namespace {
 constexpr int threads = 128;
-template <bool maximum>
-__device__ float block_reduce(float x, float *warp_values) {
+template <bool maximum, int warps>
+__device__ float block_reduce(float x, float (&warp_values)[warps]) {
   const int lane = threadIdx.x % 32;
 #pragma unroll
   for (int step = 16; step; step /= 2) {
@@ -26,89 +26,112 @@ __device__ float block_reduce(float x, float *warp_values) {
   if (lane == 0)
     warp_values[threadIdx.x / 32] = x;
   __syncthreads();
-  const float a = warp_values[0], b = warp_values[1], c = warp_values[2],
-              d = warp_values[3];
+  float result = warp_values[0];
+#pragma unroll
+  for (int i = 1; i < warps; ++i)
+    result = maximum ? fmaxf(result, warp_values[i]) : result + warp_values[i];
   __syncthreads();
-  return maximum ? fmaxf(fmaxf(a, b), fmaxf(c, d)) : (a + b) + (c + d);
+  return result;
 }
 
-template <int keys>
-__global__ void quantize_probabilities(const int32_t *dots, const float *qs,
-                                       const float *ks, int8_t *packed,
-                                       float *norm, int cta_k, float scale) {
-  constexpr int count = keys / threads;
-  const int row = blockIdx.x, tid = threadIdx.x;
-  const float qscale = qs[(row / 32) * 8 + row % 8] * scale;
-  float values[count], maximum = -CUDART_INF_F;
-  __shared__ float warps[4];
-#pragma unroll
-  for (int i = 0; i < count; ++i) {
-    const int col = i * threads + tid;
-    values[i] =
-        dots[row * keys + col] * qscale * ks[(col / cta_k) * 4 + (col % 8) / 2];
-    maximum = fmaxf(maximum, values[i]);
-  }
-  maximum = block_reduce<true>(maximum, warps);
-  float sum = 0.f;
-#pragma unroll
-  for (int i = 0; i < count; ++i) {
-    const int col = i * threads + tid;
-    const int w = col % 16;
-    const int shuffled = (col & ~15) | (w & 1) | ((w & 8) >> 2) |
-                         ((w & 2) << 1) | ((w & 4) << 1);
-    const float p = __expf(values[i] - maximum);
-    sum += p;
-    packed[row * keys + shuffled] =
-        static_cast<int8_t>(__float2int_rn(p * 255.f) - 128);
-  }
-  sum = block_reduce<false>(sum, warps);
-  if (tid == 0)
-    norm[row] = 1.f / (255.f * sum);
-}
+// A row-wide maximum can round thousands of small weights to zero. Cap the
+// INT8 range at 32 times the mean instead and accumulate any excess in FP32.
+// Since the probabilities sum to one, at most n / 32 entries need correction.
+constexpr int clip = 32;
+struct Excess {
+  int key;
+  float value;
+};
+struct Row {
+  int count;
+  float scale;
+};
 
-// A partial key tile can contain both excluded keys and an additive prefix
-// mask. One CTA owns the row maximum and denominator across all real keys.
-__global__ void quantize_long_probabilities(const int32_t *dots,
-                                            const float *qs, const float *ks,
-                                            const float *bias, int8_t *packed,
-                                            float *norm, int rows, int keys,
-                                            int padded, int cta_k, int dim,
-                                            float scale) {
+template <int block, int items = 0>
+__global__ void __launch_bounds__(block) quantize_probabilities(int32_t *dots, const float *qs,
+    const float *ks, const float *bias, int8_t *packed, Row *norm, Excess *extra,
+    int rows, int length, int n, int cta_k, int dim, float scale) {
   const int row = blockIdx.x, tid = threadIdx.x;
-  packed += size_t(row) * padded;
+  packed += row * n;
   if (row >= rows) {
-    // cuBLAS reads the padded operand. These rows never reach the output.
-    for (int word = tid; word < padded / 4; word += threads)
-      reinterpret_cast<int *>(packed)[word] = 0;
+    for (int i = tid; i < n / 4; i += block)
+      reinterpret_cast<int *>(packed)[i] = 0;
     return;
   }
+  dots += row * n;
+  extra += row * (n / clip);
   const float factor = qs[(row / (dim == 256 ? 16 : 32)) * 8 + row % 8] * scale;
-  dots += size_t(row) * padded;
-  __shared__ float warps[4];
+  // Fixed-size dense rows fit in registers. For long and ragged cross
+  // attention reuse the QK buffer instead of spilling a padded row.
+  constexpr bool full = items != 0;
+  const int count_per_thread = full ? items : (n + block - 1 - tid) / block;
+  float values[full ? items : 1];
+  __shared__ float warps[block / 32];
   float mx = -CUDART_INF_F;
-  for (int col = tid; col < keys; col += threads) {
-    const float x = dots[col] * factor * ks[(col / cta_k) * 4 + (col % 8) / 2] +
-                    (bias ? bias[col] : 0.f);
+#pragma unroll
+  for (int i = 0; i < count_per_thread; ++i) {
+    const int j = i * block + tid;
+    float x = -CUDART_INF_F;
+    if (full || j < length) {
+      x = dots[j] * factor * ks[(j / cta_k) * 4 + (j % 8) / 2];
+      if (!full && bias) x += bias[j];
+    }
     mx = fmaxf(mx, x);
+    if constexpr (full) values[i] = x;
+    else dots[j] = __float_as_int(x);
   }
   mx = block_reduce<true>(mx, warps);
   float sum = 0.f;
-  for (int col = tid; col < padded; col += threads) {
-    float p = 0.f;
-    if (col < keys && mx != -CUDART_INF_F) {
-      float x = dots[col] * factor * ks[(col / cta_k) * 4 + (col % 8) / 2] +
-                (bias ? bias[col] : 0.f);
-      p = __expf(x - mx);
-      sum += p;
-    }
-    const int w = col % 16;
-    const int dst = (col & ~15) | (w & 1) | ((w & 8) >> 2) | ((w & 2) << 1) |
-                    ((w & 4) << 1);
-    packed[dst] = static_cast<int8_t>(__float2int_rn(p * 255.f) - 128);
+#pragma unroll
+  for (int i = 0; i < count_per_thread; ++i) {
+    const int j = i * block + tid;
+    const float x = full ? values[i] : __int_as_float(dots[j]);
+    const float p = mx == -CUDART_INF_F ? 0.f : __expf(x - mx);
+    sum += p;
+    if constexpr (full) values[i] = p;
+    else dots[j] = __float_as_int(p);
   }
   sum = block_reduce<false>(sum, warps);
-  if (tid == 0)
-    norm[row] = sum > 0.f ? 1.f / (255.f * sum) : 0.f;
+  const float limit = fminf(1.f, sum * clip / n);
+  const float inv = limit > 0.f ? 255.f / limit : 0.f;
+
+  // Use a prefix sum for a deterministic order across warps.
+  int count = 0;
+#pragma unroll
+  for (int i = 0; i < count_per_thread; ++i)
+    count += (full ? values[i] : __int_as_float(dots[i * block + tid])) > limit;
+  const int lane = tid % 32, warp = tid / 32;
+  int prefix = count;
+#pragma unroll
+  for (int step = 1; step < 32; step *= 2) {
+    const int prior = __shfl_up_sync(0xffffffff, prefix, step);
+    if (lane >= step) prefix += prior;
+  }
+  __shared__ int counts[block / 32];
+  if (lane == 31) counts[warp] = prefix;
+  __syncthreads();
+  int offset = prefix - count;
+  for (int i = 0; i < warp; ++i) offset += counts[i];
+
+  // Normalize by the weights actually used in PV so constant V stays constant.
+  float total = 0.f;
+#pragma unroll
+  for (int i = 0; i < count_per_thread; ++i) {
+    const int j = i * block + tid;
+    const float p = full ? values[i] : __int_as_float(dots[j]);
+    const int dst = (j & ~14) | ((j & 8) >> 2) | ((j & 6) << 1);
+    const int code = __float2int_rn(fminf(p, limit) * inv);
+    packed[dst] = static_cast<int8_t>(code - 128);
+    total += code;
+    if (p > limit) {
+      const float excess = (p - limit) * inv;
+      extra[offset++] = {dst, excess};
+      total += excess;
+    }
+  }
+  total = block_reduce<false>(total, warps);
+  if (tid == block - 1)
+    norm[row] = {offset, total > 0.f ? 1.f / total : 0.f};
 }
 
 // cuBLASLt takes signed operands. Restoring the P zero point requires just
@@ -126,12 +149,17 @@ __global__ void value_sums(const int8_t *v, int32_t *sums, int keys) {
 }
 template <typename Out>
 __global__ void store_values(const int32_t *pv, const int32_t *correction,
-                             const float *norm, const float *vs, Out *out,
-                             int rows, int dim) {
+                             const Row *norm, const Excess *extra, const int8_t *v,
+                             const float *vs, Out *out, int rows, int dim, int n) {
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index < rows * dim) {
     const int d = index % dim;
-    float value = (pv[index] + correction[d]) * norm[index / dim] * vs[d];
+    const Row row = norm[index / dim];
+    extra += (index / dim) * (n / clip);
+    float value = float(pv[index] + correction[d]);
+    for (int i = 0; i < row.count; ++i)
+      value = fmaf(extra[i].value, float(v[d * n + extra[i].key]), value);
+    value *= row.scale * vs[d];
     if constexpr (std::is_same_v<Out, float>)
       value = __bfloat162float(__float2bfloat16_rn(value));
     out[index] = static_cast<Out>(value);
@@ -172,8 +200,8 @@ launch_turing_dense_int8(const int8_t *q, const int8_t *k, const int8_t *v,
   const size_t qbytes = rows == m ? 0 : size_t(m) * dim,
                kbytes = keys == n ? 0 : size_t(n) * dim;
   Scratch scratch(blas_bytes + pairs * 5 +
-                      sizeof(int32_t) * (size_t(m) * dim + dim + m) + qbytes +
-                      kbytes,
+                      sizeof(int32_t) * (size_t(m) * dim + dim) + m * sizeof(Row) +
+                      (pairs / clip) * sizeof(Excess) + qbytes + kbytes,
                   stream);
   if (!scratch.data)
     return false;
@@ -182,8 +210,9 @@ launch_turing_dense_int8(const int8_t *q, const int8_t *k, const int8_t *v,
   int8_t *probabilities = reinterpret_cast<int8_t *>(dots + pairs);
   int32_t *pv = reinterpret_cast<int32_t *>(probabilities + pairs);
   int32_t *correction = pv + size_t(m) * dim;
-  float *norm = reinterpret_cast<float *>(correction + dim);
-  int8_t *qpad = reinterpret_cast<int8_t *>(norm + m);
+  Row *norm = reinterpret_cast<Row *>(correction + dim);
+  Excess *extra = reinterpret_cast<Excess *>(norm + m);
+  int8_t *qpad = reinterpret_cast<int8_t *>(extra + pairs / clip);
   int8_t *kpad = qpad + qbytes;
   auto check = [](cudaError_t err) {
     if (err != cudaSuccess)
@@ -218,31 +247,21 @@ launch_turing_dense_int8(const int8_t *q, const int8_t *k, const int8_t *v,
       const float *kscale = ks + int64_t(kh) * (n / cta_k) * 4;
       launch_cublas_gemm_int8_kernel(qh_data, kh_data, dots, m, n, dim, base,
                                      blas_bytes, stream);
-      if (dim == 256 || bias || keys != n ||
-          (n != 512 && n != 1024 && n != 2048 && n != 4096)) {
-        quantize_long_probabilities<<<m, threads, 0, stream>>>(
-            dots, qscale, kscale,
-            bias ? bias + b * bias_batch + h * bias_head : nullptr,
-            probabilities, norm, rows, keys, n, cta_k, dim, scale);
+      const float *head_bias = bias ? bias + b * bias_batch + h * bias_head : nullptr;
+      auto quantize = [&]<int block, int items = 0>() {
+        quantize_probabilities<block, items><<<m, block, 0, stream>>>(
+            dots, qscale, kscale, head_bias, probabilities, norm, extra, rows, keys, n, cta_k, dim, scale);
+      };
+      if (dim == 256) {
+        quantize.template operator()<512>();
       } else {
-#define SOFTMAX(N)                                                             \
-  quantize_probabilities<N><<<m, threads, 0, stream>>>(                        \
-      dots, qscale, kscale, probabilities, norm, cta_k, scale)
         switch (n) {
-        case 512:
-          SOFTMAX(512);
-          break;
-        case 1024:
-          SOFTMAX(1024);
-          break;
-        case 2048:
-          SOFTMAX(2048);
-          break;
-        default:
-          SOFTMAX(4096);
-          break;
+          case 512: quantize.template operator()<128, 4>(); break;
+          case 1024: quantize.template operator()<128, 8>(); break;
+          case 2048: quantize.template operator()<128, 16>(); break;
+          case 4096: quantize.template operator()<128, 32>(); break;
+          default: return false;
         }
-#undef SOFTMAX
       }
       if (new_kv)
         value_sums<<<dim, threads, 0, stream>>>(vh, correction, n);
@@ -253,15 +272,15 @@ launch_turing_dense_int8(const int8_t *q, const int8_t *k, const int8_t *v,
       const float *vs_head = vs + int64_t(kh) * dim;
       if (dtype == 0)
         store_values<<<blocks, 256, 0, stream>>>(
-            pv, correction, norm, vs_head, static_cast<float *>(out) + offset, rows, dim);
+            pv, correction, norm, extra, vh, vs_head, static_cast<float *>(out) + offset, rows, dim, n);
       else if (dtype == 1)
         store_values<<<blocks, 256, 0, stream>>>(
-            pv, correction, norm, vs_head, static_cast<half *>(out) + offset,
-            rows, dim);
+            pv, correction, norm, extra, vh, vs_head, static_cast<half *>(out) + offset,
+            rows, dim, n);
       else
         store_values<<<blocks, 256, 0, stream>>>(
-            pv, correction, norm, vs_head,
-            static_cast<nv_bfloat16 *>(out) + offset, rows, dim);
+            pv, correction, norm, extra, vh, vs_head,
+            static_cast<nv_bfloat16 *>(out) + offset, rows, dim, n);
     }
   }
   check(cudaGetLastError());

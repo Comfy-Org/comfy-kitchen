@@ -135,6 +135,46 @@ def test_turing_cross_attention_empty_splits_and_tail(dtype):
     assert _nrmse(actual, expected) < 0.03
 
 
+@requires_int8_attention
+@pytest.mark.parametrize(("rows", "dim"), [(256, 128), (65, 256)])
+def test_turing_dense_preserves_small_probabilities(rows, dim):
+    if torch.cuda.get_device_capability() != (7, 5):
+        pytest.skip("requires Turing")
+    q = torch.zeros(1, 1, rows, dim, device="cuda", dtype=torch.float16)
+    k = q.new_zeros(1, 1, 4096, dim)
+    v = torch.ones_like(k)
+    v[..., -1, :] = 0
+    # Each small weight rounds to zero at a row-wide scale, but together
+    # they contribute almost 80% of the output.
+    mask = None
+    if dim == 256:
+        mask = q.new_full((1, 1, 1, 4096), -7.)
+        mask[..., -1] = 0
+    else:
+        q[..., 0] = 1
+        k[..., -1, 0] = 7
+    actual = ck.int8_attention(q, k, v, scale=1., attn_mask=mask)
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.float(), k.float(), v.float(), scale=1., attn_mask=None if mask is None else mask.float())
+    torch.testing.assert_close(actual.float(), expected, rtol=0, atol=0.025)
+
+
+@requires_int8_attention
+def test_turing_long_v_reduces_all_tiles():
+    if torch.cuda.get_device_capability() != (7, 5):
+        pytest.skip("requires Turing")
+    q, k, v = _qkv(1, 2, 2, 1, 65537, 128, torch.float16)
+    v[..., -1, ::2] = 32
+    v[..., :1, 1::2] = -16
+    packed = ck.prequantize_int8_attention(q, k, v)
+    expected = v.float().abs().amax(dim=2) / 127
+    torch.testing.assert_close(packed.v_scale.view_as(expected), expected)
+    values = packed.v.view(1, 2, 128, -1)
+    assert (values[..., ::2, 65536] == 127).all()
+    assert (values[..., 1::2, 0] == -127).all()
+    assert values[..., 65537:].count_nonzero() == 0
+
+
 def test_prequantized_attention_rejects_cpu_tensors():
     packed = sage_attention_module.PrequantizedInt8Attention(
         q=torch.empty(1, 1, 1, 64, dtype=torch.int8),

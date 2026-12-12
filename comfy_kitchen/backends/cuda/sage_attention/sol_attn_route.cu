@@ -186,7 +186,7 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
                         ? (float)s_acc[nt][rr * 2 + cc] * qsc[rr] * (cc ? ks1 : ks0)
                         : NEG;
                     float rank = score[cc];
-#if __CUDA_ARCH__ == 750
+#if __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 800
                     if (precise_scores && valid[cc])
                         rank = __half2float(precise_scores[((size_t)bh * NQ + qr[rr]) * NTB + b]);
 #endif

@@ -570,11 +570,11 @@ def _rel(a, b):
     return ((a.float() - b.float()).norm() / b.float().norm()).item()
 
 
-def _token_routing_case(t=4096 + 5, h=8, seed=7):
+def _token_routing_case(t=4096 + 5, h=8, seed=7, d=HD):
     """Queries share a direction per run of 4 blocks; a few keys aligned with it are
     scattered over every block. Block routing misses them, token routing finds them."""
     g = torch.Generator(device="cuda").manual_seed(seed)
-    d, nb = HD, (t + 63) // 64
+    nb = (t + 63) // 64
     bases = torch.randn(8, h, d, device="cuda", generator=g)
     bases = 4.0 * bases / bases.norm(dim=-1, keepdim=True)
     base_of_block = (torch.arange(nb, device="cuda") // 4) % 8
@@ -1303,6 +1303,30 @@ def test_native_fp32_sol_and_spark(d):
     assert spark.dtype == torch.float32
     assert torch.isfinite(spark).all()
     assert torch.equal(spark, expected)
+
+
+def test_fp32_topk_routes_with_threshold_scores():
+    if backend is not cuda_backend or torch.cuda.get_device_capability() not in ((7, 5), (8, 0)):
+        pytest.skip("native FP32 Sol attention requires SM75 or SM80")
+    q = torch.zeros(1, 512, 1, 128, device="cuda")
+    k, v = torch.zeros_like(q), torch.zeros_like(q)
+    q[..., 0], q[..., 1] = 1, 0.001
+    k[:, :384, :, 1], k[:, 384:, :, 1] = -1000, 3000
+    v[:, 384:] = 1
+    # The second query channel rounds to zero on the INT8 grid. Only the
+    # precise ranking selects the final two blocks in addition to the diagonal.
+    out = ck.sol_attn(q, k, v, topk_ratio=0.25, tail=False)
+    assert out[0, 0, 0, 0] > 0.4
+
+
+def test_turing_hd256_token_aug():
+    if backend is not cuda_backend or torch.cuda.get_device_capability() != (7, 5) or 256 not in WIDTHS:
+        pytest.skip("requires Turing with HD256")
+    q, k, v = (x.half() for x in _token_routing_case(t=1024, h=1, d=256))
+    reference = _dense(q, k, v)
+    plain = ck.sol_attn(q, k, v, topk_ratio=0.1)
+    augmented = ck.sol_attn(q, k, v, topk_ratio=0.1, token_aug=64)
+    assert _rel(augmented, reference) < _rel(plain, reference)
 
 
 def test_key_order_rejects_bad_start():

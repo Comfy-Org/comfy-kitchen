@@ -58,6 +58,21 @@ def test_cuda_int8_cublas_turing_n_alignment(monkeypatch):
     assert calls == [0]
 
 
+@requires_cuda_backend
+@pytest.mark.parametrize("rows", [16, 17, 32, 33, 591])
+def test_turing_int8_cublas_ragged_prefill(rows, device):
+    if torch.cuda.get_device_capability(device) != (7, 5):
+        pytest.skip("Turing cuBLASLt alignment")
+
+    # Odd K and N also exercise trimming an accumulator padded on both axes.
+    x = torch.randint(-7, 8, (rows, 257), device=device, dtype=torch.int8)
+    weight = torch.randint(-7, 8, (65, 257), device=device, dtype=torch.int8)
+    result = cuda._cublas_int8_mm(x, weight, torch.cuda.current_stream(device).cuda_stream)
+    expected = x.cpu().int() @ weight.cpu().int().T
+    assert result.is_contiguous()
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
 def test_nvidia_16_series_list_matches_comfyui():
     assert cuda._NVIDIA_16_SERIES == COMFYUI_NVIDIA_16_SERIES
 

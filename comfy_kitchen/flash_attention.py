@@ -62,8 +62,13 @@ def _num_splits(batch_heads: int, kv_capacity: int, multiprocessors: int, block_
 
 def _turing_cache_decode(q, k, v, kv_lengths, causal):
     batch, heads, rows, dim = q.shape
-    splits = _num_splits(batch * heads * rows, k.shape[2],
-                         torch.cuda.get_device_properties(q.device).multi_processor_count, 128)
+    # Graph replay grows the prefix inside a fixed cache. At low occupancy,
+    # spread the live keys over more CTAs even early in the sequence.
+    if dim == 256 and batch * heads * rows <= 16:
+        splits = min(32, (k.shape[2] + 63) // 64)
+    else:
+        splits = _num_splits(batch * heads * rows, k.shape[2],
+                             torch.cuda.get_device_properties(q.device).multi_processor_count, 128)
     out = torch.empty((batch, rows, heads * dim), device=q.device, dtype=q.dtype)
     lse = torch.empty(batch * heads * rows, device=q.device, dtype=torch.float32)
     partial_lse = lse.new_empty(splits * lse.numel()) if splits > 1 else lse[:0]

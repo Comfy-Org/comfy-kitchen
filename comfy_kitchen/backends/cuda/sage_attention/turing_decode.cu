@@ -288,7 +288,7 @@ __global__ void merge_splits(const float *partial, const float *v_scale,
 }
 } // namespace
 
-extern "C" void launch_turing_short_int8(
+extern "C" bool launch_turing_short_int8(
     const int8_t *q, const int8_t *k, const int8_t *v, void *out,
     const float *qs, const float *ks, const float *vs, int batch, int queries,
     int keys, int q_heads, int kv_heads, int dim, int cta_k, int64_t qb, int qn,
@@ -309,13 +309,17 @@ extern "C" void launch_turing_short_int8(
       short_d64<<<grid, 256, 0, stream>>>(q, k, v, qs, ks, vs, static_cast<nv_bfloat16 *>(out), s, scale);
     const auto err = cudaGetLastError();
     if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
-    return;
+    return true;
   }
   float *partial = nullptr;
   cudaError_t err = cudaMallocAsync(&partial,
                                     size_t(batch) * q_heads * queries * splits *
                                         (dim + 2) * sizeof(float),
                                     stream);
+  if (err == cudaErrorMemoryAllocation || err == cudaErrorNotSupported) {
+    cudaGetLastError();
+    return false;  // Let the caller use the workspace-free attention kernel.
+  }
   if (err != cudaSuccess)
     throw std::runtime_error(cudaGetErrorString(err));
   const dim3 grid(splits, queries * q_heads, batch);
@@ -347,4 +351,5 @@ extern "C" void launch_turing_short_int8(
     throw std::runtime_error(cudaGetErrorString(err));
   if (released != cudaSuccess)
     throw std::runtime_error(cudaGetErrorString(released));
+  return true;
 }
