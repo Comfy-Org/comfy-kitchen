@@ -29,6 +29,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <math_constants.h>
 #include <cstdint>
 
 #include "sol_layout.cuh"
@@ -62,7 +63,7 @@ constexpr int SMEM = HD > 128 ? NBUF * TILE_B : 0;   // tiles past the static li
 
 // ORDERED (carriers in a row order: q rows and output through it, the summary tail's tiles) is its own
 // instantiation: in the one kernel it costs the raster paths ~1%.
-template <typename TOut, bool ORDERED>
+template <typename TOut, bool ORDERED, bool WRITE_LSE>
 __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     const int8_t* __restrict__ qi, const float* __restrict__ qs,
     const int8_t* __restrict__ kiP, const float2* __restrict__ ksb,
@@ -81,7 +82,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     const float2* __restrict__ sum_sb,      // [B*H,NPAD] (ks, log2 mass)
     const int8_t* __restrict__ sum_vT,      // [B*H][group][D][64] int8 summary V (vt_at), block n at perm_d(perm_key(n & 63)) of its group
     const uint32_t* __restrict__ sum_bits,  // [B*H,NQ,ceil(NTB/32)] unrouted blocks per query block
-    int NPAD)
+    int NPAD, float* __restrict__ lse, const float* __restrict__ kmean)
 {
 #if SOL_SM80
 #if SOL_HEAD_DIM > 128
@@ -314,6 +315,22 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
         if (r >= T) continue;
         const int o = ORDERED ? ord[(int64_t)bh * T + r] : r;
         if (o < 0) continue;   // an empty slot of the order
+        if constexpr (WRITE_LSE) {
+            const int8_t* qrow = qi + bh_base + (int64_t)r * H * HD;
+            float shift = 0.f;
+            #pragma unroll
+            for (int d = qd; d < HD; d += 4)
+                shift = fmaf((float)qrow[perm_d(d)], kmean[(int64_t)bh * HD + d], shift);
+            const unsigned quad = 0xfu << (lane & ~3);
+            shift += __shfl_xor_sync(quad, shift, 1);
+            shift += __shfl_xor_sync(quad, shift, 2);
+            // l is scaled by 255 and carried relative to c, the last tile maximum.
+            // Undo key centering before putting this partition in the natural-log score domain.
+            if (qd == 0)
+                lse[(int64_t)bh * T + o] = l_r[rr] > 0.f
+                    ? (c_r[rr] + log2f(l_r[rr] / 255.f) + shift * qsc[rr]) * 0.6931471805599453f
+                    : -CUDART_INF_F;
+        }
         const float inv = rr ? inv1 : inv0;
         TOut* orow = out + bh_base + (int64_t)o * H * HD;
         #pragma unroll
@@ -336,12 +353,13 @@ void launch_sol_exact(
     const void* vRow, const void* tok_idx, const void* tok_cnt, int n_tok, void* out,
     int B, int T, int Tp, int H, int NQ, int NTB,
     float scale_log2, int elem, cudaStream_t stream, const void* ord, const void* q_ord,
-    const void* sum_k, const void* sum_sb, const void* sum_vT, const void* sum_bits, int NPAD)
+    const void* sum_k, const void* sum_sb, const void* sum_vT, const void* sum_bits, int NPAD,
+    float* lse, const float* kmean)
 {
     dim3 grid(NQ, B * H);
-#define SOLX_LAUNCH(TOut, ORD)                                                         \
-    allow_smem(sol_exact_kernel<TOut, ORD>, SMEM);                                     \
-    sol_exact_kernel<TOut, ORD><<<grid, NTHREADS, SMEM, stream>>>(                     \
+#define SOLX_LAUNCH(TOut, ORD, LSE)                                                         \
+    allow_smem(sol_exact_kernel<TOut, ORD, LSE>, SMEM);                                     \
+    sol_exact_kernel<TOut, ORD, LSE><<<grid, NTHREADS, SMEM, stream>>>(                     \
         (const int8_t*)qi, (const float*)qs, (const int8_t*)kiP, (const float2*)ksb,   \
         (const int8_t*)vTi, (const float*)vsc,                                         \
         (const uint16_t*)blk_idx, (const int32_t*)blk_cnt,                             \
@@ -349,13 +367,16 @@ void launch_sol_exact(
         (const int8_t*)vRow, (const uint32_t*)tok_idx, (const int32_t*)tok_cnt, n_tok, \
         (TOut*)out, T, Tp, H, NTB, scale_log2, (const int32_t*)ord, (const int32_t*)q_ord, \
         (const int8_t*)sum_k, (const float2*)sum_sb, (const int8_t*)sum_vT,            \
-        (const uint32_t*)sum_bits, NPAD)
-    if (ord) {
-        if (elem == sol::SOL_FP16) { SOLX_LAUNCH(__half, true); }
-        else { SOLX_LAUNCH(__nv_bfloat16, true); }
+        (const uint32_t*)sum_bits, NPAD, lse, kmean)
+    if (lse) {
+        if (elem == sol::SOL_FP16) { SOLX_LAUNCH(__half, true, true); }
+        else { SOLX_LAUNCH(__nv_bfloat16, true, true); }
+    } else if (ord) {
+        if (elem == sol::SOL_FP16) { SOLX_LAUNCH(__half, true, false); }
+        else { SOLX_LAUNCH(__nv_bfloat16, true, false); }
     } else {
-        if (elem == sol::SOL_FP16) { SOLX_LAUNCH(__half, false); }
-        else { SOLX_LAUNCH(__nv_bfloat16, false); }
+        if (elem == sol::SOL_FP16) { SOLX_LAUNCH(__half, false, false); }
+        else { SOLX_LAUNCH(__nv_bfloat16, false, false); }
     }
 #undef SOLX_LAUNCH
 }

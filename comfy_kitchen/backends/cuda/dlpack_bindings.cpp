@@ -317,7 +317,7 @@ extern "C" {
         int64_t qs_b, int64_t qs_t, int64_t qs_h,
         int64_t ks_b, int64_t ks_t, int64_t ks_h,
         int64_t vs_b, int64_t vs_t, int64_t vs_h,
-        int n_tok, cudaStream_t stream, const void* order, int topk_count);
+        int n_tok, cudaStream_t stream, const void* order, int topk_count, float* lse);
     // The same entries at the other head widths: CMake builds the Sol-Attn sources once per width and
     // writes the list, SOL_WIDTHS(X, name) = X(64, name) ..., to this header.
 #include "sol_attn_widths.h"
@@ -1835,7 +1835,8 @@ void sol_attn(
     std::optional<nb::ndarray<nb::device::cuda>> block_len = std::nullopt,
     int64_t tail = 1, int64_t token_aug = 0, int64_t q_offset = 0,   // tail: 0 none, 1 per query block, 2 per row
     std::optional<nb::ndarray<nb::device::cuda>> order = std::nullopt,
-    int64_t topk_count = -1)   // >= 0: top-k routing with this many key blocks beyond the sinks
+    int64_t topk_count = -1,   // >= 0: top-k routing with this many key blocks beyond the sinks
+    std::optional<nb::ndarray<float, nb::ndim<3>, nb::device::cuda>> lse = std::nullopt)
 {
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     // k and v may be longer than q (seq_len is q's length)
@@ -1867,6 +1868,12 @@ void sol_attn(
             throw std::runtime_error("sol_attn: order needs q and k of one length and no q_offset, block_len or key_bias");
         need_order(*order, batch, seq_len, num_heads, "sol_attn");
     }
+    if (lse) {
+        if (!order || tail != 2 || token_aug || lse->device_id() != q.device_id()
+                || lse->shape(0) != batch || lse->shape(1) != num_heads || lse->shape(2) != seq_len)
+            throw std::runtime_error("sol_attn: lse needs grouped Spark and a float32 (B, H, T) buffer on q's device");
+        need_contiguous(*lse, "sol_attn", "lse");
+    }
     // Explicit strides: only the last dim must be contiguous (BHND views go in as-is).
     SOL_FN(launch_sol_attn)(
         q.data(), k.data(), v.data(), out.data(), workspace.data(),
@@ -1878,7 +1885,7 @@ void sol_attn(
         q.stride(0), q.stride(1), q.stride(2),
         k.stride(0), k.stride(1), k.stride(2),
         v.stride(0), v.stride(1), v.stride(2), (int)token_aug, stream,
-        order ? order->data() : nullptr, (int)topk_count);
+        order ? order->data() : nullptr, (int)topk_count, lse ? lse->data() : nullptr);
 }
 
 void sol_producer_begin_py(nb::ndarray<nb::device::cuda> workspace,
@@ -2076,7 +2083,7 @@ void vsa2_fine(
         q.stride(0), q.stride(1), q.stride(2),
         k.stride(0), k.stride(1), k.stride(2),
         v.stride(0), v.stride(1), v.stride(2), 0, reinterpret_cast<cudaStream_t>(stream_ptr),
-        order.data(), -1);
+        order.data(), -1, nullptr);
 }
 
 // Nanobind wrapper for fused AdaLN (LayerNorm statistics)
@@ -5643,6 +5650,7 @@ NB_MODULE(_C, m) {
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("token_aug") = 0,
           nb::arg("key_len") = -1, nb::arg("head_dim") = 128);
 
+    m.attr("spark_attention_lse_version") = 1;
     m.def("sol_attn", &sol_attn,
           "Sol-Attn training-free sparse attention (BF16 or FP16 in/out, head_dim in sol_attn_head_dims)",
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("out"),
@@ -5656,7 +5664,7 @@ NB_MODULE(_C, m) {
           nb::arg("key_bias") = nb::none(),
           nb::arg("block_len") = nb::none(),
           nb::arg("tail") = 1, nb::arg("token_aug") = 0, nb::arg("q_offset") = 0,
-          nb::arg("order") = nb::none(), nb::arg("topk_count") = -1);
+          nb::arg("order") = nb::none(), nb::arg("topk_count") = -1, nb::arg("lse") = nb::none());
 
     m.def("sol_producer_begin", &sol_producer_begin_py,
           nb::arg("workspace"), nb::arg("batch"), nb::arg("seq_len"),

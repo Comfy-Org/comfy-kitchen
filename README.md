@@ -390,3 +390,81 @@ pytest -v
 # Run specific test
 pytest tests/test_backends.py::TestBackendSystem::test_list_backends
 ```
+
+### Grouped Spark attention with partition statistics
+
+On a compatible CUDA build, `spark_attention_with_lse(q, k, v, topk_ratio=...)`
+returns the attention output and an FP32 natural-log normalizer from the same
+Spark reduction. Inputs and output have layout `[batch, tokens, heads, width]`.
+The normalizer has layout `[batch, heads, tokens]` in the original query order.
+Use `spark_attention_lse_is_available(device, head_dim)` to check availability.
+
+Spark evaluates selected 64-token blocks and represents each remaining block
+with one weighted key/value and a logit bias. The returned normalizer covers
+both branches, including quantization of scores and probabilities. For an
+independent partition with output `O` and natural-log normalizer `L`, weight
+`O` by `exp(L - logsumexp(all_partition_L))` when recombining the outputs.
+
+The grouped API accepts nonempty, unmasked, equal-shape fp16/bf16 Q/K/V with
+a supported head width. The CUDA path restores the score shift removed by
+key centering. The ordinary output-only and chunked APIs keep their existing
+contracts. The grouping planner uses CUDA linear algebra that can synchronize
+with the host.
+
+`python samples/benchmark_spark_lse.py` measures grouped Spark, Spark with
+normalizer output, and dense INT8 at 7,744, 24,025, and 73,984 tokens. It
+compares sampled Spark and dense INT8 output rows against FP64. Only Spark
+with normalizer output reports LSE, text mass and recombination errors.
+The benchmark uses synthetic tensors, so checkpoint quality and guidance
+fidelity require evaluation with model inputs.
+
+
+### Grouped Spark timeline profiling
+
+Set `CK_SPARK_NVTX=1` before importing Comfy Kitchen to annotate CUDA Sol/Spark
+submission ranges (including grouped Spark with LSE). These mark key ordering,
+feature basis and projection, recursive grouping eigensolvers and sorting,
+leaf grouping, and the native attention submission. The basis ranges separate
+query covariance, Cholesky, key Gram formation, batched solve and validation.
+The validation host range includes waiting for earlier stream work. Attribute
+kernel durations by launch correlation to avoid charging that wait twice.
+The native submission
+contains preprocessing, routing and attention kernels; inspect their
+CUDA kernel events separately. The ranges do not synchronize CUDA or change
+the operator. Unset the variable for normal execution and measure production
+latency outside the profiler.
+
+### Optional batched Spark basis
+
+Set `CK_SPARK_EIGH=batched` before import to evaluate the v1 packed
+FP32 cuSOLVER `XsyevBatched` path for 128-wide, rank-16 grouping on Linux
+(including WSL). The default is `torch`. Both sampled keys and staged
+carriers use the same solver selection. This changes neither the covariance
+and ridge nor the number of directions, recursive splits or attention budget.
+The batched path binds only the loaded cuSOLVER provider identified through
+PyTorch's CUDA linear-algebra library. Multiple mapped cuSOLVER versions are
+allowed when symbol addresses identify a unique matching provider. No new
+CUDA library is loaded; ambiguous or unavailable providers fall back to
+PyTorch. Handles are thread- and device-local. Data and workspace are
+invocation-local and submitted on the current stream.
+
+`spark_basis_stats()` reports v1 thread-local cumulative batched and fallback counts.
+The solver reads the lower triangle and returns ascending eigenpairs.
+One host decision checks device status, order, finite eigenvalues and the
+retained eigenpair residuals and orthogonality. A degenerate rank cutoff
+(for example a head whose keys span fewer than 16 directions) is accepted:
+any orthonormal basis of a top-16 invariant subspace is an equally valid
+grouping basis, and the PyTorch path chooses one just as arbitrarily. A failed
+check, unsupported input, deterministic mode or missing API selects the
+original PyTorch path with its FP64 convergence retry. CUDA execution
+errors propagate. Grouping still synchronizes and cannot be captured.
+The 16-wide split eigenproblems already use batched dispatch.
+
+Close eigenspaces can yield different row permutations, retained keys
+and outputs. Run `python samples/compare_spark_grouping.py --fixture block.pt`
+for sampled routing overlap, basis error against FP64, and output and LSE
+changes. Supply a trusted tensor dictionary with post-RoPE BHND image
+`q`, `k` and `v` or omit the fixture for a seeded synthetic check.
+This untimed comparison fails if the candidate falls back. Measure both
+settings separately with `python samples/benchmark_spark_lse.py --heads 48`
+and check model quality before adopting a different grouping backend.

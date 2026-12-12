@@ -101,6 +101,9 @@ __all__ = [
     "sol_attn",
     "sol_attn_chunked",
     "sol_attn_is_available",
+    "spark_attention_with_lse",
+    "spark_attention_lse_is_available",
+    "spark_basis_stats",
     "vsa2_attn",
     "vsa2_attn_is_available",
     # Quantization / dequantization
@@ -332,6 +335,52 @@ def sol_attn_is_available(device: torch.device | None = None, head_dim: int = 12
     return (registry.is_available("cuda") and _cuda_backend._EXT_AVAILABLE and hasattr(ext, "sol_attn")
             and head_dim in _cuda_backend.SOL_ATTN_HEAD_DIMS and rules is not None
             and torch.cuda.get_device_capability(device) >= rules.min_compute_capability)
+
+
+def spark_attention_lse_is_available(device: torch.device, head_dim: int = 128) -> bool:
+    """Whether regrouped Spark attention can return normalization statistics on this device."""
+    ext = getattr(_cuda_backend, "_C", None)
+    return (not getattr(torch.version, "hip", None)
+            and getattr(ext, "spark_attention_lse_version", None) == 1
+            and sol_attn_is_available(device, head_dim))
+
+
+def spark_basis_stats() -> dict:
+    """v1 thread-local counters for optional packed basis attempts, without device reads."""
+    if not getattr(_cuda_backend, "_SPARK_BATCHED", False):
+        return {"version": 1, "requested": "torch", "batched": 0, "fallback": 0}
+    from .backends.cuda._spark_eigh import counts
+
+    return {"version": 1, "requested": "batched", "batched": 0, "fallback": 0, **counts()}
+
+
+def spark_attention_with_lse(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    topk_ratio: float,
+    scale: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Grouped CUDA Spark over a complete, unmasked Q/K/V partition in BTHD layout.
+
+    Returns the Spark output in BTHD and its approximate FP32 natural-log
+    normalizer in BHT, both in the caller's row order. The normalizer includes
+    retained tokens and weighted representatives of the remaining blocks.
+    It shares the kernel's quantized probability weights and restores the
+    score offset introduced by key centering.
+    """
+    if q.ndim != 4 or q.shape != k.shape or q.shape != v.shape or not q.numel():
+        raise ValueError("Spark attention needs non-empty, equal-shape BTHD Q/K/V")
+    if not 0.0 < topk_ratio < 1.0:
+        raise ValueError("Spark attention needs topk_ratio in (0, 1)")
+    if not spark_attention_lse_is_available(q.device, q.shape[-1]):
+        raise RuntimeError("Spark attention with LSE needs a compatible Comfy Kitchen CUDA build")
+    b, t, h, _ = q.shape
+    lse = torch.empty((b, h, t), dtype=torch.float32, device=q.device)
+    with torch.cuda.device(q.device):
+        out = _cuda_backend.sol_attn(q, k, v, scale=scale, topk_ratio=topk_ratio, key_order_from=0, _lse=lse)
+    return out, lse
 
 
 def vsa2_attn_is_available(device: torch.device | None = None) -> bool:
