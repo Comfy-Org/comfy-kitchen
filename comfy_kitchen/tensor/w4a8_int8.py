@@ -280,6 +280,8 @@ class AsymW4A8Int8Layout(QuantizedLayout):
             or not qdata.is_cuda
             or torch.version.hip is not None
             or not registry.is_available("cuda")
+            # The canonical single-token GEMV is faster on both GTX 16-series
+            # and T4. Already-packed weights still use the native SM75 kernels.
             or torch.cuda.get_device_capability(qdata.device) < (8, 0)
         ):
             return weight

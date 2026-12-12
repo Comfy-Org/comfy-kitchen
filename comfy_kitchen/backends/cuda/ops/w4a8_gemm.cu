@@ -30,6 +30,8 @@
 #include "dtype_dispatch.cuh"
 #include "float_utils.cuh"
 
+#include "../sage_attention/mma.cuh"
+
 // Grouped int4 -> int8 dequant for the int8-GEMM W4A8 path: out[n,k] =
 // round((q_u[n,k]-8) * s_rel[n, k/G]), q_u packed uint4 (even col=low nibble).
 // s_rel = per-group scale / per-channel scale (so the int8 range is used). The
@@ -313,14 +315,17 @@ __device__ __forceinline__ void mma_m16n8k32_s8(
         : "+r"(acc[0]), "+r"(acc[1]), "+r"(acc[2]), "+r"(acc[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
           "r"(b[0]), "r"(b[1]));
+#elif __CUDA_ARCH__ >= 750
+    mma::mma_sync_m16n8k32_row_col_s8s8s32(acc, a, b);
 #endif
 }
 
-// cp.async is sm_80+, like the mma above; the host launcher rejects older devices
-// so the pre-sm_80 passes only need to compile.
+// SM75 stages the same records synchronously; the warp barriers below protect ring reuse.
 __device__ __forceinline__ void cp_async16(uint32_t smem, const void* gptr) {
 #if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem), "l"(gptr));
+#elif __CUDA_ARCH__ >= 750
+    *reinterpret_cast<uint4*>(__cvta_shared_to_generic(smem)) = *static_cast<const uint4*>(gptr);
 #endif
 }
 __device__ __forceinline__ void cp_async_commit() {
@@ -732,7 +737,7 @@ extern "C" void launch_pack_w4a8_mma_inplace(
     });
 }
 
-static void launch_dequant_w4a8_mma_chunk(
+extern "C" void launch_dequant_w4a8_mma_chunk(
     const void* packed, const void* codebook, void* out,
     int64_t n0, int64_t cols, int64_t K, int64_t bits, cudaStream_t stream)
 {
@@ -832,11 +837,12 @@ extern "C" bool launch_w4a8_codebook_mma(
         return false;
     }
     int device = 0;
-    int compute_capability_major = 0;
+    int compute_capability_major = 0, minor = 0;
     if (cudaGetDevice(&device) != cudaSuccess
             || cudaDeviceGetAttribute(
                 &compute_capability_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess
-            || compute_capability_major < 8) {
+            || (compute_capability_major < 8 && (compute_capability_major != 7 ||
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess || minor < 5))) {
         return false;
     }
     const int rows = K % 512 == 0 ? 16 : 8;

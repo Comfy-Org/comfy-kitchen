@@ -218,6 +218,7 @@ def sol_attn(
             such as clean conditioning frames (see ``q_offset``). The fused
             backends take bfloat16 or float16 at the head_dims their kernels
             are built for (``sol_attn_is_available(device, head_dim)``).
+            CUDA SM75 and SM80 also accept float32 inputs and return float32.
         tau: Routing threshold in sigmas of the proxy row. Higher routes fewer
             blocks exactly: cheaper and less accurate.
         scale: Score scale; None means ``head_dim ** -0.5``.
@@ -314,7 +315,7 @@ def memmove(dst: torch.Tensor, src: torch.Tensor):
 
 def sol_attn_is_available(device: torch.device | None = None, head_dim: int = 128) -> bool:
     """Whether the compiled Sol-Attn kernels can run on ``device`` at this head
-    width: the CUDA backend on sm_80+ or the HIP backend on a GPU with matrix
+    width: the CUDA backend on sm_75+ or the HIP backend on a GPU with matrix
     cores, at the widths it is built for (``SOL_ATTN_HEAD_DIMS`` of the backend).
     Any other width has no capable backend. The per-call rules (bf16/fp16,
     matching q/k/v) still apply."""
@@ -335,7 +336,7 @@ def sol_attn_is_available(device: torch.device | None = None, head_dim: int = 12
 
 
 def vsa2_attn_is_available(device: torch.device | None = None) -> bool:
-    """Whether ``vsa2_attn`` has its fused path on ``device``: the CUDA backend on sm_80+, or the HIP backend on a
+    """Whether ``vsa2_attn`` has its fused path on ``device``: the CUDA backend on sm_75+, or the HIP backend on a
     GPU with matrix cores. Elsewhere the op is the eager definition, which scores every pair."""
     if getattr(torch.version, "hip", None):
         return sol_attn_is_available(device) and registry.get_constraints("hip", "vsa2_attn") is not None

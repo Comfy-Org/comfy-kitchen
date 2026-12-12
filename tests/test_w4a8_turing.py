@@ -44,7 +44,7 @@ def test_linear_routes(turing, bits, seed, monkeypatch):
     kw = {"codebook": cb, "bias": bias, "out_dtype": w.dtype}
     calls = []
     gemv = cuda._C.w4a8_codebook_gemv
-    gemm = cuda._C.cublas_gemm_int8 if turing == "gtx16" else cuda._C.cutlass_turing_int8_dequant
+    gemm = cuda._C.w4a8_codebook_linear_chunked
 
     def record_gemv(*args):
         accepted = gemv(*args)
@@ -53,15 +53,14 @@ def test_linear_routes(turing, bits, seed, monkeypatch):
         return accepted
 
     def record_gemm(*args):
-        result = gemm(*args)
-        if turing == "rtx20":
-            assert result  # CUTLASS accepted this aligned shape.
-        calls.append(turing)
-        return result
+        accepted = gemm(*args)
+        assert accepted
+        calls.append("chunked")
+        return accepted
 
     monkeypatch.setattr(cuda._C, "w4a8_codebook_gemv", record_gemv)
     monkeypatch.setattr(cuda._C, gemm.__name__, record_gemm)
-    for rows, route in [(1, "gemv"), (8, "gemv"), (9, turing)]:
+    for rows, route in [(1, "gemv"), (8, "gemv"), (9, "chunked")]:
         x = torch.randn(1, rows, 512, device="cuda", dtype=w.dtype)
         got = ops.w4a8_int8_linear(x, q, s, c, **kw)
         ref = eager.w4a8_int8_linear(x, q, s, c, **kw)
@@ -81,6 +80,8 @@ def test_prefill_dispatch(turing, m, width, use_cutlass, seed, monkeypatch):
     expect_cutlass = turing == "rtx20" and use_cutlass
     unused = "cublas_gemm_int8" if expect_cutlass else "cutlass_turing_int8_dequant"
     monkeypatch.setattr(cuda._C, unused, lambda *args: pytest.fail(f"unexpected {unused} for {turing}, M={m}"))
+    monkeypatch.setattr(cuda._C, "w4a8_codebook_linear_chunked",
+                        lambda *args: pytest.fail(f"unexpected short-prefill route for M={m}, width={width}"))
     got = ops.w4a8_int8_linear(x, q, s, c, out_dtype=x.dtype)
     ref = eager.w4a8_int8_linear(x[:8], q[:64], s[:64], c[:64], out_dtype=x.dtype)
     assert (got[:8, :64].float() - ref.float()).norm() < 0.02 * ref.float().norm()
@@ -187,7 +188,7 @@ def test_packed_and_optional_cublas_gates(monkeypatch):
     for available in (True, False):
         monkeypatch.setattr(cuda, "_CUBLASLT_AVAILABLE", available)
         constraints = cuda._build_constraints()
-        assert constraints["w4a8_packed_linear"].min_compute_capability == (8, 0)
+        assert constraints["w4a8_packed_linear"].min_compute_capability == ((7, 5) if available else (8, 0))
         assert constraints["w4a8_int8_linear"].min_compute_capability == ((7, 5) if available else (8, 0))
         for name in ("quantize_w4a8_int8_weight", "dequantize_w4a8_int8_weight"):
             assert constraints[name].min_compute_capability == (7, 5)
