@@ -15,6 +15,7 @@ Compile-time and load-time invariants enforced for every kernel module:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import glob
 import importlib.util
@@ -95,10 +96,8 @@ def _register_dll_dir(path: str) -> None:
     norm = os.path.normcase(os.path.abspath(path))
     if norm in _ADDED_DLL_DIRS:
         return
-    try:
+    with contextlib.suppress(OSError):
         _ADDED_DLL_DIRS[norm] = os.add_dll_directory(norm)
-    except OSError:
-        pass
 
 
 def _nvrtc_version_sort_key(path: str) -> tuple[int, int, str]:
@@ -288,7 +287,7 @@ def nvrtc_compile_to_ptx(
     rc = lib.nvrtcCreateProgram(ctypes.byref(prog), src.encode("utf-8"), prog_name.encode("utf-8"), 0, None, None)
     if rc != 0:
         raise RuntimeError(f"nvrtcCreateProgram failed rc={rc}")
-    opts = (ctypes.c_char_p * 1)(f"--gpu-architecture={arch}".encode("utf-8"))
+    opts = (ctypes.c_char_p * 1)(f"--gpu-architecture={arch}".encode())
     rc = lib.nvrtcCompileProgram(prog, 1, opts)
     log_sz = ctypes.c_size_t(0)
     lib.nvrtcGetProgramLogSize(prog, ctypes.byref(log_sz))
