@@ -3480,7 +3480,8 @@ def sol_attn_chunked(
         elif key_order_from < 0 or key_order_from % 64 or key_order_from >= t:
             raise ValueError("sol_attn_chunked: key_order_from must be a multiple of 64 inside the sequence, "
                              f"got {key_order_from}")
-    qw, kw = (w.to(device=dev, dtype=torch.bfloat16).contiguous() for w in qk_norm_weights)
+    # The producer reads the norm weights and kmean as 8- and 16-byte vectors.
+    qw, kw = (_aligned(w.to(device=dev, dtype=torch.bfloat16).contiguous()) for w in qk_norm_weights)
     factory = qkv_chunks if callable(qkv_chunks) else None
     if factory is None and (kmean is None or vscale is None) and not reorder:
         qkv_chunks = list(qkv_chunks)          # need two passes over it
@@ -3509,7 +3510,7 @@ def sol_attn_chunked(
         if vsc is None:
             vsc = (chunk[..., 2 * h * d:].abs().amax(-2).float().view(h, d) / 127.0).clamp_min(1e-8)
         _C.sol_producer_chunk(
-            _dl(ws), _dl(chunk.to(torch.bfloat16).contiguous()), _dl(fab), _dl(qw), _dl(kw), _dl(km), _dl(vsc),
+            _dl(ws), _dl(_aligned(chunk.to(torch.bfloat16).contiguous())), _dl(fab), _dl(qw), _dl(kw), _dl(_aligned(km)), _dl(vsc),
             float(rope_eps), rot, t0, chunk.shape[-2], 1, t, h, stream,
             block_len=None if block_len is None else _dl(block_len),
             token_aug=int(token_aug), split_half=bool(rope_split_half),
