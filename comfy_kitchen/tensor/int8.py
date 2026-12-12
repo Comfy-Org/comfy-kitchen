@@ -244,6 +244,7 @@ class TensorWiseINT8Layout(QuantizedLayout):
             or not qdata.is_cuda
             or torch.version.hip is None
             or not registry.is_available("hip")
+            or registry.get_constraints("hip", "int8_linear_tiled_weight") is None
         ):
             return weight
         n, k = qdata.shape
