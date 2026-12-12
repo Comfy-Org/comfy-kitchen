@@ -285,6 +285,76 @@ class TensorWiseINT8Layout(QuantizedLayout):
         )
 
     @classmethod
+    def linear_shared_input(cls, x: torch.Tensor, weights: tuple[QuantizedTensor, ...]):
+        """Bias-free, inference-only projections of one contiguous input.
+
+        Return NotImplemented before launching work if any member would
+        require a different activation transform or execution provider.
+        The caller must own the weights for the duration of this call.
+        """
+        if len(weights) < 2:
+            return NotImplemented
+        return cls._convrot_projections(x, weights)
+
+    @classmethod
+    def prepare_gated_linear(cls, x, other, weight, transform):
+        """Prepare a separate-input SwiGLU or sigmoid-gated projection.
+
+        The inputs have identical contiguous shape and dtype. The caller
+        owns the weight through the returned callable's invocation, on the
+        preparing stream. The callable keeps only the INT8 activation and
+        scales alive. Unsupported cases return NotImplemented before GEMM.
+        """
+        if (transform not in ("swiglu", "sigmoid_gate") or type(other) is not torch.Tensor
+                or other.shape != x.shape or other.device != x.device or other.dtype != x.dtype
+                or not other.is_contiguous()):
+            return NotImplemented
+        return cls._convrot_projections(x, (weight,), other=other, transform=transform)
+
+    @classmethod
+    def _convrot_projections(cls, x, weights, *, other=None, transform=None):
+        if (torch.compiler.is_compiling() or not torch.is_inference_mode_enabled()
+                or type(x) is not torch.Tensor or not x.is_cuda or torch.version.hip
+                or x.ndim < 2 or not x.numel() or not x.is_contiguous()
+                or x.dtype not in (torch.float16, torch.bfloat16)
+                or torch.is_autocast_enabled("cuda")):
+            return NotImplemented
+        from comfy_kitchen.backends import cuda
+
+        with torch.cuda.device(x.device):
+            if torch.cuda.is_current_stream_capturing() or not cuda._aligned16(x):
+                return NotImplemented
+            operands = []
+            for weight in weights:
+                if type(weight) is not QuantizedTensor or weight._layout_cls != cls.__name__:
+                    return NotImplemented
+                p, w = weight._params, weight._qdata
+                scale = p.scale
+                if (not p.is_weight or p.tiled or p.transposed or not p.convrot
+                        or p.convrot_groupsize != 256 or w.ndim != 2 or not w.numel()
+                        or tuple(p.orig_shape) != tuple(w.shape) or w.shape[0] % 16
+                        or w.shape[1] != x.shape[-1] or w.dtype != torch.int8
+                        or max(x.numel(), w.numel(), x.numel() // x.shape[-1] * w.shape[0]) >= 2**31
+                        or w.device != x.device or not w.is_contiguous() or not cuda._aligned16(w)
+                        or not isinstance(scale, torch.Tensor) or scale.device != x.device or scale.dtype != torch.float32
+                        or not scale.is_contiguous() or scale.numel() not in (1, w.shape[0])
+                        or not cuda._aligned16(scale)):
+                    return NotImplemented
+                kwargs = {"x": x, "weight": w, "weight_scale": scale, "bias": None, "out_dtype": x.dtype,
+                          "convrot": True, "convrot_groupsize": 256, "input_act": None,
+                          "input_act_weight": None, "input_act_eps": 0., "residual": None, "residual_scale": None}
+                try:
+                    if registry.get_implementation("int8_linear", kwargs=kwargs) is not cuda.int8_linear:
+                        return NotImplemented
+                except NoCapableBackendError:
+                    return NotImplemented
+                operands.append((w, scale))
+            if other is not None:
+                w, scale = operands[0]
+                return cuda._prepare_gated_convrot_linear(x, other, transform, w, scale)
+            return cuda._shared_convrot_linears(x, operands)
+
+    @classmethod
     def fused_rms_modulated(
         cls,
         x: torch.Tensor,

@@ -2202,6 +2202,91 @@ def int8_linear(
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    return _int8_linear(x, weight, weight_scale, bias, out_dtype, convrot, convrot_groupsize,
+                        input_act, input_act_weight, input_act_eps, residual, residual_scale)
+
+
+@cache
+def _gated_convrot_lut(device, dtype, transform):
+    # Evaluate all 16-bit input patterns with the installed PyTorch kernel.
+    # This preserves its rounding at gate output, including subnormals.
+    bits = torch.arange(65536, device=device, dtype=torch.int32).to(torch.int16)
+    values = bits.view(dtype)
+    gate = torch.nn.functional.silu(values) if transform == "swiglu" else values.sigmoid()
+    stream = torch.cuda.current_stream(device)
+    ready = stream.record_event()
+    return gate.view(torch.int16), stream, ready
+
+
+def _quantize_int8_gated_convrot(rows, other, transform):
+    # The gated variants use the same TMA rotation and row reduction as the
+    # standard large-M quantizer. Decline if that route cannot run.
+    launch = getattr(_C, "quantize_int8_gated_convrot", None)
+    m, k = rows.shape
+    if (launch is None or m <= 8 or not 3072 <= k <= _CONVROT_FUSED_MAX_K or k % 256
+            or not _convrot_fused_shared_memory_fits(rows, k, 256)
+            or not _aligned16(other) or _cuda_device_capability(rows.get_device())[0] < 9):
+        return NotImplemented
+    q = torch.empty((m, k), dtype=torch.int8, device=rows.device)
+    scales = torch.empty((m, 1), dtype=torch.float32, device=rows.device)
+    act = _input_act_code("swiglu") if transform == "swiglu" else 5
+    stream = torch.cuda.current_stream(rows.device)
+    lut, initialized_on, ready = _gated_convrot_lut(rows.device, rows.dtype, transform)
+    if stream != initialized_on:
+        stream.wait_event(ready)
+        lut.record_stream(stream)
+    if not launch(_wrap_for_dlpack(rows), _wrap_for_dlpack(other), _wrap_for_dlpack(lut),
+                  _wrap_for_dlpack(q), _wrap_for_dlpack(scales), act, stream.cuda_stream):
+        return NotImplemented
+    return q, scales
+
+
+def _prepare_gated_convrot_linear(x, other, transform, weight, scale):
+    shape = x.shape
+    dtype = x.dtype
+    k = shape[-1]
+    prepared = _quantize_int8_gated_convrot(x.view(-1, k), other.view(-1, k), transform)
+    if prepared is NotImplemented:
+        return NotImplemented
+
+    # Capture only the quantized buffers and weight. The caller can release
+    # both floating activation operands before allocating the GEMM output.
+    def project():
+        return _int8_linear(prepared[0].view(shape), weight, scale, out_dtype=dtype,
+                            convrot=True, prepared=prepared)
+
+    return project
+
+
+def _shared_convrot_linears(x, operands):
+    """All operands have passed the layout and CUDA dispatch checks."""
+    k = x.shape[-1]
+    rows = x.view(-1, k)
+    if (rows.shape[0] <= 2 or not 256 <= k <= _CONVROT_FUSED_MAX_K or k % 256
+            or not _convrot_fused_shared_memory_fits(rows, k, 256)):
+        return NotImplemented
+    # Keep both buffers local to one stream and one immutable input. No
+    # workspace survives the group, including on an exception partway through.
+    prepared = quantize_int8_rowwise_convrot64(rows, 256)
+    return tuple(_int8_linear(x, weight, scale, convrot=True, prepared=prepared)
+                 for weight, scale in operands)
+
+
+def _int8_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor = None,
+    out_dtype: torch.dtype = None,
+    convrot: bool = False,
+    convrot_groupsize: int = 256,
+    input_act: str | None = None,
+    input_act_weight: torch.Tensor | None = None,
+    input_act_eps: float = 0.0,
+    residual: torch.Tensor | None = None,
+    residual_scale: torch.Tensor | None = None,
+    *, prepared=None,
+) -> torch.Tensor:
     if residual is not None and residual_scale is None:
         raise ValueError("int8_linear: residual requires residual_scale")
     orig_shape = x.shape
@@ -2306,8 +2391,9 @@ def int8_linear(
         )
         return _finish(out)
 
-    # cuBLAS INT8 GEMM requires row-wise quantized activations and tensor-wise quantized weights.
-    if convrot:
+    if prepared is not None:
+        x_qdata, x_scale = prepared
+    elif convrot:
         # Fused wins for small K (narrow block) and large K (wide block); the
         # 5120 < K < 8192 band loses to the rotate-matmul path on both, so skip
         # it. (Real model hidden dims avoid that band anyway.)

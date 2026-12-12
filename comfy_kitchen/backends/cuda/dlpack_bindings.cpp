@@ -2383,6 +2383,10 @@ extern "C" {
         int64_t workspace_size,
         cudaStream_t stream);
 
+    bool launch_quantize_int8_gated_convrot(
+        const void *input, const void *other, const uint16_t *lut, int8_t *output, float *scales,
+        int64_t rows, int columns, int dtype, int act, cudaStream_t stream);
+
     void launch_quantize_int8_rowwise_kernel(
         const void* input,
         void* output,
@@ -3357,6 +3361,11 @@ void int4_weight_int8_act_gemm_dequant_chunked(
         stream);
 }
 
+static void check_int8_output_dtype(const char* name, const nb::dlpack::dtype& dtype, int out_dtype_code) {
+    if (map_dtype_to_code(dtype) != out_dtype_code)
+        throw std::runtime_error(std::string(name) + ": output dtype does not match out_dtype_code (0=fp32, 1=fp16, 2=bf16)");
+}
+
 // Operand checks for the int8 fused-dequant GEMM bindings: A [M,K], B [N,K] int8,
 // D [M,N] in out_dtype_code, xs [M] / ws [N] fp32, bias empty or [N] in the output dtype.
 static std::tuple<int64_t, int64_t, int64_t> check_int8_gemm_operands(
@@ -3382,8 +3391,7 @@ static std::tuple<int64_t, int64_t, int64_t> check_int8_gemm_operands(
         throw std::runtime_error(std::string(name) + ": bias must be empty or a length-N vector in the output dtype");
     if (out_dtype_code < 0 || out_dtype_code > 2)  // allow-list: the launch only supports these
         throw std::runtime_error(std::string(name) + ": out_dtype_code must be 0 (fp32), 1 (fp16), or 2 (bf16)");
-    if (map_dtype_to_code(d.dtype()) != out_dtype_code)
-        throw std::runtime_error(std::string(name) + ": output dtype does not match out_dtype_code (0=fp32, 1=fp16, 2=bf16)");
+    check_int8_output_dtype(name, d.dtype(), out_dtype_code);
     return {M, N, K};
 }
 
@@ -3494,6 +3502,7 @@ bool cutlass_int8_dequant_config(
     if (d.shape(0) != M || d.shape(1) != N) {
         throw std::runtime_error("cutlass_int8_dequant_config: D shape mismatch");
     }
+    check_int8_output_dtype("cutlass_int8_dequant_config", d.dtype(), out_dtype_code);
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     return launch_cutlass_int8_dequant_config(
         a.data(), b.data(), xs.data(), ws.data(), d.data(), M, N, K,
@@ -3526,6 +3535,7 @@ float benchmark_cutlass_int8_dequant_config(
             "benchmark_cutlass_int8_dequant_config: D shape mismatch");
     }
 
+    check_int8_output_dtype("benchmark_cutlass_int8_dequant_config", d.dtype(), out_dtype_code);
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     cudaEvent_t start;
     cudaEvent_t end;
@@ -4237,6 +4247,31 @@ void quantize_int8_convrot_staged(
         stochastic,
         seed,
         stream);
+}
+
+bool quantize_int8_gated_convrot(
+    nb::ndarray<nb::ndim<2>, nb::device::cuda, nb::c_contig> input,
+    nb::ndarray<nb::ndim<2>, nb::device::cuda, nb::c_contig> other,
+    nb::ndarray<int16_t, nb::ndim<1>, nb::device::cuda, nb::c_contig> lut,
+    nb::ndarray<int8_t, nb::ndim<2>, nb::device::cuda, nb::c_contig> output,
+    nb::ndarray<float, nb::ndim<2>, nb::device::cuda, nb::c_contig> scales,
+    int act, uintptr_t stream_ptr) {
+    const auto rows = input.shape(0);
+    const auto cols = input.shape(1);
+    const int dtype = map_dtype_to_code(input.dtype());
+    if ((act != comfy::kActSwiGLU && act != comfy::kActSigmoidGate)
+        || (dtype != 1 && dtype != 2) || map_dtype_to_code(other.dtype()) != dtype
+        || lut.shape(0) != 65536 || lut.device_id() != input.device_id()
+        || cols > 16384 || other.shape(0) != rows || other.shape(1) != cols
+        || output.shape(0) != rows || output.shape(1) != cols
+        || scales.shape(0) != rows || scales.shape(1) != 1
+        || other.device_id() != input.device_id() || output.device_id() != input.device_id()
+        || scales.device_id() != input.device_id()) {
+        throw std::invalid_argument("Invalid gated INT8 ConvRot operands");
+    }
+    return launch_quantize_int8_gated_convrot(input.data(), other.data(),
+        reinterpret_cast<const uint16_t *>(lut.data()), output.data(),
+        scales.data(), rows, int(cols), dtype, act, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
 void quantize_int8_rowwise_convrot64(
@@ -5323,6 +5358,7 @@ NB_MODULE(_C, m) {
           nb::arg("seed"),
           nb::arg("stream_ptr"));
 
+    m.def("quantize_int8_gated_convrot", &quantize_int8_gated_convrot);
     m.def("quantize_int8_rowwise_convrot64", &quantize_int8_rowwise_convrot64,
           "Fused ConvRot rowwise INT8 quantization using 64-lane FHT groups. "
           "act_code applies an activation to the input first (the comfy::kAct* "
