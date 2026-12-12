@@ -18,6 +18,12 @@ __device__ float warp_sum(float value) {
   return value;
 }
 
+// Sum the same byte weights that DP4A multiplies by V. The factor of 255
+// cancels in the quotient, including when we merge multiple key tiles.
+__device__ int probability_byte(float score, float maximum) {
+  return __float2int_rn(__expf(score - maximum) * 255.f);
+}
+
 struct DecodeShape {
   int queries, keys, q_heads, kv_heads, dim, cta_k, splits;
   int q_seq, k_seq, v_channel, out_seq;
@@ -74,9 +80,9 @@ __global__ void short_d64(const int8_t *q, const int8_t *k, const int8_t *v,
   float sum = 0.f;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    const float p = __expf(scores[j] - mx);
+    const int p = probability_byte(scores[j], mx);
     sum += p;
-    prob[warp][j * 32 + shuffled] = static_cast<uint8_t>(__float2int_rn(p * 255.f));
+    prob[warp][j * 32 + shuffled] = static_cast<uint8_t>(p);
   }
   sum = __shfl_sync(0xffffffff, warp_sum(sum), 0);
   __syncwarp();
@@ -92,7 +98,7 @@ __global__ void short_d64(const int8_t *q, const int8_t *k, const int8_t *v,
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
     const int d = j * 32 + lane;
-    float value = acc[j] / (255.f * sum) * vs[(int64_t(b) * s.kv_heads + kh) * 64 + d];
+    float value = acc[j] / sum * vs[(int64_t(b) * s.kv_heads + kh) * 64 + d];
     if constexpr (std::is_same_v<Out, float>)
       value = __bfloat162float(__float2bfloat16_rn(value));
     out[b * s.out_batch + h * s.out_head + qi * s.out_seq + d] = static_cast<Out>(value);
@@ -156,12 +162,12 @@ __global__ void score_splits(const int8_t *q, const int8_t *k, const int8_t *v,
   __syncthreads();
   m = fmaxf(fmaxf(reductions[0], reductions[1]),
             fmaxf(reductions[2], reductions[3]));
-  const float p = __expf(scores[tid] - m);
+  const int p = probability_byte(scores[tid], m);
   // Match the shuffled 16-token groups emitted by quant_v_int8.
   const int w = tid % 16;
   const int index =
       (tid & ~15) | (w & 1) | ((w & 8) >> 2) | ((w & 2) << 1) | ((w & 4) << 1);
-  probabilities[index] = static_cast<uint8_t>(__float2int_rn(p * 255.f));
+  probabilities[index] = static_cast<uint8_t>(p);
   const float sum = warp_sum(p);
   __syncthreads();
   if (lane == 0)
@@ -188,7 +194,7 @@ __global__ void score_splits(const int8_t *q, const int8_t *k, const int8_t *v,
     for (int delta = 16; delta; delta /= 2)
       value += __shfl_down_sync(0xffffffff, value, delta);
     if (lane == 0)
-      partial[d] = value * (1.f / 255.f);
+      partial[d] = value;
   }
 }
 
@@ -234,8 +240,8 @@ __global__ void score_d128_vector(const int8_t *q, const int8_t *k, const int8_t
   if (tid < 128) {
     const int w = tid % 16;
     const int dst = (tid & ~15) | (w & 1) | ((w & 8) >> 2) | ((w & 6) << 1);
-    const float prob = __expf(scores[tid] - mx);
-    probabilities[dst] = static_cast<uint8_t>(__float2int_rn(prob * 255.f));
+    const int prob = probability_byte(scores[tid], mx);
+    probabilities[dst] = static_cast<uint8_t>(prob);
     sum = warp_sum(prob);
   }
   __syncthreads();
@@ -260,7 +266,7 @@ __global__ void score_d128_vector(const int8_t *q, const int8_t *k, const int8_t
     }
 #pragma unroll
     for (int delta = 4; delta; delta /= 2) value += __shfl_down_sync(0xffffffff, value, delta, 8);
-    if (!lane) partial[d] = value * (1.f / 255.f);
+    if (!lane) partial[d] = value;
   }
 }
 

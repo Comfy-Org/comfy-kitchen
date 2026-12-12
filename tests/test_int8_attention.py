@@ -136,6 +136,29 @@ def test_turing_cross_attention_empty_splits_and_tail(dtype):
 
 
 @requires_int8_attention
+@pytest.mark.parametrize(("rows", "keys", "dim"), [(128, 128, 64), (1, 257, 256), (1, 6144, 128)])
+def test_short_int8_attention_preserves_constant_values(rows, keys, dim):
+    sm = torch.cuda.get_device_capability()
+    if dim == 128:
+        if sm not in ((7, 5), (8, 0)):
+            pytest.skip("requires SM75 or SM80 split decode")
+    elif sm != (7, 5) or "GTX 16" not in torch.cuda.get_device_name():
+        pytest.skip("requires GTX 16-series short attention")
+
+    q = torch.zeros(1, 8, rows, dim, device="cuda", dtype=torch.float16)
+    k = q.new_zeros(1, 8, keys, dim)
+    v = torch.ones_like(k)
+    # Only the largest weight in each tile survives rounding to a byte.
+    # Including the others in the denominator alone would shrink V by ~20%.
+    q[..., 0] = 1
+    k[..., ::128, 0] = 6.25
+    packed = ck.prequantize_int8_attention(q, k, v, scale=1.0)
+    actual = ck.int8_attention_from_prequantized(packed)
+    torch.testing.assert_close(actual, torch.ones_like(actual), rtol=0, atol=0.001)
+    assert torch.equal(actual, ck.int8_attention(q, k, v, scale=1.0))
+
+
+@requires_int8_attention
 @pytest.mark.parametrize(("rows", "dim"), [(256, 128), (65, 256)])
 def test_turing_dense_preserves_small_probabilities(rows, dim):
     if torch.cuda.get_device_capability() != (7, 5):
