@@ -329,3 +329,43 @@ class TestGatedDeltaFusedLimits:
         with pytest.raises(RuntimeError):
             ck.gated_delta_decode_fused(conv_out, x, w, w, torch.zeros(HV, device="cuda"), -torch.ones(HV, device="cuda"),
                                         state, KEY_DIM, HK, SCALE, z, norm_w, EPS)
+
+
+@pytest.mark.skipif(not ck.gated_delta_rule_is_available(), reason="gated_delta_rule kernel unavailable")
+class TestGatedDeltaRule:
+    @pytest.mark.parametrize("seq", [1, 10, 28, 64, 130])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    @pytest.mark.parametrize("gqa", [False, True])
+    @pytest.mark.parametrize("with_init", [False, True])
+    def test_matches_reference(self, seq, dtype, gqa, with_init, seed):
+        hk = HK if gqa else HV
+        q = torch.randn(B, seq, hk, DK, device="cuda", dtype=dtype)
+        k = torch.randn(B, seq, hk, DK, device="cuda", dtype=dtype)
+        v = torch.randn(B, seq, HV, DV, device="cuda", dtype=dtype)
+        g = -torch.rand(B, seq, HV, device="cuda", dtype=torch.float32) * 0.5
+        beta = torch.rand(B, seq, HV, device="cuda", dtype=dtype)
+        init = torch.randn(B, HV, DK, DV, device="cuda", dtype=torch.float32) * 0.1 if with_init else None
+
+        ref_out, ref_state = gated_delta_module._gated_delta_rule_torch(
+            q, k, v, g, beta, initial_state=init, output_final_state=True
+        )
+        got_out, got_state = ck.gated_delta_rule(
+            q, k, v, g, beta, initial_state=init, output_final_state=True
+        )
+        torch.cuda.synchronize()
+
+        tol = 1e-4 if dtype == torch.float32 else 1.5e-2
+        assert got_out.dtype == dtype
+        assert got_state is not None and got_state.dtype == torch.float32
+        assert rel_err(got_out.float(), ref_out.float()) < tol
+        assert rel_err(got_state, ref_state) < tol
+
+    def test_no_final_state_returns_none(self, seed):
+        q = torch.randn(1, 28, HK, DK, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(1, 28, HK, DK, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn(1, 28, HV, DV, device="cuda", dtype=torch.bfloat16)
+        g = -torch.rand(1, 28, HV, device="cuda", dtype=torch.float32) * 0.5
+        beta = torch.rand(1, 28, HV, device="cuda", dtype=torch.bfloat16)
+        out, st = ck.gated_delta_rule(q, k, v, g, beta, output_final_state=False)
+        assert out.shape == (1, 28, HV, DV)
+        assert st is None

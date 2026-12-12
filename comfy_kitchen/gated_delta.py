@@ -351,6 +351,97 @@ def gated_delta_decode_fused(
     return out
 
 
+def rule_is_available(device: torch.device | int | None = None, key_head_dim: int = 128, value_head_dim: int = 128) -> bool:
+    """Return whether the native general-length GatedDeltaNet recurrent kernel can run here."""
+    if not torch.cuda.is_available():
+        return False
+    if device is not None and torch.device(device).type != "cuda":
+        return False
+    if _hip_backend is not None:
+        return _hip_backend.gated_delta_rule_is_available(key_head_dim, value_head_dim)
+    return False
+
+
+def _gated_delta_rule_torch(query, key, value, g, beta, initial_state=None, output_final_state=False):
+    initial_dtype = query.dtype
+    batch, seq, num_key_heads, key_dim = query.shape
+    num_value_heads, value_dim = value.shape[2], value.shape[3]
+    q = torch.nn.functional.normalize(query.float(), dim=-1) * (key_dim ** -0.5)
+    k = torch.nn.functional.normalize(key.float(), dim=-1)
+    if num_value_heads != num_key_heads:
+        rep = num_value_heads // num_key_heads
+        q = q.repeat_interleave(rep, dim=2)
+        k = k.repeat_interleave(rep, dim=2)
+    v = value.float()
+    decay = g.float().exp()
+    b = beta.float()
+    state = (
+        torch.zeros((batch, num_value_heads, key_dim, value_dim), dtype=torch.float32, device=query.device)
+        if initial_state is None
+        else initial_state.float().clone()
+    )
+    outs = []
+    for t in range(seq):
+        state = state * decay[:, t, :, None, None]
+        kv_mem = torch.einsum("bhk,bhkv->bhv", k[:, t], state)
+        delta = (v[:, t] - kv_mem) * b[:, t, :, None]
+        state = state + torch.einsum("bhk,bhv->bhkv", k[:, t], delta)
+        outs.append(torch.einsum("bhk,bhkv->bhv", q[:, t], state))
+    out = torch.stack(outs, dim=1).to(initial_dtype)
+    return out, (state if output_final_state else None)
+
+
+def gated_delta_rule(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """General-length GatedDeltaNet recurrence over ``query/key [B, S, Hk, DK]``,
+    ``value [B, S, Hv, DV]``, ``g [B, S, Hv]`` (log decay) and ``beta [B, S, Hv]``.
+
+    Normalizes ``query`` and ``key`` along the head dimension (scaling ``query`` by
+    ``DK**-0.5``), updates the fp32 recurrent state ``[B, Hv, DK, DV]``, and returns
+    ``(out, final_state_or_None)`` with ``out`` in ``query.dtype``.
+    """
+    batch, seq, num_key_heads, key_dim = query.shape
+    num_value_heads, value_dim = value.shape[2], value.shape[3]
+    if (
+        seq == 0
+        or num_value_heads % num_key_heads != 0
+        or query.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+        or key.dtype != query.dtype
+        or value.dtype != query.dtype
+        or not rule_is_available(query.device, key_dim, value_dim)
+    ):
+        return _gated_delta_rule_torch(query, key, value, g, beta, initial_state, output_final_state)
+
+    out = torch.empty((batch, seq, num_value_heads, value_dim), dtype=query.dtype, device=query.device)
+    init = None if initial_state is None else initial_state.to(device=query.device, dtype=torch.float32).contiguous()
+    final_state = (
+        torch.empty((batch, num_value_heads, key_dim, value_dim), dtype=torch.float32, device=query.device)
+        if output_final_state
+        else None
+    )
+    ok = _hip_backend.gated_delta_rule(
+        query.contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        g.to(device=query.device, dtype=torch.float32).contiguous(),
+        beta.to(device=query.device, dtype=torch.float32).contiguous(),
+        init,
+        out,
+        final_state,
+        key_dim ** -0.5,
+    )
+    if not ok:
+        return _gated_delta_rule_torch(query, key, value, g, beta, initial_state, output_final_state)
+    return out, final_state
+
+
 def deltanet_conv_step(
     proj: torch.Tensor,
     conv_state: torch.Tensor,
