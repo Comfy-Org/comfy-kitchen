@@ -417,6 +417,8 @@ bool launch_cutlass_int8_dequant_config(
     const float* x = static_cast<const float*>(xs);
     const float* w = static_cast<const float*>(ws);
     switch (out_dtype_code) {
+        case 1: return dispatch_fused_config<cutlass::half_t>(
+            a, b, x, w, static_cast<cutlass::half_t*>(D), M, N, K, config, stream);
         case 2: return dispatch_fused_config<cutlass::bfloat16_t>(
             a, b, x, w, static_cast<cutlass::bfloat16_t*>(D), M, N, K, config, stream);
         default: return false;

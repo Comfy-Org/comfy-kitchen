@@ -1130,3 +1130,50 @@ def test_convrot_bf16_fast_path_matches_existing_kernel(rows, offset):
     expected_q, expected_scale = cuda.quantize_int8_rowwise_convrot64(reference, 256)
     assert torch.equal(q, expected_q)
     assert torch.equal(scale.view(torch.int32), expected_scale.view(torch.int32))
+
+@requires_cuda_backend
+@pytest.mark.parametrize("dtype,code", [(torch.float16, 1), (torch.bfloat16, 2)])
+@torch.inference_mode()
+def test_explicit_int8_config_output_dtype(dtype, code):
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires SM80 or later")
+    from comfy_kitchen.backends import cuda as backend
+
+    c, wrap = backend._C, backend._wrap_for_dlpack
+    m, n, k = 2051, 512, 256
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        a = torch.randint(-127, 128, (m, k), dtype=torch.int8, device="cuda")
+        b = torch.randint(-127, 128, (n, k), dtype=torch.int8, device="cuda")
+        xs = torch.rand(m, 1, device="cuda") * 0.01
+        ws = torch.rand(n, device="cuda") * 0.01
+        ref = torch.empty((m, n), dtype=dtype, device="cuda")
+        out = torch.empty_like(ref)
+        empty = backend._empty_cuda_tensor(a.device, dtype)
+        assert c.cutlass_int8_dequant(
+            wrap(a), wrap(b), wrap(xs), wrap(ws), wrap(empty), wrap(ref), code, stream.cuda_stream
+        )
+        for config in (0, 1, 12, 13):
+            assert c.cutlass_int8_dequant_config(
+                wrap(a), wrap(b), wrap(xs), wrap(ws), wrap(out), code, config, stream.cuda_stream
+            )
+            assert torch.equal(out, ref)
+        assert not c.cutlass_int8_dequant_config(
+            wrap(a), wrap(b), wrap(xs), wrap(ws), wrap(out), code, -1, stream.cuda_stream
+        )
+    stream.synchronize()
+
+
+@requires_cuda_backend
+@pytest.mark.parametrize("dtype,code", [(torch.bfloat16, 1), (torch.float16, 2)])
+def test_config_rejects_mismatched_output_before_write(dtype, code):
+    a = torch.ones((128, 128), device="cuda", dtype=torch.int8)
+    scales = torch.ones(128, device="cuda")
+    d = torch.full((128, 128), -1, device="cuda", dtype=dtype)
+    wrap = cuda._wrap_for_dlpack
+    stream = torch.cuda.current_stream().cuda_stream
+    for call, extra in ((cuda._C.cutlass_int8_dequant_config, ()),
+                        (cuda._C.benchmark_cutlass_int8_dequant_config, (1,))):
+        with pytest.raises(RuntimeError, match="output dtype does not match"):
+            call(wrap(a), wrap(a), wrap(scales), wrap(scales), wrap(d), code, 0, *extra, stream)
+        assert (d == -1).all()

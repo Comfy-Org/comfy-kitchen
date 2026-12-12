@@ -13,9 +13,10 @@
 #else
 #include "utils.cuh"
 #include "dtype_dispatch.cuh"
-#include "input_act_codes.h"
 #include <cooperative_groups.h>
 #endif
+
+#include "input_act_codes.h"
 
 #include <algorithm>
 #include <cmath>
@@ -28,7 +29,8 @@
 
 #ifdef COMFY_HAVE_CONVROT_BF16
 namespace comfy {
-bool try_quantize_int8_convrot_fast(const void *, void *, float *, int64_t, int, int, cudaStream_t);
+bool try_quantize_int8_convrot_fast(const void *, void *, float *, int64_t, int, int, cudaStream_t,
+                                   const void *other = nullptr, const uint16_t *lut = nullptr, int act = kActNone);
 }
 #endif
 
@@ -376,7 +378,8 @@ __device__ __forceinline__ unsigned convrot_numerator(float2 a) {
 // the converter supplies rounding and upper saturation without scalar CVTs.
 template <bool BFloat>
 __device__ __forceinline__ unsigned convrot_encode_int8x4(unsigned n0, unsigned n1, float inv) {
-#if __CUDA_ARCH__ >= 1000
+// The packed S2F6 conversion was introduced in PTX ISA 9.1 (CUDA 13.1).
+#if __CUDA_ARCH__ >= 1000 && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 1))
     if constexpr (BFloat) {
         unsigned r;
         asm("{ .reg .b32 q01,q23,lo; .reg .b16 out01,out23,sf; .reg .f32 "
@@ -460,17 +463,35 @@ template <int Stride> __device__ __forceinline__ void convrot_h4_stage(float (&v
         v[i] = next[i];
 }
 // The loader supplies one row in the same shared-memory layout on every GPU.
-template <bool BFloat>
-__device__ __forceinline__ void convrot_read_row(const float *shared, float (&v)[64], int t) {
+template <bool BFloat, int Act = kActNone>
+__device__ __forceinline__ void convrot_read_row(const float *shared, float (&v)[64], int t,
+                                                const uint16_t *other = nullptr, const uint16_t *lut = nullptr) {
+    using Input = std::conditional_t<BFloat, nv_bfloat16, half>;
 #pragma unroll
     for (int chunk = 0; chunk < 8; chunk++) {
         int logical = t * 64 + chunk * 8, physical = logical ^ (((logical >> 6) & 7) << 3);
         auto raw =
             *reinterpret_cast<const uint4 *>(reinterpret_cast<const uint16_t *>(shared) + physical);
         unsigned words[4] = {raw.x, raw.y, raw.z, raw.w};
+        uint4 raw_other;
+        if constexpr (Act != kActNone)
+            raw_other = *reinterpret_cast<const uint4 *>(other + physical);
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             auto a = convrot_decode<BFloat>(words[j]);
+            if constexpr (Act != kActNone) {
+                unsigned other_words[4] = {raw_other.x, raw_other.y, raw_other.z, raw_other.w};
+                unsigned gate = Act == kActSwiGLU ? words[j] : other_words[j];
+                unsigned rounded = unsigned(lut[gate & 0xffff]) | (unsigned(lut[gate >> 16]) << 16);
+                auto activation = convrot_decode<BFloat>(rounded);
+                auto value = Act == kActSwiGLU ? convrot_decode<BFloat>(other_words[j]) : a;
+                const auto multiply = [](float lhs, float rhs) {
+                    float product;
+                    asm("mul.rn.f32 %0, %1, %2;" : "=f"(product) : "f"(lhs), "f"(rhs));
+                    return to_float(from_float<Input>(product));
+                };
+                a = {multiply(activation.x, value.x), multiply(activation.y, value.y)};
+            }
             v[chunk * 8 + j * 2] = a.x;
             v[chunk * 8 + j * 2 + 1] = a.y;
         }
@@ -670,6 +691,40 @@ __global__ __launch_bounds__(256) void quantize_convrot_runtime(
     __syncthreads();
     convrot_rotate_quantize_row<BFloat>(v, shared, peaks, q, scales, t, row, columns);
 }
+template <bool BFloat, int Act>
+__global__ __launch_bounds__(256) void quantize_gated_convrot_runtime(
+    const __grid_constant__ CUtensorMap input, const __grid_constant__ CUtensorMap other,
+    const uint16_t *__restrict__ lut, int8_t *__restrict__ q, float *__restrict__ scales, int columns) {
+#if __CUDA_ARCH__ >= 900
+    // Reuse the rotation workspace for both packed 16-bit input tiles.
+    extern __shared__ __align__(1024) float shared[];
+    __shared__ float peaks[8];
+    __shared__ __align__(8) uint64_t barrier;
+    const int t = threadIdx.x, row = blockIdx.x;
+    const int bytes = blockDim.x * 64 * sizeof(uint16_t);
+    const unsigned sm = unsigned(__cvta_generic_to_shared(shared));
+    const unsigned bar = unsigned(__cvta_generic_to_shared(&barrier));
+    if (t == 0) {
+        asm volatile("mbarrier.init.shared.b64 [%0],1; fence.mbarrier_init.release.cluster; "
+                     "fence.proxy.async.shared::cta;" ::"r"(bar) : "memory");
+        asm volatile("mbarrier.arrive.expect_tx.shared.b64 _,[%0],%1;" ::"r"(bar), "r"(2 * bytes) : "memory");
+    }
+    __syncthreads();
+    if (t == 0) {
+        asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes "
+                     "[%0],[%1,{0,0,%2}],[%3];" ::"r"(sm), "l"(&input), "r"(row), "r"(bar) : "memory");
+        asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes "
+                     "[%0],[%1,{0,0,%2}],[%3];" ::"r"(sm + bytes), "l"(&other), "r"(row), "r"(bar) : "memory");
+    }
+    asm volatile("{ .reg .pred p; wait_loop: mbarrier.try_wait.parity.shared.b64 p,[%0],0; @!p bra wait_loop; }" ::"r"(bar) : "memory");
+    __syncthreads();
+    float v[64];
+    convrot_read_row<BFloat, Act>(shared, v, t, reinterpret_cast<const uint16_t *>(shared) + bytes / 2, lut);
+    __syncthreads();
+    convrot_rotate_quantize_row<BFloat>(v, shared, peaks, q, scales, t, row, columns);
+#endif
+}
+
 #else
 
 template<typename InputType, int BLOCK_THREADS, bool STOCHASTIC>
@@ -2065,10 +2120,12 @@ static bool convrot_has_image(int cc) {
 }
 
 bool try_quantize_int8_convrot_fast(const void *input, void *output, float *scales,
-                                    int64_t rows, int columns, int dtype, cudaStream_t stream) {
+                                    int64_t rows, int columns, int dtype, cudaStream_t stream,
+                                    const void *other, const uint16_t *lut, int act) {
     if ((dtype != 1 && dtype != 2) || columns < 3072 || columns > 16384 || columns % 256 ||
         rows <= 8 || rows > std::numeric_limits<int>::max() ||
-        reinterpret_cast<uintptr_t>(input) % 16 || reinterpret_cast<uintptr_t>(output) % 16)
+        reinterpret_cast<uintptr_t>(input) % 16 || reinterpret_cast<uintptr_t>(output) % 16 ||
+        reinterpret_cast<uintptr_t>(other) % 16)
         return false;
     int device, major, minor;
     if (cudaGetDevice(&device) != cudaSuccess ||
@@ -2078,10 +2135,10 @@ bool try_quantize_int8_convrot_fast(const void *input, void *output, float *scal
             cudaSuccess)
         throw std::runtime_error("ConvRot: cannot query the current CUDA device");
     int cc = major * 10 + minor;
-    if (cc < 86 || !convrot_has_image(cc) || (cc < 90 && columns > 8192))
+    if (cc < 86 || !convrot_has_image(cc) || (cc < 90 && (columns > 8192 || other)))
         return false;
     const int threads = ((columns / 64 + 31) / 32) * 32;
-    CUtensorMap map{};
+    CUtensorMap map{}, other_map{};
     if (cc >= 90) {
         // Resolve once, without adding a libcuda dependency. Encoding is host-only
         // and uses the current call's pointer and dimensions, including in capture.
@@ -2102,18 +2159,39 @@ bool try_quantize_int8_convrot_fast(const void *input, void *output, float *scal
         uint64_t dimensions[] = {64, uint64_t(columns / 64), static_cast<uint64_t>(rows)};
         uint64_t strides[] = {128, uint64_t(columns) * 2};
         uint32_t box[] = {64, uint32_t(threads), 1}, element_strides[] = {1, 1, 1};
-        CUresult result = encode(&map, dtype == 2 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 :
-                                 CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, const_cast<void *>(input),
-                                 dimensions, strides, box, element_strides,
-                                 CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-                                 CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-        if (result != CUDA_SUCCESS) {
-            throw std::runtime_error("ConvRot: tensor-map encoding failed (" +
-                                     std::to_string(static_cast<int>(result)) + ")");
-        }
+        const auto encode_row = [&](CUtensorMap &target, const void *pointer) {
+            CUresult result = encode(&target, dtype == 2 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 :
+                                     CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, const_cast<void *>(pointer),
+                                     dimensions, strides, box, element_strides,
+                                     CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+                                     CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            if (result != CUDA_SUCCESS) {
+                throw std::runtime_error("ConvRot: tensor-map encoding failed (" +
+                                         std::to_string(static_cast<int>(result)) + ")");
+            }
+        };
+        encode_row(map, input);
+        if (other)
+            encode_row(other_map, other);
     }
 
-    if (dtype == 2 && columns == 4096) {
+    if (other) {
+        const int shared_bytes = threads * 64 * sizeof(float);
+        const auto launch = [&](auto kernel) {
+            // Static peaks and barrier also consume shared memory at K=12288.
+            if (shared_bytes >= 49152 && cudaFuncSetAttribute(kernel,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes) != cudaSuccess)
+                throw std::runtime_error("ConvRot: cannot opt in to shared memory for wide gated rows");
+            kernel<<<rows, threads, shared_bytes, stream>>>(
+                map, other_map, lut, static_cast<int8_t *>(output), scales, columns);
+        };
+        if (act == kActSwiGLU)
+            dtype == 2 ? launch(quantize_gated_convrot_runtime<true, kActSwiGLU>)
+                       : launch(quantize_gated_convrot_runtime<false, kActSwiGLU>);
+        else
+            dtype == 2 ? launch(quantize_gated_convrot_runtime<true, kActSigmoidGate>)
+                       : launch(quantize_gated_convrot_runtime<false, kActSigmoidGate>);
+    } else if (dtype == 2 && columns == 4096) {
         quantize_int8_rowwise_convrot_bf16_kernel<<<static_cast<unsigned int>(rows), 64, 0, stream>>>(
             map, static_cast<int8_t *>(output), scales, static_cast<const nv_bfloat16 *>(input));
     } else if (dtype == 2) {
@@ -2142,6 +2220,17 @@ bool try_quantize_int8_convrot_fast(const void *input, void *output, float *scal
 
 #ifndef COMFY_BUILD_CONVROT_FAST
 extern "C" {
+
+bool launch_quantize_int8_gated_convrot(
+    const void *input, const void *other, const uint16_t *lut, int8_t *output, float *scales,
+    int64_t rows, int columns, int dtype, int act, cudaStream_t stream)
+{
+#ifdef COMFY_HAVE_CONVROT_BF16
+    return comfy::try_quantize_int8_convrot_fast(input, output, scales, rows, columns, dtype, stream, other, lut, act);
+#else
+    return false;
+#endif
+}
 
 void launch_quantize_int8_rowwise_kernel(
     const void* input,

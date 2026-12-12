@@ -242,6 +242,49 @@ dq = qt.dequantize()
 ```
 
 
+### Shared ConvRot projections
+
+Under inference mode, call `TensorWiseINT8Layout.linear_shared_input(x, weights)`
+for a tuple of bias-free INT8 ConvRot linears that consume one unchanged
+contiguous FP16 or BF16 CUDA tensor. Keep all weights resident on that device
+for the call. The method checks the whole group before quantizing. It returns
+a tuple of separate outputs in weight order, or `NotImplemented` for standard
+per-layer dispatch. It honors backend selection and excludes tiled/transposed
+weights, small row counts, graph capture, autocast and other rotation sizes.
+The row codes and FP32 scales live only for that call. Each GEMM retains its
+own shape, weight scale, output dtype and backend epilogue.
+
+`python samples/benchmark_shared_convrot.py --rows 74224` checks output
+equality and reports first calls, interleaved warm wall and CUDA-event
+samples and memory peaks. Rows include all text and image tokens. Large
+shapes require substantial free memory, especially for the initial paired
+comparison. This measures the layout API in isolation. Validate the consuming
+model separately, including hooks, weight patches, and actual residency.
+
+For separate-input SwiGLU and sigmoid gates, the CUDA layout also exposes
+`TensorWiseINT8Layout.prepare_gated_linear(x, other, weight, transform)`.
+Use `"swiglu"` for `silu(x) * other` or `"sigmoid_gate"` for
+`x * sigmoid(other)`. It preserves both input-dtype roundings before the
+ConvRot transform. It returns a callable for the existing GEMM path, or
+`NotImplemented` when the large-row TMA quantizer cannot run. Keep the
+weight resident and invoke the callable on the preparing stream before
+releasing the weight. The callable does not retain either FP input.
+
+### Fused INT8 GEMM configuration sweep
+
+`python samples/benchmark_int8_configs.py` measures the current bias-free
+CUTLASS INT8 GEMM configurations with FP16 output on representative Krea 2
+projection shapes. The row counts include conditioning and reference tokens;
+override them with `--rows` for another workload. `--dtype bfloat16` selects
+the corresponding BF16 kernels. The sweep checks an independent sampled
+integer reference, rejects configurations whose full output differs from
+automatic dispatch, then reports randomized interleaved CUDA-event samples
+as JSON lines. The default cache-perturbation buffer is 256 MiB; use
+`--cache-scrub-mib 0` for repeated-operand timings. Neither mode reproduces
+the complete model's cache behavior. Close other GPU workloads before
+running; the largest cases require several GiB of free VRAM. This benchmark
+does not change production dispatch or establish model output quality.
+
 ## Installation
 
 ### From PyPI
