@@ -286,6 +286,24 @@ def test_convrot_int8_quant_is_row_independent(hip, input_act, k):
 
 
 @needs_wmma
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("k", [2560, 3072, 5376, 8192])
+def test_convrot_int8_rms_norm_quant_is_row_independent(hip, dtype, k):
+    # The fused RMSNorm producer reduces each row's sum across the block, so its
+    # block width must not change with M.
+    skip_unless_gfx12_wmma()
+    torch.manual_seed(415)
+    x = (torch.randn(1153, k, device=DEV) *
+         torch.logspace(-3, 3, k, device=DEV)).to(dtype)
+    weight = (torch.rand(k, device=DEV) + 0.5).to(dtype)
+    q, scale = hip._rotate_quant_int8(x, 256, "rms_norm", act_weight=weight, act_eps=1e-6)
+    q_short, scale_short = hip._rotate_quant_int8(
+        x[:1023].contiguous(), 256, "rms_norm", act_weight=weight, act_eps=1e-6)
+    assert torch.equal(q[:1023], q_short)
+    assert torch.equal(scale[:1023], scale_short)
+
+
+@needs_wmma
 def test_gfx12_modulated_qkv_is_exact(hip):
     skip_unless_gfx12_wmma()
 

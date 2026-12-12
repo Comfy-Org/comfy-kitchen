@@ -86,7 +86,10 @@ inline int convrot_max_k(int in_dtype, int block_threads = 256) {
     return static_cast<int>((static_cast<size_t>(lds) - static_lds) / element_size);
 }
 
-inline int convrot_quant_fused_block_threads(int M, int K) {
+// tuned_widths=false keeps the generic widths. The RMSNorm producer needs them: its
+// row sum is reduced across the block, so an M-dependent width would make a row's
+// result depend on the batch.
+inline int convrot_quant_fused_block_threads(int M, int K, bool tuned_widths = true) {
     if (M == 1) {
         return 512;
     }
@@ -95,7 +98,7 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
     }
     // RDNA4 MOSS-Image widths (attention/FFN-in 3072, SiTU FFN-down 8192): with many
     // rows, narrower blocks keep more rows resident per CU. Short M keeps the wide block.
-    if (M >= 1024) {
+    if (tuned_widths && M >= 1024) {
         if (K == 3072) return 128;
         if (K == 8192) return 256;
     }
@@ -110,9 +113,11 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
         return 640;
     }
     // RDNA4 H3 tuned fused ConvRot widths.
-    if (K == 5376) return 192;
-    if (K == 7168) return 384;
-    if (K == 14336) return 640;
+    if (tuned_widths) {
+        if (K == 5376) return 192;
+        if (K == 7168) return 384;
+        if (K == 14336) return 640;
+    }
     return 1024;
 }
 
@@ -151,8 +156,9 @@ inline bool convrot_fused_lds_fits(int K, int block_threads, int in_dtype) {
 }
 
 // Heuristic block first, then narrower blocks before global spill. Returns 0 to spill.
-inline int convrot_pick_fused_block_threads(int M, int K, int in_dtype) {
-    const int preferred = convrot_quant_fused_block_threads(M, K);
+inline int convrot_pick_fused_block_threads(int M, int K, int in_dtype,
+                                            bool tuned_widths = true) {
+    const int preferred = convrot_quant_fused_block_threads(M, K, tuned_widths);
     if (convrot_fused_lds_fits(K, preferred, in_dtype)) {
         return preferred;
     }
@@ -893,7 +899,14 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
         }
         // S=1, S=4 and S=16 stay in registers.
         float a0, a1, a2, a3;
-        convrot_h4_ordered<ACT, true>(xv0, xv1, xv2, xv3, a0, a1, a2, a3);
+        if constexpr (ACT == kActRmsNorm) {
+            a0 = 0.5f * (xv0 + xv1 + xv2 - xv3);
+            a1 = 0.5f * (xv0 + xv1 - xv2 + xv3);
+            a2 = 0.5f * (xv0 - xv1 + xv2 + xv3);
+            a3 = 0.5f * (-xv0 + xv1 + xv2 + xv3);
+        } else {
+            convrot_h4_ordered<ACT, true>(xv0, xv1, xv2, xv3, a0, a1, a2, a3);
+        }
 
         // 4x4 register transpose inside each 4-lane subgroup.
         //
@@ -1779,7 +1792,7 @@ inline void launch_convrot_quant_rms_norm(
     if (act_weight == nullptr) {
         throw std::runtime_error("convrot: rms_norm activation requires a weight");
     }
-    const int block_threads = convrot_pick_fused_block_threads(M, K, in_dtype);
+    const int block_threads = convrot_pick_fused_block_threads(M, K, in_dtype, /*tuned_widths=*/false);
     bool launched = false;
     if (block_threads > 0) {
         dispatch_convrot_row_type(
