@@ -337,7 +337,7 @@ class TestGatedDeltaRule:
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
     @pytest.mark.parametrize("gqa", [False, True])
     @pytest.mark.parametrize("with_init", [False, True])
-    def test_matches_reference(self, seq, dtype, gqa, with_init, seed):
+    def test_matches_reference(self, seq, dtype, gqa, with_init, seed, monkeypatch):
         hk = HK if gqa else HV
         q = torch.randn(B, seq, hk, DK, device="cuda", dtype=dtype)
         k = torch.randn(B, seq, hk, DK, device="cuda", dtype=dtype)
@@ -349,6 +349,11 @@ class TestGatedDeltaRule:
         ref_out, ref_state = gated_delta_module._gated_delta_rule_torch(
             q, k, v, g, beta, initial_state=init, output_final_state=True
         )
+
+        def _forbid_fallback(*args, **kwargs):
+            raise AssertionError("gated_delta_rule unexpectedly fell back to torch")
+
+        monkeypatch.setattr(gated_delta_module, "_gated_delta_rule_torch", _forbid_fallback)
         got_out, got_state = ck.gated_delta_rule(
             q, k, v, g, beta, initial_state=init, output_final_state=True
         )
@@ -360,12 +365,30 @@ class TestGatedDeltaRule:
         assert rel_err(got_out.float(), ref_out.float()) < tol
         assert rel_err(got_state, ref_state) < tol
 
-    def test_no_final_state_returns_none(self, seed):
+    def test_no_final_state_returns_none(self, seed, monkeypatch):
         q = torch.randn(1, 28, HK, DK, device="cuda", dtype=torch.bfloat16)
         k = torch.randn(1, 28, HK, DK, device="cuda", dtype=torch.bfloat16)
         v = torch.randn(1, 28, HV, DV, device="cuda", dtype=torch.bfloat16)
         g = -torch.rand(1, 28, HV, device="cuda", dtype=torch.float32) * 0.5
         beta = torch.rand(1, 28, HV, device="cuda", dtype=torch.bfloat16)
+
+        def _forbid_fallback(*args, **kwargs):
+            raise AssertionError("gated_delta_rule unexpectedly fell back to torch")
+
+        monkeypatch.setattr(gated_delta_module, "_gated_delta_rule_torch", _forbid_fallback)
         out, st = ck.gated_delta_rule(q, k, v, g, beta, output_final_state=False)
         assert out.shape == (1, 28, HV, DV)
         assert st is None
+
+    def test_mixed_device_rejected_without_launch(self, seed):
+        q = torch.randn(1, 8, HK, DK, device="cuda", dtype=torch.bfloat16)
+        k_cpu = torch.randn(1, 8, HK, DK, device="cpu", dtype=torch.bfloat16)
+        v = torch.randn(1, 8, HV, DV, device="cuda", dtype=torch.bfloat16)
+        g = -torch.rand(1, 8, HV, device="cuda", dtype=torch.float32) * 0.5
+        beta = torch.rand(1, 8, HV, device="cuda", dtype=torch.bfloat16)
+        out = torch.empty(1, 8, HV, DV, device="cuda", dtype=torch.bfloat16)
+        assert gated_delta_module._hip_backend.gated_delta_rule(
+            q, k_cpu, v, g, beta.float(), None, out, None, DK ** -0.5
+        ) is False
+        with pytest.raises(RuntimeError):
+            ck.gated_delta_rule(q, k_cpu, v, g, beta)

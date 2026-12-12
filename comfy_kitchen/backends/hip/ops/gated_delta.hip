@@ -907,7 +907,8 @@ __global__ __launch_bounds__(128) void gated_delta_rule_kernel(
     constexpr int DK = kDeltaKeyDim;
     __shared__ float sq[DK];
     __shared__ float sk[DK];
-    __shared__ float red[4][32];
+    __shared__ float red_p[4][32];
+    __shared__ float red_y[4][32];
     __shared__ float wq[4];
     __shared__ float wk[4];
 
@@ -972,10 +973,10 @@ __global__ __launch_bounds__(128) void gated_delta_rule_kernel(
             st[i] *= decay;
             pred = fmaf(st[i], sk[k_base + i], pred);
         }
-        red[kg][lane] = pred;
+        red_p[kg][lane] = pred;
         __syncthreads();
 
-        const float tot_pred = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+        const float tot_pred = red_p[0][lane] + red_p[1][lane] + red_p[2][lane] + red_p[3][lane];
         const float upd = (vv - tot_pred) * beta;
 
         float y = 0.0f;
@@ -984,11 +985,11 @@ __global__ __launch_bounds__(128) void gated_delta_rule_kernel(
             st[i] = fmaf(sk[k_base + i], upd, st[i]);
             y = fmaf(st[i], sq[k_base + i], y);
         }
-        red[kg][lane] = y;
+        red_y[kg][lane] = y;
         __syncthreads();
 
         if (kg == 0) {
-            const float tot_y = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+            const float tot_y = red_y[0][lane] + red_y[1][lane] + red_y[2][lane] + red_y[3][lane];
             rope_store<T>(out, v_off + v_idx, tot_y);
         }
         __syncthreads();

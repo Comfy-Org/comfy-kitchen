@@ -4345,6 +4345,16 @@ def gated_delta_rule(
     scale: float,
 ) -> bool:
     """General-length GatedDeltaNet recurrence into ``out`` (and optional ``final_state``)."""
+    dev = query.device
+    if dev.type != "cuda":
+        return False
+    for t in (key, value, g_log, beta, out):
+        if t.device != dev:
+            return False
+    if initial_state is not None and initial_state.device != dev:
+        return False
+    if final_state is not None and final_state.device != dev:
+        return False
     batch, seq, num_key_heads, key_head_dim = query.shape
     num_value_heads, value_head_dim = value.shape[2], value.shape[3]
     return _C.gated_delta_rule(

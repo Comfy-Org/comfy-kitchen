@@ -415,6 +415,8 @@ def gated_delta_rule(
         or query.dtype not in (torch.float32, torch.float16, torch.bfloat16)
         or key.dtype != query.dtype
         or value.dtype != query.dtype
+        or key.device != query.device
+        or value.device != query.device
         or not rule_is_available(query.device, key_dim, value_dim)
     ):
         return _gated_delta_rule_torch(query, key, value, g, beta, initial_state, output_final_state)
