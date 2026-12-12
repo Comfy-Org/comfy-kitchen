@@ -203,6 +203,53 @@ def test_memmove_uses_the_native_kernel_only_with_the_full_hip_extension(monkeyp
         assert not native_calls
         assert torch.equal(dst.data, src)
 
+
+@pytest.mark.parametrize("has_tiled_op", [False, True])
+def test_int8_optimize_for_gemm_requires_tiled_weight_capability(monkeypatch, has_tiled_op):
+    """Geometry-only registration (e.g. mixed RDNA + CDNA) must not tile INT8 weights."""
+    from types import SimpleNamespace
+
+    from comfy_kitchen.tensor import int8 as int8_mod
+
+    class _FakeCudaQData:
+        ndim = 2
+        shape = (256, 128)
+        is_cuda = True
+        device = torch.device("cuda")
+
+        def numel(self):
+            return 256 * 128
+
+        def is_contiguous(self):
+            return True
+
+    wmma_checks = []
+    monkeypatch.setattr(torch.version, "hip", "7.2", raising=False)
+    monkeypatch.setattr(int8_mod.registry, "is_available", lambda name: name == "hip")
+    monkeypatch.setattr(
+        int8_mod.registry,
+        "get_constraints",
+        lambda backend, func: object() if (backend == "hip" and func == "int8_linear_tiled_weight" and has_tiled_op) else None,
+    )
+    monkeypatch.setattr(
+        hip_backend,
+        "_has_nonduplicated_wmma",
+        lambda dev: (wmma_checks.append(dev), False)[1],
+    )
+
+    params = int8_mod.TensorWiseINT8Layout.Params(
+        scale=torch.ones(256, dtype=torch.float32),
+        orig_dtype=torch.bfloat16,
+        orig_shape=(256, 128),
+        is_weight=True,
+    )
+    weight = SimpleNamespace(_qdata=_FakeCudaQData(), _params=params)
+    storage = torch.empty(256 * 128, dtype=torch.uint8)
+
+    result = int8_mod.TensorWiseINT8Layout.optimize_for_gemm(weight, storage)
+    assert result is weight
+    assert bool(wmma_checks) is has_tiled_op
+
 def test_cdna_registers_only_the_geometry_ops(monkeypatch):
     calls = {}
 
