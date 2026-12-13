@@ -41,7 +41,7 @@ backend = _fused_backend()
 pytestmark = pytest.mark.skipif(
     backend is None, reason="a compiled CUDA or HIP backend with sol_attn is required"
 )
-_other_widths = pytest.mark.skipif(backend is not cuda_backend, reason="the other head widths are CUDA only")
+_other_widths = pytest.mark.skipif(backend is None, reason="a compiled CUDA or HIP backend is required")
 
 
 def _wrap(t):
@@ -51,7 +51,7 @@ def _wrap(t):
 
 
 HD = 128
-WIDTHS = cuda_backend.SOL_ATTN_HEAD_DIMS   # what the CUDA extension is built for; () without it
+WIDTHS = backend.SOL_ATTN_HEAD_DIMS if backend else ()   # what the extension is built for
 OTHER_WIDTHS = [d for d in WIDTHS if d != HD]
 
 
@@ -256,7 +256,7 @@ def test_head_dim_constraint():
     with pytest.raises(NoCapableBackendError, match="head_dim must be"):
         ck.sol_attn(q, k, v, tau=1.4)
     dev = torch.device("cuda")
-    built = WIDTHS if backend is cuda_backend else (HD,)
+    built = WIDTHS
     assert HD in built
     for d in (64, 80, 96, 128, 256):
         assert ck.sol_attn_is_available(dev, head_dim=d) == (d in built)
@@ -275,13 +275,13 @@ def test_head_dim_equals_zero_padded_wider(d, wide, upper, select):
     dtype, g = select.pop("dtype", torch.bfloat16), torch.Generator(device="cuda").manual_seed(5)
     q, k, v = (torch.randn(1, 64 * 40 + 9, 4, d, device="cuda", dtype=dtype, generator=g) * s
                for s in (0.5, 0.5, 1.0))
-    sol = ck.sol_attn   # through the registry: nothing but the CUDA kernels takes these widths
+    sol = ck.sol_attn   # through the registry: nothing but the fused kernels takes these widths
     if select.pop("order", False):   # one order for both builds; the public entry would plan its own
-        select["order"], sol = cuda_backend.sol_key_order(q, k, 128), cuda_backend.sol_attn
+        select["order"], sol = backend.sol_key_order(q, k, 128), backend.sol_attn
     lo = wide - d if upper else 0
     padded = [torch.nn.functional.pad(x, (lo, wide - d - lo)) for x in (q, k, v)]
     got = sol(q, k, v, scale=0.125, **select)
-    assert torch.equal(got, cuda_backend.sol_attn(*padded, scale=0.125, **select)[..., lo:lo + d])
+    assert torch.equal(got, backend.sol_attn(*padded, scale=0.125, **select)[..., lo:lo + d])
 
 
 @_other_widths
@@ -295,7 +295,7 @@ def test_head_dims_match_dense_when_all_routed(d):
     scale = 2.0 / (0.25 * d ** 0.5)
     dense = torch.nn.functional.scaled_dot_product_attention(
         *(x.permute(0, 2, 1, 3).float() for x in (q, k, v)), scale=scale).permute(0, 2, 1, 3)
-    assert _cos(cuda_backend.sol_attn(q, k, v, scale=scale, tau=-100.0), dense) > 0.999
+    assert _cos(backend.sol_attn(q, k, v, scale=scale, tau=-100.0), dense) > 0.999
 
 
 @_other_widths
@@ -305,7 +305,7 @@ def test_chunked_producer_head_dims(d, split_half):
     """The producer's fused norm + rope at the other widths, in both pair layouts, against separate
     rope + sol_attn; then the same carriers regrouped under a row order."""
     c = _chunked_case(seed=11, rot=d * 3 // 4 if split_half else d, v_scale=0.02, split_half=split_half, d=d)
-    chunked = lambda **kw: cuda_backend.sol_attn_chunked(   # noqa: E731
+    chunked = lambda **kw: backend.sol_attn_chunked(   # noqa: E731
         c["chunks"], c["t"], c["h"], c["freqs"], c["norm"], rope_split_half=split_half, **kw)
 
     def unread():
@@ -313,19 +313,19 @@ def test_chunked_producer_head_dims(d, split_half):
         yield
 
     with pytest.raises(ValueError, match="norm weights"):   # the width is the first weight's
-        cuda_backend.sol_attn_chunked(unread(), c["t"], c["h"], c["freqs"], (c["norm"][0], c["norm"][1][:32]), tau=1.4)
+        backend.sol_attn_chunked(unread(), c["t"], c["h"], c["freqs"], (c["norm"][0], c["norm"][1][:32]), tau=1.4)
     if d // 32 % 2 and not split_half:   # an odd count of channels per lane: no room for interleaved pairs
         with pytest.raises(ValueError, match="split-half"):
-            cuda_backend.sol_attn_chunked(unread(), c["t"], c["h"], c["freqs"], c["norm"], rope_split_half=False, tau=1.4)
+            backend.sol_attn_chunked(unread(), c["t"], c["h"], c["freqs"], c["norm"], rope_split_half=False, tau=1.4)
         return
     kw = {"tau": 1.4, "sink_blocks": [0, 2]}
-    ref = cuda_backend.sol_attn(c["q"], c["k"], c["v"], **kw)
+    ref = backend.sol_attn(c["q"], c["k"], c["v"], **kw)
     out, km, vs = chunked(**kw)
     assert _cos(out, ref) > 0.995
     assert _cos(chunked(kmean=km, vscale=vs, **kw)[0], ref) > 0.995
     everything = {"tau": -100.0, "order": _row_order(c["t"], c["h"], 128, torch.Generator().manual_seed(7))}
     assert _cos(chunked(kmean=km, vscale=vs, **everything)[0],
-                cuda_backend.sol_attn(c["q"], c["k"], c["v"], **everything)) > 0.9995
+                backend.sol_attn(c["q"], c["k"], c["v"], **everything)) > 0.9995
 
 
 def test_key_bias_matches_eager():
@@ -372,8 +372,11 @@ def test_key_bias_wrong_device_rejected():
 def test_direct_backend_validates_like_the_public_path():
     """The backend-direct entry runs the same shared rule as the registry."""
     q, k, v = _qkv(1, 512, 4)
-    with pytest.raises(ValueError, match="bfloat16"):
-        backend.sol_attn(q.float(), k.float(), v.float(), tau=1.4)
+    if backend is cuda_backend and torch.cuda.get_device_capability(q.device) in ((7, 5), (8, 0)):
+        assert backend.sol_attn(q.float(), k.float(), v.float(), tau=1.4).dtype == torch.float32
+    else:
+        with pytest.raises(ValueError, match="bfloat16"):
+            backend.sol_attn(q.float(), k.float(), v.float(), tau=1.4)
     with pytest.raises(ValueError, match="shape"):
         backend.sol_attn(q, k[:, :256].contiguous(), v, tau=1.4)
 
@@ -394,8 +397,8 @@ def test_incapable_device_rejected_at_the_wrapper(monkeypatch):
         monkeypatch.setattr(backend, "has_wmma", lambda: False)
         match = "WMMA"
     else:
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (7, 5))
-        match = "sm_80"
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (7, 0))
+        match = "sm_75"
     with pytest.raises(RuntimeError, match=match):
         backend.sol_attn(q, k, v, tau=1.4)
     # The chunked entry runs the same check, ahead of planning a workspace or
@@ -558,6 +561,8 @@ def test_is_available_tracks_the_device(monkeypatch):
     if backend is not cuda_backend:
         pytest.skip("the compute-capability floor belongs to the CUDA backend")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 5))
+    assert ck.sol_attn_is_available()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 0))
     assert not ck.sol_attn_is_available()
 
 
@@ -565,11 +570,11 @@ def _rel(a, b):
     return ((a.float() - b.float()).norm() / b.float().norm()).item()
 
 
-def _token_routing_case(t=4096 + 5, h=8, seed=7):
+def _token_routing_case(t=4096 + 5, h=8, seed=7, d=HD):
     """Queries share a direction per run of 4 blocks; a few keys aligned with it are
     scattered over every block. Block routing misses them, token routing finds them."""
     g = torch.Generator(device="cuda").manual_seed(seed)
-    d, nb = HD, (t + 63) // 64
+    nb = (t + 63) // 64
     bases = torch.randn(8, h, d, device="cuda", generator=g)
     bases = 4.0 * bases / bases.norm(dim=-1, keepdim=True)
     base_of_block = (torch.arange(nb, device="cuda") // 4) % 8
@@ -1272,6 +1277,56 @@ def test_public_key_order_from():
         backend.sol_attn(q, k, v, order=order, key_order_from=64, **kw)
     with pytest.raises(NoCapableBackendError, match="key_order_from"):
         ck.sol_attn(*(x[:, :256].cpu() for x in (q, k, v)), key_order_from=0, **kw)
+
+
+@pytest.mark.skipif(
+    backend is not cuda_backend or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((7, 5), (8, 0)),
+    reason="native FP32 Sol attention requires SM75 or SM80",
+)
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_native_fp32_sol_and_spark(d):
+    if d not in cuda_backend.SOL_ATTN_HEAD_DIMS:
+        pytest.skip("head width was omitted from this build")
+    rng = torch.Generator(device="cuda").manual_seed(47)
+    q, k, v = (torch.randn(1, 513, 2, d, device="cuda", generator=rng) for _ in range(3))
+    q *= 131072
+    k /= 131072
+    dense = _dense(q, k, v)
+    full = ck.sol_attn(q, k, v, tau=-1e9)
+    assert full.dtype == torch.float32
+    assert _rel(full, dense) < 0.04
+
+    order = cuda_backend.sol_key_order(q, k, 0)
+    spark = ck.sol_attn(q, k, v, topk_ratio=0.25, key_order_from=0)
+    expected = cuda_backend.sol_attn(q, k, v, topk_ratio=0.25, order=order)
+    assert spark.dtype == torch.float32
+    assert torch.isfinite(spark).all()
+    assert torch.equal(spark, expected)
+
+
+def test_fp32_topk_routes_with_threshold_scores():
+    if backend is not cuda_backend or torch.cuda.get_device_capability() not in ((7, 5), (8, 0)):
+        pytest.skip("native FP32 Sol attention requires SM75 or SM80")
+    q = torch.zeros(1, 512, 1, 128, device="cuda")
+    k, v = torch.zeros_like(q), torch.zeros_like(q)
+    q[..., 0], q[..., 1] = 1, 0.001
+    k[:, :384, :, 1], k[:, 384:, :, 1] = -1000, 3000
+    v[:, 384:] = 1
+    # The second query channel rounds to zero on the INT8 grid. Only the
+    # precise ranking selects the final two blocks in addition to the diagonal.
+    out = ck.sol_attn(q, k, v, topk_ratio=0.25, tail=False)
+    assert out[0, 0, 0, 0] > 0.4
+
+
+def test_turing_hd256_token_aug():
+    if backend is not cuda_backend or torch.cuda.get_device_capability() != (7, 5) or 256 not in WIDTHS:
+        pytest.skip("requires Turing with HD256")
+    q, k, v = (x.half() for x in _token_routing_case(t=1024, h=1, d=256))
+    reference = _dense(q, k, v)
+    plain = ck.sol_attn(q, k, v, topk_ratio=0.1)
+    augmented = ck.sol_attn(q, k, v, topk_ratio=0.1, token_aug=64)
+    assert _rel(augmented, reference) < _rel(plain, reference)
 
 
 def test_key_order_rejects_bad_start():

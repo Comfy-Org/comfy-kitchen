@@ -390,8 +390,10 @@ void launch_sol_route(const void* cen8, const void* cens, const void* kci, const
         NQ, sink_s, sink_e, sink_qs, sink_qe, diag_lo, diag_span, scale_log2, scores_only);
 }
 
+#if SOL_HEAD_DIM == 128
 void launch_sol_topk_threshold(const void* scores, void* thr, int BH, int NTB, int NQ, int k,
                                int sink_s, int sink_e, hipStream_t stream) {
     sol_topk_threshold_kernel<<<dim3(NQ, BH), 256, 0, stream>>>(
         static_cast<const uint16_t*>(scores), static_cast<float*>(thr), NTB, NQ, k, sink_s, sink_e);
 }
+#endif
