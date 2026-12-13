@@ -1130,7 +1130,33 @@ class TestBandedStreamK:
         assert pick(2048, n, k) in (0, 1)                 # 16.8 MB: below any threshold
         m = 9216                                          # 75.5 MB
         assert pick(m, n, k) == (13 if m * k > threshold else 0)
-        assert pick(4096, 24576, 32768) in (0, 1)         # fewer M tiles than N: no reroute
+        selected = pick(4096, 24576, 32768)
+        expected = {13} if l2 >= 16 << 20 else {0, 1}
+        assert selected in expected
+
+    @requires_cuda_backend
+    def test_scalar_scale_graph_reads_updated_value(self, seed):
+        if torch.cuda.get_device_capability() not in ((9, 0), (10, 0)):
+            pytest.skip("Native scalar INT8 GEMM targets SM90/SM100")
+        a = torch.randint(-8, 8, (1024, 256), dtype=torch.int8, device="cuda")
+        b = torch.randint(-8, 8, (128, 256), dtype=torch.int8, device="cuda")
+        xs = torch.full((1024,), 0.125, device="cuda")
+        ws = torch.full((), 0.0625, device="cuda")
+        bias = cuda._empty_cuda_tensor(a.device, torch.bfloat16)
+        out = torch.empty(1024, 128, dtype=torch.bfloat16, device="cuda")
+        args = (a, b, xs, ws, bias, out)
+        stream = torch.cuda.current_stream().cuda_stream
+        expected = ((a.float() @ b.float().t()) / 128).bfloat16()
+
+        assert cuda._C.cutlass_int8_dequant_scalar(*(cuda._wrap_for_dlpack(t) for t in args), stream)
+        assert torch.equal(out, expected)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            stream = torch.cuda.current_stream().cuda_stream
+            assert cuda._C.cutlass_int8_dequant_scalar(*(cuda._wrap_for_dlpack(t) for t in args), stream)
+        ws.fill_(0.125)
+        graph.replay()
+        assert torch.equal(out, expected * 2)
 
 
 @requires_cuda_backend
