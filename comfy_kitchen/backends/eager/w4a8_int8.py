@@ -716,6 +716,8 @@ def w4a8_int8_linear(
             convrot_groupsize=convrot_groupsize,
             output_dtype=x.dtype,
         )
+        if bias is not None and bias.dtype != x.dtype:
+            return torch.nn.functional.linear(x.float(), weight.float(), bias.float()).to(out_dtype)
         return torch.nn.functional.linear(x, weight, bias).to(out_dtype)
 
     int8_weight = _dequant_int4_grouped_to_int8(
