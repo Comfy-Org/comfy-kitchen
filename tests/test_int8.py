@@ -58,6 +58,21 @@ def test_cuda_int8_cublas_turing_n_alignment(monkeypatch):
     assert calls == [0]
 
 
+@requires_cuda_backend
+@pytest.mark.parametrize("rows", [16, 17, 32, 33, 591])
+def test_turing_int8_cublas_ragged_prefill(rows, device):
+    if torch.cuda.get_device_capability(device) != (7, 5):
+        pytest.skip("Turing cuBLASLt alignment")
+
+    # Odd K and N also exercise trimming an accumulator padded on both axes.
+    x = torch.randint(-7, 8, (rows, 257), device=device, dtype=torch.int8)
+    weight = torch.randint(-7, 8, (65, 257), device=device, dtype=torch.int8)
+    result = cuda._cublas_int8_mm(x, weight, torch.cuda.current_stream(device).cuda_stream)
+    expected = x.cpu().int() @ weight.cpu().int().T
+    assert result.is_contiguous()
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
 def test_nvidia_16_series_list_matches_comfyui():
     assert cuda._NVIDIA_16_SERIES == COMFYUI_NVIDIA_16_SERIES
 
@@ -206,24 +221,27 @@ def test_turing_int8_fused_gemm_matches_reference(
 def test_int8_linear_routes_turing_to_fused_kernel(seed, monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    if not hasattr(cuda._C, "cutlass_turing_int8_dequant"):
+    if not hasattr(cuda._C, "quantize_turing_int8_linear"):
         pytest.skip("CUDA extension was built without the Turing INT8 kernel")
 
-    x = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(128, 256, device="cuda", dtype=torch.float16)
     weight = torch.randint(-127, 128, (128, 256), device="cuda", dtype=torch.int8)
     weight_scale = torch.rand(128, device="cuda", dtype=torch.float32)
-    original = cuda._int8_linear_turing_quantized
+    original = cuda._C.quantize_turing_int8_linear
     calls = []
 
     def record_call(*args, **kwargs):
-        calls.append(True)
-        return original(*args, **kwargs)
+        accepted = original(*args, **kwargs)
+        calls.append(accepted)
+        return accepted
 
     monkeypatch.setattr(cuda, "_cuda_device_is_turing", lambda _device_index: True)
-    monkeypatch.setattr(cuda, "_int8_linear_turing_quantized", record_call)
-    output = cuda.int8_linear(x, weight, weight_scale, out_dtype=torch.bfloat16)
+    monkeypatch.setattr(cuda._C, "quantize_turing_int8_linear", record_call)
+    output = cuda.int8_linear(x, weight, weight_scale, out_dtype=torch.float16)
 
-    assert output.shape == (128, 128)
+    xq, xs = cuda.quantize_int8_rowwise(x)
+    expected = (xq.float() @ weight.float().T) * xs.reshape(-1, 1) * weight_scale
+    torch.testing.assert_close(output, expected.half(), rtol=0.002, atol=0.002)
     assert calls == [True]
 
 

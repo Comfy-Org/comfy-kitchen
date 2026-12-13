@@ -7,7 +7,8 @@ import torch
 from torch.nn import functional
 
 import comfy_kitchen as ck
-from comfy_kitchen.backends._activations import input_act_width
+from comfy_kitchen.backends import cuda as cuda_backend
+from comfy_kitchen.backends._activations import apply_input_act, input_act_width
 from comfy_kitchen.tensor.int8_utils import _build_hadamard
 from tests.conftest import cuda_backend_available, get_capable_backends, rel_err
 
@@ -41,7 +42,6 @@ class TestInputActQuantizer:
         """
         if not cuda_backend_available():
             pytest.skip("compiled CUDA backend required")
-        from comfy_kitchen.backends import cuda as cuda_backend
 
         h = torch.randn(shape, dtype=dtype, device="cuda") * 2.0
         exact_q, _ = _exact_fp64(h)
@@ -219,7 +219,6 @@ class TestGatedInputAct:
         activation near the origin would show up as wrong codes."""
         if not cuda_backend_available():
             pytest.skip("compiled CUDA backend required")
-        from comfy_kitchen.backends import cuda as cuda_backend
 
         fn = _GATED_ACTS[act]
         m, k = shape
@@ -320,7 +319,6 @@ class TestRmsNormInputAct:
     def test_at_least_as_accurate_as_eager_chain(self, dtype, shape, seed, cuda_available):
         if not cuda_backend_available():
             pytest.skip("compiled CUDA backend required")
-        from comfy_kitchen.backends import cuda as cuda_backend
 
         m, k = shape
         h = torch.randn((m, k), dtype=dtype, device="cuda") * 2.0
@@ -436,12 +434,11 @@ class TestFusedGemvQuantizer:
         ("gelu_tanh", 6144, 512),
         ("none", 16384, 256),  # widest K the fused route accepts (46+ KB of smem)
     ])
-    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
     @pytest.mark.parametrize("with_bias", [False, True])
     def test_matches_quantize_then_gemv_bitwise(self, act, k, n, dtype, with_bias, seed, cuda_available):
         if not cuda_backend_available():
             pytest.skip("compiled CUDA backend required")
-        from comfy_kitchen.backends import cuda as cuda_backend
 
         in_width = input_act_width(act)
         h = torch.randn(1, k * in_width, dtype=dtype, device="cuda") * 2.0
@@ -451,7 +448,13 @@ class TestFusedGemvQuantizer:
         bias = torch.randn(n, dtype=dtype, device="cuda") if with_bias else None
         act_kwargs = {"input_act": act, "input_act_weight": w, "input_act_eps": _EPS}
 
-        q, s = cuda_backend.quantize_int8_rowwise_convrot64(h, _GROUP, **act_kwargs)
+        if cuda_backend._convrot_fused_shared_memory_fits(h, k, _GROUP):
+            q, s = cuda_backend.quantize_int8_rowwise_convrot64(h, _GROUP, **act_kwargs)
+        else:
+            # Wide Turing rows use a separate activation and Hadamard rotation.
+            activated = apply_input_act(h, act, w, _EPS)
+            rotation = _build_hadamard(_GROUP, device=h.device, dtype=dtype)
+            q, s = cuda_backend.quantize_and_rotate_rowwise(activated, rotation, _GROUP)
         ref = cuda_backend.int8_gemv_dequant(q, weight, s, wscale, bias, dtype)
         got = ck.int8_linear(h, weight, wscale, bias, dtype,
                              convrot=True, convrot_groupsize=_GROUP, **act_kwargs)
@@ -463,6 +466,26 @@ class TestFusedGemvQuantizer:
         got_r = ck.int8_linear(h, weight, wscale, bias, dtype, residual=resid, residual_scale=one,
                                convrot=True, convrot_groupsize=_GROUP, **act_kwargs)
         assert torch.equal(got_r, resid + ref)
+
+    @pytest.mark.parametrize("act,k,n", [("none", 2048, 2048), ("swiglu", 6144, 2048)])
+    def test_turing_graph_reuses_quantized_row(self, act, k, n, seed, cuda_available):
+        if not cuda_backend_available() or torch.cuda.get_device_capability() != (7, 5):
+            pytest.skip("requires the Turing CUDA backend")
+        x = torch.randn(1, k * input_act_width(act), device="cuda")
+        weight = torch.randint(-127, 128, (n, k), device="cuda", dtype=torch.int8)
+        scale = torch.rand(n, device="cuda")
+
+        def linear():
+            return ck.int8_linear(x, weight, scale, out_dtype=x.dtype, convrot=True, input_act=act)
+
+        linear()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = linear()
+        for _ in range(2):
+            x.normal_()
+            graph.replay()
+            assert torch.equal(captured, linear())
 
     def test_swiglu_row_is_half_the_input(self, cuda_available):
         """The activated row is K wide while the raw [gate | up] input is 2K; a

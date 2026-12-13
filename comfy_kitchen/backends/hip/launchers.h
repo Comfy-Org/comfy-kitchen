@@ -134,11 +134,15 @@ void launch_sol_attn_core(void* workspace, void* out, const void* vscale, void* 
 void launch_sol_attn(const void* q, const void* k, const void* v, void* out, void* workspace,
                      int batch, int seq_len, int key_len, int num_heads, int head_dim, int elem,
                      float tau, float scale,
-                     const void* key_bias, const void* blen, int tail,
+                     const void* key_bias, const void* blen, int tail, int route,
                      int sink_start, int sink_end, int sink_q_start, int sink_q_end, int q_offset,
                      int64_t qs_b,
                      int64_t qs_t, int64_t qs_h, int64_t ks_b, int64_t ks_t, int64_t ks_h,
                      int64_t vs_b, int64_t vs_t, int64_t vs_h, int n_tok, hipStream_t stream,
                      const void* order, int topk_count);
+void launch_vsa2_router(const void* q, const void* k, const void* rows, const void* order,
+                        const void* start, const void* live, void* means, void* scores, int B,
+                        int T, int H, int prefix_rows, int NV, float scale_log2, int elem,
+                        hipStream_t stream);
 
 }  // extern "C"

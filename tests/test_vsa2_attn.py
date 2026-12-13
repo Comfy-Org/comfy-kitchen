@@ -1,5 +1,5 @@
-"""VSA2 sparse attention: the CUDA backend (fine branch on Sol-Attn's INT8 exact stage) against the full-precision
-eager definition by cosine similarity, and the definition against plain attention."""
+"""VSA2 sparse attention: the fused backend, CUDA or HIP (fine branch on Sol-Attn's INT8 exact stage), against the
+full-precision eager definition by cosine similarity, and the definition against plain attention."""
 
 import math
 
@@ -7,7 +7,8 @@ import pytest
 import torch
 
 import comfy_kitchen as ck
-from comfy_kitchen.backends.cuda import _vsa2_router_scores
+from comfy_kitchen.backends import cuda as cuda_backend
+from comfy_kitchen.backends import hip as hip_backend
 from comfy_kitchen.backends.eager.vsa2_attn import (
     Layout,
     router_scores,
@@ -17,7 +18,9 @@ from comfy_kitchen.backends.eager.vsa2_attn import (
 from comfy_kitchen.backends.eager.vsa2_attn import vsa2_attn as vsa2_eager
 from comfy_kitchen.exceptions import NoCapableBackendError
 
-pytestmark = pytest.mark.skipif(not ck.vsa2_attn_is_available(), reason="the fused VSA2 path needs CUDA on sm_80+")
+pytestmark = pytest.mark.skipif(not ck.vsa2_attn_is_available(),
+                                reason="the fused VSA2 path needs CUDA on sm_80+ or HIP with matrix cores")
+_router_scores = (hip_backend if torch.version.hip else cuda_backend)._vsa2_router_scores
 
 HD = 128
 
@@ -64,13 +67,13 @@ def test_matches_eager_reference(thw, text, topk):
     assert _cos(got, ref) > 0.998
 
 
-@pytest.mark.parametrize("backend", ["cuda", "eager"])
+@pytest.mark.parametrize("backend", ["fused", "eager"])
 def test_keeping_every_pair_without_gate_is_attention(backend):
     thw, text = (9, 10, 21), 200
     lay, q, k, v, _ = _case(1, thw, text, 2, seed=1)
-    fn = ck.vsa2_attn if backend == "cuda" else vsa2_eager
+    fn = ck.vsa2_attn if backend == "fused" else vsa2_eager
     got = fn(q, k, v, None, list(thw), text, lay.video_tiles)
-    assert _cos(got, _dense(q, k, v)) > (0.999 if backend == "cuda" else 0.99999)
+    assert _cos(got, _dense(q, k, v)) > (0.999 if backend == "fused" else 0.99999)
 
 
 def test_text_rows_attend_everything():
@@ -90,7 +93,7 @@ def test_router_kernel_matches_eager(thw, text, topk, dtype, s):
     lay, q, k, _, _ = _case(2, thw, text, 3, seed=6)
     q, k = (x.to(dtype) * s for x in (q, k))
     ref = router_scores(to_layout(q, lay.token_pos, lay), to_layout(k, lay.token_pos, lay), lay, HD ** -0.5)
-    got = _vsa2_router_scores(q, k, _rows(lay), lay, HD ** -0.5)
+    got = _router_scores(q, k, _rows(lay), lay, HD ** -0.5)
     n = lay.video_tiles
     flat = ref.flatten(2)
     thr = flat.topk(topk * n, dim=-1).values[..., -1:]
@@ -119,12 +122,12 @@ def test_gate_covers_the_leading_rows():
     assert torch.equal(short, padded)
 
 
-@pytest.mark.parametrize("backend", ["cuda", "eager"])
+@pytest.mark.parametrize("backend", ["fused", "eager"])
 def test_token_order_permutes_the_rows(backend):
     thw, text = (9, 10, 21), 100
     _, q, k, v, gate = _case(1, thw, text, 2, seed=8)
     perm = torch.randperm(q.shape[1], device="cuda", generator=torch.Generator(device="cuda").manual_seed(0))
-    fn = ck.vsa2_attn if backend == "cuda" else vsa2_eager
+    fn = ck.vsa2_attn if backend == "fused" else vsa2_eager
     got = fn(*(x[:, perm] for x in (q, k, v, gate)), list(thw), text, 2, token_order=perm.int())
     assert torch.equal(got, fn(q, k, v, gate, list(thw), text, 2)[:, perm])
 
