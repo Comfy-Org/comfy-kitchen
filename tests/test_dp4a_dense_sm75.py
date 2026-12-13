@@ -335,3 +335,106 @@ def test_unified_dp4a_50x_bitwise_determinism_and_cuda_graph(m: int):
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, y0), f"CUDA Graph unified DP4A replay diverged at M={m}!"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dp4a_byte_offset_int8_weight_view():
+    """Regression test for A1-14: contiguous INT8 view at byte offset 1 must realign before int32 view."""
+    dev = torch.device("cuda:0")
+    buf = torch.arange(32, dtype=torch.int8, device=dev)
+    w_offset = buf[1:17].view(1, 16)
+    assert w_offset.is_contiguous() and w_offset.storage_offset() == 1
+    w_sc = torch.ones((1,), dtype=torch.float32, device=dev)
+    x = torch.linspace(-1.0, 1.0, 16, device=dev, dtype=torch.float32).unsqueeze(0)
+
+    y_gpu = w8a8_dp4a_dense_cuda(x, w_offset, w_sc)
+    y_cpu = w8a8_dp4a_dense_cpu(x.cpu(), w_offset.cpu(), w_sc.cpu())
+    assert torch.allclose(y_gpu.cpu(), y_cpu, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("tile_m", ["unified", 8, 16, "auto"])
+def test_dp4a_wide_dot_k140000_no_int32_overflow(tile_m):
+    """Regression test for A1-10: K=140000 with 127*127*K=2,258,060,000 must not overflow int32."""
+    dev = torch.device("cuda:0")
+    k = 140_000
+    x_i8 = torch.full((1, k), 127, dtype=torch.int8, device=dev).view(torch.int32)
+    x_sc = torch.ones((1,), dtype=torch.float32, device=dev)
+    w_i8 = torch.full((1, k), 127, dtype=torch.int8, device=dev)
+    w_sc = torch.ones((1,), dtype=torch.float32, device=dev)
+    x_dummy = torch.empty((1, k), dtype=torch.float32, device=dev)
+
+    y_gpu = w8a8_dp4a_dense_cuda(
+        x_dummy, w_i8, w_sc, x_i8x4=x_i8, x_sc=x_sc, out_dtype=torch.float32, tile_m=tile_m
+    )
+    y_cpu = w8a8_dp4a_dense_cpu(
+        x_dummy.cpu(), w_i8.cpu(), w_sc.cpu(), x_i8x4=x_i8.cpu(), x_sc=x_sc.cpu(), out_dtype=torch.float32, tile_m=tile_m
+    )
+    expected = float(127 * 127 * k)
+    assert float(y_gpu.item()) > 0.0
+    assert torch.allclose(y_gpu.cpu(), y_cpu, rtol=1e-6, atol=0.0)
+    assert abs(float(y_gpu.item()) - expected) / expected < 1e-6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dp4a_tiny_zero_and_nonfinite_quantization_cpu_gpu_parity():
+    """Regression test for A1-11: tiny rows must not turn zeros into +127; NaN/Inf policy must match CPU/GPU."""
+    dev = torch.device("cuda:0")
+    x = torch.zeros((4, 16), dtype=torch.float32)
+    # Row 0: tiny row with amax = 1e-39 (127 / amax overflows FP32!)
+    x[0, 0] = 0.0
+    x[0, 1] = 0.5e-39
+    x[0, 2] = 0.0
+    x[0, 3] = 1.0e-39
+    # Row 1: exact zero row
+    # Row 2: one NaN + fifteen ones
+    x[2, :] = 1.0
+    x[2, 0] = float("nan")
+    # Row 3: +/-Inf + finite values
+    x[3, 0] = float("inf")
+    x[3, 1] = float("-inf")
+    x[3, 2] = 1.0
+
+    q_gpu, s_gpu = quant_act_per_token_i8_cuda(x.to(dev))
+    q_cpu, s_cpu = quant_act_per_token_i8_cpu(x)
+    b_gpu = q_gpu.cpu().view(torch.int8)
+    b_cpu = q_cpu.view(torch.int8)
+
+    # Row 0: zeros stay 0, 1e-39 -> 127, 0.5e-39 -> 64
+    assert b_gpu[0, 0].item() == 0 and b_gpu[0, 2].item() == 0
+    assert b_gpu[0, 3].item() == 127 and b_gpu[0, 1].item() == 64
+    assert torch.equal(b_gpu[0], b_cpu[0])
+    assert torch.allclose(s_gpu[0].cpu(), s_cpu[0], rtol=1e-5, atol=0.0)
+
+    # Row 1: exact zero
+    assert (b_gpu[1] == 0).all() and (b_cpu[1] == 0).all()
+    assert s_gpu[1].item() == 0.0 and s_cpu[1].item() == 0.0
+
+    # Row 2: NaN scale consistently on both CPU and GPU, codes zeroed
+    assert torch.isnan(s_gpu[2].cpu()) and torch.isnan(s_cpu[2])
+    assert torch.equal(b_gpu[2], b_cpu[2]) and (b_gpu[2] == 0).all()
+
+    # Row 3: +Inf scale consistently on both CPU and GPU, codes [+127, -127, 0, ...]
+    assert torch.isinf(s_gpu[3].cpu()) and s_gpu[3].item() > 0
+    assert torch.isinf(s_cpu[3]) and s_cpu[3].item() > 0
+    assert torch.equal(b_gpu[3], b_cpu[3])
+    assert b_gpu[3, 0].item() == 127 and b_gpu[3, 1].item() == -127 and b_gpu[3, 2].item() == 0
+
+
+def test_dp4a_cpu_fallback_signature_and_out_buffer_parity():
+    """Regression test for A1-17: CPU fallback accepts tile_m and honors out buffer via registry."""
+    from comfy_kitchen.registry import registry
+
+    torch.manual_seed(41217)
+    x = torch.randn(3, 32, dtype=torch.float32)
+    w_i8, w_sc = quantize_weights_per_channel_i8(torch.randn(5, 32, dtype=torch.float32))
+    out_buf = torch.full((3, 5), float("nan"), dtype=torch.float32)
+
+    impl = registry.get_implementation(
+        "w8a8_dp4a_dense",
+        kwargs={"x": x, "w_i8": w_i8, "w_sc": w_sc},
+    )
+    y_ref = impl(x, w_i8, w_sc, tile_m="unified")
+    y_out = impl(x, w_i8, w_sc, out=out_buf, tile_m=16)
+    assert y_out is out_buf
+    assert torch.equal(out_buf, y_ref)

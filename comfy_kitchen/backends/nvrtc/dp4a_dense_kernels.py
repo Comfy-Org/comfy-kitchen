@@ -126,6 +126,7 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t h) {
 }
 __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
     uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
     return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
 __device__ __forceinline__ float f16_to_f32(uint16_t h) {
@@ -139,8 +140,16 @@ __device__ __forceinline__ uint16_t f32_to_f16(float f) {
     return out;
 }
 
-__device__ __forceinline__ int quant_round_i8(float v, float inv) {
-    float q = rintf(fmaxf(-127.0f, fminf(127.0f, v * inv)));
+__device__ __forceinline__ int quant_round_i8_safe(float v, float gmax, float inv, int row_kind) {
+    // row_kind: 0 = zero/NaN -> 0; 1 = normal finite -> v * inv; 2 = tiny finite -> (v / gmax) * 127;
+    //           3 = +/-Inf present -> +/-127 for Inf, 0 for finite.
+    if (row_kind == 0) return 0;
+    if (row_kind == 3) {
+        if (!isfinite(v)) return (v > 0.0f) ? 127 : ((-127) & 0xFF);
+        return 0;
+    }
+    float scaled = (row_kind == 2) ? ((v / gmax) * 127.0f) : (v * inv);
+    float q = rintf(fmaxf(-127.0f, fminf(127.0f, scaled)));
     return ((int)q) & 0xFF;
 }
 
@@ -156,25 +165,39 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_quant_tok_to_i8(
     if (t >= M) return;
     int tid = (int)threadIdx.x;
     __shared__ float sm_max[8];
+    __shared__ int sm_nan[8];
 
     float mx = 0.0f;
+    int has_nan = 0;
     if (in_mode == 0) {
         const uint16_t* row = reinterpret_cast<const uint16_t*>(X) + (int64_t)t * K;
         for (int d = tid; d < K; d += 256) {
-            float v = fabsf(f16_to_f32(__ldg(row + d)));
-            if (v > mx) mx = v;
+            float raw = f16_to_f32(__ldg(row + d));
+            if (isnan(raw)) has_nan = 1;
+            else {
+                float v = fabsf(raw);
+                if (v > mx) mx = v;
+            }
         }
     } else if (in_mode == 1) {
         const uint16_t* row = reinterpret_cast<const uint16_t*>(X) + (int64_t)t * K;
         for (int d = tid; d < K; d += 256) {
-            float v = fabsf(bf16_to_f32(__ldg(row + d)));
-            if (v > mx) mx = v;
+            float raw = bf16_to_f32(__ldg(row + d));
+            if (isnan(raw)) has_nan = 1;
+            else {
+                float v = fabsf(raw);
+                if (v > mx) mx = v;
+            }
         }
     } else {
         const float* row = reinterpret_cast<const float*>(X) + (int64_t)t * K;
         for (int d = tid; d < K; d += 256) {
-            float v = fabsf(__ldg(row + d));
-            if (v > mx) mx = v;
+            float raw = __ldg(row + d);
+            if (isnan(raw)) has_nan = 1;
+            else {
+                float v = fabsf(raw);
+                if (v > mx) mx = v;
+            }
         }
     }
 
@@ -182,17 +205,40 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_quant_tok_to_i8(
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_xor_sync(0xFFFFFFFFu, mx, off);
         if (ov > mx) mx = ov;
+        has_nan |= __shfl_xor_sync(0xFFFFFFFFu, has_nan, off);
     }
-    if ((tid & 31) == 0) sm_max[tid >> 5] = mx;
+    if ((tid & 31) == 0) {
+        sm_max[tid >> 5] = mx;
+        sm_nan[tid >> 5] = has_nan;
+    }
     __syncthreads();
 
     float gmax = sm_max[0];
+    int row_nan = sm_nan[0];
     #pragma unroll
     for (int w = 1; w < 8; ++w) {
         if (sm_max[w] > gmax) gmax = sm_max[w];
+        row_nan |= sm_nan[w];
     }
-    float sc = (gmax > 0.0f) ? (gmax / 127.0f) : 0.0f;
-    float inv = (gmax > 0.0f) ? (127.0f / gmax) : 0.0f;
+
+    float sc = 0.0f;
+    float inv = 0.0f;
+    int row_kind = 0;
+    if (row_nan) {
+        sc = __uint_as_float(0x7FC00000u);
+        row_kind = 0;
+    } else if (!isfinite(gmax)) {
+        sc = gmax;
+        row_kind = 3;
+    } else if (gmax > 0.0f) {
+        sc = gmax / 127.0f;
+        if (gmax > 1e-30f) {
+            inv = 127.0f / gmax;
+            row_kind = 1;
+        } else {
+            row_kind = 2;
+        }
+    }
     if (tid == 0) x_sc[t] = sc;
 
     int K4 = K >> 2;
@@ -201,33 +247,45 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_quant_tok_to_i8(
         const uint16_t* row = reinterpret_cast<const uint16_t*>(X) + (int64_t)t * K;
         for (int q = tid; q < K4; q += 256) {
             int d = q << 2;
-            int b0 = quant_round_i8(f16_to_f32(__ldg(row + d + 0)), inv);
-            int b1 = quant_round_i8(f16_to_f32(__ldg(row + d + 1)), inv);
-            int b2 = quant_round_i8(f16_to_f32(__ldg(row + d + 2)), inv);
-            int b3 = quant_round_i8(f16_to_f32(__ldg(row + d + 3)), inv);
+            int b0 = quant_round_i8_safe(f16_to_f32(__ldg(row + d + 0)), gmax, inv, row_kind);
+            int b1 = quant_round_i8_safe(f16_to_f32(__ldg(row + d + 1)), gmax, inv, row_kind);
+            int b2 = quant_round_i8_safe(f16_to_f32(__ldg(row + d + 2)), gmax, inv, row_kind);
+            int b3 = quant_round_i8_safe(f16_to_f32(__ldg(row + d + 3)), gmax, inv, row_kind);
             out[q] = (int32_t)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
         }
     } else if (in_mode == 1) {
         const uint16_t* row = reinterpret_cast<const uint16_t*>(X) + (int64_t)t * K;
         for (int q = tid; q < K4; q += 256) {
             int d = q << 2;
-            int b0 = quant_round_i8(bf16_to_f32(__ldg(row + d + 0)), inv);
-            int b1 = quant_round_i8(bf16_to_f32(__ldg(row + d + 1)), inv);
-            int b2 = quant_round_i8(bf16_to_f32(__ldg(row + d + 2)), inv);
-            int b3 = quant_round_i8(bf16_to_f32(__ldg(row + d + 3)), inv);
+            int b0 = quant_round_i8_safe(bf16_to_f32(__ldg(row + d + 0)), gmax, inv, row_kind);
+            int b1 = quant_round_i8_safe(bf16_to_f32(__ldg(row + d + 1)), gmax, inv, row_kind);
+            int b2 = quant_round_i8_safe(bf16_to_f32(__ldg(row + d + 2)), gmax, inv, row_kind);
+            int b3 = quant_round_i8_safe(bf16_to_f32(__ldg(row + d + 3)), gmax, inv, row_kind);
             out[q] = (int32_t)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
         }
     } else {
         const float* row = reinterpret_cast<const float*>(X) + (int64_t)t * K;
         for (int q = tid; q < K4; q += 256) {
             int d = q << 2;
-            int b0 = quant_round_i8(__ldg(row + d + 0), inv);
-            int b1 = quant_round_i8(__ldg(row + d + 1), inv);
-            int b2 = quant_round_i8(__ldg(row + d + 2), inv);
-            int b3 = quant_round_i8(__ldg(row + d + 3), inv);
+            int b0 = quant_round_i8_safe(__ldg(row + d + 0), gmax, inv, row_kind);
+            int b1 = quant_round_i8_safe(__ldg(row + d + 1), gmax, inv, row_kind);
+            int b2 = quant_round_i8_safe(__ldg(row + d + 2), gmax, inv, row_kind);
+            int b3 = quant_round_i8_safe(__ldg(row + d + 3), gmax, inv, row_kind);
             out[q] = (int32_t)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
         }
     }
+}
+
+__device__ __forceinline__ int64_t warp_sum_i64(int64_t s) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        uint32_t lo = (uint32_t)s;
+        uint32_t hi = (uint32_t)((unsigned long long)s >> 32);
+        lo = __shfl_xor_sync(0xFFFFFFFFu, lo, off);
+        hi = __shfl_xor_sync(0xFFFFFFFFu, hi, off);
+        s += (int64_t)(((unsigned long long)hi << 32) | (unsigned long long)lo);
+    }
+    return s;
 }
 
 // Compile-time unrolled weight-stationary W8A8-DP4A GEMM core.
@@ -296,11 +354,7 @@ __device__ __forceinline__ void dp4a_dense_ws_core(
     #pragma unroll
     for (int t = 0; t < TM; ++t) {
         if (t < m_cnt) {
-            int sv = acc[t];
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                sv += __shfl_xor_sync(0xFFFFFFFFu, sv, off);
-            }
+            int64_t sv = warp_sum_i64((int64_t)acc[t]);
             if (lane == 0) {
                 float val = fmaf((float)sv * ws, x_sc[m0 + t], b_val);
                 int64_t out_idx = (int64_t)(m0 + t) * N + row;
@@ -416,7 +470,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) ck_w8a8_dp4a_dense_unified(
             a2 = dp4a_s32((int32_t)xv.z, (int32_t)wv.z, a2);
             a3 = dp4a_s32((int32_t)xv.w, (int32_t)wv.w, a3);
         }
-        int32_t sv = warp_sum_i32(((a0 + a1) + a2) + a3);
+        int64_t sv = warp_sum_i64(((int64_t)a0 + (int64_t)a1) + ((int64_t)a2 + (int64_t)a3));
         if (lane == 0) {
             float val = fmaf((float)sv * ws, __ldg(x_sc), b_val);
             store_dp4a_out(Y, yb, val, out_mode);
@@ -468,7 +522,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) ck_w8a8_dp4a_dense_unified(
             }
             #pragma unroll
             for (int t = 0; t < 8; ++t) {
-                int32_t sv = warp_sum_i32(acc[t]);
+                int64_t sv = warp_sum_i64((int64_t)acc[t]);
                 if (lane == 0) {
                     float val = fmaf((float)sv * ws, __ldg(x_sc + m0 + t), b_val);
                     store_dp4a_out(Y, (int64_t)(m0 + t) * N + yb, val, out_mode);
@@ -515,7 +569,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) ck_w8a8_dp4a_dense_unified(
             #pragma unroll
             for (int t = 0; t < 8; ++t) {
                 if (t < mt) {
-                    int32_t sv = warp_sum_i32(acc[t]);
+                    int64_t sv = warp_sum_i64((int64_t)acc[t]);
                     if (lane == 0) {
                         float val = fmaf((float)sv * ws, __ldg(x_sc + m0 + t), b_val);
                         store_dp4a_out(Y, (int64_t)(m0 + t) * N + yb, val, out_mode);
@@ -720,6 +774,40 @@ def detect_sm75_subarch(device: torch.device | int | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 
+# Maximum K guaranteed safe against per-lane int32 DP4A accumulator overflow even for worst-case
+# int8 (-128 * -128 = 16384): each warp lane accumulates at most ceil(K / 512) * 16 products,
+# and cross-lane reduction is performed in int64.
+_MAX_SAFE_DP4A_K = 4_194_240
+
+
+def _quantize_rows_i8_cpu_core(x_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Consistent finite/tiny/zero/NaN/Inf symmetric per-row INT8 quantizer."""
+    has_nan = torch.isnan(x_f32).any(dim=1)
+    x_no_nan = torch.where(torch.isnan(x_f32), torch.zeros_like(x_f32), x_f32)
+    amax = x_no_nan.abs().amax(dim=1)
+    has_inf = torch.isinf(amax) & ~has_nan
+    finite_pos = (~has_nan) & (~has_inf) & (amax > 0.0)
+
+    sc = torch.zeros_like(amax)
+    sc = torch.where(finite_pos, amax / 127.0, sc)
+    sc = torch.where(has_inf, amax, sc)
+    sc = torch.where(has_nan, torch.full_like(amax, float("nan")), sc)
+
+    safe_amax = torch.where(finite_pos, amax, torch.ones_like(amax))
+    scaled = (x_f32 / safe_amax.unsqueeze(1)) * 127.0
+    q_finite = torch.round(torch.clamp(scaled, -127.0, 127.0))
+    q_finite = torch.where(finite_pos.unsqueeze(1), q_finite, torch.zeros_like(q_finite))
+
+    q_inf = torch.where(
+        torch.isinf(x_f32),
+        torch.where(x_f32 > 0.0, torch.full_like(x_f32, 127.0), torch.full_like(x_f32, -127.0)),
+        torch.zeros_like(x_f32),
+    )
+    q_all = torch.where(has_inf.unsqueeze(1), q_inf, q_finite)
+    q_all = torch.where(has_nan.unsqueeze(1), torch.zeros_like(q_all), q_all)
+    return q_all.to(torch.int8).contiguous(), sc.contiguous()
+
+
 def quantize_weights_per_channel_i8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Symmetric per-output-channel INT8 quantization for ``W [N, K]``.
 
@@ -728,26 +816,45 @@ def quantize_weights_per_channel_i8(weight: torch.Tensor) -> tuple[torch.Tensor,
     if weight.ndim != 2:
         raise ValueError(f"Expected 2D weight [N, K], got {tuple(weight.shape)}")
     w_f32 = weight.detach().to(torch.float32)
-    amax = w_f32.abs().amax(dim=1)
-    w_sc = torch.where(amax > 0.0, amax / 127.0, torch.zeros_like(amax))
-    inv = torch.where(amax > 0.0, 127.0 / amax, torch.zeros_like(amax))
-    w_q = torch.round(torch.clamp(w_f32 * inv.unsqueeze(1), -127.0, 127.0)).to(torch.int8).contiguous()
-    return w_q, w_sc.contiguous()
+    return _quantize_rows_i8_cpu_core(w_f32)
 
 
-def quant_act_per_token_i8_cpu(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def quant_act_per_token_i8_cpu(
+    x: torch.Tensor,
+    *,
+    out_i8x4: torch.Tensor | None = None,
+    out_sc: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact CPU reference for dynamic per-token symmetric INT8 activation quantization."""
     if x.ndim != 2:
         raise ValueError(f"Expected 2D x [M, K], got {tuple(x.shape)}")
-    _, k = x.shape
-    if k % 4 != 0:
-        raise ValueError(f"K must be a multiple of 4, got K={k}")
+    m, k = int(x.shape[0]), int(x.shape[1])
+    if k <= 0 or k % 4 != 0:
+        raise ValueError(f"K must be a positive multiple of 4, got K={k}")
+    if out_i8x4 is not None and (
+        out_i8x4.shape != (m, k // 4) or out_i8x4.dtype != torch.int32 or not out_i8x4.is_contiguous()
+    ):
+        raise ValueError(
+            f"out_i8x4 must be contiguous int32 {(m, k // 4)}, got {tuple(out_i8x4.shape)} {out_i8x4.dtype}"
+        )
+    if out_sc is not None and (
+        out_sc.shape != (m,) or out_sc.dtype != torch.float32 or not out_sc.is_contiguous()
+    ):
+        raise ValueError(f"out_sc must be contiguous float32 {(m,)}, got {tuple(out_sc.shape)} {out_sc.dtype}")
+    if m == 0:
+        res_i8 = out_i8x4 if out_i8x4 is not None else torch.empty((0, k // 4), dtype=torch.int32)
+        res_sc = out_sc if out_sc is not None else torch.empty((0,), dtype=torch.float32)
+        return res_i8, res_sc
     x_f32 = x.detach().to(device="cpu", dtype=torch.float32)
-    amax = x_f32.abs().amax(dim=1)
-    x_sc = torch.where(amax > 0.0, amax / 127.0, torch.zeros_like(amax))
-    inv = torch.where(amax > 0.0, 127.0 / amax, torch.zeros_like(amax))
-    q_i8 = torch.round(torch.clamp(x_f32 * inv.unsqueeze(1), -127.0, 127.0)).to(torch.int8).contiguous()
-    return q_i8.view(torch.int32), x_sc.contiguous()
+    q_i8, x_sc = _quantize_rows_i8_cpu_core(x_f32)
+    q_i32 = q_i8.view(torch.int32)
+    if out_i8x4 is not None:
+        out_i8x4.copy_(q_i32)
+        q_i32 = out_i8x4
+    if out_sc is not None:
+        out_sc.copy_(x_sc)
+        x_sc = out_sc
+    return q_i32, x_sc
 
 
 def w8a8_dp4a_dense_cpu(
@@ -758,23 +865,42 @@ def w8a8_dp4a_dense_cpu(
     *,
     x_i8x4: torch.Tensor | None = None,
     x_sc: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
+    tile_m: str | int = "auto",
 ) -> torch.Tensor:
-    """Exact CPU FP32 reference matching ``ck_w8a8_dp4a_dense_tm8/tm16`` integer dot + scale."""
+    """Exact CPU FP32 reference matching ``w8a8_dp4a_dense_cuda`` signature and semantics."""
+    if tile_m not in ("auto", "unified", 8, 16):
+        raise ValueError(f"tile_m must be 'auto', 'unified', 8, or 16; got {tile_m!r}")
     if x_i8x4 is None or x_sc is None:
         x_i8x4, x_sc = quant_act_per_token_i8_cpu(x)
     x_q = x_i8x4.detach().to("cpu").contiguous().view(torch.int8).to(torch.int32)
     w_q = w_i8.detach().to("cpu").contiguous().view(torch.int8).to(torch.int32)
     if w_q.ndim == 2 and x_q.shape[1] != w_q.shape[1]:
         raise ValueError(f"K mismatch: x_q={tuple(x_q.shape)} vs w_q={tuple(w_q.shape)}")
-    dot_i32 = torch.matmul(x_q.to(torch.int64), w_q.to(torch.int64).t())
-    y = dot_i32.to(torch.float32) * x_sc.detach().to("cpu", torch.float32).unsqueeze(1) * w_sc.detach().to(
-        "cpu", torch.float32
-    ).unsqueeze(0)
+    m, n = int(x_q.shape[0]), int(w_q.shape[0])
+    target_dtype = out.dtype if out is not None else (out_dtype if out_dtype is not None else x.dtype)
+    if out is not None and out_dtype is not None and out.dtype != out_dtype:
+        raise ValueError(f"out.dtype={out.dtype} does not match out_dtype={out_dtype}")
+    if out is not None and (out.shape != (m, n) or not out.is_contiguous()):
+        raise ValueError(f"out must be contiguous {(m, n)}, got {tuple(out.shape)}")
+    if m == 0 or n == 0:
+        if out is not None:
+            return out
+        return torch.empty((m, n), dtype=target_dtype, device=x.device)
+    dot_i64 = torch.matmul(x_q.to(torch.int64), w_q.to(torch.int64).t())
+    y = (
+        dot_i64.to(torch.float32)
+        * w_sc.detach().to("cpu", torch.float32).unsqueeze(0)
+        * x_sc.detach().to("cpu", torch.float32).unsqueeze(1)
+    )
     if bias is not None:
         y = y + bias.detach().to("cpu", torch.float32).unsqueeze(0)
-    target_dtype = out_dtype if out_dtype is not None else x.dtype
-    return y.to(target_dtype)
+    res = y.to(target_dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -863,7 +989,12 @@ def w8a8_dp4a_dense_cuda(
         n, k = int(w_i8.shape[0]), int(w_i8.shape[1])
         if k <= 0 or (k % 16) != 0:
             raise ValueError(f"K must be a positive multiple of 16, got K={k}")
-        w_i32 = w_i8.contiguous().view(torch.int32)
+        if k > _MAX_SAFE_DP4A_K:
+            raise ValueError(f"K={k} exceeds safe int32 per-lane DP4A limit ({_MAX_SAFE_DP4A_K})")
+        w_c = w_i8.contiguous()
+        if (w_c.data_ptr() & 15) != 0 or (w_c.storage_offset() & 3) != 0:
+            w_c = w_c.clone()
+        w_i32 = w_c.view(torch.int32)
         k4 = k // 4
     elif w_i8.dtype == torch.int32:
         if w_i8.ndim != 2:
@@ -872,11 +1003,13 @@ def w8a8_dp4a_dense_cuda(
         k = k4 * 4
         if k4 <= 0 or (k4 % 4) != 0:
             raise ValueError(f"K (= K4*4) must be a positive multiple of 16, got K={k}")
+        if k > _MAX_SAFE_DP4A_K:
+            raise ValueError(f"K={k} exceeds safe int32 per-lane DP4A limit ({_MAX_SAFE_DP4A_K})")
         w_i32 = w_i8.contiguous()
+        if (w_i32.data_ptr() & 15) != 0:
+            w_i32 = w_i32.clone()
     else:
         raise ValueError(f"w_i8 must be int8 or packed int32, got {w_i8.dtype}")
-    if (w_i32.data_ptr() & 15) != 0:
-        w_i32 = w_i32.clone()
 
     w_sc_c = w_sc.contiguous()
     if w_sc_c.shape != (n,) or w_sc_c.dtype != torch.float32:
@@ -904,6 +1037,8 @@ def w8a8_dp4a_dense_cuda(
         x_i8x4 = x_i8x4.clone()
 
     m = int(x_i8x4.shape[0])
+    if out is not None and out_dtype is not None and out.dtype != out_dtype:
+        raise ValueError(f"out.dtype={out.dtype} does not match out_dtype={out_dtype}")
     target_dtype = out.dtype if out is not None else (out_dtype if out_dtype is not None else x.dtype)
     if target_dtype not in _DTYPE_TO_MODE:
         raise ValueError(f"Unsupported out_dtype {target_dtype}; expected float16, bfloat16, or float32")
