@@ -121,7 +121,21 @@ static __device__ __forceinline__ u32x2 pack_f16x4_u2(f32x4 f) {
     return r;
 }
 static __device__ __forceinline__ i32 dot4_i8(u32 a, u32 b, i32 acc) {
+#if defined(CK_HAS_SUDOT4) && CK_HAS_SUDOT4
     return __builtin_amdgcn_sudot4(true, (i32)a, true, (i32)b, acc, false);
+#elif defined(CK_HAS_SDOT4) && CK_HAS_SDOT4
+    return __builtin_amdgcn_sdot4((i32)a, (i32)b, acc, false);
+#else
+    i32 a0 = ((i32)(a << 24u)) >> 24;
+    i32 b0 = ((i32)(b << 24u)) >> 24;
+    i32 a1 = ((i32)(a << 16u)) >> 24;
+    i32 b1 = ((i32)(b << 16u)) >> 24;
+    i32 a2 = ((i32)(a <<  8u)) >> 24;
+    i32 b2 = ((i32)(b <<  8u)) >> 24;
+    i32 a3 = ((i32)a) >> 24;
+    i32 b3 = ((i32)b) >> 24;
+    return acc + a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+#endif
 }
 static __device__ __forceinline__ float dot4_f16(u32x2 q, u32x2 k) {
     return __builtin_amdgcn_fdot2(
@@ -297,6 +311,51 @@ def find_llvm_tool(root: Path, tool: str) -> str | None:
         for m in root.rglob(tool):
             if m.is_file():
                 return str(m)
+    return None
+
+
+def get_arch_capabilities(arch: str) -> dict[str, Any]:
+    """Return hardware wave-size and intrinsic capabilities for an AMDGPU target arch."""
+    norm = _normalize_gcn_arch(arch).lower()
+    is_rdna3 = norm.startswith("gfx11")
+    is_rdna4 = norm.startswith("gfx12")
+    is_rdna2 = norm.startswith("gfx10")
+    is_cdna = norm.startswith("gfx9")
+    supports_wave32 = is_rdna2 or is_rdna3 or is_rdna4
+    supports_sudot4 = is_rdna3 or is_rdna4
+    supports_sdot4 = (not supports_sudot4) and (
+        norm.startswith(("gfx906", "gfx908", "gfx90a", "gfx94", "gfx95", "gfx103"))
+    )
+    supports_wmma_gfx11 = is_rdna3
+    return {
+        "arch": norm,
+        "supports_wave32": supports_wave32,
+        "native_wave": 32 if supports_wave32 else 64,
+        "supports_sudot4": supports_sudot4,
+        "supports_sdot4": supports_sdot4,
+        "supports_wmma_gfx11": supports_wmma_gfx11,
+        "is_cdna": is_cdna,
+    }
+
+
+def _resolve_torch_tensor_stream(args: Sequence[Any]) -> ctypes.c_void_p | None:
+    """If ``args`` contains PyTorch GPU tensors, return the tensor device's current PyTorch stream."""
+    dev = None
+    for a in args:
+        if hasattr(a, "is_cuda") and bool(a.is_cuda) and hasattr(a, "device"):
+            if dev is None:
+                dev = a.device
+            elif a.device != dev:
+                raise ValueError(f"All PyTorch GPU tensors in a HIP launch must share one device, got {dev} and {a.device}")
+    if dev is None:
+        return None
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            return ctypes.c_void_p(int(torch.cuda.current_stream(dev).cuda_stream))
+    except Exception:
+        return None
     return None
 
 
@@ -935,8 +994,28 @@ class HipRtcRuntime:
         use_cache: bool = True,
     ) -> HipModule:
         """Compile HIP source to HSACO via ``libhiprtc.so``, with content-addressed HSACO caching."""
+        caps = get_arch_capabilities(self.arch)
+        if wave == 32 and not caps["supports_wave32"]:
+            raise ValueError(
+                f"Architecture {self.arch!r} is physical wave64 only and does not support wave=32"
+            )
+        if wave not in (32, 64):
+            raise ValueError(f"Unsupported wave size {wave}; expected 32 or 64")
+
         full_src = (HIPRTC_PREAMBLE + "\n" + source) if include_preamble else source
-        opts_list = [f"--offload-arch={self.arch}", "-O3", "-mwavefrontsize64" if wave == 64 else "-mno-wavefrontsize64", "-ffast-math", *list(extra_opts)]
+        cap_defs = [
+            f"-DCK_HAS_SUDOT4={1 if caps['supports_sudot4'] else 0}",
+            f"-DCK_HAS_SDOT4={1 if caps['supports_sdot4'] else 0}",
+            f"-DCK_HAS_WMMA_GFX11={1 if caps['supports_wmma_gfx11'] else 0}",
+        ]
+        opts_list = [
+            f"--offload-arch={self.arch}",
+            "-O3",
+            "-mwavefrontsize64" if wave == 64 else "-mno-wavefrontsize64",
+            "-ffast-math",
+            *cap_defs,
+            *list(extra_opts),
+        ]
         key = self._cache_key(full_src, opts_list, name)
 
         if use_cache:
@@ -991,8 +1070,13 @@ class HipRtcRuntime:
         mod = ctypes.c_void_p()
         self._check_hip(self.hip.hipModuleLoadData(ctypes.byref(mod), hsaco), f"hipModuleLoadData({name})")
         hm = HipModule(self, mod, hsaco, metas)
-        if verify_zero_scratch_flag and self.llvm_readobj:
-            hm.verify_zero_scratch()
+        try:
+            if verify_zero_scratch_flag and self.llvm_readobj:
+                hm.verify_zero_scratch()
+        except Exception:
+            with contextlib.suppress(Exception):
+                self.hip.hipModuleUnload(mod)
+            raise
         with self._cache_lock:
             self._modules.append(hm)
             if use_cache:
@@ -1005,7 +1089,7 @@ class HipRtcRuntime:
         grid: tuple[int, int, int],
         block: tuple[int, int, int],
         args: Sequence[Any],
-        stream: ctypes.c_void_p | None = None,
+        stream: ctypes.c_void_p | int | None = None,
         shared_mem: int = 0,
     ) -> None:
         c_vals = []
@@ -1027,7 +1111,11 @@ class HipRtcRuntime:
             else:
                 raise TypeError(f"Unsupported kernel arg type: {type(a)}")
         ptrs = (ctypes.c_void_p * len(c_vals))(*[ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in c_vals])
-        st = self.stream if stream is None else stream
+        if stream is not None:
+            st = ctypes.c_void_p(stream) if isinstance(stream, int) else stream
+        else:
+            torch_st = _resolve_torch_tensor_stream(args)
+            st = torch_st if torch_st is not None else self.stream
         rc = self.hip.hipModuleLaunchKernel(
             func,
             int(grid[0]), int(grid[1]), int(grid[2]),

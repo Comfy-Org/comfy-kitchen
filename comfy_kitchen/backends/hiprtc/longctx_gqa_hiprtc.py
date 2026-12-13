@@ -27,7 +27,7 @@ try:
 except ImportError:
     np = None  # type: ignore[assignment]
 
-from .hiprtc_runtime import HipModule, HipRtcRuntime, get_hiprtc_module
+from .hiprtc_runtime import HipModule, HipRtcRuntime, get_arch_capabilities, get_hiprtc_module
 
 # ---------------------------------------------------------------------------
 # Wave64 Stage 1 (M=1 / Arbitrary-M, FP16 & INT8 KV) + Stage 2 Merge
@@ -646,10 +646,19 @@ __global__ __launch_bounds__(256, 2) void k_gqa_s1_w32_int8_m8_ca(
 """
 
 
+def get_longctx_gqa_module(rt: HipRtcRuntime, *, wave: int = 64) -> HipModule:
+    """Compile or retrieve only the requested Wave64 or Wave32 long-context GQA module."""
+    if wave == 64:
+        return get_hiprtc_module(rt, GQA_W64_SRC, wave=64, name="ck_longctx_gqa_w64.hip")
+    if wave == 32:
+        return get_hiprtc_module(rt, GQA_W32_SRC, wave=32, name="ck_longctx_gqa_w32.hip")
+    raise ValueError(f"Unsupported wave size: {wave}")
+
+
 def get_longctx_gqa_modules(rt: HipRtcRuntime) -> tuple[HipModule, HipModule]:
     """Compile or retrieve cached Wave64 and Wave32 long-context GQA modules."""
-    mod_w64 = get_hiprtc_module(rt, GQA_W64_SRC, wave=64, name="ck_longctx_gqa_w64.hip")
-    mod_w32 = get_hiprtc_module(rt, GQA_W32_SRC, wave=32, name="ck_longctx_gqa_w32.hip")
+    mod_w64 = get_longctx_gqa_module(rt, wave=64)
+    mod_w32 = get_longctx_gqa_module(rt, wave=32)
     return mod_w64, mod_w32
 
 
@@ -779,11 +788,13 @@ def qsa_gqa_d256_split_hip(
     sc = (1.0 / math.sqrt(256.0)) if scale is None else float(scale)
     q_stride_el = (h_q * 256) if q_tok_stride_elems is None else int(q_tok_stride_elems)
 
-    mod_w64, mod_w32 = get_longctx_gqa_modules(rt)
+    caps = get_arch_capabilities(rt.arch)
     mode_tag = "int8" if is_int8 else "fp16"
     c_tag = "ca" if causal else "nc"
 
-    if m_tok in (4, 8):
+    mod_w64 = get_longctx_gqa_module(rt, wave=64)
+    if m_tok in (4, 8) and caps["supports_wave32"]:
+        mod_w32 = get_longctx_gqa_module(rt, wave=32)
         kname = f"k_gqa_s1_w32_{mode_tag}_m{m_tok}_{c_tag}"
         q_stride_u4 = q_stride_el // 8
         mod_w32.get_kernel(kname).launch(

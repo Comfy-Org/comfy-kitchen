@@ -23,11 +23,42 @@ class BackendRegistry:
         self._capabilities = {}  # {name: set of function names}
         self._constraints = {}  # {(backend_name, func_name): FunctionConstraints}
         # tilelang takes fp16 adapter calls on NVIDIA sm_70+ and times triton's kernel against its own.
-        self._priority = ["ascend", "cuda", "tilelang", "triton", "eager", "nvrtc_cuda", "nvrtc_cpu"]
+        self._priority = [
+            "ascend",
+            "cuda",
+            "tilelang",
+            "triton",
+            "eager",
+            "nvrtc_cuda",
+            "hiprtc_amd",
+            "nvrtc_cpu",
+            "hiprtc_cpu",
+        ]
         self._disabled = set()  # Manually disabled backends
         self._unavailable = {}  # {name: error_message} for failed backends
+        self._device_cc_cache: dict[int, tuple[int, int] | None] = {}
         self._lock = threading.Lock()
         self._thread_local = threading.local()
+
+    def _compute_capability_for_kwargs(
+        self, kwargs: Mapping[str, Any]
+    ) -> tuple[int, int] | None:
+        if not torch.cuda.is_available():
+            return None
+        dev_idx: int | None = None
+        for val in kwargs.values():
+            if isinstance(val, torch.Tensor) and val.is_cuda:
+                dev_idx = val.device.index
+                break
+        if dev_idx is None:
+            return self._compute_capability
+        if dev_idx not in self._device_cc_cache:
+            try:
+                props = torch.cuda.get_device_properties(dev_idx)
+                self._device_cc_cache[dev_idx] = (props.major, props.minor)
+            except Exception:
+                self._device_cc_cache[dev_idx] = None
+        return self._device_cc_cache[dev_idx]
 
     @cached_property
     def _compute_capability(self) -> tuple[int, int] | None:
@@ -185,7 +216,7 @@ class BackendRegistry:
         return validate_function_call(
             constraints,
             kwargs,
-            compute_capability=self._compute_capability,
+            compute_capability=self._compute_capability_for_kwargs(kwargs),
         )
 
     def get_capable_backend(

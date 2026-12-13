@@ -25,7 +25,7 @@ try:
 except ImportError:
     np = None  # type: ignore[assignment]
 
-from .hiprtc_runtime import HipModule, HipRtcRuntime, get_hiprtc_module
+from .hiprtc_runtime import HipModule, HipRtcRuntime, get_arch_capabilities, get_hiprtc_module
 
 # ---------------------------------------------------------------------------
 # Wave64 Dense Kernels (Quant, Generic, 1r_2w, Intra-WG Split-K2/K4, g32 SK4)
@@ -218,26 +218,37 @@ __device__ __forceinline__ void dp4a_w64_1r2w_impl(
         }
     } else if constexpr (MT == 8) {
         for (int m0 = 0; m0 < M; m0 += 8) {
+            int mt = M - m0; if (mt > 8) mt = 8;
             const u32x4* xb = x_u4 + (u64)m0 * (u64)n_u4;
             i32 a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0;
-            int q = lane;
-            for (; q + SG < n_u4; q += SG * 2) {
-                u32x4 w0 = wr[q], w1 = wr[q + SG];
-                #define W64_8_2(I, A) { u32x4 xa=xb[(u64)(I)*n_u4+q], xb2=xb[(u64)(I)*n_u4+q+SG]; \
-                    A=dot4_i8(xa.x,w0.x,A); A=dot4_i8(xa.y,w0.y,A); A=dot4_i8(xa.z,w0.z,A); A=dot4_i8(xa.w,w0.w,A); \
-                    A=dot4_i8(xb2.x,w1.x,A); A=dot4_i8(xb2.y,w1.y,A); A=dot4_i8(xb2.z,w1.z,A); A=dot4_i8(xb2.w,w1.w,A); }
-                W64_8_2(0,a0); W64_8_2(1,a1); W64_8_2(2,a2); W64_8_2(3,a3);
-                W64_8_2(4,a4); W64_8_2(5,a5); W64_8_2(6,a6); W64_8_2(7,a7);
-                #undef W64_8_2
+            if (mt == 8) {
+                int q = lane;
+                for (; q + SG < n_u4; q += SG * 2) {
+                    u32x4 w0 = wr[q], w1 = wr[q + SG];
+                    #define W64_8_2(I, A) { u32x4 xa=xb[(u64)(I)*n_u4+q], xb2=xb[(u64)(I)*n_u4+q+SG]; \
+                        A=dot4_i8(xa.x,w0.x,A); A=dot4_i8(xa.y,w0.y,A); A=dot4_i8(xa.z,w0.z,A); A=dot4_i8(xa.w,w0.w,A); \
+                        A=dot4_i8(xb2.x,w1.x,A); A=dot4_i8(xb2.y,w1.y,A); A=dot4_i8(xb2.z,w1.z,A); A=dot4_i8(xb2.w,w1.w,A); }
+                    W64_8_2(0,a0); W64_8_2(1,a1); W64_8_2(2,a2); W64_8_2(3,a3);
+                    W64_8_2(4,a4); W64_8_2(5,a5); W64_8_2(6,a6); W64_8_2(7,a7);
+                    #undef W64_8_2
+                }
+                for (; q < n_u4; q += SG) {
+                    u32x4 w0 = wr[q];
+                    #define W64_8_1(I, A) { u32x4 xa=xb[(u64)(I)*n_u4+q]; A=dot4_i8(xa.x,w0.x,A); A=dot4_i8(xa.y,w0.y,A); A=dot4_i8(xa.z,w0.z,A); A=dot4_i8(xa.w,w0.w,A); }
+                    W64_8_1(0,a0); W64_8_1(1,a1); W64_8_1(2,a2); W64_8_1(3,a3);
+                    W64_8_1(4,a4); W64_8_1(5,a5); W64_8_1(6,a6); W64_8_1(7,a7);
+                    #undef W64_8_1
+                }
+            } else {
+                for (int q = lane; q < n_u4; q += SG) {
+                    u32x4 w0 = wr[q];
+                    #define W64_8_G(I, A) { if ((I) < mt) { u32x4 xa=xb[(u64)(I)*n_u4+q]; A=dot4_i8(xa.x,w0.x,A); A=dot4_i8(xa.y,w0.y,A); A=dot4_i8(xa.z,w0.z,A); A=dot4_i8(xa.w,w0.w,A); } }
+                    W64_8_G(0,a0); W64_8_G(1,a1); W64_8_G(2,a2); W64_8_G(3,a3);
+                    W64_8_G(4,a4); W64_8_G(5,a5); W64_8_G(6,a6); W64_8_G(7,a7);
+                    #undef W64_8_G
+                }
             }
-            for (; q < n_u4; q += SG) {
-                u32x4 w0 = wr[q];
-                #define W64_8_1(I, A) { u32x4 xa=xb[(u64)(I)*n_u4+q]; A=dot4_i8(xa.x,w0.x,A); A=dot4_i8(xa.y,w0.y,A); A=dot4_i8(xa.z,w0.z,A); A=dot4_i8(xa.w,w0.w,A); }
-                W64_8_1(0,a0); W64_8_1(1,a1); W64_8_1(2,a2); W64_8_1(3,a3);
-                W64_8_1(4,a4); W64_8_1(5,a5); W64_8_1(6,a6); W64_8_1(7,a7);
-                #undef W64_8_1
-            }
-            #define STW64_8(I, A) { i32 _s=w64_sum_dpp_i32(A); if(lane==0) y_out[(u64)(m0+(I))*N+row]=f32_to_f16_bits(fmaf((float)_s, ws*x_sc[m0+(I)], bv)); }
+            #define STW64_8(I, A) { i32 _s=w64_sum_dpp_i32(A); if(lane==0 && (I) < mt) y_out[(u64)(m0+(I))*N+row]=f32_to_f16_bits(fmaf((float)_s, ws*x_sc[m0+(I)], bv)); }
             STW64_8(0,a0); STW64_8(1,a1); STW64_8(2,a2); STW64_8(3,a3);
             STW64_8(4,a4); STW64_8(5,a5); STW64_8(6,a6); STW64_8(7,a7);
             #undef STW64_8
@@ -367,7 +378,7 @@ __device__ __forceinline__ void dp4a_w64_oproj_sk4_g32_impl(
     const int q_base = wid * 64 + lane;
     const float ws = w_sc[w_sc_off + (u64)row];
 
-    if (n_u4 == 256) {
+    if (MT > 0 && n_u4 == 256 && M == MT) {
         const int g32 = q_base >> 1;
         const u32x4 w0 = w_u4[w_u4_off + (u64)row * 256ULL + (u64)q_base];
         if constexpr (MT == 1) {
@@ -434,7 +445,8 @@ __device__ __forceinline__ void dp4a_w64_oproj_sk4_g32_impl(
     }
 }
 
-// 2-row-per-WG Intra-WG Split-K2 for small-N K=2048 projections (e.g. sh_gu [1024x2048])
+// 2-row-per-WG Intra-WG Split-K2 for small-N K=2048 projections (e.g. sh_gu [1024x2048]).
+// Predicates loads/stores on (row < N) so all waves participate uniformly in __syncthreads().
 template <int MT>
 __device__ __forceinline__ void dp4a_w64_shgu_sk2_impl(
     const u32x4* __restrict__ x_u4, const float* __restrict__ x_sc,
@@ -446,32 +458,40 @@ __device__ __forceinline__ void dp4a_w64_shgu_sk2_impl(
     const int wid = threadIdx.x >> 6, r_loc = wid >> 1, kh = wid & 1, lane = threadIdx.x & 63;
     const int n_u4 = K >> 4;
     const int row = blockIdx.x * 2 + r_loc;
-    if (row >= N) return;
+    const bool valid = (row < N);
     const int q = kh * 64 + lane;
-    const u32x4 w0 = w_u4[w_u4_off + (u64)row * (u64)n_u4 + (u64)q];
-    const float ws = w_sc[w_sc_off + (u64)row];
+    const u32x4 w0 = valid ? w_u4[w_u4_off + (u64)row * (u64)n_u4 + (u64)q] : u32x4{0u, 0u, 0u, 0u};
+    const float ws = valid ? w_sc[w_sc_off + (u64)row] : 0.0f;
 
     if constexpr (MT == 1) {
-        u32x4 x0 = x_u4[q];
-        i32 a = dot4_i8(x0.w,w0.w,dot4_i8(x0.z,w0.z,dot4_i8(x0.y,w0.y,dot4_i8(x0.x,w0.x,0))));
-        i32 sv = w64_sum_dpp_i32(a);
-        if (kh == 1 && lane == 0) sm[r_loc][0] = sv;
+        i32 sv = 0;
+        if (valid) {
+            u32x4 x0 = x_u4[q];
+            i32 a = dot4_i8(x0.w,w0.w,dot4_i8(x0.z,w0.z,dot4_i8(x0.y,w0.y,dot4_i8(x0.x,w0.x,0))));
+            sv = w64_sum_dpp_i32(a);
+            if (kh == 1 && lane == 0) sm[r_loc][0] = sv;
+        }
         __syncthreads();
-        if (kh == 0 && lane == 0) y_out[row] = f32_to_f16_bits((float)(sv + sm[r_loc][0]) * ws * x_sc[0]);
+        if (valid && kh == 0 && lane == 0) y_out[row] = f32_to_f16_bits((float)(sv + sm[r_loc][0]) * ws * x_sc[0]);
     } else {
         i32 s[MT];
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
-            u32x4 x0 = x_u4[(u64)m * (u64)n_u4 + q];
-            i32 a = dot4_i8(x0.w,w0.w,dot4_i8(x0.z,w0.z,dot4_i8(x0.y,w0.y,dot4_i8(x0.x,w0.x,0))));
-            s[m] = w64_sum_dpp_i32(a);
-            if (kh == 1 && lane == 0) sm[r_loc][m] = s[m];
+            s[m] = 0;
+            if (valid && m < M) {
+                u32x4 x0 = x_u4[(u64)m * (u64)n_u4 + q];
+                i32 a = dot4_i8(x0.w,w0.w,dot4_i8(x0.z,w0.z,dot4_i8(x0.y,w0.y,dot4_i8(x0.x,w0.x,0))));
+                s[m] = w64_sum_dpp_i32(a);
+                if (kh == 1 && lane == 0) sm[r_loc][m] = s[m];
+            }
         }
         __syncthreads();
-        if (kh == 0 && lane == 0) {
+        if (valid && kh == 0 && lane == 0) {
             #pragma unroll
             for (int m = 0; m < MT; ++m) {
-                y_out[(u64)m * (u64)N + row] = f32_to_f16_bits((float)(s[m] + sm[r_loc][m]) * ws * x_sc[m]);
+                if (m < M) {
+                    y_out[(u64)m * (u64)N + row] = f32_to_f16_bits((float)(s[m] + sm[r_loc][m]) * ws * x_sc[m]);
+                }
             }
         }
     }
@@ -492,6 +512,7 @@ __global__ void k_dp4a_w64_r1_sk4_m4(const u32x4* x, const float* xs, const u32x
 __global__ void k_dp4a_w64_r1_sk4_m8(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w64_r1_sk_impl<8,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
 __global__ void k_dp4a_w64_r1_sk4_m16(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w64_r1_sk_impl<16,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
 
+__global__ void k_dp4a_w64_oproj_sk4_g32_gen(const u32x4* x, const float* xs, const u32x4* w, const float* ws, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w64_oproj_sk4_g32_impl<0>(x,xs,w,ws,y,M,N,K,wu,wso); }
 __global__ void k_dp4a_w64_oproj_sk4_g32_m1(const u32x4* x, const float* xs, const u32x4* w, const float* ws, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w64_oproj_sk4_g32_impl<1>(x,xs,w,ws,y,M,N,K,wu,wso); }
 __global__ void k_dp4a_w64_oproj_sk4_g32_m4(const u32x4* x, const float* xs, const u32x4* w, const float* ws, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w64_oproj_sk4_g32_impl<4>(x,xs,w,ws,y,M,N,K,wu,wso); }
 __global__ void k_dp4a_w64_oproj_sk4_g32_m8(const u32x4* x, const float* xs, const u32x4* w, const float* ws, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w64_oproj_sk4_g32_impl<8>(x,xs,w,ws,y,M,N,K,wu,wso); }
@@ -585,45 +606,69 @@ __device__ __forceinline__ void dp4a_w32_1r_impl(
             }
         } else if constexpr (MT == 8) {
             for (int m0 = 0; m0 < M; m0 += 8) {
+                int mt = M - m0; if (mt > 8) mt = 8;
                 const u32x4* xb = x_u4 + (u64)m0 * (u64)n_u4;
                 i32 a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0;
-                int q = lane;
-                for (; q + SG < n_u4; q += SG * 2) {
-                    u32x4 w0 = wr[q], w1 = wr[q + SG];
-                    #define W32_8_2(I, A) { u32x4 xa=xb[(u64)(I)*n_u4+q], xb2=xb[(u64)(I)*n_u4+q+SG]; \
-                        A=dot4_i8(xa.x,w0.x,A); A=dot4_i8(xa.y,w0.y,A); A=dot4_i8(xa.z,w0.z,A); A=dot4_i8(xa.w,w0.w,A); \
-                        A=dot4_i8(xb2.x,w1.x,A); A=dot4_i8(xb2.y,w1.y,A); A=dot4_i8(xb2.z,w1.z,A); A=dot4_i8(xb2.w,w1.w,A); }
-                    W32_8_2(0,a0); W32_8_2(1,a1); W32_8_2(2,a2); W32_8_2(3,a3);
-                    W32_8_2(4,a4); W32_8_2(5,a5); W32_8_2(6,a6); W32_8_2(7,a7);
-                    #undef W32_8_2
+                if (mt == 8) {
+                    int q = lane;
+                    for (; q + SG < n_u4; q += SG * 2) {
+                        u32x4 w0 = wr[q], w1 = wr[q + SG];
+                        #define W32_8_2(I, A) { u32x4 xa=xb[(u64)(I)*n_u4+q], xb2=xb[(u64)(I)*n_u4+q+SG]; \
+                            A=dot4_i8(xa.x,w0.x,A); A=dot4_i8(xa.y,w0.y,A); A=dot4_i8(xa.z,w0.z,A); A=dot4_i8(xa.w,w0.w,A); \
+                            A=dot4_i8(xb2.x,w1.x,A); A=dot4_i8(xb2.y,w1.y,A); A=dot4_i8(xb2.z,w1.z,A); A=dot4_i8(xb2.w,w1.w,A); }
+                        W32_8_2(0,a0); W32_8_2(1,a1); W32_8_2(2,a2); W32_8_2(3,a3);
+                        W32_8_2(4,a4); W32_8_2(5,a5); W32_8_2(6,a6); W32_8_2(7,a7);
+                        #undef W32_8_2
+                    }
+                    for (; q < n_u4; q += SG) {
+                        u32x4 w0 = wr[q];
+                        #define W32_8_1(I, A) { u32x4 xa=xb[(u64)(I)*n_u4+q]; A=dot4_i8(xa.x,w0.x,A); A=dot4_i8(xa.y,w0.y,A); A=dot4_i8(xa.z,w0.z,A); A=dot4_i8(xa.w,w0.w,A); }
+                        W32_8_1(0,a0); W32_8_1(1,a1); W32_8_1(2,a2); W32_8_1(3,a3);
+                        W32_8_1(4,a4); W32_8_1(5,a5); W32_8_1(6,a6); W32_8_1(7,a7);
+                        #undef W32_8_1
+                    }
+                } else {
+                    for (int q = lane; q < n_u4; q += SG) {
+                        u32x4 w0 = wr[q];
+                        #define W32_8_G(I, A) { if ((I) < mt) { u32x4 xa=xb[(u64)(I)*n_u4+q]; A=dot4_i8(xa.x,w0.x,A); A=dot4_i8(xa.y,w0.y,A); A=dot4_i8(xa.z,w0.z,A); A=dot4_i8(xa.w,w0.w,A); } }
+                        W32_8_G(0,a0); W32_8_G(1,a1); W32_8_G(2,a2); W32_8_G(3,a3);
+                        W32_8_G(4,a4); W32_8_G(5,a5); W32_8_G(6,a6); W32_8_G(7,a7);
+                        #undef W32_8_G
+                    }
                 }
-                for (; q < n_u4; q += SG) {
-                    u32x4 w0 = wr[q];
-                    #define W32_8_1(I, A) { u32x4 xa=xb[(u64)(I)*n_u4+q]; A=dot4_i8(xa.x,w0.x,A); A=dot4_i8(xa.y,w0.y,A); A=dot4_i8(xa.z,w0.z,A); A=dot4_i8(xa.w,w0.w,A); }
-                    W32_8_1(0,a0); W32_8_1(1,a1); W32_8_1(2,a2); W32_8_1(3,a3);
-                    W32_8_1(4,a4); W32_8_1(5,a5); W32_8_1(6,a6); W32_8_1(7,a7);
-                    #undef W32_8_1
-                }
-                #define ST32_8(I, A) { i32 _s=w32_sum_dpp_i32(A); if(lane==0) y_out[(u64)(m0+(I))*N+row]=f32_to_f16_bits(fmaf((float)_s, ws*x_sc[m0+(I)], bv)); }
+                #define ST32_8(I, A) { i32 _s=w32_sum_dpp_i32(A); if(lane==0 && (I) < mt) y_out[(u64)(m0+(I))*N+row]=f32_to_f16_bits(fmaf((float)_s, ws*x_sc[m0+(I)], bv)); }
                 ST32_8(0,a0); ST32_8(1,a1); ST32_8(2,a2); ST32_8(3,a3);
                 ST32_8(4,a4); ST32_8(5,a5); ST32_8(6,a6); ST32_8(7,a7);
                 #undef ST32_8
             }
         } else if constexpr (MT == 16) {
             for (int m0 = 0; m0 < M; m0 += 16) {
+                int mt = M - m0; if (mt > 16) mt = 16;
                 const u32x4* xb = x_u4 + (u64)m0 * (u64)n_u4;
                 i32 a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0;
                 i32 b0=0,b1=0,b2=0,b3=0,b4=0,b5=0,b6=0,b7=0;
-                for (int q = lane; q < n_u4; q += SG) {
-                    u32x4 w0 = wr[q];
-                    #define W32_16_1(I, A) { u32x4 xa=xb[(u64)(I)*n_u4+q]; A=dot4_i8(xa.x,w0.x,A); A=dot4_i8(xa.y,w0.y,A); A=dot4_i8(xa.z,w0.z,A); A=dot4_i8(xa.w,w0.w,A); }
-                    W32_16_1(0,a0); W32_16_1(1,a1); W32_16_1(2,a2); W32_16_1(3,a3);
-                    W32_16_1(4,a4); W32_16_1(5,a5); W32_16_1(6,a6); W32_16_1(7,a7);
-                    W32_16_1(8,b0); W32_16_1(9,b1); W32_16_1(10,b2); W32_16_1(11,b3);
-                    W32_16_1(12,b4); W32_16_1(13,b5); W32_16_1(14,b6); W32_16_1(15,b7);
-                    #undef W32_16_1
+                if (mt == 16) {
+                    for (int q = lane; q < n_u4; q += SG) {
+                        u32x4 w0 = wr[q];
+                        #define W32_16_1(I, A) { u32x4 xa=xb[(u64)(I)*n_u4+q]; A=dot4_i8(xa.x,w0.x,A); A=dot4_i8(xa.y,w0.y,A); A=dot4_i8(xa.z,w0.z,A); A=dot4_i8(xa.w,w0.w,A); }
+                        W32_16_1(0,a0); W32_16_1(1,a1); W32_16_1(2,a2); W32_16_1(3,a3);
+                        W32_16_1(4,a4); W32_16_1(5,a5); W32_16_1(6,a6); W32_16_1(7,a7);
+                        W32_16_1(8,b0); W32_16_1(9,b1); W32_16_1(10,b2); W32_16_1(11,b3);
+                        W32_16_1(12,b4); W32_16_1(13,b5); W32_16_1(14,b6); W32_16_1(15,b7);
+                        #undef W32_16_1
+                    }
+                } else {
+                    for (int q = lane; q < n_u4; q += SG) {
+                        u32x4 w0 = wr[q];
+                        #define W32_16_G(I, A) { if ((I) < mt) { u32x4 xa=xb[(u64)(I)*n_u4+q]; A=dot4_i8(xa.x,w0.x,A); A=dot4_i8(xa.y,w0.y,A); A=dot4_i8(xa.z,w0.z,A); A=dot4_i8(xa.w,w0.w,A); } }
+                        W32_16_G(0,a0); W32_16_G(1,a1); W32_16_G(2,a2); W32_16_G(3,a3);
+                        W32_16_G(4,a4); W32_16_G(5,a5); W32_16_G(6,a6); W32_16_G(7,a7);
+                        W32_16_G(8,b0); W32_16_G(9,b1); W32_16_G(10,b2); W32_16_G(11,b3);
+                        W32_16_G(12,b4); W32_16_G(13,b5); W32_16_G(14,b6); W32_16_G(15,b7);
+                        #undef W32_16_G
+                    }
                 }
-                #define ST32_16(I, A) { i32 _s=w32_sum_dpp_i32(A); if(lane==0) y_out[(u64)(m0+(I))*N+row]=f32_to_f16_bits(fmaf((float)_s, ws*x_sc[m0+(I)], bv)); }
+                #define ST32_16(I, A) { i32 _s=w32_sum_dpp_i32(A); if(lane==0 && (I) < mt) y_out[(u64)(m0+(I))*N+row]=f32_to_f16_bits(fmaf((float)_s, ws*x_sc[m0+(I)], bv)); }
                 ST32_16(0,a0); ST32_16(1,a1); ST32_16(2,a2); ST32_16(3,a3);
                 ST32_16(4,a4); ST32_16(5,a5); ST32_16(6,a6); ST32_16(7,a7);
                 ST32_16(8,b0); ST32_16(9,b1); ST32_16(10,b2); ST32_16(11,b3);
@@ -739,7 +784,96 @@ __device__ __forceinline__ void dp4a_w32_r1_sk_impl(
     }
 }
 
-// Native LDS-Staged WMMA 16x16x16 INT8 (Wave32, 128B coalesced cache-line loads, handles odd M/N/K, 0 B scratch!)
+// Wave32 Intra-WG Split-K4 with per-group-32 activation scales (128 threads/WG, 2 passes on K=4096)
+template <int MT>
+__device__ __forceinline__ void dp4a_w32_oproj_sk4_g32_impl(
+    const u32x4* __restrict__ x_u4, const float* __restrict__ x_sc_g32,
+    const u32x4* __restrict__ w_u4, const float* __restrict__ w_sc,
+    u16*         __restrict__ y_out,
+    int M, int N, int K, u64 w_u4_off, u64 w_sc_off
+) {
+    __shared__ float sm[4][16];
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, n_u4 = K >> 4, n_g32 = K >> 5;
+    const int row = blockIdx.x;
+    if (row >= N) return;
+    const int q0 = wid * 32 + lane;
+    const float ws = w_sc[w_sc_off + (u64)row];
+    const u32x4* wr = w_u4 + w_u4_off + (u64)row * (u64)n_u4;
+
+    if (MT > 0 && n_u4 == 256 && M == MT) {
+        const u32x4 wa = wr[q0], wb = wr[q0 + 128];
+        const int ga = q0 >> 1, gb = (q0 + 128) >> 1;
+        if constexpr (MT == 1) {
+            u32x4 xa = x_u4[q0], xb = x_u4[q0 + 128];
+            i32 aa = dot4_i8(xa.w, wa.w, dot4_i8(xa.z, wa.z, dot4_i8(xa.y, wa.y, dot4_i8(xa.x, wa.x, 0))));
+            i32 ab = dot4_i8(xb.w, wb.w, dot4_i8(xb.z, wb.z, dot4_i8(xb.y, wb.y, dot4_i8(xb.x, wb.x, 0))));
+            float sv = w32_sum_dpp_f32(fmaf((float)aa, x_sc_g32[ga], (float)ab * x_sc_g32[gb]));
+            if (lane == 0) sm[wid][0] = sv;
+            __syncthreads();
+            if (wid == 0 && lane == 0) {
+                y_out[row] = f32_to_f16_bits(((sm[0][0] + sm[1][0]) + (sm[2][0] + sm[3][0])) * ws);
+            }
+        } else {
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                u32x4 xa = x_u4[(u64)m * 256ULL + q0], xb = x_u4[(u64)m * 256ULL + q0 + 128];
+                i32 aa = dot4_i8(xa.w, wa.w, dot4_i8(xa.z, wa.z, dot4_i8(xa.y, wa.y, dot4_i8(xa.x, wa.x, 0))));
+                i32 ab = dot4_i8(xb.w, wb.w, dot4_i8(xb.z, wb.z, dot4_i8(xb.y, wb.y, dot4_i8(xb.x, wb.x, 0))));
+                float sv = w32_sum_dpp_f32(fmaf((float)aa, x_sc_g32[(u64)m * 128ULL + ga], (float)ab * x_sc_g32[(u64)m * 128ULL + gb]));
+                if (lane == 0) sm[wid][m] = sv;
+            }
+            __syncthreads();
+            if (wid == 0 && lane < MT) {
+                float tot = (sm[0][lane] + sm[1][lane]) + (sm[2][lane] + sm[3][lane]);
+                y_out[(u64)lane * (u64)N + row] = f32_to_f16_bits(tot * ws);
+            }
+        }
+    } else {
+        for (int m = 0; m < M; ++m) {
+            float acc = 0.0f;
+            for (int q = q0; q < n_u4; q += 128) {
+                u32x4 w0 = wr[q], x0 = x_u4[(u64)m * (u64)n_u4 + q];
+                i32 a = dot4_i8(x0.w,w0.w,dot4_i8(x0.z,w0.z,dot4_i8(x0.y,w0.y,dot4_i8(x0.x,w0.x,0))));
+                acc = fmaf((float)a, x_sc_g32[(u64)m * (u64)n_g32 + (q >> 1)], acc);
+            }
+            float sv = w32_sum_dpp_f32(acc);
+            if (lane == 0) sm[wid][0] = sv;
+            __syncthreads();
+            if (wid == 0 && lane == 0) {
+                y_out[(u64)m * (u64)N + row] = f32_to_f16_bits(((sm[0][0]+sm[1][0])+(sm[2][0]+sm[3][0])) * ws);
+            }
+            __syncthreads();
+        }
+    }
+}
+
+extern "C" {
+__global__ void k_dp4a_w32_oproj_sk4_g32_gen(const u32x4* x, const float* xs, const u32x4* w, const float* ws, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_oproj_sk4_g32_impl<0>(x,xs,w,ws,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_oproj_sk4_g32_m1(const u32x4* x, const float* xs, const u32x4* w, const float* ws, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_oproj_sk4_g32_impl<1>(x,xs,w,ws,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_oproj_sk4_g32_m4(const u32x4* x, const float* xs, const u32x4* w, const float* ws, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_oproj_sk4_g32_impl<4>(x,xs,w,ws,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_oproj_sk4_g32_m8(const u32x4* x, const float* xs, const u32x4* w, const float* ws, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_oproj_sk4_g32_impl<8>(x,xs,w,ws,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_oproj_sk4_g32_m16(const u32x4* x, const float* xs, const u32x4* w, const float* ws, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_oproj_sk4_g32_impl<16>(x,xs,w,ws,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_1r2w_m1(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_1r_impl<1,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_1r2w_m4(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_1r_impl<4,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_1r2w_m8(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_1r_impl<8,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_1r4w_m16(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_1r_impl<16,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_1r8w_m1(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_1r_impl<1,8>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_1r4w_m4(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_1r_impl<4,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+
+__global__ void k_dp4a_w32_r1_sk2_m1(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<1,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_r1_sk2_m4(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<4,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_r1_sk2_m8(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<8,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_r1_sk2_m16(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<16,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+
+__global__ void k_dp4a_w32_r1_sk4_m1(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<1,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_r1_sk4_m4(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<4,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_r1_sk4_m8(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<8,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+__global__ void k_dp4a_w32_r1_sk4_m16(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<16,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
+}
+"""
+
+# Separate RDNA 3/3.5 (gfx11*) WMMA 16x16x16 INT8 module — compiled ONLY on gfx11* targets.
+DP4A_WMMA_GFX11_SRC = r"""
 template <bool TWO_M>
 __device__ __forceinline__ void wmma16_lds_impl(
     const u32x4* __restrict__ x_u4, const float* __restrict__ x_sc,
@@ -813,8 +947,6 @@ __device__ __forceinline__ void wmma16_lds_impl(
                 __syncthreads();
             }
 
-            // Epilogue: RDNA 3/3.5/4 Wave32 WMMA output layout:
-            // lane l16 = col_n, element i = row (i*2 + half_w) for i in 0..7
             const int col_n = wave_n0 + l16;
             if (col_n < N) {
                 const float ws = w_sc[w_sc_off + (u64)col_n];
@@ -835,101 +967,34 @@ __device__ __forceinline__ void wmma16_lds_impl(
     }
 }
 
-// Wave32 Intra-WG Split-K4 with per-group-32 activation scales (128 threads/WG, 2 passes on K=4096)
-template <int MT>
-__device__ __forceinline__ void dp4a_w32_oproj_sk4_g32_impl(
-    const u32x4* __restrict__ x_u4, const float* __restrict__ x_sc_g32,
-    const u32x4* __restrict__ w_u4, const float* __restrict__ w_sc,
-    u16*         __restrict__ y_out,
-    int M, int N, int K, u64 w_u4_off, u64 w_sc_off
-) {
-    __shared__ float sm[4][16];
-    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, n_u4 = K >> 4, n_g32 = K >> 5;
-    const int row = blockIdx.x;
-    if (row >= N) return;
-    const int q0 = wid * 32 + lane;
-    const float ws = w_sc[w_sc_off + (u64)row];
-    const u32x4* wr = w_u4 + w_u4_off + (u64)row * (u64)n_u4;
-
-    if (n_u4 == 256) {
-        const u32x4 wa = wr[q0], wb = wr[q0 + 128];
-        const int ga = q0 >> 1, gb = (q0 + 128) >> 1;
-        if constexpr (MT == 1) {
-            u32x4 xa = x_u4[q0], xb = x_u4[q0 + 128];
-            i32 aa = dot4_i8(xa.w, wa.w, dot4_i8(xa.z, wa.z, dot4_i8(xa.y, wa.y, dot4_i8(xa.x, wa.x, 0))));
-            i32 ab = dot4_i8(xb.w, wb.w, dot4_i8(xb.z, wb.z, dot4_i8(xb.y, wb.y, dot4_i8(xb.x, wb.x, 0))));
-            float sv = w32_sum_dpp_f32(fmaf((float)aa, x_sc_g32[ga], (float)ab * x_sc_g32[gb]));
-            if (lane == 0) sm[wid][0] = sv;
-            __syncthreads();
-            if (wid == 0 && lane == 0) {
-                y_out[row] = f32_to_f16_bits(((sm[0][0] + sm[1][0]) + (sm[2][0] + sm[3][0])) * ws);
-            }
-        } else {
-            #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                u32x4 xa = x_u4[(u64)m * 256ULL + q0], xb = x_u4[(u64)m * 256ULL + q0 + 128];
-                i32 aa = dot4_i8(xa.w, wa.w, dot4_i8(xa.z, wa.z, dot4_i8(xa.y, wa.y, dot4_i8(xa.x, wa.x, 0))));
-                i32 ab = dot4_i8(xb.w, wb.w, dot4_i8(xb.z, wb.z, dot4_i8(xb.y, wb.y, dot4_i8(xb.x, wb.x, 0))));
-                float sv = w32_sum_dpp_f32(fmaf((float)aa, x_sc_g32[(u64)m * 128ULL + ga], (float)ab * x_sc_g32[(u64)m * 128ULL + gb]));
-                if (lane == 0) sm[wid][m] = sv;
-            }
-            __syncthreads();
-            if (wid == 0 && lane < MT) {
-                float tot = (sm[0][lane] + sm[1][lane]) + (sm[2][lane] + sm[3][lane]);
-                y_out[(u64)lane * (u64)N + row] = f32_to_f16_bits(tot * ws);
-            }
-        }
-    } else {
-        for (int m = 0; m < M; ++m) {
-            float acc = 0.0f;
-            for (int q = q0; q < n_u4; q += 128) {
-                u32x4 w0 = wr[q], x0 = x_u4[(u64)m * (u64)n_u4 + q];
-                i32 a = dot4_i8(x0.w,w0.w,dot4_i8(x0.z,w0.z,dot4_i8(x0.y,w0.y,dot4_i8(x0.x,w0.x,0))));
-                acc = fmaf((float)a, x_sc_g32[(u64)m * (u64)n_g32 + (q >> 1)], acc);
-            }
-            float sv = w32_sum_dpp_f32(acc);
-            if (lane == 0) sm[wid][0] = sv;
-            __syncthreads();
-            if (wid == 0 && lane == 0) {
-                y_out[(u64)m * (u64)N + row] = f32_to_f16_bits(((sm[0][0]+sm[1][0])+(sm[2][0]+sm[3][0])) * ws);
-            }
-            __syncthreads();
-        }
-    }
-}
-
 extern "C" {
-__global__ void k_dp4a_w32_oproj_sk4_g32_m1(const u32x4* x, const float* xs, const u32x4* w, const float* ws, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_oproj_sk4_g32_impl<1>(x,xs,w,ws,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_oproj_sk4_g32_m4(const u32x4* x, const float* xs, const u32x4* w, const float* ws, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_oproj_sk4_g32_impl<4>(x,xs,w,ws,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_oproj_sk4_g32_m8(const u32x4* x, const float* xs, const u32x4* w, const float* ws, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_oproj_sk4_g32_impl<8>(x,xs,w,ws,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_oproj_sk4_g32_m16(const u32x4* x, const float* xs, const u32x4* w, const float* ws, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_oproj_sk4_g32_impl<16>(x,xs,w,ws,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_1r2w_m1(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_1r_impl<1,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_1r2w_m4(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_1r_impl<4,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_1r2w_m8(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_1r_impl<8,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_1r4w_m16(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_1r_impl<16,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_1r8w_m1(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_1r_impl<1,8>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_1r4w_m4(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_1r_impl<4,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-
-__global__ void k_dp4a_w32_r1_sk2_m1(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<1,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_r1_sk2_m4(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<4,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_r1_sk2_m8(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<8,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_r1_sk2_m16(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<16,2>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-
-__global__ void k_dp4a_w32_r1_sk4_m1(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<1,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_r1_sk4_m4(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<4,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_r1_sk4_m8(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<8,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-__global__ void k_dp4a_w32_r1_sk4_m16(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { dp4a_w32_r1_sk_impl<16,4>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
-
 __global__ void k_wmma16_lds_m16(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { wmma16_lds_impl<false>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
 __global__ void k_wmma16_lds_m32(const u32x4* x, const float* xs, const u32x4* w, const float* ws, const u16* b, u16* y, int M, int N, int K, u64 wu, u64 wso) { wmma16_lds_impl<true>(x,xs,w,ws,b,y,M,N,K,wu,wso); }
 }
 """
 
 
-def get_dp4a_dense_modules(rt: HipRtcRuntime) -> tuple[HipModule, HipModule]:
-    """Compile or retrieve cached Wave64 and Wave32 dense modules."""
-    mod_w64 = get_hiprtc_module(rt, DP4A_DENSE_W64_SRC, wave=64, name="ck_dp4a_dense_w64.hip")
-    mod_w32 = get_hiprtc_module(rt, DP4A_DENSE_W32_SRC, wave=32, name="ck_dp4a_dense_w32.hip")
+def get_dp4a_dense_module(rt: HipRtcRuntime, wave: int, *, wmma: bool = False) -> HipModule:
+    """Compile or retrieve ONLY the requested dense module (wave64, wave32, or gfx11 WMMA)."""
+    caps = get_arch_capabilities(rt.arch)
+    if wmma:
+        if not caps["supports_wmma_gfx11"]:
+            raise ValueError(f"gfx11 WMMA INT8 module is unsupported on architecture {rt.arch!r}")
+        return get_hiprtc_module(rt, DP4A_WMMA_GFX11_SRC, wave=32, name="ck_dp4a_wmma_gfx11.hip")
+    if wave == 32:
+        if not caps["supports_wave32"]:
+            raise ValueError(f"Wave32 dense module is unsupported on physical wave64 architecture {rt.arch!r}")
+        return get_hiprtc_module(rt, DP4A_DENSE_W32_SRC, wave=32, name="ck_dp4a_dense_w32.hip")
+    if wave == 64:
+        return get_hiprtc_module(rt, DP4A_DENSE_W64_SRC, wave=64, name="ck_dp4a_dense_w64.hip")
+    raise ValueError(f"Unsupported wave size {wave}; expected 32 or 64")
+
+
+def get_dp4a_dense_modules(rt: HipRtcRuntime) -> tuple[HipModule, HipModule | None]:
+    """Compile or retrieve cached Wave64 (and Wave32 on wave32-capable targets) dense modules."""
+    caps = get_arch_capabilities(rt.arch)
+    mod_w64 = get_dp4a_dense_module(rt, 64)
+    mod_w32 = get_dp4a_dense_module(rt, 32) if caps["supports_wave32"] else None
     return mod_w64, mod_w32
 
 
@@ -1024,7 +1089,7 @@ def quant_act_per_token_i8_hip(
     """Launch dynamic per-token symmetric INT8 activation quantization on HIP."""
     if k % 4 != 0:
         raise ValueError(f"K must be a multiple of 4, got K={k}")
-    mod_w64, _ = get_dp4a_dense_modules(rt)
+    mod_w64 = get_dp4a_dense_module(rt, 64)
     kname = "k_quant_act_per_token_fp16" if input_dtype == "fp16" else "k_quant_act_per_token_fp32"
     mod_w64.get_kernel(kname).launch(
         (m, 1, 1), (256, 1, 1), [x_buf, out_i8x4, out_sc, m, k], stream=stream
@@ -1040,33 +1105,50 @@ def select_dense_kernel(
     mode: str = "auto",
     g32: bool = False,
 ) -> tuple[int, str, tuple[int, int, int], tuple[int, int, int]]:
-    """Select the optimal ``(wave, kernel_name, grid, block)`` for ``(arch, m, n, k)``."""
-    _ = arch
+    """Select the optimal ``(wave, kernel_name, grid, block)`` for ``(arch, m, n, k)``.
+
+    Enforces architecture wave-size and intrinsic capabilities BEFORE compilation:
+      - Physical wave64 architectures (e.g. CDNA ``gfx942``) never select Wave32 or WMMA.
+      - ``mode="wmma"`` is gated strictly to ``gfx11*`` (fails closed on ``gfx942`` / ``gfx1201``).
+      - Partial ``M`` tiles and non-specialized ``g32`` shapes dispatch safely without overrun.
+    """
+    caps = get_arch_capabilities(arch)
+    has_w32 = bool(caps["supports_wave32"])
+    has_wmma = bool(caps["supports_wmma_gfx11"])
+
     if g32:
         if k % 32 != 0:
             raise ValueError(f"g32 mode requires K % 32 == 0, got K={k}")
-        mt = m if m in (1, 4, 8, 16) else 1
-        if mode == "w32_sk4" or (mode == "auto" and m == 8):
-            return 32, f"k_dp4a_w32_oproj_sk4_g32_m{mt}", (n, 1, 1), (128, 1, 1)
-        return 64, f"k_dp4a_w64_oproj_sk4_g32_m{mt}", (n, 1, 1), (256, 1, 1)
+        if mode == "w32_sk4" and not has_w32:
+            raise ValueError(f"mode='w32_sk4' is unsupported on physical wave64 architecture {arch!r}")
+        use_w32 = has_w32 and (mode == "w32_sk4" or (mode == "auto" and m == 8))
+        tag = f"m{m}" if (m in (1, 4, 8, 16) and k == 4096) else "gen"
+        if use_w32:
+            return 32, f"k_dp4a_w32_oproj_sk4_g32_{tag}", (n, 1, 1), (128, 1, 1)
+        return 64, f"k_dp4a_w64_oproj_sk4_g32_{tag}", (n, 1, 1), (256, 1, 1)
 
     if k % 16 != 0:
         return 64, "k_dp4a_w64_generic", ((n + 1) // 2, 1, 1), (128, 1, 1)
 
     if mode == "wmma":
+        if not has_wmma:
+            raise ValueError(f"mode='wmma' (gfx11 INT8 WMMA) is unsupported on architecture {arch!r}")
         two_m = m > 16
         kname = "k_wmma16_lds_m32" if two_m else "k_wmma16_lds_m16"
         return 32, kname, ((n + 63) // 64, 1, 1), (128, 1, 1)
+
+    if mode.startswith("w32_") and not has_w32:
+        raise ValueError(f"mode={mode!r} requires Wave32, unsupported on architecture {arch!r}")
 
     if mode == "w32_1r2w":
         if m == 1:
             return 32, "k_dp4a_w32_1r2w_m1", ((n + 1) // 2, 1, 1), (64, 1, 1)
         if m <= 4:
             return 32, "k_dp4a_w32_1r2w_m4", ((n + 1) // 2, 1, 1), (64, 1, 1)
-        if m % 8 == 0 and m < 16:
-            return 32, "k_dp4a_w32_1r2w_m8", ((n + 1) // 2, 1, 1), (64, 1, 1)
         if m % 16 == 0:
             return 32, "k_dp4a_w32_1r4w_m16", ((n + 3) // 4, 1, 1), (128, 1, 1)
+        if m % 8 == 0:
+            return 32, "k_dp4a_w32_1r2w_m8", ((n + 1) // 2, 1, 1), (64, 1, 1)
         return 32, "k_dp4a_w32_1r2w_m4", ((n + 1) // 2, 1, 1), (64, 1, 1)
 
     if mode == "w64_1r2w":
@@ -1089,13 +1171,29 @@ def select_dense_kernel(
     if mode == "w64_shgu_sk2" and m in (1, 4, 8, 16) and k == 2048:
         return 64, f"k_dp4a_w64_shgu_sk2_m{m}", ((n + 1) // 2, 1, 1), (256, 1, 1)
 
+    # Physical wave64 targets (CDNA / gfx9*): strictly Wave64 kernels.
+    if not has_w32:
+        if m not in (1, 4, 8, 16):
+            if m % 8 == 0:
+                return 64, "k_dp4a_w64_1r2w_m8", ((n + 1) // 2, 1, 1), (128, 1, 1)
+            return 64, "k_dp4a_w64_1r2w_m4", ((n + 1) // 2, 1, 1), (128, 1, 1)
+        if k >= 4096:
+            return 64, f"k_dp4a_w64_r1_sk4_m{m}", (n, 1, 1), (256, 1, 1)
+        if k <= 512:
+            if m == 1:
+                return 64, "k_dp4a_w64_1r2w_m1", ((n + 1) // 2, 1, 1), (128, 1, 1)
+            if m == 8:
+                return 64, "k_dp4a_w64_1r2w_m8", ((n + 1) // 2, 1, 1), (128, 1, 1)
+            return 64, "k_dp4a_w64_1r2w_m4", ((n + 1) // 2, 1, 1), (128, 1, 1)
+        return 64, f"k_dp4a_w64_r1_sk2_m{m}", (n, 1, 1), (128, 1, 1)
+
     # Auto selection tuned for RDNA 3 / 3.5 / 4 memory-controller geometry:
     if m not in (1, 4, 8, 16):
-        if m <= 4 or (m % 4 != 0):
-            return 32, "k_dp4a_w32_1r2w_m4", ((n + 1) // 2, 1, 1), (64, 1, 1)
         if m % 16 == 0:
             return 32, "k_dp4a_w32_1r4w_m16", ((n + 3) // 4, 1, 1), (128, 1, 1)
-        return 32, "k_dp4a_w32_1r2w_m8", ((n + 1) // 2, 1, 1), (64, 1, 1)
+        if m % 8 == 0:
+            return 32, "k_dp4a_w32_1r2w_m8", ((n + 1) // 2, 1, 1), (64, 1, 1)
+        return 32, "k_dp4a_w32_1r2w_m4", ((n + 1) // 2, 1, 1), (64, 1, 1)
 
     # Wide power-of-2 K (e.g. O_proj [2048 x 4096]): Intra-WG Split-K4 breaks channel camping
     if k >= 4096:
@@ -1152,9 +1250,9 @@ def w8a8_dp4a_dense_hip(
     """Launch W8A8 ``v_dot4_i32_i8`` dense GEMM/GEMV on HIP; returns selected kernel name."""
     if k % 4 != 0:
         raise ValueError(f"K must be a multiple of 4, got K={k}")
-    mod_w64, mod_w32 = get_dp4a_dense_modules(rt)
+    # Select architecture/wave/kernel BEFORE compiling — compile ONLY the selected module.
     wave, kname, grid, block = select_dense_kernel(rt.arch, m, n, k, mode=mode, g32=g32)
-    mod = mod_w64 if wave == 64 else mod_w32
+    mod = get_dp4a_dense_module(rt, wave, wmma=(mode == "wmma"))
     kern = mod.get_kernel(kname)
 
     if g32 or kname.startswith("k_dp4a_w64_shgu_sk2"):

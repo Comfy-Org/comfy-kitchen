@@ -26,7 +26,7 @@ try:
 except ImportError:
     np = None  # type: ignore[assignment]
 
-from .hiprtc_runtime import HipModule, HipRtcRuntime, get_hiprtc_module
+from .hiprtc_runtime import HipModule, HipRtcRuntime, get_arch_capabilities, get_hiprtc_module
 
 # ---------------------------------------------------------------------------
 # Shared Device Helpers (E4M3, 19-op v_perm_b32 E2M1, ih_lut16)
@@ -35,12 +35,14 @@ from .hiprtc_runtime import HipModule, HipRtcRuntime, get_hiprtc_module
 MOE_COMMON_DEV = r"""
 static __device__ __forceinline__ float e4m3_to_f32(u32 u8v) {
     u32 sign = (u8v & 0x80u) << 24u;
+    if ((u8v & 0x7Fu) == 0x7Fu) {
+        return bits_to_f32(sign | 0x7FC00000u);
+    }
     u32 exp4 = (u8v >> 3u) & 0xFu;
     u32 man3 = u8v & 0x7u;
     u32 f_bits = sign | ((exp4 + 120u) << 23u) | (man3 << 20u);
     float norm = bits_to_f32(f_bits);
-    float sub = (float)man3 * 0.001953125f;
-    if (sign) sub = -sub;
+    float sub = bits_to_f32(f32_to_bits((float)man3 * 0.001953125f) | sign);
     return (exp4 == 0u) ? sub : norm;
 }
 
@@ -853,10 +855,19 @@ __global__ __launch_bounds__(128, 6) void k_moe_st16_w32_dir(
 """
 
 
+def get_dyn2tier_moe_module(rt: HipRtcRuntime, *, wave: int = 64) -> HipModule:
+    """Compile or retrieve only the requested Wave64 or Wave32 dynamic 2-tier MoE module."""
+    if wave == 64:
+        return get_hiprtc_module(rt, MOE_W64_SRC, wave=64, name="ck_dyn2tier_moe_w64.hip")
+    if wave == 32:
+        return get_hiprtc_module(rt, MOE_ST16_W32_SRC, wave=32, name="ck_dyn2tier_moe_w32.hip")
+    raise ValueError(f"Unsupported wave size: {wave}")
+
+
 def get_dyn2tier_moe_modules(rt: HipRtcRuntime) -> tuple[HipModule, HipModule]:
     """Compile or retrieve cached Wave64 and Wave32 dynamic 2-tier MoE modules."""
-    mod_w64 = get_hiprtc_module(rt, MOE_W64_SRC, wave=64, name="ck_dyn2tier_moe_w64.hip")
-    mod_w32 = get_hiprtc_module(rt, MOE_ST16_W32_SRC, wave=32, name="ck_dyn2tier_moe_w32.hip")
+    mod_w64 = get_dyn2tier_moe_module(rt, wave=64)
+    mod_w32 = get_dyn2tier_moe_module(rt, wave=32)
     return mod_w64, mod_w32
 
 
@@ -937,13 +948,15 @@ def swiglu_quant_k128_grouped_i8_cpu(
 def _e4m3_to_f32_np(u8: np.ndarray) -> np.ndarray:
     u = u8.astype(np.uint32)
     sign = (u & 0x80) << 24
+    is_nan = (u & 0x7F) == 0x7F
     exp4 = (u >> 3) & 0xF
     man3 = u & 0x7
     f_bits = (sign | ((exp4 + 120) << 23) | (man3 << 20)).astype(np.uint32)
     norm = f_bits.view(np.float32)
     sub = man3.astype(np.float32) * np.float32(0.001953125)
     sub = np.where(sign != 0, -sub, sub)
-    return np.where(exp4 == 0, sub, norm).astype(np.float32)
+    out = np.where(exp4 == 0, sub, norm).astype(np.float32)
+    return np.where(is_nan, np.float32(np.nan), out).astype(np.float32)
 
 
 _E2M1_TABLE_X2 = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
@@ -1084,7 +1097,7 @@ def swiglu_quant_k128_grouped_i8_hip(
     """Launch fused SwiGLU + selective FWHT-128 + per-k128 INT8 quant (optionally fused with shared expert)."""
     if k % 128 != 0:
         raise ValueError(f"K must be a multiple of 128, got K={k}")
-    mod_w64, _ = get_dyn2tier_moe_modules(rt)
+    mod_w64 = get_dyn2tier_moe_module(rt, wave=64)
     if shared_gu is not None and k == 512 and m_shared > 0:
         mod_w64.get_kernel("k_swiglu_quant_moe_and_shared_512").launch(
             (t_rows * 4 + m_shared, 1, 1), (64, 1, 1),
@@ -1132,7 +1145,7 @@ def dyn2tier_moe_grouped_dp4a_hip(
     """Launch dynamic 2-tier grouped MoE on HIP; returns selected dispatch mode."""
     if n % 16 != 0 or k % 256 != 0:
         raise ValueError(f"Expected N % 16 == 0 and K % 256 == 0, got N={n}, K={k}")
-    mod_w64, mod_w32 = get_dyn2tier_moe_modules(rt)
+    caps = get_arch_capabilities(rt.arch)
     suf = "ind" if indirect_x else "dir"
     n_rt16 = n >> 4
     n_k256 = k >> 8
@@ -1145,8 +1158,21 @@ def dyn2tier_moe_grouped_dp4a_hip(
     if chosen == "auto":
         if is_m1:
             chosen = "unified_m1_sk" if (split_k_m1 and k >= 2048) else "unified_m1"
+        elif caps["supports_wave32"] and (k == 2048 or k == 512):
+            chosen = "split_1stream"
         else:
-            chosen = "split_1stream" if (k == 2048 or k == 512) else "unified_gen"
+            chosen = "unified_gen"
+
+    if chosen not in ("unified_m1_sk", "unified_m1", "unified_gen", "split_1stream", "split_2stream"):
+        raise ValueError(f"Unknown dynamic 2-tier MoE dispatch mode: {chosen!r}")
+
+    if chosen in ("split_1stream", "split_2stream") and k_st > 0 and not caps["supports_wave32"]:
+        raise ValueError(
+            f"Mode {chosen!r} requires Wave32 st16 kernels which are unsupported on {rt.arch!r}; "
+            "use mode='unified_gen' or mode='auto'"
+        )
+
+    mod_w64 = get_dyn2tier_moe_module(rt, wave=64)
 
     if chosen == "unified_m1_sk":
         st_blks_sk = k_st * n_rt16
@@ -1209,6 +1235,7 @@ def dyn2tier_moe_grouped_dp4a_hip(
             stream=stream,
         )
     if k_st > 0 and st_blks > 0:
+        mod_w32 = get_dyn2tier_moe_module(rt, wave=32)
         mod_w32.get_kernel(f"k_moe_st16_w32_{suf}").launch(
             (st_blks, 1, 1), (128, 1, 1),
             [

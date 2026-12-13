@@ -47,9 +47,17 @@ from comfy_kitchen.backends.hiprtc import (
     w8a8_dp4a_dense_hip,
     w8a8_wmma_dense_hip,
 )
-from comfy_kitchen.backends.hiprtc.dp4a_dense_hiprtc import DP4A_DENSE_W32_SRC, DP4A_DENSE_W64_SRC
-from comfy_kitchen.backends.hiprtc.dyn2tier_moe_hiprtc import MOE_ST16_W32_SRC, MOE_W64_SRC
-from comfy_kitchen.backends.hiprtc.hiprtc_runtime import _normalize_gcn_arch
+from comfy_kitchen.backends.hiprtc.dp4a_dense_hiprtc import (
+    DP4A_DENSE_W32_SRC,
+    DP4A_DENSE_W64_SRC,
+    DP4A_WMMA_GFX11_SRC,
+)
+from comfy_kitchen.backends.hiprtc.dyn2tier_moe_hiprtc import (
+    MOE_ST16_W32_SRC,
+    MOE_W64_SRC,
+    _e4m3_to_f32_np,
+)
+from comfy_kitchen.backends.hiprtc.hiprtc_runtime import _normalize_gcn_arch, get_arch_capabilities
 from comfy_kitchen.backends.hiprtc.longctx_gqa_hiprtc import GQA_W32_SRC, GQA_W64_SRC
 
 _HIPRTC_OK, _HIPRTC_REASON = probe_hiprtc_available()
@@ -90,6 +98,7 @@ def _pack_e4m3_positive(vals: np.ndarray) -> np.ndarray:
         ("preamble", HIPRTC_PREAMBLE),
         ("dp4a_dense_w64", DP4A_DENSE_W64_SRC),
         ("dp4a_dense_w32", DP4A_DENSE_W32_SRC),
+        ("dp4a_wmma_gfx11", DP4A_WMMA_GFX11_SRC),
         ("dyn2tier_moe_w64", MOE_W64_SRC),
         ("dyn2tier_moe_w32", MOE_ST16_W32_SRC),
         ("longctx_gqa_w64", GQA_W64_SRC),
@@ -131,6 +140,252 @@ def test_dense_and_gqa_dispatch_heuristics():
     assert choose_qsa_gqa_splits(1, 16, 65536, num_wgps=20, is_int8=False) == 60
     assert choose_qsa_gqa_splits(1, 16, 65536, num_wgps=40, is_int8=True) == 80
     assert choose_qsa_gqa_splits(1, 16, 1024, num_wgps=40, h_kv=2) == 20
+
+
+def test_arch_capability_gating_and_selective_compilation(monkeypatch: pytest.MonkeyPatch):
+    """Regression tests for wave-size / WMMA gating and selective module compilation."""
+    # RDNA3 gfx1100 supports wave32, sudot4, and gfx11 WMMA.
+    caps_1100 = get_arch_capabilities("gfx1100:sramecc-:xnack-")
+    assert caps_1100["supports_wave32"] is True
+    assert caps_1100["supports_sudot4"] is True
+    assert caps_1100["supports_wmma_gfx11"] is True
+
+    # CDNA3 gfx942 is strictly physical Wave64 without gfx11 WMMA.
+    caps_942 = get_arch_capabilities("gfx942:sramecc+:xnack-")
+    assert caps_942["supports_wave32"] is False
+    assert caps_942["supports_sdot4"] is True
+    assert caps_942["supports_wmma_gfx11"] is False
+
+    # RDNA4 gfx1201 supports wave32 + sudot4, NOT gfx11 WMMA intrinsics.
+    caps_1201 = get_arch_capabilities("gfx1201")
+    assert caps_1201["supports_wave32"] is True
+    assert caps_1201["supports_wmma_gfx11"] is False
+
+    # Generic Wave32 dense source must NOT embed gfx11 WMMA intrinsics.
+    assert "wmma_i32_16x16x16_iu8_w32" not in DP4A_DENSE_W32_SRC
+    assert "wmma_i32_16x16x16_iu8_w32" in DP4A_WMMA_GFX11_SRC
+
+    # CDNA gfx942 must stay Wave64 for auto/generic shapes and fail closed on wave32/wmma.
+    for m, n, k, g32 in ((1, 2048, 4096, False), (8, 2048, 4096, True), (12, 32, 512, False)):
+        wave, kname, _, _ = select_dense_kernel("gfx942", m, n, k, g32=g32)
+        assert wave == 64, f"gfx942 must select wave64, got {wave} ({kname})"
+
+    with pytest.raises(ValueError, match="gfx11"):
+        select_dense_kernel("gfx942", 16, 1024, 2048, mode="wmma")
+    with pytest.raises(ValueError, match="gfx11"):
+        select_dense_kernel("gfx1201", 16, 1024, 2048, mode="wmma")
+    with pytest.raises(ValueError, match="Wave32"):
+        select_dense_kernel("gfx942", 8, 1024, 2048, mode="w32_sk4")
+
+    # Partial-tile M=12 must NOT pick unguarded m8; g32 M=3 must pick general g32 kernel (not m1).
+    wave_12, kname_12, _, _ = select_dense_kernel("gfx1100", 12, 32, 512)
+    assert kname_12 != "k_dp4a_w32_1r2w_m8"
+    assert wave_12 == 32 and kname_12 == "k_dp4a_w32_1r2w_m4"
+
+    wave_g32, kname_g32, _, _ = select_dense_kernel("gfx1100", 3, 32, 4096, g32=True)
+    assert kname_g32.endswith("_g32_gen")
+    assert not kname_g32.endswith("_m1")
+    assert wave_g32 == 64
+
+    # shgu_sk2 must predicate row < N instead of early-returning before __syncthreads().
+    shgu_idx = DP4A_DENSE_W64_SRC.index("dp4a_w64_shgu_sk2_impl")
+    shgu_body = DP4A_DENSE_W64_SRC[shgu_idx : shgu_idx + 1200]
+    assert "if (row >= N) return;" not in shgu_body
+    assert "const bool valid = (row < N);" in shgu_body
+
+    # Verify w8a8_dp4a_dense_hip compiles ONLY the single selected module.
+    compiled_calls: list[tuple[int, bool]] = []
+
+    class _DummyKernel:
+        def launch(self, grid, block, args, stream=None):
+            self.last = (grid, block, args, stream)
+
+    class _DummyMod:
+        def get_kernel(self, name: str):
+            return _DummyKernel()
+
+    class _DummyRT:
+        arch = "gfx942"
+
+    def _fake_get_mod(rt, wave: int = 64, *, wmma: bool = False):
+        compiled_calls.append((wave, wmma))
+        return _DummyMod()
+
+    import comfy_kitchen.backends.hiprtc.dp4a_dense_hiprtc as dense_mod
+
+    monkeypatch.setattr(dense_mod, "get_dp4a_dense_module", _fake_get_mod)
+    kname_cdna = w8a8_dp4a_dense_hip(_DummyRT(), 0, 0, 0, 0, 0, 8, 2048, 4096, g32=True)  # type: ignore[arg-type]
+    assert kname_cdna == "k_dp4a_w64_oproj_sk4_g32_m8"
+    assert compiled_calls == [(64, False)]
+
+
+@_SKIP_NO_NUMPY
+def test_hiprtc_e4m3fn_nan_exhaustive():
+    """Exhaustive 256-byte FP8 E4M3FN decode: 0x7f and 0xff must decode to NaN."""
+    all_u8 = np.arange(256, dtype=np.uint8)
+    decoded = _e4m3_to_f32_np(all_u8)
+    assert np.isnan(decoded[0x7F])
+    assert np.isnan(decoded[0xFF])
+    finite_mask = np.ones(256, dtype=bool)
+    finite_mask[0x7F] = False
+    finite_mask[0xFF] = False
+    assert np.all(np.isfinite(decoded[finite_mask]))
+    assert decoded[0x7E] == pytest.approx(448.0)
+    assert decoded[0xFE] == pytest.approx(-448.0)
+    assert decoded[0x00] == 0.0
+    assert decoded[0x80] == 0.0
+
+    # Cross-check against PyTorch float8_e4m3fn when torch is installed.
+    torch = pytest.importorskip("torch")
+    if hasattr(torch, "float8_e4m3fn"):
+        ref = torch.tensor(all_u8, dtype=torch.uint8).view(torch.float8_e4m3fn).float().numpy()
+        assert np.array_equal(np.isnan(decoded), np.isnan(ref))
+        assert np.allclose(decoded[finite_mask], ref[finite_mask], rtol=0.0, atol=0.0)
+
+
+def test_hiprtc_registry_registration_and_cpu_hidden_import():
+    """Verify comfy_kitchen registers tensor-facing HIPRTC ops and imports cleanly with GPUs hidden."""
+    import os
+    import subprocess
+    import sys
+
+    torch = pytest.importorskip("torch")
+    from comfy_kitchen.registry import registry
+
+    caps_cpu = registry.list_backends()["hiprtc_cpu"]["capabilities"]
+    for op_name in (
+        "quant_act_per_token_i8",
+        "w8a8_dp4a_dense",
+        "qsa_gqa_d256_split",
+        "swiglu_quant_k128_grouped_i8",
+    ):
+        assert op_name in caps_cpu, f"Expected {op_name} registered on hiprtc_cpu"
+
+    # Exercise CPU fallback end-to-end through the registry.
+    fn_dense = registry.get_implementation("w8a8_dp4a_dense", backend="hiprtc_cpu")
+    x = torch.randn((3, 64), dtype=torch.float32)
+    w = torch.randint(-127, 127, (16, 64), dtype=torch.int8)
+    w_sc = torch.full((16,), 0.01, dtype=torch.float32)
+    out_buf = torch.empty((3, 16), dtype=torch.float32)
+    res = fn_dense(x, w, w_sc, out=out_buf, tile_m="auto")
+    assert res is out_buf
+    assert torch.isfinite(res).all()
+
+    # Subprocess import with CUDA/HIP hidden must succeed cleanly.
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["HIP_VISIBLE_DEVICES"] = ""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import comfy_kitchen, comfy_kitchen.backends.hiprtc as h; "
+            "from comfy_kitchen.registry import registry; "
+            "assert 'w8a8_dp4a_dense' in registry.list_backends()['hiprtc_cpu']['capabilities']; "
+            "print('OK')",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "OK" in proc.stdout
+
+
+def test_hiprtc_module_unload_on_verify_error_and_torch_stream_default(tmp_path):
+    """Verify hipModuleUnload runs on post-load failure and tensor launches use torch current stream."""
+    import ctypes
+    import threading
+    from comfy_kitchen.backends.hiprtc.hiprtc_runtime import (
+        HipRtcRuntime,
+        KernelMeta,
+        _resolve_torch_tensor_stream,
+    )
+
+    # 1. Unload newly loaded HIP module if verify_zero_scratch raises.
+    unloaded: list[int] = []
+
+    class _FakeHip:
+        def hipModuleLoadData(self, mod_ptr, hsaco):
+            mod_ptr._obj.value = 0x12345
+            return 0
+
+        def hipModuleUnload(self, mod):
+            unloaded.append(int(mod.value))
+            return 0
+
+    rt = HipRtcRuntime.__new__(HipRtcRuntime)
+    rt.arch = "gfx1100"
+    rt.hip = _FakeHip()
+    rt.llvm_readobj = "/bin/true"
+    rt.cache_dir = tmp_path
+    rt._modules = []
+    rt._module_cache = {}
+    rt._cache_lock = threading.Lock()
+
+    src = 'extern "C" __global__ void k() {}'
+    name = "bad.hip"
+    full_src = HIPRTC_PREAMBLE + "\n" + src
+    opts = [
+        "--offload-arch=gfx1100",
+        "-O3",
+        "-mwavefrontsize64",
+        "-ffast-math",
+        "-DCK_HAS_SUDOT4=1",
+        "-DCK_HAS_SDOT4=0",
+        "-DCK_HAS_WMMA_GFX11=1",
+    ]
+    key = rt._cache_key(full_src, opts, name)
+    (tmp_path / f"{key}.hsaco").write_bytes(b"\x7fELF_FAKE")
+
+    import comfy_kitchen.backends.hiprtc.hiprtc_runtime as rt_mod
+
+    orig_parse = rt_mod.parse_hsaco_metadata
+    try:
+        rt_mod.parse_hsaco_metadata = lambda _hsaco, _readobj=None: {  # type: ignore[assignment]
+            "k": KernelMeta(
+                name="k",
+                scratch_bytes=64,
+                vgpr_count=32,
+                sgpr_count=16,
+                vgpr_spill_count=2,
+                sgpr_spill_count=0,
+                lds_bytes=0,
+                wavefront_size=64,
+            )
+        }
+        with pytest.raises(RuntimeError, match="spill"):
+            rt.compile_module(src, wave=64, name=name)
+        assert unloaded == [0x12345]
+        assert len(rt._modules) == 0
+        assert len(rt._module_cache) == 0
+    finally:
+        rt_mod.parse_hsaco_metadata = orig_parse
+
+    # 2. _resolve_torch_tensor_stream returns None for non-tensor args and stream ptr for GPU tensors.
+    assert _resolve_torch_tensor_stream([1, 2, ctypes.c_void_p(0)]) is None
+
+    class _FakeStream:
+        cuda_stream = 0xCAFEBABE
+
+    class _FakeDev:
+        pass
+
+    class _FakeTensor:
+        is_cuda = True
+        device = _FakeDev()
+
+        def data_ptr(self) -> int:
+            return 0x1000
+
+    torch = pytest.importorskip("torch")
+    orig_cur_stream = torch.cuda.current_stream
+    try:
+        torch.cuda.current_stream = lambda dev: _FakeStream()  # type: ignore[assignment]
+        resolved = _resolve_torch_tensor_stream([_FakeTensor()])
+        assert isinstance(resolved, ctypes.c_void_p) and resolved.value == 0xCAFEBABE
+    finally:
+        torch.cuda.current_stream = orig_cur_stream
 
 
 @_SKIP_NO_NUMPY
@@ -260,8 +515,12 @@ def test_hip_quant_and_dense_parity_and_determinism(hip_runtime: HipRtcRuntime):
         (1, 2048, 4096, "auto", False, True),
         (8, 2048, 4096, "w32_sk4", False, True),
         (3, 317, 528, "w32_1r2w", True, False),
+        (12, 32, 512, "auto", False, False),
+        (12, 32, 512, "w32_1r2w", False, False),
+        (3, 32, 4096, "auto", False, True),
         (7, 317, 516, "auto", True, False),
         (1, 1024, 2048, "w64_shgu_sk2", False, False),
+        (1, 3, 2048, "w64_shgu_sk2", False, False),
         (16, 1024, 2048, "wmma", False, False),
         (25, 317, 528, "wmma", True, False),
     ]
@@ -387,6 +646,36 @@ def test_hip_dyn2tier_moe_and_swiglu_parity(hip_runtime: HipRtcRuntime):
             assert _rel_l2(got, ref) <= 5e-4
             for b in (*bufs, dy):
                 b.free()
+
+        # Verify FP8 E4M3FN reserved NaN codes (0x7f, 0xff) propagate as NaN on GPU.
+        n_nan, k_nan = 16, 256
+        exp_off_n = np.array([0, 1], dtype=np.int32)
+        exp_ids_n = np.array([0], dtype=np.int32)
+        tok_idx_n = np.array([0], dtype=np.int32)
+        x_src_n = np.ones((1, k_nan), dtype=np.float32)
+        xr_i, xr_s = quant_act_k128_grouped_i8_cpu(x_src_n, apply_fwht=False)
+        xf_i, xf_s = quant_act_k128_grouped_i8_cpu(x_src_n, apply_fwht=True)
+        w4_p_n = np.full((1, n_nan, k_nan // 2), 0x11, dtype=np.uint8)
+        w4_b_n = np.full((1, n_nan, k_nan // 16), 0x38, dtype=np.uint8)  # 1.0
+        w4_b_n[0, 0, 0] = 0x7F  # +NaN
+        w4_b_n[0, 1, 0] = 0xFF  # -NaN
+        w4_g_n = np.array([1.0], dtype=np.float32)
+        st_t_n = np.zeros((1, 1, 1, 328), dtype=np.uint32)
+        bufs_n = [
+            hip_runtime.alloc_from(a)
+            for a in (xr_i, xr_s, xf_i, xf_s, tok_idx_n, exp_off_n, exp_ids_n, w4_p_n, w4_b_n, w4_g_n, st_t_n)
+        ]
+        dy_n = hip_runtime.alloc(n_nan * 4)
+        dyn2tier_moe_grouped_dp4a_hip(
+            hip_runtime, *bufs_n, dlut, dy_n, 1, 1, n_nan, k_nan,
+            indirect_x=True, is_m1=True, mode="unified_m1",
+        )
+        hip_runtime.sync()
+        got_n = dy_n.copy_to(np.empty((1, n_nan), dtype=np.float32))
+        assert np.isnan(got_n[0, 0]) and np.isnan(got_n[0, 1])
+        assert np.all(np.isfinite(got_n[0, 2:]))
+        for b in (*bufs_n, dy_n):
+            b.free()
     finally:
         dlut.free()
 
