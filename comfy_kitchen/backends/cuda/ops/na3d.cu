@@ -38,12 +38,14 @@
 //    sharing a kv head over the same patch. Stages the flattened union of
 //    spatial windows; the single warp uses one buffer to reduce shared memory.
 //
-// Requires sm80+ (bf16 mma / f32 accumulators). head_dim in {16,32,48,64,128}.
+// SM75 and later, with FP32 accumulators. head_dim in {16,32,48,64,128}.
 // Layout: q/out are contiguous (B, Tq, H, W, NH, HD), k/v (B, Tk, H, W, KVH, HD).
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+
+#include "../turing_mma.cuh"
 
 #include <cstdint>
 #include <stdexcept>
@@ -80,11 +82,15 @@ template <typename T> struct MmaTraits;
 
 template <> struct MmaTraits<__half> {
     static __device__ inline void mma(float* d, const uint32_t* a, const uint32_t* b) {
+#if __CUDA_ARCH__ == 750
+        comfy::turing::mma_f16(d, a, b);
+#else
         asm volatile(
             "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
             : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
             : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
     }
     static __device__ inline uint32_t pack(float lo, float hi) {
         __half2 p = __floats2half2_rn(lo, hi);
@@ -94,11 +100,15 @@ template <> struct MmaTraits<__half> {
 
 template <> struct MmaTraits<__nv_bfloat16> {
     static __device__ inline void mma(float* d, const uint32_t* a, const uint32_t* b) {
+#if __CUDA_ARCH__ == 750
+        comfy::turing::mma_bf16(d, a, b);
+#else
         asm volatile(
             "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
             : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
             : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
     }
     static __device__ inline uint32_t pack(float lo, float hi) {
         __nv_bfloat162 p = __floats2bfloat162_rn(lo, hi);
@@ -108,11 +118,39 @@ template <> struct MmaTraits<__nv_bfloat16> {
 
 // 16-byte global -> shared copy, zero-filled when !valid.
 __device__ inline void cp_async16(void* smem, const void* gmem, bool valid) {
+#if __CUDA_ARCH__ == 750
+    *static_cast<uint4*>(smem) = valid ? *static_cast<const uint4*>(gmem) : make_uint4(0, 0, 0, 0);
+#else
     const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(gmem), "r"(valid ? 16 : 0));
+#endif
 }
-__device__ inline void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ inline void cp_async_wait_one() { asm volatile("cp.async.wait_group 1;\n" ::); }
+__device__ inline void cp_async_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::);
+#endif
+}
+__device__ inline void cp_async_wait_one() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 1;" ::);
+#endif
+}
+__device__ inline void cp_async_wait_all() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
+}
+
+__device__ inline uint32_t warp_or(uint32_t word) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_or_sync(0xffffffffu, word);
+#else
+    #pragma unroll
+    for (int offset = 16; offset; offset >>= 1)
+        word |= __shfl_xor_sync(0xffffffffu, word, offset);
+    return word;
+#endif
+}
 
 __device__ inline void ldmatrix_x4_trans(uint32_t* r, const void* smem) {
     const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem));
@@ -361,7 +399,7 @@ __global__ void __launch_bounds__(WQ * 32) na3d_kernel(
     T* __restrict__ out,
     const Params p)
 {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     constexpr int BQ = WQ * 16;    // queries per block along W
     // Narrow blocks sweep about 16 + kw keys per row: a 32-key tile covers
     // that, a longer one would stage mostly padding.
@@ -471,7 +509,7 @@ __global__ void __launch_bounds__(WQ * 32) na3d_kernel(
 
     const bool valid[2] = {w0 + r_blk < w_size, w0 + r_blk + 8 < w_size};
     store_rows<T, HD>(out, rows, valid, o_acc, l_r, qd);
-#endif  // __CUDA_ARCH__ >= 800 (bf16 mma; dispatch constraints require sm80+)
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -549,7 +587,7 @@ __global__ void __launch_bounds__(WQ * 32, WQ == 1 ? 16 : 1) window_patch_kernel
     T* __restrict__ out,
     const Params p)
 {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     constexpr int BK = WQ == 1 ? 32 : keys_for(HD);
     constexpr int BUFS = WQ == 1 ? 1 : 2;
     constexpr int TILES = BK / 8;
@@ -621,7 +659,7 @@ __global__ void __launch_bounds__(WQ * 32, WQ == 1 ? 16 : 1) window_patch_kernel
         if constexpr (WQ == 1) {
             load_patch_tile<T, HD, BK, NTHREADS>(sK[0], sV[0], sY[0], sX[0], p, batch, kv_head, cp, tid);
             cp_async_commit();
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            cp_async_wait_all();
         } else {
             if (more)
                 load_patch_tile<T, HD, BK, NTHREADS>(sK[buf ^ 1], sV[buf ^ 1], sY[buf ^ 1], sX[buf ^ 1], p, batch, kv_head, ld, tid);
@@ -664,7 +702,7 @@ __global__ void __launch_bounds__(WQ * 32, WQ == 1 ? 16 : 1) window_patch_kernel
     const bool in_x = x0 + g % 4 < w_size;
     const bool valid[2] = {in_x && y0 + g / 4 < h_size, in_x && y0 + g / 4 + 2 < h_size};
     store_rows<T, HD>(out, rows, valid, o_acc, l_r, qd);
-#endif  // __CUDA_ARCH__ >= 800 (bf16 mma; dispatch constraints require sm80+)
+#endif
 }
 
 // Encode KxK spatial visibility as bits instead of per-key coordinates.
@@ -691,7 +729,7 @@ template <typename T, int K, bool TEMPORAL = false>
 __global__ void __launch_bounds__(32 * (TEMPORAL ? 2 : NA3D_PATCH_WARPS(K)), TEMPORAL ? 8 : 16 / NA3D_PATCH_WARPS(K)) masked_patch_kernel(
     const T* __restrict__ q, T* __restrict__ out, const Params p)
 {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     // Share keys across two time slices or adjacent spatial patches.
     constexpr int WQ = TEMPORAL ? 2 : NA3D_PATCH_WARPS(K), PH = TEMPORAL ? 4 : 4 * WQ;
     constexpr int HD = 64, BK = 32, LD = HD + 8, COLS = K + 3;
@@ -812,7 +850,7 @@ __global__ void __launch_bounds__(32 * (TEMPORAL ? 2 : NA3D_PATCH_WARPS(K)), TEM
             uint32_t word0 = 0, word1 = 0;
             if constexpr (TEMPORAL) {
                 score_bits = uint32_t(fragment_mask >> (stage * 16)) & 0xffffu;
-                unionword = __reduce_or_sync(0xffffffffu, score_bits);
+                unionword = warp_or(score_bits);
             } else {
                 if constexpr (WQ == 1) {
                     word0 = uint32_t((stage < 2 ? lo[0] : hi[0]) >> ((stage & 1) * 32));
@@ -821,7 +859,7 @@ __global__ void __launch_bounds__(32 * (TEMPORAL ? 2 : NA3D_PATCH_WARPS(K)), TEM
                     word0 = stage < 4 ? uint32_t((stage < 2 ? lo[0] : hi[0]) >> ((stage & 1) * 32)) : tail[0];
                     word1 = stage < 4 ? uint32_t((stage < 2 ? lo[1] : hi[1]) >> ((stage & 1) * 32)) : tail[1];
                 }
-                unionword = __reduce_or_sync(0xffffffffu, word0 | word1);
+                unionword = warp_or(word0 | word1);
             }
             if constexpr (WQ == 1) {
                 if (!unionword)
@@ -830,12 +868,12 @@ __global__ void __launch_bounds__(32 * (TEMPORAL ? 2 : NA3D_PATCH_WARPS(K)), TEM
             if constexpr (TEMPORAL) {
                 // Retire previous readers before reusing the alternate buffer.
                 __syncthreads();
-                asm volatile("cp.async.wait_group 0;" ::: "memory");
+                cp_async_wait_all();
                 __syncthreads();
                 load_tile(t + (stage + 1) / STEPS, (stage + 1) % STEPS, buf ^ 1, 0);
             } else {
                 load_tile(t, stage, buf, unionword);
-                asm volatile("cp.async.wait_group 0;" ::: "memory");
+                cp_async_wait_all();
                 if constexpr (WQ == 1) __syncwarp(); else __syncthreads();
             }
             if ((WQ == 1 || unionword) && (!TEMPORAL || (raw_t < p.tq && t >= warp_t_lo && t < warp_t_hi))) {

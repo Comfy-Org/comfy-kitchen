@@ -323,7 +323,7 @@ __global__ void group_features(const int8_t* __restrict__ kiP, const float2* __r
                                const int8_t* __restrict__ dir8, const float* __restrict__ dsc,
                                const float* __restrict__ doff, __nv_bfloat16* __restrict__ feat,
                                int Tp, int b0, int rows1) {
-#if SOL_SM80
+#if SOL_SUPPORTED_ARCH
     __shared__ __align__(16) int8_t sK[BLK * TILE_LDK];
     const int lane = threadIdx.x, g = lane >> 2, qd = lane & 3;
     const int bh = blockIdx.y;
@@ -382,7 +382,7 @@ constexpr int LEAF_ROWS = 1024, LEAF_ITERS = 16;
 
 __global__ void group_leaves(const __nv_bfloat16* __restrict__ feat, int32_t* __restrict__ perm,
                              int n, int size, int total) {
-#if SOL_SM80
+#if SOL_SUPPORTED_ARCH
     __shared__ int8_t sF[LEAF_ROWS * 16];      // the node's rows x127 by slot; slot 1023 is the padding's
     __shared__ uint32_t sKey[LEAF_ROWS];       // score | slot per position
     __shared__ int32_t sId[LEAF_ROWS];         // row of each slot
@@ -483,7 +483,7 @@ __global__ void prep_q(const E* __restrict__ q, const float* __restrict__ kcvar,
                        int T, int H, int NQ, float tau, float log2s,
                        int64_t sb, int64_t st, int64_t sh,
                        const int32_t* __restrict__ ord) {
-    __shared__ __align__(16) E sQ[BLK * LD_TILE];
+    __shared__ __align__(16) std::conditional_t<std::is_same_v<E, float> && HD == 256, __nv_bfloat16, E> sQ[BLK * LD_TILE];
     __shared__ __align__(16) float sred[HD];
     const int qb = blockIdx.x, bh = blockIdx.y;
     const int batch = bh / H, head = bh % H;
@@ -512,7 +512,7 @@ __global__ void prep_k(const E* __restrict__ k, const float* __restrict__ kmean,
                        int T, int Tp, int H,
                        int64_t sb, int64_t st, int64_t sh,
                        const int32_t* __restrict__ ord) {
-    __shared__ __align__(16) E sK[BLK * LD_TILE];
+    __shared__ __align__(16) std::conditional_t<std::is_same_v<E, float> && HD == 256, __nv_bfloat16, E> sK[BLK * LD_TILE];
     const int n = blockIdx.x, bh = blockIdx.y;
     const int batch = bh / H, head = bh % H;
     const int t0 = n * BLK, len = block_len_of(blen, n, T);
@@ -628,7 +628,8 @@ void launch_sol_preprocess(
     int64_t vs_b, int64_t vs_t, int64_t vs_h,
     float tau, float scale_log2, int elem, cudaStream_t stream)
 {
-    auto fn = elem == sol::SOL_FP16 ? preprocess_launch<__half> : preprocess_launch<__nv_bfloat16>;
+    auto fn = elem == sol::SOL_FP32 ? preprocess_launch<float> :
+              elem == sol::SOL_FP16 ? preprocess_launch<__half> : preprocess_launch<__nv_bfloat16>;
     fn(q, k, v, qiP, qs, kiP, ksb, kciP, kcs, vcT, threshold, cen8, cens, vsc, qmean,
        scratch, key_bias, blen, ord, B, T, Tk, Tp, H, NTB, NPAD, NQ,
        qs_b, qs_t, qs_h, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h, tau, scale_log2, stream);
