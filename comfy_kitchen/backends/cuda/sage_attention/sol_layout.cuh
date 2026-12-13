@@ -30,12 +30,19 @@
 
 #include "math.cuh"
 #include "mma.cuh"
+#include "../turing_mma.cuh"
 
-// Device bodies compile out below sm_80; dispatch pins sol_attn to sm_80+.
+// Ampere uses asynchronous copies and single-instruction matrix tiles.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 #define SOL_SM80 1
 #else
 #define SOL_SM80 0
+#endif
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+#define SOL_SUPPORTED_ARCH 1
+#else
+#define SOL_SUPPORTED_ARCH 0
 #endif
 
 // Head width of this build: CMake compiles every sol_attn*.cu once per width. A width's helpers sit in their own
@@ -151,15 +158,36 @@ __device__ __forceinline__ float block_sum(float x, float* s) {
     return r;
 }
 
-// q/k/v/out element type: bf16 or fp16. Everything after the load (tiles,
+// q/k/v/out element type: bf16, fp16 or fp32. Everything after the load (tiles,
 // scales, int8 carriers) is the same; only the loads and the final store
 // convert.
-enum SolElem : int { SOL_BF16 = 0, SOL_FP16 = 1 };
+enum SolElem : int { SOL_BF16 = 0, SOL_FP16 = 1, SOL_FP32 = 2 };
 __device__ __forceinline__ float to_f32(__nv_bfloat16 x) { return __bfloat162float(x); }
 __device__ __forceinline__ float to_f32(__half x) { return __half2float(x); }
+__device__ __forceinline__ float to_f32(float x) { return x; }
 template <typename T> __device__ __forceinline__ T from_f32(float x);
 template <> __device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(float x) { return __float2bfloat16(x); }
 template <> __device__ __forceinline__ __half from_f32<__half>(float x) { return __float2half(x); }
+
+template <> __device__ __forceinline__ float from_f32<float>(float x) { return x; }
+
+// Keep FP32 activations in their original exponent range while staging the
+// 64-by-256 tile for INT8 quantization within Turing's 64 KiB shared limit.
+__device__ __forceinline__ void stage_fp32_rows(__nv_bfloat16* tile, const float* src,
+        int64_t stride, const int32_t* rows, int len) {
+    for (int i = threadIdx.x; i < BLOCK * HEAD_DIM; i += HEAD_DIM) {
+        const int t = i / HEAD_DIM, d = i % HEAD_DIM;
+        const int row = t < len ? (rows ? rows[t] : t) : -1;
+        tile[t * LD_TILE + d] = __float2bfloat16(row < 0 ? 0.f : src[(int64_t)row * stride + d]);
+    }
+}
+__device__ __forceinline__ void stage_tile64(__nv_bfloat16* tile, const float* src, int64_t stride, int len) {
+    stage_fp32_rows(tile, src, stride, nullptr, len);
+}
+__device__ __forceinline__ void stage_tile64_rows(__nv_bfloat16* tile, const float* src, int64_t stride,
+        const int32_t* rows, int len) {
+    stage_fp32_rows(tile, src, stride, rows, len);
+}
 
 // Stage rows 0..len-1 (row t at src + t*stride, 16 B loads) into the tile,
 // zero past len.
@@ -167,12 +195,13 @@ template <typename T>
 __device__ __forceinline__ void stage_tile64(
     T* tile, const T* __restrict__ src, int64_t stride, int len)
 {
-    for (int idx = threadIdx.x; idx < BLOCK * (HEAD_DIM / 8); idx += HEAD_DIM) {
-        const int t = idx / (HEAD_DIM / 8), c8 = (idx % (HEAD_DIM / 8)) * 8;
+    constexpr int elements = sizeof(uint4) / sizeof(T);
+    for (int idx = threadIdx.x; idx < BLOCK * (HEAD_DIM / elements); idx += HEAD_DIM) {
+        const int t = idx / (HEAD_DIM / elements), col = (idx % (HEAD_DIM / elements)) * elements;
         uint4 val = make_uint4(0u, 0u, 0u, 0u);
         if (t < len)
-            val = *reinterpret_cast<const uint4*>(src + (int64_t)t * stride + c8);
-        *reinterpret_cast<uint4*>(tile + t * LD_TILE + c8) = val;
+            val = *reinterpret_cast<const uint4*>(src + (int64_t)t * stride + col);
+        *reinterpret_cast<uint4*>(tile + t * LD_TILE + col) = val;
     }
 }
 
@@ -181,13 +210,14 @@ template <typename T>
 __device__ __forceinline__ void stage_tile64_rows(
     T* tile, const T* __restrict__ src, int64_t stride, const int32_t* __restrict__ rows, int len)
 {
-    for (int idx = threadIdx.x; idx < BLOCK * (HEAD_DIM / 8); idx += HEAD_DIM) {
-        const int t = idx / (HEAD_DIM / 8), c8 = (idx % (HEAD_DIM / 8)) * 8;
+    constexpr int elements = sizeof(uint4) / sizeof(T);
+    for (int idx = threadIdx.x; idx < BLOCK * (HEAD_DIM / elements); idx += HEAD_DIM) {
+        const int t = idx / (HEAD_DIM / elements), col = (idx % (HEAD_DIM / elements)) * elements;
         const int32_t row = t < len ? rows[t] : -1;
         uint4 val = make_uint4(0u, 0u, 0u, 0u);
         if (row >= 0)
-            val = *reinterpret_cast<const uint4*>(src + (int64_t)row * stride + c8);
-        *reinterpret_cast<uint4*>(tile + t * LD_TILE + c8) = val;
+            val = *reinterpret_cast<const uint4*>(src + (int64_t)row * stride + col);
+        *reinterpret_cast<uint4*>(tile + t * LD_TILE + col) = val;
     }
 }
 
@@ -345,6 +375,8 @@ __device__ __forceinline__ void mma_s8(int32_t* d, const uint32_t* a, const uint
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#elif __CUDA_ARCH__ == 750
+    mma::mma_sync_m16n8k32_row_col_s8s8s32(d, a, b);
 #endif
 }
 
@@ -355,6 +387,8 @@ __device__ __forceinline__ void mma_u8s8(int32_t* d, const uint32_t* a, const ui
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#elif __CUDA_ARCH__ == 750
+    mma::mma_sync_m16n8k32_row_col_u8s8s32(d, a, b);
 #endif
 }
 
@@ -364,6 +398,8 @@ __device__ __forceinline__ void mma_bf16(float* d, const uint32_t* a, const uint
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#elif __CUDA_ARCH__ == 750
+    comfy::turing::mma_bf16(d, a, b);
 #endif
 }
 
@@ -544,6 +580,8 @@ __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
 #if SOL_SM80
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
                  :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src));
+#elif __CUDA_ARCH__ == 750
+    *static_cast<uint4*>(dst) = *static_cast<const uint4*>(src);
 #endif
 }
 // .ca: L1-cached, for reused sources (routing's pooled arrays).
@@ -551,6 +589,8 @@ __device__ __forceinline__ void cp_async16_ca(void* dst, const void* src) {
 #if SOL_SM80
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n"
                  :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src));
+#elif __CUDA_ARCH__ == 750
+    *static_cast<uint4*>(dst) = *static_cast<const uint4*>(src);
 #endif
 }
 __device__ __forceinline__ void cp_commit() {
