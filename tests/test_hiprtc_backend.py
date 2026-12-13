@@ -292,7 +292,9 @@ def test_hiprtc_registry_registration_and_cpu_hidden_import():
     assert "OK" in proc.stdout
 
 
-def test_hiprtc_module_unload_on_verify_error_and_torch_stream_default(tmp_path):
+def test_hiprtc_module_unload_on_verify_error_and_torch_stream_default(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
     """Verify hipModuleUnload runs on post-load failure and tensor launches use torch current stream."""
     import ctypes
     import threading
@@ -379,13 +381,10 @@ def test_hiprtc_module_unload_on_verify_error_and_torch_stream_default(tmp_path)
             return 0x1000
 
     torch = pytest.importorskip("torch")
-    orig_cur_stream = torch.cuda.current_stream
-    try:
-        torch.cuda.current_stream = lambda dev: _FakeStream()  # type: ignore[assignment]
-        resolved = _resolve_torch_tensor_stream([_FakeTensor()])
-        assert isinstance(resolved, ctypes.c_void_p) and resolved.value == 0xCAFEBABE
-    finally:
-        torch.cuda.current_stream = orig_cur_stream
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: _FakeStream())
+    resolved = _resolve_torch_tensor_stream([_FakeTensor()])
+    assert isinstance(resolved, ctypes.c_void_p) and resolved.value == 0xCAFEBABE
 
 
 @_SKIP_NO_NUMPY
