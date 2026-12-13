@@ -539,3 +539,194 @@ def test_5of5_bitwise_determinism_and_cuda_graph_capture():
         assert torch.equal(y_gdn.view(torch.uint8), ref_gdn.view(torch.uint8))
         assert torch.equal(out_fp.view(torch.uint8), ref_fp.view(torch.uint8))
         assert torch.equal(out_i8.view(torch.uint8), ref_i8.view(torch.uint8))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_mt8_gqa_validation_and_extreme_negative_scores():
+    """Regression tests for A1-02 (buffer/workspace validation) and A1-13 (-inf partition init)."""
+    dev = torch.device("cuda:0")
+    q_f16 = torch.ones((1, 8, 256), device=dev, dtype=torch.float16)
+    k_f16 = torch.ones((2, 1, 256), device=dev, dtype=torch.float16)
+    v_bf16 = torch.ones((2, 1, 256), device=dev, dtype=torch.bfloat16)
+    # Mixed FP16 Q/K + BF16 V must be rejected.
+    with pytest.raises(ValueError):
+        mt8_butterfly_gqa_d256_cuda(q_f16, k_f16, v_bf16)
+
+    # Supplied FP32 output with FP16 inputs must be rejected.
+    v_f16 = torch.ones((2, 1, 256), device=dev, dtype=torch.float16)
+    out_f32 = torch.empty((1, 8, 256), device=dev, dtype=torch.float32)
+    with pytest.raises(ValueError):
+        mt8_butterfly_gqa_d256_cuda(q_f16, k_f16, v_f16, out=out_f32)
+
+    # Undersized M=1 workspace reused for M=8 must be rejected.
+    q_m8 = torch.ones((8, 8, 256), device=dev, dtype=torch.bfloat16)
+    k_m8 = torch.ones((2, 16, 256), device=dev, dtype=torch.bfloat16)
+    v_m8 = torch.ones((2, 16, 256), device=dev, dtype=torch.bfloat16)
+    ws_m1 = (
+        torch.empty((1, 8, 4, 256), device=dev, dtype=torch.float32),
+        torch.empty((1, 8, 4), device=dev, dtype=torch.float32),
+        torch.empty((1, 8, 4), device=dev, dtype=torch.float32),
+    )
+    with pytest.raises(ValueError):
+        mt8_butterfly_gqa_d256_cuda(q_m8, k_m8, v_m8, n_splits=4, workspace=ws_m1)
+
+    # INT8 KV validation rejects wrong packed word width or scale dtype.
+    ki, ks, vi, vs = quantize_kv_per_token_i8(k_m8, v_m8)
+    with pytest.raises(ValueError):
+        mt8_butterfly_gqa_d256_int8_cuda(q_m8, ki[:, :, :32].contiguous(), ks, vi, vs)
+    with pytest.raises(ValueError):
+        mt8_butterfly_gqa_d256_int8_cuda(q_m8, ki, ks.to(torch.float16), vi, vs)
+    with pytest.raises(ValueError):
+        mt8_butterfly_gqa_d256_int8_cuda(q_m8, ki, ks, vi, vs, n_splits=4, workspace=ws_m1)
+
+    # A1-13: Q=1e16, K=-1e16, V=1 (causal BF16 M=S=3) must return exact 1.0, not 0.0.
+    q_ext = torch.full((3, 8, 256), 1e16, device=dev, dtype=torch.bfloat16)
+    k_ext = torch.full((2, 3, 256), -1e16, device=dev, dtype=torch.bfloat16)
+    v_ext = torch.ones((2, 3, 256), device=dev, dtype=torch.bfloat16)
+    for n_sp in (1, 2, 4):
+        y_ext = mt8_butterfly_gqa_d256_cuda(q_ext, k_ext, v_ext, causal=True, n_splits=n_sp)
+        assert torch.allclose(y_ext.float(), torch.ones_like(y_ext.float()), atol=1e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_mt8_gqa_explicit_stream_ptr_with_noncontiguous_inputs():
+    """Regression test for A1-07: explicit stream_ptr runs preparation and launch on the same stream."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(41407)
+    s = torch.cuda.Stream(device=dev)
+    with torch.cuda.stream(s):
+        q_nc = torch.randn(8, 4, 256, device=dev, dtype=torch.bfloat16).transpose(0, 1)  # [4, 8, 256] non-contiguous
+        assert not q_nc.is_contiguous()
+        k = torch.randn(2, 64, 256, device=dev, dtype=torch.bfloat16)
+        v = torch.randn(2, 64, 256, device=dev, dtype=torch.bfloat16)
+    y_gpu = mt8_butterfly_gqa_d256_cuda(q_nc, k, v, causal=True, n_splits=4, stream_ptr=int(s.cuda_stream))
+    s.synchronize()
+    y_ref = mt8_butterfly_gqa_d256_cpu(q_nc.cpu(), k.cpu(), v.cpu(), causal=True)
+    assert torch.allclose(y_gpu.cpu().float(), y_ref.float(), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "variant",
+    ["auto", "ck_w8a8_dp4a_r4_sk1_tm1", "ck_w8a8_dp4a_r1_sk2_tm1", "ck_w8a8_dp4a_r1_sk4_tm1"],
+)
+def test_splitk_dense_unaligned_k20_and_offset_quantizer(variant: str):
+    """Regression test for A1-03: M=1, N=3, K=20 (weight row 1 at 4 mod 16) + offset-contiguous quantizer."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(41403)
+    m, n, k = 1, 3, 20
+    # Offset-contiguous BF16 input (2-byte offset!) to test quantizer alignment guard.
+    x_buf = torch.randn((m * k + 4,), device=dev, dtype=torch.bfloat16)
+    x_off = x_buf[1 : 1 + m * k].view(m, k)
+    assert x_off.is_contiguous() and x_off.storage_offset() == 1
+    xi, xsc = quant_tok_to_i8_cuda(x_off)
+    xi_cpu, xsc_cpu = quant_tok_to_i8_cpu(x_off.cpu())
+    assert torch.equal(xi.cpu(), xi_cpu)
+    assert torch.allclose(xsc.cpu(), xsc_cpu, rtol=1e-5, atol=1e-6)
+
+    w = torch.randint(-127, 128, (n, k), device=dev, dtype=torch.int8).contiguous().view(torch.int32)
+    wsc = torch.rand((n,), device=dev, dtype=torch.float32) * 0.1 + 0.01
+    y_gpu = w8a8_dp4a_splitk_dense_cuda(xi, xsc, w, wsc, out_dtype=torch.float32, variant=variant)
+    y_cpu = w8a8_dp4a_splitk_dense_cpu(xi.cpu(), xsc.cpu(), w.cpu(), wsc.cpu(), out_dtype=torch.float32)
+    assert torch.allclose(y_gpu.cpu(), y_cpu, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "variant",
+    ["auto", "ck_w8a8_dp4a_r1_sk4_tm1", "ck_w8a8_dp4a_r1_sk2_tm1", "ck_w8a8_dp4a_r4_sk1_tm1"],
+)
+def test_splitk_wide_dot_k140000_and_tiny_nonfinite_quant(variant: str):
+    """Regression tests for A1-10 (K=140000 int32 overflow) and A1-11 (tiny/zero/NaN/Inf quant)."""
+    dev = torch.device("cuda:0")
+    k = 140_000
+    x_i8 = torch.full((1, k), 127, dtype=torch.int8, device=dev).view(torch.int32)
+    x_sc = torch.ones((1,), dtype=torch.float32, device=dev)
+    w_i8 = torch.full((1, k), 127, dtype=torch.int8, device=dev).view(torch.int32)
+    w_sc = torch.ones((1,), dtype=torch.float32, device=dev)
+    y_gpu = w8a8_dp4a_splitk_dense_cuda(x_i8, x_sc, w_i8, w_sc, out_dtype=torch.float32, variant=variant)
+    expected = float(127 * 127 * k)
+    assert float(y_gpu.item()) > 0.0
+    assert abs(float(y_gpu.item()) - expected) / expected < 1e-6
+
+    x_edge = torch.zeros((4, 16), dtype=torch.float32)
+    x_edge[0, 1] = 0.5e-39
+    x_edge[0, 3] = 1.0e-39
+    x_edge[2, :] = 1.0
+    x_edge[2, 0] = float("nan")
+    x_edge[3, 0] = float("inf")
+    x_edge[3, 1] = float("-inf")
+    q_gpu, s_gpu = quant_tok_to_i8_cuda(x_edge.to(dev))
+    q_cpu, s_cpu = quant_tok_to_i8_cpu(x_edge)
+    b_gpu = q_gpu.cpu().view(torch.int8)
+    b_cpu = q_cpu.view(torch.int8)
+    assert b_gpu[0, 0].item() == 0 and b_gpu[0, 2].item() == 0 and b_gpu[0, 3].item() == 127
+    assert torch.equal(b_gpu[0], b_cpu[0])
+    assert (b_gpu[1] == 0).all() and s_gpu[1].item() == 0.0
+    assert torch.isnan(s_gpu[2].cpu()) and torch.isnan(s_cpu[2]) and (b_gpu[2] == 0).all()
+    assert torch.isinf(s_gpu[3].cpu()) and torch.equal(b_gpu[3], b_cpu[3])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_router_topk8_unique_ids_on_neg_inf_and_strict_width_256():
+    """Regression test for A1-06: -Inf rows emit 8 unique expert IDs; width != 256 raises ValueError."""
+    dev = torch.device("cuda:0")
+    logits = torch.full((1, 256), float("-inf"), device=dev, dtype=torch.bfloat16)
+    logits[0, 0] = 5.0
+    vals, idx = router_topk8_bf16_cuda(logits)
+    idx_list = idx[0].cpu().tolist()
+    assert idx_list == [0, 1, 2, 3, 4, 5, 6, 7], f"Expected 8 unique IDs, got {idx_list}"
+    assert len(set(idx_list)) == 8
+    assert float(vals[0, 0].item()) == 5.0
+
+    # Width 257 must raise ValueError instead of silently ignoring index 256.
+    wide_logits = torch.zeros((1, 257), device=dev, dtype=torch.bfloat16)
+    wide_logits[0, 256] = 32.0
+    with pytest.raises(ValueError):
+        router_topk8_bf16_cuda(wide_logits)
+    with pytest.raises(ValueError):
+        router_topk8_bf16_cpu(wide_logits.cpu())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_moe_epilogue_weighted_routing_and_gated_shared_expert():
+    """Verify explicit normalized topk_weights + sigmoid-gated shared_gate in fused MoE epilogue."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(41499)
+    m, d = 4, 2048
+    dn_flat = (torch.randn(m * 8, d, device=dev) * 0.25).to(torch.bfloat16)
+    tok_row_idx = torch.arange(m * 8, device=dev, dtype=torch.int32).reshape(m, 8)
+    y_sh = (torch.randn(m, d, device=dev) * 0.25).to(torch.bfloat16)
+    rms_w = (torch.rand(d, device=dev) * 0.5 + 0.75).to(torch.bfloat16)
+    h_st_gpu = (torch.randn(4, m, d, device=dev) * 0.2).to(torch.bfloat16)
+    h_st_cpu = h_st_gpu.cpu().clone()
+
+    # Non-uniform normalized routing weights and distinct shared-expert gate logits.
+    topk_w = torch.softmax(torch.randn(m, 8, device=dev) * 2.0, dim=-1)
+    shared_gate = torch.tensor([-2.0, 0.0, 1.5, 3.0], device=dev, dtype=torch.float32)
+
+    xn_gpu = torch.empty((m, d // 4), device=dev, dtype=torch.int32)
+    xsc_gpu = torch.empty((m,), device=dev, dtype=torch.float32)
+    xn_cpu = torch.empty((m, d // 4), dtype=torch.int32)
+    xsc_cpu = torch.empty((m,), dtype=torch.float32)
+
+    moe_epilogue_rmsnorm_quant_cuda(
+        dn_flat, tok_row_idx, y_sh, rms_w, h_st_gpu, xn_gpu, xsc_gpu,
+        topk_weights=topk_w, shared_gate=shared_gate,
+    )
+    moe_epilogue_rmsnorm_quant_cpu(
+        dn_flat.cpu(), tok_row_idx.cpu(), y_sh.cpu(), rms_w.cpu(), h_st_cpu, xn_cpu, xsc_cpu,
+        topk_weights=topk_w.cpu(), shared_gate=shared_gate.cpu(),
+    )
+    assert torch.allclose(h_st_gpu.cpu().float(), h_st_cpu.float(), rtol=2e-2, atol=2e-2)
+    assert torch.allclose(xsc_gpu.cpu(), xsc_cpu, rtol=2e-3, atol=1e-4)
+
+    # Confirm weighted + gated result differs materially from unweighted 0.125 mean.
+    h_st_unw = (torch.randn(4, m, d, device=dev) * 0.0).to(torch.bfloat16)
+    h_st_w = h_st_unw.clone()
+    moe_epilogue_rmsnorm_quant_cuda(dn_flat, tok_row_idx, y_sh, rms_w, h_st_unw, xn_gpu, xsc_gpu)
+    moe_epilogue_rmsnorm_quant_cuda(
+        dn_flat, tok_row_idx, y_sh, rms_w, h_st_w, xn_gpu, xsc_gpu,
+        topk_weights=topk_w, shared_gate=shared_gate,
+    )
+    assert float((h_st_w.float() - h_st_unw.float()).abs().max().item()) > 0.05

@@ -36,6 +36,7 @@ CUDA-Graph capture safe):
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 
 import torch
@@ -59,6 +60,7 @@ typedef unsigned char uint8_t;
 typedef signed char int8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
 typedef int int32_t;
 typedef long long int64_t;
 
@@ -67,6 +69,7 @@ __device__ __forceinline__ float ck_sk_bf16_to_f32(uint16_t h) {
 }
 __device__ __forceinline__ uint16_t ck_sk_f32_to_bf16(float f) {
     uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
     return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
 __device__ __forceinline__ float ck_sk_f16_to_f32(uint16_t h) {
@@ -84,23 +87,35 @@ __device__ __forceinline__ int32_t ck_sk_dp4a(int32_t a, int32_t b, int32_t c) {
     asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
 }
-__device__ __forceinline__ int32_t ck_sk_warp_sum_i32(int32_t v) {
+__device__ __forceinline__ int64_t ck_sk_warp_sum_i64(int64_t s) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        uint32_t lo = (uint32_t)s;
+        uint32_t hi = (uint32_t)((uint64_t)s >> 32);
+        lo = __shfl_xor_sync(0xFFFFFFFFu, lo, off);
+        hi = __shfl_xor_sync(0xFFFFFFFFu, hi, off);
+        s += (int64_t)(((uint64_t)hi << 32) | (uint64_t)lo);
     }
-    return v;
+    return s;
 }
-__device__ __forceinline__ int ck_sk_q_i8(float v, float inv) {
-    int q = __float2int_rn(fmaxf(-127.0f, fminf(127.0f, v * inv)));
+__device__ __forceinline__ int ck_sk_q_i8_safe(float v, float gmax, float inv, int row_kind) {
+    if (row_kind == 0) return 0;
+    if (row_kind == 3) {
+        if (!isfinite(v)) return (v > 0.0f) ? 127 : ((-127) & 0xFF);
+        return 0;
+    }
+    float scaled = (row_kind == 2) ? ((v / gmax) * 127.0f) : (v * inv);
+    int q = __float2int_rn(fmaxf(-127.0f, fminf(127.0f, scaled)));
     return q & 0xFF;
 }
-__device__ __forceinline__ int32_t ck_sk_pack4_i8(float v0, float v1, float v2, float v3, float inv) {
+__device__ __forceinline__ int32_t ck_sk_pack4_i8_safe(
+    float v0, float v1, float v2, float v3, float gmax, float inv, int row_kind
+) {
     return (int32_t)(
-        ck_sk_q_i8(v0, inv)
-        | (ck_sk_q_i8(v1, inv) << 8)
-        | (ck_sk_q_i8(v2, inv) << 16)
-        | (ck_sk_q_i8(v3, inv) << 24)
+        ck_sk_q_i8_safe(v0, gmax, inv, row_kind)
+        | (ck_sk_q_i8_safe(v1, gmax, inv, row_kind) << 8)
+        | (ck_sk_q_i8_safe(v2, gmax, inv, row_kind) << 16)
+        | (ck_sk_q_i8_safe(v3, gmax, inv, row_kind) << 24)
     );
 }
 __device__ __forceinline__ void ck_sk_store_out(void* Y, int64_t idx, float val, int out_mode) {
@@ -116,7 +131,7 @@ __device__ __forceinline__ void ck_sk_store_out(void* Y, int64_t idx, float val,
 // =========================================================================
 // 1. Single-Pass Vectorized Per-Token INT8 Quantizer (uint4 register-cached)
 //    in_mode: 0 = FP16, 1 = BF16, 2 = FP32. K % 4 == 0.
-//    Fast path for BF16/FP16 with K % 8 == 0 and K <= 4096 reads X once.
+//    Fast path requires 16-byte base alignment for X and 8-byte alignment for X_i8.
 // =========================================================================
 extern "C" __global__ void __launch_bounds__(256, 4) ck_splitk_quant_tok_to_i8(
     const void* __restrict__ X,
@@ -128,8 +143,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_splitk_quant_tok_to_i8(
     if (t >= M) return;
     int tid = (int)threadIdx.x;
     __shared__ float sm_max[8];
+    __shared__ int sm_nan[8];
 
-    if ((in_mode == 0 || in_mode == 1) && ((K & 7) == 0) && K <= 4096) {
+    const uint64_t x_addr = (uint64_t)X;
+    const uint64_t xi_addr = (uint64_t)(X_i8 + (int64_t)t * (K >> 2));
+    const bool vec_aligned = ((x_addr & 15ULL) == 0ULL) && ((xi_addr & 7ULL) == 0ULL);
+
+    if ((in_mode == 0 || in_mode == 1) && ((K & 7) == 0) && K <= 4096 && vec_aligned) {
         const int n_u4 = K >> 3;
         const uint4* row_u4 = reinterpret_cast<const uint4*>(
             reinterpret_cast<const uint16_t*>(X) + (int64_t)t * K
@@ -139,6 +159,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_splitk_quant_tok_to_i8(
 
         float f0[8], f1[8];
         float mx = 0.0f;
+        int has_nan = 0;
         if (tid < n_u4) {
             if (in_mode == 1) {
                 f0[0] = ck_sk_bf16_to_f32((uint16_t)(v0.x & 0xFFFFu)); f0[1] = ck_sk_bf16_to_f32((uint16_t)(v0.x >> 16));
@@ -152,7 +173,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_splitk_quant_tok_to_i8(
                 f0[6] = ck_sk_f16_to_f32((uint16_t)(v0.w & 0xFFFFu)); f0[7] = ck_sk_f16_to_f32((uint16_t)(v0.w >> 16));
             }
             #pragma unroll
-            for (int i = 0; i < 8; ++i) mx = fmaxf(mx, fabsf(f0[i]));
+            for (int i = 0; i < 8; ++i) {
+                if (isnan(f0[i])) has_nan = 1;
+                else {
+                    float av = fabsf(f0[i]);
+                    if (av > mx) mx = av;
+                }
+            }
         }
         if (tid + 256 < n_u4) {
             if (in_mode == 1) {
@@ -167,57 +194,120 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_splitk_quant_tok_to_i8(
                 f1[6] = ck_sk_f16_to_f32((uint16_t)(v1.w & 0xFFFFu)); f1[7] = ck_sk_f16_to_f32((uint16_t)(v1.w >> 16));
             }
             #pragma unroll
-            for (int i = 0; i < 8; ++i) mx = fmaxf(mx, fabsf(f1[i]));
+            for (int i = 0; i < 8; ++i) {
+                if (isnan(f1[i])) has_nan = 1;
+                else {
+                    float av = fabsf(f1[i]);
+                    if (av > mx) mx = av;
+                }
+            }
         }
 
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
-        if ((tid & 31) == 0) sm_max[tid >> 5] = mx;
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, mx, off);
+            if (ov > mx) mx = ov;
+            has_nan |= __shfl_xor_sync(0xFFFFFFFFu, has_nan, off);
+        }
+        if ((tid & 31) == 0) {
+            sm_max[tid >> 5] = mx;
+            sm_nan[tid >> 5] = has_nan;
+        }
         __syncthreads();
         float gmax = sm_max[0];
+        int row_nan = sm_nan[0];
         #pragma unroll
-        for (int w = 1; w < 8; ++w) gmax = fmaxf(gmax, sm_max[w]);
-        float sc = (gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 0.0f;
-        float inv = (gmax > 0.0f) ? (127.0f / gmax) : 0.0f;
+        for (int w = 1; w < 8; ++w) {
+            if (sm_max[w] > gmax) gmax = sm_max[w];
+            row_nan |= sm_nan[w];
+        }
+        float sc = 0.0f, inv = 0.0f;
+        int row_kind = 0;
+        if (row_nan) {
+            sc = __uint_as_float(0x7FC00000u);
+            row_kind = 0;
+        } else if (!isfinite(gmax)) {
+            sc = gmax;
+            row_kind = 3;
+        } else if (gmax > 0.0f) {
+            sc = gmax * (1.0f / 127.0f);
+            if (gmax > 1e-30f) { inv = 127.0f / gmax; row_kind = 1; }
+            else { row_kind = 2; }
+        }
         if (tid == 0) x_sc[t] = sc;
 
         int2* out2 = reinterpret_cast<int2*>(X_i8 + (int64_t)t * (K >> 2));
         if (tid < n_u4) {
             out2[tid] = make_int2(
-                ck_sk_pack4_i8(f0[0], f0[1], f0[2], f0[3], inv),
-                ck_sk_pack4_i8(f0[4], f0[5], f0[6], f0[7], inv)
+                ck_sk_pack4_i8_safe(f0[0], f0[1], f0[2], f0[3], gmax, inv, row_kind),
+                ck_sk_pack4_i8_safe(f0[4], f0[5], f0[6], f0[7], gmax, inv, row_kind)
             );
         }
         if (tid + 256 < n_u4) {
             out2[tid + 256] = make_int2(
-                ck_sk_pack4_i8(f1[0], f1[1], f1[2], f1[3], inv),
-                ck_sk_pack4_i8(f1[4], f1[5], f1[6], f1[7], inv)
+                ck_sk_pack4_i8_safe(f1[0], f1[1], f1[2], f1[3], gmax, inv, row_kind),
+                ck_sk_pack4_i8_safe(f1[4], f1[5], f1[6], f1[7], gmax, inv, row_kind)
             );
         }
         return;
     }
 
-    // General path (any K % 4 == 0, FP16/BF16/FP32)
+    // General alignment-safe path (any K % 4 == 0, FP16/BF16/FP32)
     float mx = 0.0f;
+    int has_nan = 0;
     if (in_mode == 0) {
         const uint16_t* row = reinterpret_cast<const uint16_t*>(X) + (int64_t)t * K;
-        for (int d = tid; d < K; d += 256) mx = fmaxf(mx, fabsf(ck_sk_f16_to_f32(__ldg(row + d))));
+        for (int d = tid; d < K; d += 256) {
+            float raw = ck_sk_f16_to_f32(__ldg(row + d));
+            if (isnan(raw)) has_nan = 1;
+            else { float av = fabsf(raw); if (av > mx) mx = av; }
+        }
     } else if (in_mode == 1) {
         const uint16_t* row = reinterpret_cast<const uint16_t*>(X) + (int64_t)t * K;
-        for (int d = tid; d < K; d += 256) mx = fmaxf(mx, fabsf(ck_sk_bf16_to_f32(__ldg(row + d))));
+        for (int d = tid; d < K; d += 256) {
+            float raw = ck_sk_bf16_to_f32(__ldg(row + d));
+            if (isnan(raw)) has_nan = 1;
+            else { float av = fabsf(raw); if (av > mx) mx = av; }
+        }
     } else {
         const float* row = reinterpret_cast<const float*>(X) + (int64_t)t * K;
-        for (int d = tid; d < K; d += 256) mx = fmaxf(mx, fabsf(__ldg(row + d)));
+        for (int d = tid; d < K; d += 256) {
+            float raw = __ldg(row + d);
+            if (isnan(raw)) has_nan = 1;
+            else { float av = fabsf(raw); if (av > mx) mx = av; }
+        }
     }
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
-    if ((tid & 31) == 0) sm_max[tid >> 5] = mx;
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, mx, off);
+        if (ov > mx) mx = ov;
+        has_nan |= __shfl_xor_sync(0xFFFFFFFFu, has_nan, off);
+    }
+    if ((tid & 31) == 0) {
+        sm_max[tid >> 5] = mx;
+        sm_nan[tid >> 5] = has_nan;
+    }
     __syncthreads();
     float gmax = sm_max[0];
+    int row_nan = sm_nan[0];
     #pragma unroll
-    for (int w = 1; w < 8; ++w) gmax = fmaxf(gmax, sm_max[w]);
-    float sc = (gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 0.0f;
-    float inv = (gmax > 0.0f) ? (127.0f / gmax) : 0.0f;
+    for (int w = 1; w < 8; ++w) {
+        if (sm_max[w] > gmax) gmax = sm_max[w];
+        row_nan |= sm_nan[w];
+    }
+    float sc = 0.0f, inv = 0.0f;
+    int row_kind = 0;
+    if (row_nan) {
+        sc = __uint_as_float(0x7FC00000u);
+        row_kind = 0;
+    } else if (!isfinite(gmax)) {
+        sc = gmax;
+        row_kind = 3;
+    } else if (gmax > 0.0f) {
+        sc = gmax * (1.0f / 127.0f);
+        if (gmax > 1e-30f) { inv = 127.0f / gmax; row_kind = 1; }
+        else { row_kind = 2; }
+    }
     if (tid == 0) x_sc[t] = sc;
 
     int K4 = K >> 2;
@@ -226,26 +316,29 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_splitk_quant_tok_to_i8(
         const uint16_t* row = reinterpret_cast<const uint16_t*>(X) + (int64_t)t * K;
         for (int q = tid; q < K4; q += 256) {
             int d = q << 2;
-            out[q] = ck_sk_pack4_i8(
+            out[q] = ck_sk_pack4_i8_safe(
                 ck_sk_f16_to_f32(__ldg(row + d + 0)), ck_sk_f16_to_f32(__ldg(row + d + 1)),
-                ck_sk_f16_to_f32(__ldg(row + d + 2)), ck_sk_f16_to_f32(__ldg(row + d + 3)), inv
+                ck_sk_f16_to_f32(__ldg(row + d + 2)), ck_sk_f16_to_f32(__ldg(row + d + 3)),
+                gmax, inv, row_kind
             );
         }
     } else if (in_mode == 1) {
         const uint16_t* row = reinterpret_cast<const uint16_t*>(X) + (int64_t)t * K;
         for (int q = tid; q < K4; q += 256) {
             int d = q << 2;
-            out[q] = ck_sk_pack4_i8(
+            out[q] = ck_sk_pack4_i8_safe(
                 ck_sk_bf16_to_f32(__ldg(row + d + 0)), ck_sk_bf16_to_f32(__ldg(row + d + 1)),
-                ck_sk_bf16_to_f32(__ldg(row + d + 2)), ck_sk_bf16_to_f32(__ldg(row + d + 3)), inv
+                ck_sk_bf16_to_f32(__ldg(row + d + 2)), ck_sk_bf16_to_f32(__ldg(row + d + 3)),
+                gmax, inv, row_kind
             );
         }
     } else {
         const float* row = reinterpret_cast<const float*>(X) + (int64_t)t * K;
         for (int q = tid; q < K4; q += 256) {
             int d = q << 2;
-            out[q] = ck_sk_pack4_i8(
-                __ldg(row + d + 0), __ldg(row + d + 1), __ldg(row + d + 2), __ldg(row + d + 3), inv
+            out[q] = ck_sk_pack4_i8_safe(
+                __ldg(row + d + 0), __ldg(row + d + 1), __ldg(row + d + 2), __ldg(row + d + 3),
+                gmax, inv, row_kind
             );
         }
     }
@@ -265,7 +358,7 @@ __device__ __forceinline__ void ck_dp4a_r1_sk4_core(
     void*          __restrict__ Y,
     int M, int N, int K4, int out_mode
 ) {
-    __shared__ int32_t sm_red[4][TM];
+    __shared__ int64_t sm_red[4][TM];
     const int row = (int)blockIdx.x;
     const int m0 = (int)blockIdx.y * TM;
     const int m_cnt = (M - m0 < TM) ? (M - m0) : TM;
@@ -276,46 +369,53 @@ __device__ __forceinline__ void ck_dp4a_r1_sk4_core(
     const int lane = tid & 31;
     const int n_u4 = K4 >> 2;
     const int rem_k4 = K4 & 3;
-    const uint4* w_row = reinterpret_cast<const uint4*>(W_i8 + (int64_t)row * K4);
-    const int32_t* w_tail = W_i8 + (int64_t)row * K4 + (n_u4 << 2);
+    const bool aligned16 = (rem_k4 == 0) && ((((uint64_t)W_i8 | (uint64_t)X_i8) & 15ULL) == 0ULL);
 
     if (TM == 1) {
-        const uint4* x_row = reinterpret_cast<const uint4*>(X_i8 + (int64_t)m0 * K4);
-        int32_t a0 = 0, a1 = 0;
-        int q = tid;
-        #pragma unroll 1
-        for (; q + 128 < n_u4; q += 256) {
-            uint4 w0 = __ldg(w_row + q);
-            uint4 w1 = __ldg(w_row + q + 128);
-            uint4 x0 = __ldg(x_row + q);
-            uint4 x1 = __ldg(x_row + q + 128);
-            a0 = ck_sk_dp4a((int32_t)x0.x, (int32_t)w0.x, a0);
-            a0 = ck_sk_dp4a((int32_t)x0.y, (int32_t)w0.y, a0);
-            a0 = ck_sk_dp4a((int32_t)x0.z, (int32_t)w0.z, a0);
-            a0 = ck_sk_dp4a((int32_t)x0.w, (int32_t)w0.w, a0);
-            a1 = ck_sk_dp4a((int32_t)x1.x, (int32_t)w1.x, a1);
-            a1 = ck_sk_dp4a((int32_t)x1.y, (int32_t)w1.y, a1);
-            a1 = ck_sk_dp4a((int32_t)x1.z, (int32_t)w1.z, a1);
-            a1 = ck_sk_dp4a((int32_t)x1.w, (int32_t)w1.w, a1);
+        int64_t acc64 = 0;
+        if (aligned16) {
+            const uint4* w_row = reinterpret_cast<const uint4*>(W_i8 + (int64_t)row * K4);
+            const uint4* x_row = reinterpret_cast<const uint4*>(X_i8 + (int64_t)m0 * K4);
+            int32_t a0 = 0, a1 = 0;
+            int q = tid;
+            #pragma unroll 1
+            for (; q + 128 < n_u4; q += 256) {
+                uint4 w0 = __ldg(w_row + q);
+                uint4 w1 = __ldg(w_row + q + 128);
+                uint4 x0 = __ldg(x_row + q);
+                uint4 x1 = __ldg(x_row + q + 128);
+                a0 = ck_sk_dp4a((int32_t)x0.x, (int32_t)w0.x, a0);
+                a0 = ck_sk_dp4a((int32_t)x0.y, (int32_t)w0.y, a0);
+                a0 = ck_sk_dp4a((int32_t)x0.z, (int32_t)w0.z, a0);
+                a0 = ck_sk_dp4a((int32_t)x0.w, (int32_t)w0.w, a0);
+                a1 = ck_sk_dp4a((int32_t)x1.x, (int32_t)w1.x, a1);
+                a1 = ck_sk_dp4a((int32_t)x1.y, (int32_t)w1.y, a1);
+                a1 = ck_sk_dp4a((int32_t)x1.z, (int32_t)w1.z, a1);
+                a1 = ck_sk_dp4a((int32_t)x1.w, (int32_t)w1.w, a1);
+            }
+            for (; q < n_u4; q += 128) {
+                uint4 w0 = __ldg(w_row + q);
+                uint4 x0 = __ldg(x_row + q);
+                a0 = ck_sk_dp4a((int32_t)x0.x, (int32_t)w0.x, a0);
+                a0 = ck_sk_dp4a((int32_t)x0.y, (int32_t)w0.y, a0);
+                a0 = ck_sk_dp4a((int32_t)x0.z, (int32_t)w0.z, a0);
+                a0 = ck_sk_dp4a((int32_t)x0.w, (int32_t)w0.w, a0);
+            }
+            acc64 = (int64_t)a0 + (int64_t)a1;
+        } else {
+            int32_t a0 = 0;
+            const int32_t* w_s = W_i8 + (int64_t)row * K4;
+            const int32_t* x_s = X_i8 + (int64_t)m0 * K4;
+            for (int q = tid; q < K4; q += 128) {
+                a0 = ck_sk_dp4a(__ldg(x_s + q), __ldg(w_s + q), a0);
+            }
+            acc64 = (int64_t)a0;
         }
-        for (; q < n_u4; q += 128) {
-            uint4 w0 = __ldg(w_row + q);
-            uint4 x0 = __ldg(x_row + q);
-            a0 = ck_sk_dp4a((int32_t)x0.x, (int32_t)w0.x, a0);
-            a0 = ck_sk_dp4a((int32_t)x0.y, (int32_t)w0.y, a0);
-            a0 = ck_sk_dp4a((int32_t)x0.z, (int32_t)w0.z, a0);
-            a0 = ck_sk_dp4a((int32_t)x0.w, (int32_t)w0.w, a0);
-        }
-        int32_t acc = a0 + a1;
-        if (rem_k4 > 0 && tid < rem_k4) {
-            const int32_t* x_tail = X_i8 + (int64_t)m0 * K4 + (n_u4 << 2);
-            acc = ck_sk_dp4a(__ldg(x_tail + tid), __ldg(w_tail + tid), acc);
-        }
-        acc = ck_sk_warp_sum_i32(acc);
-        if (lane == 0) sm_red[wid][0] = acc;
+        acc64 = ck_sk_warp_sum_i64(acc64);
+        if (lane == 0) sm_red[wid][0] = acc64;
         __syncthreads();
         if (tid == 0) {
-            int32_t sv = sm_red[0][0] + sm_red[1][0] + sm_red[2][0] + sm_red[3][0];
+            int64_t sv = sm_red[0][0] + sm_red[1][0] + sm_red[2][0] + sm_red[3][0];
             float ws = __ldg(w_sc + row);
             float b = (bias != 0) ? __ldg(bias + row) : 0.0f;
             float val = fmaf((float)sv * ws, __ldg(x_sc + m0), b);
@@ -330,7 +430,8 @@ __device__ __forceinline__ void ck_dp4a_r1_sk4_core(
 
     if (m_cnt == TM) {
         const int64_t x_stride_u4 = (int64_t)n_u4;
-        if (rem_k4 == 0) {
+        if (aligned16) {
+            const uint4* w_row = reinterpret_cast<const uint4*>(W_i8 + (int64_t)row * K4);
             const uint4* x_base = reinterpret_cast<const uint4*>(X_i8 + (int64_t)m0 * K4);
             int q = tid;
             #pragma unroll 1
@@ -377,7 +478,8 @@ __device__ __forceinline__ void ck_dp4a_r1_sk4_core(
             }
         }
     } else {
-        if (rem_k4 == 0) {
+        if (aligned16) {
+            const uint4* w_row = reinterpret_cast<const uint4*>(W_i8 + (int64_t)row * K4);
             const uint4* x_base = reinterpret_cast<const uint4*>(X_i8 + (int64_t)m0 * K4);
             for (int q = tid; q < n_u4; q += 128) {
                 uint4 w0 = __ldg(w_row + q);
@@ -411,13 +513,13 @@ __device__ __forceinline__ void ck_dp4a_r1_sk4_core(
     #pragma unroll
     for (int t = 0; t < TM; ++t) {
         if (t < m_cnt) {
-            int32_t sv = ck_sk_warp_sum_i32(acc[t]);
+            int64_t sv = ck_sk_warp_sum_i64((int64_t)acc[t]);
             if (lane == 0) sm_red[wid][t] = sv;
         }
     }
     __syncthreads();
     if (wid == 0 && lane < m_cnt) {
-        int32_t sv = sm_red[0][lane] + sm_red[1][lane] + sm_red[2][lane] + sm_red[3][lane];
+        int64_t sv = sm_red[0][lane] + sm_red[1][lane] + sm_red[2][lane] + sm_red[3][lane];
         float ws = __ldg(w_sc + row);
         float b = (bias != 0) ? __ldg(bias + row) : 0.0f;
         float val = fmaf((float)sv * ws, __ldg(x_sc + m0 + lane), b);
@@ -454,7 +556,7 @@ __device__ __forceinline__ void ck_dp4a_r1_sk2_core(
     void*          __restrict__ Y,
     int M, int N, int K4, int out_mode
 ) {
-    __shared__ int32_t sm_red[2][2][TM];
+    __shared__ int64_t sm_red[2][2][TM];
     const int tid = (int)threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -467,50 +569,56 @@ __device__ __forceinline__ void ck_dp4a_r1_sk2_core(
 
     const int n_u4 = K4 >> 2;
     const int rem_k4 = K4 & 3;
+    const bool aligned16 = (rem_k4 == 0) && ((((uint64_t)W_i8 | (uint64_t)X_i8) & 15ULL) == 0ULL);
     const int lane64 = (sk_id << 5) | lane;
 
     if (TM == 1) {
-        int32_t acc = 0;
+        int64_t acc64 = 0;
         if (valid) {
-            const uint4* w_row = reinterpret_cast<const uint4*>(W_i8 + (int64_t)row * K4);
-            const uint4* x_row = reinterpret_cast<const uint4*>(X_i8 + (int64_t)m0 * K4);
-            int32_t a0 = 0, a1 = 0;
-            int q = lane64;
-            #pragma unroll 1
-            for (; q + 64 < n_u4; q += 128) {
-                uint4 w0 = __ldg(w_row + q);
-                uint4 w1 = __ldg(w_row + q + 64);
-                uint4 x0 = __ldg(x_row + q);
-                uint4 x1 = __ldg(x_row + q + 64);
-                a0 = ck_sk_dp4a((int32_t)x0.x, (int32_t)w0.x, a0);
-                a0 = ck_sk_dp4a((int32_t)x0.y, (int32_t)w0.y, a0);
-                a0 = ck_sk_dp4a((int32_t)x0.z, (int32_t)w0.z, a0);
-                a0 = ck_sk_dp4a((int32_t)x0.w, (int32_t)w0.w, a0);
-                a1 = ck_sk_dp4a((int32_t)x1.x, (int32_t)w1.x, a1);
-                a1 = ck_sk_dp4a((int32_t)x1.y, (int32_t)w1.y, a1);
-                a1 = ck_sk_dp4a((int32_t)x1.z, (int32_t)w1.z, a1);
-                a1 = ck_sk_dp4a((int32_t)x1.w, (int32_t)w1.w, a1);
-            }
-            for (; q < n_u4; q += 64) {
-                uint4 w0 = __ldg(w_row + q);
-                uint4 x0 = __ldg(x_row + q);
-                a0 = ck_sk_dp4a((int32_t)x0.x, (int32_t)w0.x, a0);
-                a0 = ck_sk_dp4a((int32_t)x0.y, (int32_t)w0.y, a0);
-                a0 = ck_sk_dp4a((int32_t)x0.z, (int32_t)w0.z, a0);
-                a0 = ck_sk_dp4a((int32_t)x0.w, (int32_t)w0.w, a0);
-            }
-            acc = a0 + a1;
-            if (rem_k4 > 0 && lane64 < rem_k4) {
-                const int32_t* w_t = W_i8 + (int64_t)row * K4 + (n_u4 << 2);
-                const int32_t* x_t = X_i8 + (int64_t)m0 * K4 + (n_u4 << 2);
-                acc = ck_sk_dp4a(__ldg(x_t + lane64), __ldg(w_t + lane64), acc);
+            if (aligned16) {
+                const uint4* w_row = reinterpret_cast<const uint4*>(W_i8 + (int64_t)row * K4);
+                const uint4* x_row = reinterpret_cast<const uint4*>(X_i8 + (int64_t)m0 * K4);
+                int32_t a0 = 0, a1 = 0;
+                int q = lane64;
+                #pragma unroll 1
+                for (; q + 64 < n_u4; q += 128) {
+                    uint4 w0 = __ldg(w_row + q);
+                    uint4 w1 = __ldg(w_row + q + 64);
+                    uint4 x0 = __ldg(x_row + q);
+                    uint4 x1 = __ldg(x_row + q + 64);
+                    a0 = ck_sk_dp4a((int32_t)x0.x, (int32_t)w0.x, a0);
+                    a0 = ck_sk_dp4a((int32_t)x0.y, (int32_t)w0.y, a0);
+                    a0 = ck_sk_dp4a((int32_t)x0.z, (int32_t)w0.z, a0);
+                    a0 = ck_sk_dp4a((int32_t)x0.w, (int32_t)w0.w, a0);
+                    a1 = ck_sk_dp4a((int32_t)x1.x, (int32_t)w1.x, a1);
+                    a1 = ck_sk_dp4a((int32_t)x1.y, (int32_t)w1.y, a1);
+                    a1 = ck_sk_dp4a((int32_t)x1.z, (int32_t)w1.z, a1);
+                    a1 = ck_sk_dp4a((int32_t)x1.w, (int32_t)w1.w, a1);
+                }
+                for (; q < n_u4; q += 64) {
+                    uint4 w0 = __ldg(w_row + q);
+                    uint4 x0 = __ldg(x_row + q);
+                    a0 = ck_sk_dp4a((int32_t)x0.x, (int32_t)w0.x, a0);
+                    a0 = ck_sk_dp4a((int32_t)x0.y, (int32_t)w0.y, a0);
+                    a0 = ck_sk_dp4a((int32_t)x0.z, (int32_t)w0.z, a0);
+                    a0 = ck_sk_dp4a((int32_t)x0.w, (int32_t)w0.w, a0);
+                }
+                acc64 = (int64_t)a0 + (int64_t)a1;
+            } else {
+                int32_t a0 = 0;
+                const int32_t* w_s = W_i8 + (int64_t)row * K4;
+                const int32_t* x_s = X_i8 + (int64_t)m0 * K4;
+                for (int q = lane64; q < K4; q += 64) {
+                    a0 = ck_sk_dp4a(__ldg(x_s + q), __ldg(w_s + q), a0);
+                }
+                acc64 = (int64_t)a0;
             }
         }
-        acc = ck_sk_warp_sum_i32(acc);
-        if (lane == 0) sm_red[r_loc][sk_id][0] = acc;
+        acc64 = ck_sk_warp_sum_i64(acc64);
+        if (lane == 0) sm_red[r_loc][sk_id][0] = acc64;
         __syncthreads();
         if (valid && sk_id == 0 && lane == 0) {
-            int32_t sv = sm_red[r_loc][0][0] + sm_red[r_loc][1][0];
+            int64_t sv = sm_red[r_loc][0][0] + sm_red[r_loc][1][0];
             float ws = __ldg(w_sc + row);
             float b = (bias != 0) ? __ldg(bias + row) : 0.0f;
             float val = fmaf((float)sv * ws, __ldg(x_sc + m0), b);
@@ -524,7 +632,7 @@ __device__ __forceinline__ void ck_dp4a_r1_sk2_core(
     for (int t = 0; t < TM; ++t) acc[t] = 0;
 
     if (valid) {
-        if (rem_k4 == 0) {
+        if (aligned16) {
             const uint4* w_row = reinterpret_cast<const uint4*>(W_i8 + (int64_t)row * K4);
             const uint4* x_base = reinterpret_cast<const uint4*>(X_i8 + (int64_t)m0 * K4);
             if (m_cnt == TM) {
@@ -595,13 +703,13 @@ __device__ __forceinline__ void ck_dp4a_r1_sk2_core(
     #pragma unroll
     for (int t = 0; t < TM; ++t) {
         if (t < m_cnt) {
-            int32_t sv = ck_sk_warp_sum_i32(acc[t]);
+            int64_t sv = ck_sk_warp_sum_i64((int64_t)acc[t]);
             if (lane == 0) sm_red[r_loc][sk_id][t] = sv;
         }
     }
     __syncthreads();
     if (valid && sk_id == 0 && lane < m_cnt) {
-        int32_t sv = sm_red[r_loc][0][lane] + sm_red[r_loc][1][lane];
+        int64_t sv = sm_red[r_loc][0][lane] + sm_red[r_loc][1][lane];
         float ws = __ldg(w_sc + row);
         float b = (bias != 0) ? __ldg(bias + row) : 0.0f;
         float val = fmaf((float)sv * ws, __ldg(x_sc + m0 + lane), b);
@@ -646,56 +754,63 @@ __device__ __forceinline__ void ck_dp4a_r4_sk1_core(
 
     const int n_u4 = K4 >> 2;
     const int rem_k4 = K4 & 3;
+    const bool aligned16 = (rem_k4 == 0) && ((((uint64_t)W_i8 | (uint64_t)X_i8) & 15ULL) == 0ULL);
     const float ws = __ldg(w_sc + row);
     const float b = (bias != 0) ? __ldg(bias + row) : 0.0f;
 
     if (TM == 1) {
-        const uint4* w_row = reinterpret_cast<const uint4*>(W_i8 + (int64_t)row * K4);
-        const uint4* x_row = reinterpret_cast<const uint4*>(X_i8 + (int64_t)m0 * K4);
-        int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-        int q = lane;
-        #pragma unroll 1
-        for (; q + 96 < n_u4; q += 128) {
-            uint4 w0 = __ldg(w_row + q);
-            uint4 w1 = __ldg(w_row + q + 32);
-            uint4 w2 = __ldg(w_row + q + 64);
-            uint4 w3 = __ldg(w_row + q + 96);
-            uint4 x0 = __ldg(x_row + q);
-            uint4 x1 = __ldg(x_row + q + 32);
-            uint4 x2 = __ldg(x_row + q + 64);
-            uint4 x3 = __ldg(x_row + q + 96);
-            a0 = ck_sk_dp4a((int32_t)x0.x, (int32_t)w0.x, a0);
-            a0 = ck_sk_dp4a((int32_t)x0.y, (int32_t)w0.y, a0);
-            a0 = ck_sk_dp4a((int32_t)x0.z, (int32_t)w0.z, a0);
-            a0 = ck_sk_dp4a((int32_t)x0.w, (int32_t)w0.w, a0);
-            a1 = ck_sk_dp4a((int32_t)x1.x, (int32_t)w1.x, a1);
-            a1 = ck_sk_dp4a((int32_t)x1.y, (int32_t)w1.y, a1);
-            a1 = ck_sk_dp4a((int32_t)x1.z, (int32_t)w1.z, a1);
-            a1 = ck_sk_dp4a((int32_t)x1.w, (int32_t)w1.w, a1);
-            a2 = ck_sk_dp4a((int32_t)x2.x, (int32_t)w2.x, a2);
-            a2 = ck_sk_dp4a((int32_t)x2.y, (int32_t)w2.y, a2);
-            a2 = ck_sk_dp4a((int32_t)x2.z, (int32_t)w2.z, a2);
-            a2 = ck_sk_dp4a((int32_t)x2.w, (int32_t)w2.w, a2);
-            a3 = ck_sk_dp4a((int32_t)x3.x, (int32_t)w3.x, a3);
-            a3 = ck_sk_dp4a((int32_t)x3.y, (int32_t)w3.y, a3);
-            a3 = ck_sk_dp4a((int32_t)x3.z, (int32_t)w3.z, a3);
-            a3 = ck_sk_dp4a((int32_t)x3.w, (int32_t)w3.w, a3);
+        int64_t acc64 = 0;
+        if (aligned16) {
+            const uint4* w_row = reinterpret_cast<const uint4*>(W_i8 + (int64_t)row * K4);
+            const uint4* x_row = reinterpret_cast<const uint4*>(X_i8 + (int64_t)m0 * K4);
+            int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+            int q = lane;
+            #pragma unroll 1
+            for (; q + 96 < n_u4; q += 128) {
+                uint4 w0 = __ldg(w_row + q);
+                uint4 w1 = __ldg(w_row + q + 32);
+                uint4 w2 = __ldg(w_row + q + 64);
+                uint4 w3 = __ldg(w_row + q + 96);
+                uint4 x0 = __ldg(x_row + q);
+                uint4 x1 = __ldg(x_row + q + 32);
+                uint4 x2 = __ldg(x_row + q + 64);
+                uint4 x3 = __ldg(x_row + q + 96);
+                a0 = ck_sk_dp4a((int32_t)x0.x, (int32_t)w0.x, a0);
+                a0 = ck_sk_dp4a((int32_t)x0.y, (int32_t)w0.y, a0);
+                a0 = ck_sk_dp4a((int32_t)x0.z, (int32_t)w0.z, a0);
+                a0 = ck_sk_dp4a((int32_t)x0.w, (int32_t)w0.w, a0);
+                a1 = ck_sk_dp4a((int32_t)x1.x, (int32_t)w1.x, a1);
+                a1 = ck_sk_dp4a((int32_t)x1.y, (int32_t)w1.y, a1);
+                a1 = ck_sk_dp4a((int32_t)x1.z, (int32_t)w1.z, a1);
+                a1 = ck_sk_dp4a((int32_t)x1.w, (int32_t)w1.w, a1);
+                a2 = ck_sk_dp4a((int32_t)x2.x, (int32_t)w2.x, a2);
+                a2 = ck_sk_dp4a((int32_t)x2.y, (int32_t)w2.y, a2);
+                a2 = ck_sk_dp4a((int32_t)x2.z, (int32_t)w2.z, a2);
+                a2 = ck_sk_dp4a((int32_t)x2.w, (int32_t)w2.w, a2);
+                a3 = ck_sk_dp4a((int32_t)x3.x, (int32_t)w3.x, a3);
+                a3 = ck_sk_dp4a((int32_t)x3.y, (int32_t)w3.y, a3);
+                a3 = ck_sk_dp4a((int32_t)x3.z, (int32_t)w3.z, a3);
+                a3 = ck_sk_dp4a((int32_t)x3.w, (int32_t)w3.w, a3);
+            }
+            for (; q < n_u4; q += 32) {
+                uint4 w0 = __ldg(w_row + q);
+                uint4 x0 = __ldg(x_row + q);
+                a0 = ck_sk_dp4a((int32_t)x0.x, (int32_t)w0.x, a0);
+                a0 = ck_sk_dp4a((int32_t)x0.y, (int32_t)w0.y, a0);
+                a0 = ck_sk_dp4a((int32_t)x0.z, (int32_t)w0.z, a0);
+                a0 = ck_sk_dp4a((int32_t)x0.w, (int32_t)w0.w, a0);
+            }
+            acc64 = ((int64_t)a0 + (int64_t)a1) + ((int64_t)a2 + (int64_t)a3);
+        } else {
+            int32_t a0 = 0;
+            const int32_t* w_s = W_i8 + (int64_t)row * K4;
+            const int32_t* x_s = X_i8 + (int64_t)m0 * K4;
+            for (int q = lane; q < K4; q += 32) {
+                a0 = ck_sk_dp4a(__ldg(x_s + q), __ldg(w_s + q), a0);
+            }
+            acc64 = (int64_t)a0;
         }
-        for (; q < n_u4; q += 32) {
-            uint4 w0 = __ldg(w_row + q);
-            uint4 x0 = __ldg(x_row + q);
-            a0 = ck_sk_dp4a((int32_t)x0.x, (int32_t)w0.x, a0);
-            a0 = ck_sk_dp4a((int32_t)x0.y, (int32_t)w0.y, a0);
-            a0 = ck_sk_dp4a((int32_t)x0.z, (int32_t)w0.z, a0);
-            a0 = ck_sk_dp4a((int32_t)x0.w, (int32_t)w0.w, a0);
-        }
-        int32_t acc = (a0 + a1) + (a2 + a3);
-        if (rem_k4 > 0 && lane < rem_k4) {
-            const int32_t* w_t = W_i8 + (int64_t)row * K4 + (n_u4 << 2);
-            const int32_t* x_t = X_i8 + (int64_t)m0 * K4 + (n_u4 << 2);
-            acc = ck_sk_dp4a(__ldg(x_t + lane), __ldg(w_t + lane), acc);
-        }
-        int32_t sv = ck_sk_warp_sum_i32(acc);
+        int64_t sv = ck_sk_warp_sum_i64(acc64);
         if (lane == 0) {
             float val = fmaf((float)sv * ws, __ldg(x_sc + m0), b);
             ck_sk_store_out(Y, (int64_t)m0 * N + row, val, out_mode);
@@ -707,7 +822,7 @@ __device__ __forceinline__ void ck_dp4a_r4_sk1_core(
     #pragma unroll
     for (int t = 0; t < TM; ++t) acc[t] = 0;
 
-    if (rem_k4 == 0) {
+    if (aligned16) {
         const uint4* w_row = reinterpret_cast<const uint4*>(W_i8 + (int64_t)row * K4);
         const uint4* x_base = reinterpret_cast<const uint4*>(X_i8 + (int64_t)m0 * K4);
         if (m_cnt == TM) {
@@ -777,7 +892,7 @@ __device__ __forceinline__ void ck_dp4a_r4_sk1_core(
     #pragma unroll
     for (int t = 0; t < TM; ++t) {
         if (t < m_cnt) {
-            int32_t sv = ck_sk_warp_sum_i32(acc[t]);
+            int64_t sv = ck_sk_warp_sum_i64((int64_t)acc[t]);
             if (lane == 0) {
                 float val = fmaf((float)sv * ws, __ldg(x_sc + m0 + t), b);
                 ck_sk_store_out(Y, (int64_t)(m0 + t) * N + row, val, out_mode);
@@ -838,6 +953,7 @@ __device__ __forceinline__ float ck_gl_bf16_to_f32(uint16_t h) {
 }
 __device__ __forceinline__ uint16_t ck_gl_f32_to_bf16(float f) {
     uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
     return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
 __device__ __forceinline__ uint32_t ck_gl_pack_bf16x2(float a, float b) {
@@ -1047,11 +1163,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_hc_res_rmsnorm_triple_qu
 extern "C" __global__ void __launch_bounds__(256, 4) ck_moe_epilogue_rmsnorm_quant_d2048(
     const uint16_t* __restrict__ dn_flat,     // [T, 2048] BF16
     const int32_t*  __restrict__ tok_row_idx, // [M, 8]
-    const uint16_t* __restrict__ y_sh,        // [M, 2048] BF16
-    const uint16_t* __restrict__ rms_w,       // [2048] BF16
-    uint16_t*       __restrict__ h_st,        // [4, M, 2048] BF16 (in-place updated)
-    int32_t*        __restrict__ x_next_i8x4, // [M, 512]
-    float*          __restrict__ x_next_sc,   // [M]
+    const uint16_t* __restrict__ y_sh,         // [M, 2048] BF16
+    const uint16_t* __restrict__ rms_w,        // [2048] BF16
+    uint16_t*       __restrict__ h_st,         // [4, M, 2048] BF16 (in-place updated)
+    int32_t*        __restrict__ x_next_i8x4,  // [M, 512]
+    float*          __restrict__ x_next_sc,    // [M]
+    const float*    __restrict__ topk_weights, // [M, 8] FP32 or nullptr (unweighted 0.125 mean)
+    const float*    __restrict__ shared_gate,  // [M] FP32 pre-sigmoid logit or nullptr (1.0)
     int M,
     float eps
 ) {
@@ -1062,10 +1180,18 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_moe_epilogue_rmsnorm_qua
     const int lane = tid & 31;
 
     __shared__ int32_t sm_rows[8];
+    __shared__ float sm_w[8];
+    __shared__ float sm_sh_scale;
     __shared__ float sm_sq[8];
     __shared__ float sm_am[8];
 
-    if (tid < 8) sm_rows[tid] = __ldg(tok_row_idx + m * 8 + tid);
+    if (tid < 8) {
+        sm_rows[tid] = __ldg(tok_row_idx + m * 8 + tid);
+        sm_w[tid] = (topk_weights != nullptr) ? __ldg(topk_weights + m * 8 + tid) : 0.125f;
+    }
+    if (tid == 0) {
+        sm_sh_scale = (shared_gate != nullptr) ? ck_gl_sigmoid(__ldg(shared_gate + m)) : 1.0f;
+    }
     __syncthreads();
 
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -1073,27 +1199,29 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_moe_epilogue_rmsnorm_qua
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         int r = sm_rows[k];
+        float wk = sm_w[k];
         uint4 v = __ldg(dn_u4 + (int64_t)r * 256LL + tid);
-        acc[0] += ck_gl_bf16_to_f32((uint16_t)(v.x & 0xFFFFu));
-        acc[1] += ck_gl_bf16_to_f32((uint16_t)(v.x >> 16));
-        acc[2] += ck_gl_bf16_to_f32((uint16_t)(v.y & 0xFFFFu));
-        acc[3] += ck_gl_bf16_to_f32((uint16_t)(v.y >> 16));
-        acc[4] += ck_gl_bf16_to_f32((uint16_t)(v.z & 0xFFFFu));
-        acc[5] += ck_gl_bf16_to_f32((uint16_t)(v.z >> 16));
-        acc[6] += ck_gl_bf16_to_f32((uint16_t)(v.w & 0xFFFFu));
-        acc[7] += ck_gl_bf16_to_f32((uint16_t)(v.w >> 16));
+        acc[0] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.x & 0xFFFFu)), wk, acc[0]);
+        acc[1] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.x >> 16)),      wk, acc[1]);
+        acc[2] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.y & 0xFFFFu)), wk, acc[2]);
+        acc[3] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.y >> 16)),      wk, acc[3]);
+        acc[4] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.z & 0xFFFFu)), wk, acc[4]);
+        acc[5] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.z >> 16)),      wk, acc[5]);
+        acc[6] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.w & 0xFFFFu)), wk, acc[6]);
+        acc[7] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.w >> 16)),      wk, acc[7]);
     }
 
     uint4 sh_u = __ldg(reinterpret_cast<const uint4*>(y_sh) + (int64_t)m * 256LL + tid);
+    float sh_s = sm_sh_scale;
     float delta[8];
-    delta[0] = fmaf(acc[0], 0.125f, ck_gl_bf16_to_f32((uint16_t)(sh_u.x & 0xFFFFu)));
-    delta[1] = fmaf(acc[1], 0.125f, ck_gl_bf16_to_f32((uint16_t)(sh_u.x >> 16)));
-    delta[2] = fmaf(acc[2], 0.125f, ck_gl_bf16_to_f32((uint16_t)(sh_u.y & 0xFFFFu)));
-    delta[3] = fmaf(acc[3], 0.125f, ck_gl_bf16_to_f32((uint16_t)(sh_u.y >> 16)));
-    delta[4] = fmaf(acc[4], 0.125f, ck_gl_bf16_to_f32((uint16_t)(sh_u.z & 0xFFFFu)));
-    delta[5] = fmaf(acc[5], 0.125f, ck_gl_bf16_to_f32((uint16_t)(sh_u.z >> 16)));
-    delta[6] = fmaf(acc[6], 0.125f, ck_gl_bf16_to_f32((uint16_t)(sh_u.w & 0xFFFFu)));
-    delta[7] = fmaf(acc[7], 0.125f, ck_gl_bf16_to_f32((uint16_t)(sh_u.w >> 16)));
+    delta[0] = fmaf(ck_gl_bf16_to_f32((uint16_t)(sh_u.x & 0xFFFFu)), sh_s, acc[0]);
+    delta[1] = fmaf(ck_gl_bf16_to_f32((uint16_t)(sh_u.x >> 16)),      sh_s, acc[1]);
+    delta[2] = fmaf(ck_gl_bf16_to_f32((uint16_t)(sh_u.y & 0xFFFFu)), sh_s, acc[2]);
+    delta[3] = fmaf(ck_gl_bf16_to_f32((uint16_t)(sh_u.y >> 16)),      sh_s, acc[3]);
+    delta[4] = fmaf(ck_gl_bf16_to_f32((uint16_t)(sh_u.z & 0xFFFFu)), sh_s, acc[4]);
+    delta[5] = fmaf(ck_gl_bf16_to_f32((uint16_t)(sh_u.z >> 16)),      sh_s, acc[5]);
+    delta[6] = fmaf(ck_gl_bf16_to_f32((uint16_t)(sh_u.w & 0xFFFFu)), sh_s, acc[6]);
+    delta[7] = fmaf(ck_gl_bf16_to_f32((uint16_t)(sh_u.w >> 16)),      sh_s, acc[7]);
 
     uint4* h_u4 = reinterpret_cast<uint4*>(h_st) + (int64_t)m * 256LL + tid;
     const int64_t md_u4 = (int64_t)M * 256LL;
@@ -1239,7 +1367,22 @@ extern "C" __global__ void __launch_bounds__(64, 8) ck_gdn_state_ab_bf16_s64(
 
 // =========================================================================
 // 4. Single-Launch Exact Top-8 Router Selection over [M, 256] BF16 Logits
+//    Tracks per-lane eligibility independently of value so -Inf rows never
+//    emit duplicate expert IDs.
 // =========================================================================
+__device__ __forceinline__ bool ck_gl_router_better(
+    int32_t oa, float ov, int32_t oi, int32_t a, float v, int32_t id
+) {
+    if (oa != a) return oa > a;
+    if (oa == 0) return false;
+    bool ov_nan = isnan(ov);
+    bool v_nan = isnan(v);
+    if (ov_nan != v_nan) return !ov_nan;
+    if (ov > v) return true;
+    if (ov < v) return false;
+    return oi < id;
+}
+
 extern "C" __global__ void __launch_bounds__(256, 4) ck_router_topk8_bf16(
     const uint16_t* __restrict__ logits,     // [M, 256] BF16
     float*          __restrict__ topk_vals,  // [M, 8] FP32
@@ -1254,40 +1397,49 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_router_topk8_bf16(
 
     __shared__ float sm_val[8];
     __shared__ int32_t sm_idx[8];
+    __shared__ int32_t sm_avail[8];
     __shared__ int32_t sm_win;
 
     const float NEG_INF = -__int_as_float(0x7f800000);
     float my_v = ck_gl_bf16_to_f32(__ldg(logits + (int64_t)m * 256LL + tid));
     int32_t my_i = tid;
+    int32_t my_avail = 1;
 
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         float v = my_v;
         int32_t id = my_i;
+        int32_t av = my_avail;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             float ov = __shfl_xor_sync(0xFFFFFFFFu, v, off);
             int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, id, off);
-            if (ov > v || (ov == v && oi < id)) {
+            int32_t oa = __shfl_xor_sync(0xFFFFFFFFu, av, off);
+            if (ck_gl_router_better(oa, ov, oi, av, v, id)) {
                 v = ov;
                 id = oi;
+                av = oa;
             }
         }
         if (lane == 0) {
             sm_val[wid] = v;
             sm_idx[wid] = id;
+            sm_avail[wid] = av;
         }
         __syncthreads();
         if (wid == 0) {
             float bv = (lane < 8) ? sm_val[lane] : NEG_INF;
             int32_t bi = (lane < 8) ? sm_idx[lane] : 999;
+            int32_t ba = (lane < 8) ? sm_avail[lane] : 0;
             #pragma unroll
             for (int off = 4; off > 0; off >>= 1) {
                 float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
                 int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
-                if (ov > bv || (ov == bv && oi < bi)) {
+                int32_t oa = __shfl_xor_sync(0xFFFFFFFFu, ba, off);
+                if (ck_gl_router_better(oa, ov, oi, ba, bv, bi)) {
                     bv = ov;
                     bi = oi;
+                    ba = oa;
                 }
             }
             if (lane == 0) {
@@ -1297,7 +1449,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_router_topk8_bf16(
             }
         }
         __syncthreads();
-        if (my_i == sm_win) my_v = NEG_INF;
+        if (my_i == sm_win) my_avail = 0;
     }
 }
 
@@ -1511,17 +1663,74 @@ def choose_splitk_dense_variant(m: int, n: int, k: int, num_sms: int = 128) -> t
     return f"ck_w8a8_dp4a_r4_sk1_tm{tm}", 4, tm
 
 
-def quant_tok_to_i8_cpu(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+_MAX_SAFE_DP4A_K = 4_194_240
+
+
+@contextlib.contextmanager
+def _cuda_stream_scope(dev: torch.device, stream_ptr: int | None, *tracked: torch.Tensor | None):
+    """Run tensor preparation, allocations, and kernel launch under the owning stream."""
+    with torch.cuda.device(dev):
+        cur_stream = torch.cuda.current_stream(dev)
+        if stream_ptr is None or int(stream_ptr) == int(cur_stream.cuda_stream):
+            yield int(cur_stream.cuda_stream)
+            return
+        ext_stream = torch.cuda.ExternalStream(int(stream_ptr), device=dev)
+        for t in tracked:
+            if t is not None and t.is_cuda:
+                t.record_stream(ext_stream)
+        with torch.cuda.stream(ext_stream):
+            yield int(stream_ptr)
+
+
+def quant_tok_to_i8_cpu(
+    x: torch.Tensor,
+    *,
+    out_i8x4: torch.Tensor | None = None,
+    out_sc: torch.Tensor | None = None,
+    stream_ptr: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """CPU reference for per-token symmetric INT8 quantization (packed ``int32`` + ``fp32`` scale)."""
+    _ = stream_ptr
     if x.ndim != 2 or x.shape[1] % 4 != 0:
         raise ValueError(f"x must be 2D with K % 4 == 0, got {tuple(x.shape)}")
     m, k = int(x.shape[0]), int(x.shape[1])
+    if m == 0 or k == 0:
+        q_empty = out_i8x4 if out_i8x4 is not None else torch.empty((m, k // 4), dtype=torch.int32, device=x.device)
+        s_empty = out_sc if out_sc is not None else torch.empty((m,), dtype=torch.float32, device=x.device)
+        return q_empty, s_empty
     xf = x.float()
-    am = xf.abs().amax(dim=-1)
-    sc = torch.where(am > 0.0, am / 127.0, torch.zeros_like(am))
-    inv = torch.where(am > 0.0, 127.0 / am.clamp_min(1e-38), torch.zeros_like(am))
-    q = torch.round(xf * inv.unsqueeze(-1)).clamp(-127, 127).to(torch.int8).contiguous()
-    return q.view(torch.int32).reshape(m, k // 4), sc.contiguous()
+    has_nan = torch.isnan(xf).any(dim=-1)
+    xf_no_nan = torch.where(torch.isnan(xf), torch.zeros_like(xf), xf)
+    am = xf_no_nan.abs().amax(dim=-1)
+    has_inf = torch.isinf(am) & ~has_nan
+    finite_pos = (~has_nan) & (~has_inf) & (am > 0.0)
+
+    sc = torch.zeros_like(am)
+    sc = torch.where(finite_pos, am / 127.0, sc)
+    sc = torch.where(has_inf, am, sc)
+    sc = torch.where(has_nan, torch.full_like(am, float("nan")), sc)
+
+    safe_am = torch.where(finite_pos, am, torch.ones_like(am))
+    scaled = (xf / safe_am.unsqueeze(-1)) * 127.0
+    q_finite = torch.round(torch.clamp(scaled, -127.0, 127.0))
+    q_finite = torch.where(finite_pos.unsqueeze(-1), q_finite, torch.zeros_like(q_finite))
+
+    q_inf = torch.where(
+        torch.isinf(xf),
+        torch.where(xf > 0.0, torch.full_like(xf, 127.0), torch.full_like(xf, -127.0)),
+        torch.zeros_like(xf),
+    )
+    q_all = torch.where(has_inf.unsqueeze(-1), q_inf, q_finite)
+    q_all = torch.where(has_nan.unsqueeze(-1), torch.zeros_like(q_all), q_all)
+    q_i32 = q_all.to(torch.int8).contiguous().view(torch.int32).reshape(m, k // 4)
+    sc_c = sc.contiguous()
+    if out_i8x4 is not None:
+        out_i8x4.copy_(q_i32)
+        q_i32 = out_i8x4
+    if out_sc is not None:
+        out_sc.copy_(sc_c)
+        sc_c = out_sc
+    return q_i32, sc_c
 
 
 def quant_tok_to_i8_cuda(
@@ -1536,30 +1745,37 @@ def quant_tok_to_i8_cuda(
         raise ValueError(f"x must be 2D with K % 4 == 0, got {tuple(x.shape)}")
     if x.dtype not in _DTYPE_TO_MODE:
         raise ValueError(f"Unsupported dtype {x.dtype}; expected float16, bfloat16, or float32")
-    x_c = x.contiguous()
-    dev = assert_same_cuda_device(x_c, out_i8x4, out_sc)
-    m, k = int(x_c.shape[0]), int(x_c.shape[1])
-    if out_i8x4 is None:
-        out_i8x4 = torch.empty((m, k // 4), dtype=torch.int32, device=dev)
-    if out_sc is None:
-        out_sc = torch.empty((m,), dtype=torch.float32, device=dev)
-    if m == 0 or k == 0:
-        return out_i8x4, out_sc
-    rt = _get_splitk_dense_runtime(dev)
-    rt.launch(
-        "ck_splitk_quant_tok_to_i8",
-        (m, 1, 1),
-        (256, 1, 1),
-        [
-            ctypes.c_uint64(x_c.data_ptr()),
-            ctypes.c_uint64(out_i8x4.data_ptr()),
-            ctypes.c_uint64(out_sc.data_ptr()),
-            ctypes.c_int32(m),
-            ctypes.c_int32(k),
-            ctypes.c_int32(_DTYPE_TO_MODE[x_c.dtype]),
-        ],
-        stream_ptr=stream_ptr,
-    )
+    dev = assert_same_cuda_device(x, out_i8x4, out_sc)
+    m, k = int(x.shape[0]), int(x.shape[1])
+    if out_i8x4 is not None and (
+        out_i8x4.shape != (m, k // 4) or out_i8x4.dtype != torch.int32 or not out_i8x4.is_contiguous()
+    ):
+        raise ValueError(f"out_i8x4 must be contiguous int32 {(m, k // 4)}, got {tuple(out_i8x4.shape)} {out_i8x4.dtype}")
+    if out_sc is not None and (out_sc.shape != (m,) or out_sc.dtype != torch.float32 or not out_sc.is_contiguous()):
+        raise ValueError(f"out_sc must be contiguous float32 {(m,)}, got {tuple(out_sc.shape)} {out_sc.dtype}")
+    with _cuda_stream_scope(dev, stream_ptr, x, out_i8x4, out_sc) as eff_stream:
+        x_c = x.contiguous()
+        if out_i8x4 is None:
+            out_i8x4 = torch.empty((m, k // 4), dtype=torch.int32, device=dev)
+        if out_sc is None:
+            out_sc = torch.empty((m,), dtype=torch.float32, device=dev)
+        if m == 0 or k == 0:
+            return out_i8x4, out_sc
+        rt = _get_splitk_dense_runtime(dev)
+        rt.launch(
+            "ck_splitk_quant_tok_to_i8",
+            (m, 1, 1),
+            (256, 1, 1),
+            [
+                ctypes.c_uint64(x_c.data_ptr()),
+                ctypes.c_uint64(out_i8x4.data_ptr()),
+                ctypes.c_uint64(out_sc.data_ptr()),
+                ctypes.c_int32(m),
+                ctypes.c_int32(k),
+                ctypes.c_int32(_DTYPE_TO_MODE[x_c.dtype]),
+            ],
+            stream_ptr=eff_stream,
+        )
     return out_i8x4, out_sc
 
 
@@ -1574,16 +1790,29 @@ def w8a8_dp4a_splitk_dense_cpu(
     out_dtype: torch.dtype = torch.bfloat16,
     variant: str = "auto",
     num_sms: int = 128,
+    stream_ptr: int | None = None,
 ) -> torch.Tensor:
     """CPU reference for intra-block Split-K W8A8-DP4A dense GEMM."""
-    _ = (variant, num_sms)
+    _ = (variant, num_sms, stream_ptr)
+    if x_i8x4.ndim != 2 or w_i8x4.ndim != 2 or x_i8x4.dtype != torch.int32 or w_i8x4.dtype != torch.int32:
+        raise ValueError(
+            f"Expected 2D int32 x_i8x4/w_i8x4, got x={tuple(x_i8x4.shape)} {x_i8x4.dtype}, "
+            f"w={tuple(w_i8x4.shape)} {w_i8x4.dtype}"
+        )
     m, k4 = int(x_i8x4.shape[0]), int(x_i8x4.shape[1])
     n = int(w_i8x4.shape[0])
+    if int(w_i8x4.shape[1]) != k4:
+        raise ValueError(f"K4 mismatch: x_i8x4={k4} vs w_i8x4={int(w_i8x4.shape[1])}")
     k = k4 * 4
     target_dtype = out.dtype if out is not None else out_dtype
-    x_q = x_i8x4.contiguous().view(torch.int8).reshape(m, k).float()
-    w_q = w_i8x4.contiguous().view(torch.int8).reshape(n, k).float()
-    y = (x_q @ w_q.t()) * (x_sc.float().unsqueeze(-1) * w_sc.float().unsqueeze(0))
+    if m == 0 or n == 0:
+        if out is not None:
+            return out
+        return torch.empty((m, n), dtype=target_dtype, device=x_i8x4.device)
+    x_q = x_i8x4.contiguous().view(torch.int8).reshape(m, k).to(torch.int64)
+    w_q = w_i8x4.contiguous().view(torch.int8).reshape(n, k).to(torch.int64)
+    dot_i64 = torch.matmul(x_q, w_q.t())
+    y = dot_i64.to(torch.float32) * (x_sc.float().unsqueeze(-1) * w_sc.float().unsqueeze(0))
     if bias is not None:
         y = y + bias.float().unsqueeze(0)
     y_cast = y.to(target_dtype)
@@ -1608,56 +1837,76 @@ def w8a8_dp4a_splitk_dense_cuda(
 ) -> torch.Tensor:
     """Launch intra-block Split-K (``r1_sk4`` / ``r1_sk2`` / ``r4_sk1``) W8A8-DP4A dense kernel."""
     dev = assert_same_cuda_device(x_i8x4, x_sc, w_i8x4, w_sc, bias, out)
-    x_i = x_i8x4.contiguous()
-    x_s = x_sc.contiguous()
-    w_i = w_i8x4.contiguous()
-    w_s = w_sc.contiguous()
-    b_c = bias.contiguous() if bias is not None else None
-    m, k4 = int(x_i.shape[0]), int(x_i.shape[1])
-    n = int(w_i.shape[0])
+    if x_i8x4.ndim != 2 or w_i8x4.ndim != 2 or x_i8x4.dtype != torch.int32 or w_i8x4.dtype != torch.int32:
+        raise ValueError(
+            f"Expected 2D int32 x_i8x4/w_i8x4, got x={tuple(x_i8x4.shape)} {x_i8x4.dtype}, "
+            f"w={tuple(w_i8x4.shape)} {w_i8x4.dtype}"
+        )
+    m, k4 = int(x_i8x4.shape[0]), int(x_i8x4.shape[1])
+    n = int(w_i8x4.shape[0])
+    if int(w_i8x4.shape[1]) != k4:
+        raise ValueError(f"K4 mismatch: x_i8x4={k4} vs w_i8x4={int(w_i8x4.shape[1])}")
     k = k4 * 4
-    if out is None:
-        out = torch.empty((m, n), dtype=out_dtype, device=dev)
-    else:
+    if k > _MAX_SAFE_DP4A_K:
+        raise ValueError(f"K={k} exceeds safe int32 per-lane DP4A limit ({_MAX_SAFE_DP4A_K})")
+    if x_sc.shape != (m,) or x_sc.dtype != torch.float32:
+        raise ValueError(f"x_sc must be float32 {(m,)}, got {tuple(x_sc.shape)} {x_sc.dtype}")
+    if w_sc.shape != (n,) or w_sc.dtype != torch.float32:
+        raise ValueError(f"w_sc must be float32 {(n,)}, got {tuple(w_sc.shape)} {w_sc.dtype}")
+    if bias is not None and (bias.shape != (n,) or bias.dtype != torch.float32):
+        raise ValueError(f"bias must be float32 {(n,)}, got {tuple(bias.shape)} {bias.dtype}")
+    if out is not None:
+        if out.shape != (m, n) or not out.is_contiguous():
+            raise ValueError(f"out must be contiguous {(m, n)}, got {tuple(out.shape)}")
         out_dtype = out.dtype
     if out_dtype not in _DTYPE_TO_MODE:
         raise ValueError(f"Unsupported out_dtype {out_dtype}")
-    if m == 0 or n == 0:
-        return out
 
-    if variant == "auto":
-        kname, rows_per_cta, tm = choose_splitk_dense_variant(m, n, k, num_sms=num_sms)
-    else:
-        kname = variant
-        if "_r1_sk4_" in kname:
-            rows_per_cta = 1
-        elif "_r1_sk2_" in kname:
-            rows_per_cta = 2
+    with _cuda_stream_scope(dev, stream_ptr, x_i8x4, x_sc, w_i8x4, w_sc, bias, out) as eff_stream:
+        if out is None:
+            out = torch.empty((m, n), dtype=out_dtype, device=dev)
+        if m == 0 or n == 0:
+            return out
+
+        x_i = x_i8x4.contiguous()
+        x_s = x_sc.contiguous()
+        w_i = w_i8x4.contiguous()
+        w_s = w_sc.contiguous()
+        b_c = bias.contiguous() if bias is not None else None
+
+        if variant == "auto":
+            kname, rows_per_cta, tm = choose_splitk_dense_variant(m, n, k, num_sms=num_sms)
         else:
-            rows_per_cta = 4
-        tm = int(kname.rsplit("_tm", 1)[1])
+            kname = variant
+            if "_r1_sk4_" in kname:
+                rows_per_cta = 1
+            elif "_r1_sk2_" in kname:
+                rows_per_cta = 2
+            else:
+                rows_per_cta = 4
+            tm = int(kname.rsplit("_tm", 1)[1])
 
-    grid_x = (n + rows_per_cta - 1) // rows_per_cta
-    grid_y = (m + tm - 1) // tm
-    rt = _get_splitk_dense_runtime(dev)
-    rt.launch(
-        kname,
-        (grid_x, grid_y, 1),
-        (128, 1, 1),
-        [
-            ctypes.c_uint64(x_i.data_ptr()),
-            ctypes.c_uint64(x_s.data_ptr()),
-            ctypes.c_uint64(w_i.data_ptr()),
-            ctypes.c_uint64(w_s.data_ptr()),
-            ctypes.c_uint64(b_c.data_ptr() if b_c is not None else 0),
-            ctypes.c_uint64(out.data_ptr()),
-            ctypes.c_int32(m),
-            ctypes.c_int32(n),
-            ctypes.c_int32(k4),
-            ctypes.c_int32(_DTYPE_TO_MODE[out_dtype]),
-        ],
-        stream_ptr=stream_ptr,
-    )
+        grid_x = (n + rows_per_cta - 1) // rows_per_cta
+        grid_y = (m + tm - 1) // tm
+        rt = _get_splitk_dense_runtime(dev)
+        rt.launch(
+            kname,
+            (grid_x, grid_y, 1),
+            (128, 1, 1),
+            [
+                ctypes.c_uint64(x_i.data_ptr()),
+                ctypes.c_uint64(x_s.data_ptr()),
+                ctypes.c_uint64(w_i.data_ptr()),
+                ctypes.c_uint64(w_s.data_ptr()),
+                ctypes.c_uint64(b_c.data_ptr() if b_c is not None else 0),
+                ctypes.c_uint64(out.data_ptr()),
+                ctypes.c_int32(m),
+                ctypes.c_int32(n),
+                ctypes.c_int32(k4),
+                ctypes.c_int32(_DTYPE_TO_MODE[out_dtype]),
+            ],
+            stream_ptr=eff_stream,
+        )
     return out
 
 
@@ -1768,12 +2017,33 @@ def moe_epilogue_rmsnorm_quant_cpu(
     x_next_i8x4: torch.Tensor,
     x_next_sc: torch.Tensor,
     *,
+    topk_weights: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
     eps: float = 1e-6,
+    stream_ptr: int | None = None,
 ) -> None:
-    """CPU reference for fused Top-8 MoE epilogue + shared expert + residual + RMSNorm + INT8 quant."""
+    """CPU reference for fused Top-8 MoE epilogue + shared expert + residual + RMSNorm + INT8 quant.
+
+    Supports explicit normalized routing weights ``topk_weights [M, 8]`` and optional
+    sigmoid-gated shared expert logit ``shared_gate [M]`` (or ``[M, 1]``). When omitted,
+    falls back to unweighted uniform ``1/8`` expert averaging and ungated shared add.
+    """
+    _ = stream_ptr
     m = int(y_sh.shape[0])
     gathered = dn_flat.float()[tok_row_idx.long()]  # [M, 8, D]
-    delta = gathered.mean(dim=1) + y_sh.float()
+    if topk_weights is not None:
+        if topk_weights.shape != (m, 8):
+            raise ValueError(f"Expected topk_weights {(m, 8)}, got {tuple(topk_weights.shape)}")
+        routed = (gathered * topk_weights.float().unsqueeze(-1)).sum(dim=1)
+    else:
+        routed = gathered.mean(dim=1)
+    sh = y_sh.float()
+    if shared_gate is not None:
+        sg = shared_gate.float().reshape(-1)
+        if sg.shape != (m,):
+            raise ValueError(f"Expected shared_gate of length {m}, got {tuple(shared_gate.shape)}")
+        sh = sh * torch.sigmoid(sg).unsqueeze(-1)
+    delta = routed + sh
     h_new = h_st.float() + delta.unsqueeze(0)
     h_st.copy_(h_new.to(torch.bfloat16))
     h0 = h_new[0]
@@ -1782,7 +2052,6 @@ def moe_epilogue_rmsnorm_quant_cpu(
     q, sc = quant_tok_to_i8_cpu(h0_norm)
     x_next_i8x4.copy_(q)
     x_next_sc.copy_(sc)
-    _ = m
 
 
 def moe_epilogue_rmsnorm_quant_cuda(
@@ -1794,32 +2063,54 @@ def moe_epilogue_rmsnorm_quant_cuda(
     x_next_i8x4: torch.Tensor,
     x_next_sc: torch.Tensor,
     *,
+    topk_weights: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
     eps: float = 1e-6,
     stream_ptr: int | None = None,
 ) -> None:
-    """Launch fused Top-8 MoE epilogue + shared add + residual + RMSNorm + INT8 quant (``D=2048``)."""
-    dev = assert_same_cuda_device(dn_flat, tok_row_idx, y_sh, rms_w, h_st, x_next_i8x4, x_next_sc)
+    """Launch fused Top-8 MoE epilogue + shared expert + residual + RMSNorm + INT8 quant (``D=2048``).
+
+    Args:
+        topk_weights: Optional ``[M, 8]`` normalized routing weights (FP32/BF16/FP16).
+            When ``None``, uses unweighted uniform ``0.125`` mean across the 8 routed experts.
+        shared_gate: Optional ``[M]`` or ``[M, 1]`` pre-sigmoid shared-expert gate logits
+            (applies ``sigmoid(shared_gate) * y_sh``). When ``None``, adds ``y_sh`` ungated.
+    """
+    dev = assert_same_cuda_device(
+        dn_flat, tok_row_idx, y_sh, rms_w, h_st, x_next_i8x4, x_next_sc, topk_weights, shared_gate
+    )
     m = int(y_sh.shape[0])
+    if topk_weights is not None and topk_weights.shape != (m, 8):
+        raise ValueError(f"Expected topk_weights {(m, 8)}, got {tuple(topk_weights.shape)}")
+    if shared_gate is not None and shared_gate.numel() != m:
+        raise ValueError(f"Expected shared_gate with {m} elements, got {tuple(shared_gate.shape)}")
     if m == 0:
         return
-    rt = _get_fused_glue_runtime(dev)
-    rt.launch(
-        "ck_moe_epilogue_rmsnorm_quant_d2048",
-        (m, 1, 1),
-        (256, 1, 1),
-        [
-            ctypes.c_uint64(dn_flat.data_ptr()),
-            ctypes.c_uint64(tok_row_idx.data_ptr()),
-            ctypes.c_uint64(y_sh.data_ptr()),
-            ctypes.c_uint64(rms_w.data_ptr()),
-            ctypes.c_uint64(h_st.data_ptr()),
-            ctypes.c_uint64(x_next_i8x4.data_ptr()),
-            ctypes.c_uint64(x_next_sc.data_ptr()),
-            ctypes.c_int32(m),
-            ctypes.c_float(eps),
-        ],
-        stream_ptr=stream_ptr,
-    )
+    with _cuda_stream_scope(
+        dev, stream_ptr, dn_flat, tok_row_idx, y_sh, rms_w, h_st, x_next_i8x4, x_next_sc, topk_weights, shared_gate
+    ) as eff_stream:
+        tw_c = topk_weights.float().contiguous() if topk_weights is not None else None
+        sg_c = shared_gate.float().reshape(m).contiguous() if shared_gate is not None else None
+        rt = _get_fused_glue_runtime(dev)
+        rt.launch(
+            "ck_moe_epilogue_rmsnorm_quant_d2048",
+            (m, 1, 1),
+            (256, 1, 1),
+            [
+                ctypes.c_uint64(dn_flat.data_ptr()),
+                ctypes.c_uint64(tok_row_idx.data_ptr()),
+                ctypes.c_uint64(y_sh.data_ptr()),
+                ctypes.c_uint64(rms_w.data_ptr()),
+                ctypes.c_uint64(h_st.data_ptr()),
+                ctypes.c_uint64(x_next_i8x4.data_ptr()),
+                ctypes.c_uint64(x_next_sc.data_ptr()),
+                ctypes.c_uint64(tw_c.data_ptr() if tw_c is not None else 0),
+                ctypes.c_uint64(sg_c.data_ptr() if sg_c is not None else 0),
+                ctypes.c_int32(m),
+                ctypes.c_float(eps),
+            ],
+            stream_ptr=eff_stream,
+        )
 
 
 def gdn_state_ab_bf16_cpu(
@@ -1894,8 +2185,24 @@ def router_topk8_bf16_cpu(
     logits: torch.Tensor,
     topk_vals: torch.Tensor | None = None,
     topk_idx: torch.Tensor | None = None,
+    *,
+    stream_ptr: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """CPU reference for exact Top-8 router selection over ``[M, 256]`` BF16 logits."""
+    _ = stream_ptr
+    if logits.ndim != 2 or int(logits.shape[1]) != 256:
+        raise ValueError(f"router_topk8_bf16 requires logits shape [M, 256], got {tuple(logits.shape)}")
+    if logits.dtype != torch.bfloat16:
+        raise ValueError(f"router_topk8_bf16 requires bfloat16 logits, got {logits.dtype}")
+    m = int(logits.shape[0])
+    if topk_vals is not None and (topk_vals.shape != (m, 8) or topk_vals.dtype != torch.float32):
+        raise ValueError(f"topk_vals must be float32 {(m, 8)}, got {tuple(topk_vals.shape)} {topk_vals.dtype}")
+    if topk_idx is not None and (topk_idx.shape != (m, 8) or topk_idx.dtype != torch.int32):
+        raise ValueError(f"topk_idx must be int32 {(m, 8)}, got {tuple(topk_idx.shape)} {topk_idx.dtype}")
+    if m == 0:
+        vals = topk_vals if topk_vals is not None else torch.empty((0, 8), dtype=torch.float32, device=logits.device)
+        idx_i32 = topk_idx if topk_idx is not None else torch.empty((0, 8), dtype=torch.int32, device=logits.device)
+        return vals, idx_i32
     vals, idx = torch.topk(logits.float(), k=8, dim=-1, largest=True, sorted=True)
     idx_i32 = idx.to(torch.int32)
     if topk_vals is not None:
@@ -1916,27 +2223,44 @@ def router_topk8_bf16_cuda(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch single-CTA exact Top-8 router selection over ``[M, 256]`` BF16 logits."""
     dev = assert_same_cuda_device(logits, topk_vals, topk_idx)
-    l_c = logits.contiguous()
-    m = int(l_c.shape[0])
-    if topk_vals is None:
-        topk_vals = torch.empty((m, 8), dtype=torch.float32, device=dev)
-    if topk_idx is None:
-        topk_idx = torch.empty((m, 8), dtype=torch.int32, device=dev)
-    if m == 0:
-        return topk_vals, topk_idx
-    rt = _get_fused_glue_runtime(dev)
-    rt.launch(
-        "ck_router_topk8_bf16",
-        (m, 1, 1),
-        (256, 1, 1),
-        [
-            ctypes.c_uint64(l_c.data_ptr()),
-            ctypes.c_uint64(topk_vals.data_ptr()),
-            ctypes.c_uint64(topk_idx.data_ptr()),
-            ctypes.c_int32(m),
-        ],
-        stream_ptr=stream_ptr,
-    )
+    if logits.ndim != 2 or int(logits.shape[1]) != 256:
+        raise ValueError(f"router_topk8_bf16 requires logits shape [M, 256], got {tuple(logits.shape)}")
+    if logits.dtype != torch.bfloat16:
+        raise ValueError(f"router_topk8_bf16 requires bfloat16 logits, got {logits.dtype}")
+    m = int(logits.shape[0])
+    if topk_vals is not None and (
+        topk_vals.shape != (m, 8) or topk_vals.dtype != torch.float32 or not topk_vals.is_contiguous()
+    ):
+        raise ValueError(
+            f"topk_vals must be contiguous float32 {(m, 8)}, got {tuple(topk_vals.shape)} {topk_vals.dtype}"
+        )
+    if topk_idx is not None and (
+        topk_idx.shape != (m, 8) or topk_idx.dtype != torch.int32 or not topk_idx.is_contiguous()
+    ):
+        raise ValueError(
+            f"topk_idx must be contiguous int32 {(m, 8)}, got {tuple(topk_idx.shape)} {topk_idx.dtype}"
+        )
+    with _cuda_stream_scope(dev, stream_ptr, logits, topk_vals, topk_idx) as eff_stream:
+        l_c = logits.contiguous()
+        if topk_vals is None:
+            topk_vals = torch.empty((m, 8), dtype=torch.float32, device=dev)
+        if topk_idx is None:
+            topk_idx = torch.empty((m, 8), dtype=torch.int32, device=dev)
+        if m == 0:
+            return topk_vals, topk_idx
+        rt = _get_fused_glue_runtime(dev)
+        rt.launch(
+            "ck_router_topk8_bf16",
+            (m, 1, 1),
+            (256, 1, 1),
+            [
+                ctypes.c_uint64(l_c.data_ptr()),
+                ctypes.c_uint64(topk_vals.data_ptr()),
+                ctypes.c_uint64(topk_idx.data_ptr()),
+                ctypes.c_int32(m),
+            ],
+            stream_ptr=eff_stream,
+        )
     return topk_vals, topk_idx
 
 
