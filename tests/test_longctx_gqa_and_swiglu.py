@@ -222,7 +222,10 @@ def test_coop_gqa_odd_shapes_nan_poison_and_tk32_tk64_parity(m: int, ctx: int, n
         )
         y = qsa_gqa_d256_split_cuda(q, k, v, n_splits=n_splits, causal=causal, out=out, workspace=ws, impl=impl)
         assert torch.isfinite(y).all(), f"Non-finite output for impl={impl}, M={m}, ctx={ctx}, causal={causal}"
-        assert torch.isfinite(ws[0]).all() and torch.isfinite(ws[1]).all() and torch.isfinite(ws[2]).all()
+        assert torch.isfinite(ws[0]).all() and torch.isfinite(ws[2]).all()
+        assert not torch.isnan(ws[1]).any()
+        assert torch.isfinite(ws[1][ws[2] > 0.0]).all()
+        assert (ws[1][ws[2] == 0.0] == float("-inf")).all()
         assert (ws[2] >= 0.0).all()
         err = (y.cpu().to(torch.float32) - y_ref.to(torch.float32)).abs()
         rel_l2 = float(err.norm().item() / max(y_ref.to(torch.float32).norm().item(), 1e-8))
@@ -356,3 +359,83 @@ def test_fused_swiglu_amax_bf16_5x_determinism_3d_and_cuda_graph():
         torch.cuda.synchronize()
         assert torch.equal(out, y0)
         assert torch.equal(amax, a0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("h", [512, 520, 514])
+def test_swiglu_preserves_nan_and_neg_inf_in_bf16_and_row_amax(h: int):
+    """Regression test for A1-12: NaN and -Inf gates must propagate NaN into both BF16 output and row_amax."""
+    dev = torch.device("cuda:0")
+    gu = torch.ones((2, 2 * h), device=dev, dtype=torch.bfloat16)
+    gu[0, 3] = float("nan")
+    gu[1, 7] = float("-inf")
+
+    out_gpu, amax_gpu = fused_swiglu_amax_bf16_cuda(gu)
+    out_cpu, amax_cpu = fused_swiglu_amax_bf16_cpu(gu.cpu())
+
+    assert torch.isnan(out_gpu[0, 3]) and torch.isnan(out_cpu[0, 3])
+    assert torch.isnan(out_gpu[1, 7]) and torch.isnan(out_cpu[1, 7])
+    assert torch.isnan(amax_gpu[0]) and torch.isnan(amax_cpu[0])
+    assert torch.isnan(amax_gpu[1]) and torch.isnan(amax_cpu[1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("h", [512, 520, 14])
+def test_swiglu_two_byte_offset_bf16_views_alignment_safe(h: int):
+    """Regression test for A1-14: 2-byte offset BF16 views must execute safely via scalar fallback."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(41314 + h)
+    gu_buf = torch.randn((2 * (2 * h) + 2,), device=dev, dtype=torch.bfloat16)
+    gu_off = gu_buf[1 : 1 + 2 * (2 * h)].view(2, 2 * h)
+    assert gu_off.is_contiguous() and gu_off.storage_offset() == 1
+
+    out_buf = torch.empty((2 * h + 2,), device=dev, dtype=torch.bfloat16)
+    out_off = out_buf[1 : 1 + 2 * h].view(2, h)
+    assert out_off.is_contiguous() and out_off.storage_offset() == 1
+
+    out_gpu, amax_gpu = fused_swiglu_amax_bf16_cuda(gu_off, out=out_off)
+    out_cpu, amax_cpu = fused_swiglu_amax_bf16_cpu(gu_off.cpu())
+    assert out_gpu is out_off
+    assert torch.allclose(out_gpu.cpu().float(), out_cpu.float(), rtol=1e-3, atol=1e-3)
+    assert torch.allclose(amax_gpu.cpu(), amax_cpu, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("impl", ["warp_split", "coop_tk64", "coop_tk32", "auto"])
+@pytest.mark.parametrize("n_splits", [1, 2, 4])
+def test_gqa_extreme_negative_finite_scores_return_ones(impl: str, n_splits: int):
+    """Regression test for A1-13: Q=1e16, K=-1e16, V=1 (BF16) must return 1.0, not 0.0."""
+    dev = torch.device("cuda:0")
+    m, s, h_q, h_kv, d = 3, 3, 8, 2, 256
+    q = torch.full((m, h_q, d), 1e16, device=dev, dtype=torch.bfloat16)
+    k = torch.full((h_kv, s, d), -1e16, device=dev, dtype=torch.bfloat16)
+    v = torch.ones((h_kv, s, d), device=dev, dtype=torch.bfloat16)
+
+    out_gpu = qsa_gqa_d256_split_cuda(q, k, v, n_splits=n_splits, causal=True, impl=impl)
+    out_cpu = qsa_gqa_d256_split_cpu(q.cpu(), k.cpu(), v.cpu(), n_splits=n_splits, causal=True, impl=impl)
+    assert torch.allclose(out_gpu.cpu().float(), torch.ones_like(out_gpu.cpu().float()), atol=1e-3)
+    assert torch.allclose(out_cpu.float(), torch.ones_like(out_cpu.float()), atol=1e-3)
+
+
+def test_longctx_cpu_fallback_signature_and_buffer_parity():
+    """Regression test for A1-17: CPU fallback accepts impl/n_splits/out/row_amax via registry."""
+    from comfy_kitchen.registry import registry
+
+    torch.manual_seed(41317)
+    q = torch.randn(2, 8, 256, dtype=torch.bfloat16)
+    k = torch.randn(2, 16, 256, dtype=torch.bfloat16)
+    v = torch.randn(2, 16, 256, dtype=torch.bfloat16)
+    out_gqa = torch.full((2, 8, 256), float("nan"), dtype=torch.bfloat16)
+
+    gqa_impl = registry.get_implementation("qsa_gqa_d256_split", kwargs={"q": q, "k_cache": k, "v_cache": v})
+    y_ref = gqa_impl(q, k, v, impl="warp_split", n_splits=2, causal=True)
+    y_out = gqa_impl(q, k, v, impl="coop_tk64", out=out_gqa, causal=True)
+    assert y_out is out_gqa
+    assert torch.equal(out_gqa, y_ref)
+
+    gu = torch.randn(3, 64, dtype=torch.bfloat16)
+    out_sw = torch.empty((3, 32), dtype=torch.bfloat16)
+    amax_sw = torch.empty((3,), dtype=torch.float32)
+    sw_impl = registry.get_implementation("fused_swiglu_amax_bf16", kwargs={"gu": gu})
+    o_res, a_res = sw_impl(gu, out=out_sw, row_amax=amax_sw)
+    assert o_res is out_sw and a_res is amax_sw

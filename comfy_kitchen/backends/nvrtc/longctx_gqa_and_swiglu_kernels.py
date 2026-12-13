@@ -55,6 +55,7 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t h) {
 }
 __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
     uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
     return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
 __device__ __forceinline__ float f16_to_f32(uint16_t h) {
@@ -225,7 +226,7 @@ __device__ __forceinline__ void qsa_gqa_d256_coop_nocausal_core(
         if (valid_q) {
             int64_t idx = (int64_t)qh * n_splits + sp;
             if (lane == 0) {
-                part_m[idx] = (l_sum > 0.0f) ? m_max : -1e30f;
+                part_m[idx] = (l_sum > 0.0f) ? m_max : NEG_INF;
                 part_l[idx] = l_sum;
             }
             float* op = part_o + idx * 256LL + lane * 8;
@@ -322,7 +323,7 @@ __device__ __forceinline__ void qsa_gqa_d256_coop_nocausal_core(
                 if (m < M) {
                     int64_t idx = ((int64_t)m * H_q + qh) * n_splits + sp;
                     if (lane == 0) {
-                        part_m[idx] = (l_sum[u] > 0.0f) ? m_max[u] : -1e30f;
+                        part_m[idx] = (l_sum[u] > 0.0f) ? m_max[u] : NEG_INF;
                         part_l[idx] = l_sum[u];
                     }
                     float* op = part_o + idx * 256LL + lane * 8;
@@ -466,7 +467,7 @@ __device__ __forceinline__ void qsa_gqa_d256_coop_causal_core(
                 if (m < M) {
                     int64_t idx = ((int64_t)m * H_q + qh) * n_splits + sp;
                     if (lane == 0) {
-                        part_m[idx] = (l_sum[u] > 0.0f) ? m_max[u] : -1e30f;
+                        part_m[idx] = (l_sum[u] > 0.0f) ? m_max[u] : NEG_INF;
                         part_l[idx] = l_sum[u];
                     }
                     float* op = part_o + idx * 256LL + lane * 8;
@@ -616,9 +617,10 @@ __device__ __forceinline__ void qsa_gqa_d256_split_s1_impl(
         qf[2 * j + 1] = load_h16<IO_MODE>((uint16_t)(qa[j] >> 16))     * scale;
     }
 
+    const float NEG_INF = __uint_as_float(0xFF800000u);
     const uint4* k4 = reinterpret_cast<const uint4*>(K_cache + (int64_t)kh * ctx * 256);
     const uint4* v4 = reinterpret_cast<const uint4*>(V_cache + (int64_t)kh * ctx * 256);
-    float m_max = -1e30f;
+    float m_max = NEG_INF;
     float l_sum = 0.0f;
     float oa[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
@@ -632,9 +634,9 @@ __device__ __forceinline__ void qsa_gqa_d256_split_s1_impl(
             dot = fmaf(qf[2 * j + 1], load_h16<IO_MODE>((uint16_t)(ka[j] >> 16)),     dot);
         }
         dot = warp_sum(dot);
-        float mn = fmaxf(m_max, dot);
-        float a = expf(m_max - mn);
-        float p = expf(dot - mn);
+        float mn = (l_sum > 0.0f) ? fmaxf(m_max, dot) : dot;
+        float a = (l_sum > 0.0f) ? expf(m_max - mn) : 0.0f;
+        float p = (dot == mn) ? 1.0f : expf(dot - mn);
         l_sum = l_sum * a + p;
         m_max = mn;
 
@@ -659,16 +661,16 @@ __device__ __forceinline__ void qsa_gqa_d256_split_s1_impl(
     }
     __syncthreads();
 
-    float gm = -1e30f;
+    float gm = NEG_INF;
     #pragma unroll
     for (int w = 0; w < 8; ++w) {
-        gm = fmaxf(gm, sm_m[w]);
+        if (sm_l[w] > 0.0f) gm = fmaxf(gm, sm_m[w]);
     }
     float gl = 0.0f, go = 0.0f;
     #pragma unroll
     for (int w = 0; w < 8; ++w) {
         if (sm_l[w] > 0.0f) {
-            float ww = expf(sm_m[w] - gm);
+            float ww = (sm_m[w] == gm) ? 1.0f : expf(sm_m[w] - gm);
             gl += sm_l[w] * ww;
             go = fmaf(sm_o[w][tid], ww, go);
         }
@@ -741,16 +743,39 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qsa_gqa_d256_split_s2(
 // Exact H==512 fast path, H%8==0 2x-unrolled uint4 path, and H%2==0 fallback.
 // =========================================================================
 
-__device__ __forceinline__ void block_store_amax(float mx, int tid, float* __restrict__ row_amax, int r) {
+__device__ __forceinline__ void update_amax_nan(float v, float& mx, int& has_nan) {
+    if (isnan(v)) {
+        has_nan = 1;
+    } else {
+        float a = fabsf(v);
+        if (a > mx) mx = a;
+    }
+}
+
+__device__ __forceinline__ void block_store_amax(
+    float mx, int has_nan, int tid, float* __restrict__ row_amax, int r
+) {
     __shared__ float sm_max[8];
+    __shared__ int sm_nan[8];
     mx = warp_max(mx);
-    if ((tid & 31) == 0) sm_max[tid >> 5] = mx;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        has_nan |= __shfl_xor_sync(0xFFFFFFFFu, has_nan, off);
+    }
+    if ((tid & 31) == 0) {
+        sm_max[tid >> 5] = mx;
+        sm_nan[tid >> 5] = has_nan;
+    }
     __syncthreads();
     if (tid == 0) {
         float gm = sm_max[0];
+        int any_nan = sm_nan[0];
         #pragma unroll
-        for (int w = 1; w < 8; ++w) gm = fmaxf(gm, sm_max[w]);
-        row_amax[r] = gm;
+        for (int w = 1; w < 8; ++w) {
+            gm = fmaxf(gm, sm_max[w]);
+            any_nan |= sm_nan[w];
+        }
+        row_amax[r] = any_nan ? __uint_as_float(0x7FC00000u) : gm;
     }
 }
 
@@ -767,15 +792,18 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_fused_swiglu_amax_bf16(
     const uint16_t* u_row = g_row + H;
     uint16_t* o_row = out + (int64_t)r * H;
     float mx = 0.0f;
+    int has_nan = 0;
 
-    if (H == 512) {
+    const uint64_t ptr_or = (uint64_t)g_row | (uint64_t)u_row | (uint64_t)o_row;
+    if (H == 512 && ((ptr_or & 3ULL) == 0ULL)) {
         float2 g = unpack_bf16x2(__ldg(reinterpret_cast<const uint32_t*>(g_row) + tid));
         float2 u = unpack_bf16x2(__ldg(reinterpret_cast<const uint32_t*>(u_row) + tid));
         float v0 = silu_f32(g.x) * u.x;
         float v1 = silu_f32(g.y) * u.y;
         reinterpret_cast<uint32_t*>(o_row)[tid] = pack_bf16x2(v0, v1);
-        mx = fmaxf(fabsf(v0), fabsf(v1));
-    } else if (((H & 7) == 0) && ((((uint64_t)g_row | (uint64_t)u_row | (uint64_t)o_row) & 15ULL) == 0ULL)) {
+        update_amax_nan(v0, mx, has_nan);
+        update_amax_nan(v1, mx, has_nan);
+    } else if (((H & 7) == 0) && ((ptr_or & 15ULL) == 0ULL)) {
         const uint4* g4 = reinterpret_cast<const uint4*>(g_row);
         const uint4* u4 = reinterpret_cast<const uint4*>(u_row);
         uint4* o4 = reinterpret_cast<uint4*>(o_row);
@@ -792,7 +820,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_fused_swiglu_amax_bf16(
                 float2 g = unpack_bf16x2(ga[k]), u = unpack_bf16x2(ua[k]);
                 float v0 = silu_f32(g.x) * u.x, v1 = silu_f32(g.y) * u.y;
                 oa[k] = pack_bf16x2(v0, v1);
-                mx = fmaxf(mx, fmaxf(fabsf(v0), fabsf(v1)));
+                update_amax_nan(v0, mx, has_nan);
+                update_amax_nan(v1, mx, has_nan);
             }
             o4[c]       = make_uint4(oa[0], oa[1], oa[2], oa[3]);
             o4[c + 256] = make_uint4(oa[4], oa[5], oa[6], oa[7]);
@@ -807,12 +836,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_fused_swiglu_amax_bf16(
                 float2 g = unpack_bf16x2(ga[k]), u = unpack_bf16x2(ua[k]);
                 float v0 = silu_f32(g.x) * u.x, v1 = silu_f32(g.y) * u.y;
                 oa[k] = pack_bf16x2(v0, v1);
-                mx = fmaxf(mx, fmaxf(fabsf(v0), fabsf(v1)));
+                update_amax_nan(v0, mx, has_nan);
+                update_amax_nan(v1, mx, has_nan);
             }
             o4[c] = make_uint4(oa[0], oa[1], oa[2], oa[3]);
         }
-    } else {
-        // Clean bf16x2 fallback for any H % 2 == 0 (or non-16B-aligned slices)
+    } else if ((ptr_or & 3ULL) == 0ULL) {
+        // 4-byte-aligned bf16x2 fallback for any H % 2 == 0
         const uint32_t* g2 = reinterpret_cast<const uint32_t*>(g_row);
         const uint32_t* u2 = reinterpret_cast<const uint32_t*>(u_row);
         uint32_t* o2 = reinterpret_cast<uint32_t*>(o_row);
@@ -823,10 +853,20 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_fused_swiglu_amax_bf16(
             float v0 = silu_f32(g.x) * u.x;
             float v1 = silu_f32(g.y) * u.y;
             o2[c] = pack_bf16x2(v0, v1);
-            mx = fmaxf(mx, fmaxf(fabsf(v0), fabsf(v1)));
+            update_amax_nan(v0, mx, has_nan);
+            update_amax_nan(v1, mx, has_nan);
+        }
+    } else {
+        // Alignment-safe scalar bf16 fallback for 2-byte offset views
+        for (int c = tid; c < H; c += 256) {
+            float g = bf16_to_f32(__ldg(g_row + c));
+            float u = bf16_to_f32(__ldg(u_row + c));
+            float v = silu_f32(g) * u;
+            o_row[c] = f32_to_bf16(v);
+            update_amax_nan(v, mx, has_nan);
         }
     }
-    block_store_amax(mx, tid, row_amax, r);
+    block_store_amax(mx, has_nan, tid, row_amax, r);
 }
 """
 
@@ -947,23 +987,43 @@ def qsa_gqa_d256_split_cpu(
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     *,
+    n_splits: int | None = None,
     scale: float | None = None,
     causal: bool = False,
+    out: torch.Tensor | None = None,
+    workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    impl: str = "auto",
 ) -> torch.Tensor:
-    """Exact FP32 CPU reference for GQA d=256 attention.
+    """Exact FP32 CPU reference for GQA d=256 attention (matches CUDA signature & buffer semantics).
 
     Shapes:
       - ``q``: ``[M, H_q, 256]``
       - ``k_cache``, ``v_cache``: ``[H_kv, ctx, 256]``
     """
+    del n_splits, workspace  # accepted for signature parity with qsa_gqa_d256_split_cuda
+    if impl not in ("auto", "coop", "coop_tk64", "coop_tk32", "warp_split"):
+        raise ValueError(
+            f"Unsupported impl={impl!r}; expected 'auto', 'coop', 'coop_tk64', 'coop_tk32', or 'warp_split'"
+        )
     if q.ndim != 3 or k_cache.ndim != 3 or v_cache.ndim != 3:
         raise ValueError("Expected 3D tensors: q[M, H_q, 256], k/v[H_kv, ctx, 256]")
-    m, h_q, d = q.shape
-    h_kv, ctx, dk = k_cache.shape
-    if d != 256 or dk != 256 or v_cache.shape != (h_kv, ctx, 256):
+    if k_cache.dtype != q.dtype or v_cache.dtype != q.dtype:
+        raise ValueError(f"Mismatched dtypes: q={q.dtype}, k={k_cache.dtype}, v={v_cache.dtype}")
+    m, h_q, d = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    h_kv, ctx, dk = int(k_cache.shape[0]), int(k_cache.shape[1]), int(k_cache.shape[2])
+    if d != 256 or dk != 256 or tuple(v_cache.shape) != (h_kv, ctx, 256):
         raise ValueError(f"Expected d=256 and matching K/V shapes; got q={tuple(q.shape)}, k={tuple(k_cache.shape)}, v={tuple(v_cache.shape)}")
-    if h_q % h_kv != 0:
-        raise ValueError(f"H_q ({h_q}) must be divisible by H_kv ({h_kv})")
+    if h_kv <= 0 or h_q <= 0 or h_q % h_kv != 0:
+        raise ValueError(f"H_q ({h_q}) must be a positive multiple of H_kv ({h_kv})")
+
+    if out is not None and (out.shape != (m, h_q, 256) or out.dtype != q.dtype or not out.is_contiguous()):
+        raise ValueError(f"out must be contiguous {q.dtype} {(m, h_q, 256)}")
+
+    if m == 0 or ctx == 0:
+        if out is not None:
+            out.zero_()
+            return out
+        return torch.zeros((m, h_q, 256), dtype=q.dtype, device=q.device)
 
     sc = (1.0 / math.sqrt(256.0)) if scale is None else float(scale)
     qf = q.detach().to("cpu", torch.float32)
@@ -984,8 +1044,11 @@ def qsa_gqa_d256_split_cpu(
 
     probs = torch.softmax(scores, dim=-1)
     probs = torch.nan_to_num(probs, nan=0.0)
-    out = torch.einsum("mhc,hcd->mhd", probs, vf_exp)
-    return out.to(q.dtype)
+    res = torch.einsum("mhc,hcd->mhd", probs, vf_exp).to(q.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
 
 
 def qsa_gqa_d256_split_cuda(
@@ -1150,19 +1213,40 @@ def qsa_gqa_d256_split_cuda(
 # ---------------------------------------------------------------------------
 
 
-def fused_swiglu_amax_bf16_cpu(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def fused_swiglu_amax_bf16_cpu(
+    gu: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    row_amax: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact FP32-compute + BF16-round CPU reference for ``ck_fused_swiglu_amax_bf16``."""
     if gu.ndim < 1 or (gu.shape[-1] % 2) != 0:
         raise ValueError(f"Expected last dim to be even (2*H), got {tuple(gu.shape)}")
-    h = gu.shape[-1] // 2
+    h = int(gu.shape[-1]) // 2
     if h <= 0 or (h % 2) != 0:
         raise ValueError(f"Expected H = gu.shape[-1]//2 to be a positive multiple of 2, got H={h}")
+    lead_shape = gu.shape[:-1]
+    if out is not None and (out.shape != (*lead_shape, h) or out.dtype != torch.bfloat16 or not out.is_contiguous()):
+        raise ValueError(f"out must be contiguous bfloat16 {(*lead_shape, h)}, got {tuple(out.shape)} {out.dtype}")
+    if row_amax is not None and (
+        row_amax.shape != lead_shape or row_amax.dtype != torch.float32 or not row_amax.is_contiguous()
+    ):
+        raise ValueError(
+            f"row_amax must be contiguous float32 {lead_shape}, got {tuple(row_amax.shape)} {row_amax.dtype}"
+        )
     x_f32 = gu.detach().to("cpu", torch.float32)
     g = x_f32[..., :h]
     u = x_f32[..., h:]
     v = (g / (1.0 + torch.exp(-g))) * u
-    row_amax = v.abs().amax(dim=-1)
-    return v.to(torch.bfloat16), row_amax
+    amax_res = v.abs().amax(dim=-1)
+    out_res = v.to(torch.bfloat16)
+    if out is not None:
+        out.copy_(out_res)
+        out_res = out
+    if row_amax is not None:
+        row_amax.copy_(amax_res)
+        amax_res = row_amax
+    return out_res, amax_res
 
 
 def fused_swiglu_amax_bf16_cuda(
