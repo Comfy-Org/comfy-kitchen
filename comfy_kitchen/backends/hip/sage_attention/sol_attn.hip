@@ -10,7 +10,7 @@
 //   exact       walk each routed list, then the token list, resuming the softmax
 // Entry paths: `launch_sol_attn` (post-rope q/k/v) or the chunked producer
 // (`sol_producer_begin/chunk`, then `launch_sol_attn_core`). Tensors are
-// (B, T, H, 128) bf16 or fp16 (the chunked producer takes bf16 only) and the
+// (B, T, H, kHeadDim) bf16 or fp16 (the chunked producer takes bf16 only) and the
 // kernels need WMMA, so gfx11 and gfx12 only. On the q/k/v path k and v may be
 // longer than q (seq_len queries, key_len keys): the query-side stages take one,
 // the key-side stages the other.
@@ -191,9 +191,10 @@ void check_launch(const char* op) {
 
 // route + exact over a populated workspace. The launch check covers every stage
 // launched before it; without it a rejected launch leaves route's handover values
-// in `out`.
-void run_route_exact(const Plan& p, char* w, void* out, const void* blen, int tail, int batch,
-                     int seq_len, int key_len, int num_heads, int sink_start, int sink_end,
+// in `out`. route == 0: the caller wrote the routed lists and their handover states
+// into the workspace.
+void run_route_exact(const Plan& p, char* w, void* out, const void* blen, int tail, int route,
+                     int batch, int seq_len, int key_len, int num_heads, int sink_start, int sink_end,
                      int sink_q_start, int sink_q_end, int q_offset, float scale_log2, int elem,
                      int n_tok, hipStream_t stream,
                      const void* ord,   // row order of the carriers (output goes back through it), or null
@@ -201,8 +202,9 @@ void run_route_exact(const Plan& p, char* w, void* out, const void* blen, int ta
                      int topk_count) {  // >= 0: top-k routing with this many key blocks beyond the sinks
     if (tail < 0 || tail > 2)
         throw std::runtime_error("sol_attn: tail must be 0, 1 or 2, got " + std::to_string(tail));
-    if (ord && (n_tok || blen || key_len != seq_len))
-        throw std::runtime_error("sol_attn: a row order takes no token_aug, block_len or longer k");
+    if (ord && (n_tok || (blen && route) || key_len != seq_len))
+        throw std::runtime_error(
+            "sol_attn: a row order takes no token_aug or longer k, and block_len only unrouted");
     // tail 2: every unrouted key block reaches each row as one summary key, in the exact
     // kernel's ordered instantiation only
     const bool summary = tail == 2;
@@ -231,7 +233,8 @@ void run_route_exact(const Plan& p, char* w, void* out, const void* blen, int ta
                                   topk_count, sink_start, sink_end, stream);
     }
     // with token routing (or the summary tail) route also flags the unrouted blocks
-    launch_sol_route(w + p.cen8, w + p.cens, w + p.kciP, w + p.kcs, w + p.vcT, w + p.vsc, thr,
+    if (route)
+        launch_sol_route(w + p.cen8, w + p.cens, w + p.kciP, w + p.kcs, w + p.vcT, w + p.vsc, thr,
                      w + p.idx, w + p.cnt, w + p.oPart, w + p.mPart, w + p.lPart,
                      n_tok ? w + p.tokRef : nullptr, n_tok || summary ? w + p.tokBits : nullptr,
                      blen, tail, batch, key_len, num_heads, p.NTB, p.NPAD, p.NQ, sink_start,
@@ -258,8 +261,9 @@ void run_route_exact(const Plan& p, char* w, void* out, const void* blen, int ta
 using comfy::hip_backend::sol::sol_check;
 
 // Plan dims and slot offsets, in the order sol_attn_plan_names lists them.
+#if SOL_HEAD_DIM == 128
 extern "C" const char* const sol_attn_plan_names[] = {
-    "Tp",      "NTB",      "NPAD",       "NQ",       "qiP",      "qs",       "kiP",
+    "Tp",      "NTB",      "NPAD",       "NQ",       "HD",       "qiP",      "qs",       "kiP",
     "ksb",     "vTi",      "vsc",        "kciP",     "kcs",      "vcT",      "thr",
     "cen8",    "cens",     "idx",        "cnt",      "oPart",    "mPart",    "lPart",
     "statsV",  "qmean",    "vRow",       "tokIdx",   "tokCnt",   "tokRef",   "tokHist",
@@ -267,6 +271,7 @@ extern "C" const char* const sol_attn_plan_names[] = {
     "tokPartO", "tokPartM", "tokPartL",  "skiP",     "sksb",     "svT",      "scratch",
     "rkiP",    "rksb",     "rvRow",      "stage",    "total",    nullptr,
 };
+#endif
 
 // Writes the values into out[0..count) and returns count; writes nothing if
 // cap < count, so a caller with a fixed buffer can detect a grown Plan.
@@ -276,7 +281,7 @@ extern "C" int sol_attn_plan(int batch, int seq_len, int key_len, int num_heads,
     validate_token_aug(n_tok);
     const Plan p(batch, seq_len, key_len, num_heads, n_tok);
     const int64_t v[] = {
-        p.Tp, p.NTB, p.NPAD, p.NQ,
+        p.Tp, p.NTB, p.NPAD, p.NQ, HD,
         static_cast<int64_t>(p.qiP), static_cast<int64_t>(p.qs), static_cast<int64_t>(p.kiP),
         static_cast<int64_t>(p.ksb), static_cast<int64_t>(p.vTi), static_cast<int64_t>(p.vsc),
         static_cast<int64_t>(p.kciP), static_cast<int64_t>(p.kcs), static_cast<int64_t>(p.vcT),
@@ -326,6 +331,9 @@ extern "C" void sol_producer_chunk(void* workspace, const void* qkv, const void*
                                    int num_heads, int n_tok, hipStream_t stream,
                                    void* staging) {   // sol_attn_reorder follows: k / V rows go to this buffer (Plan::stage bytes), else null
     validate_token_aug(n_tok);
+    if (!split_half && HD / 32 % 2)   // norm_rope_rows: a lane must hold whole pairs
+        throw std::runtime_error("sol_producer_chunk: head_dim " + std::to_string(HD) +
+                                 " takes split-half rope pairs only");
     const Plan p(batch, seq_len, seq_len, num_heads, n_tok);
     char* w = reinterpret_cast<char*>(workspace);
     char* s = reinterpret_cast<char*>(staging);
@@ -358,7 +366,7 @@ extern "C" void launch_sol_attn_core(void* workspace, void* out, const void* vsc
     launch_sol_finish(w + p.scratch, w + p.kciP, w + p.kcs, w + p.thr, w + p.cen8, w + p.cens,
                       kmean_next, blen, batch, seq_len, num_heads, p.NTB, p.NPAD, p.NQ, tau,
                       scale_log2, stream);
-    run_route_exact(p, w, out, blen, tail, batch, seq_len, seq_len, num_heads, sink_start,
+    run_route_exact(p, w, out, blen, tail, 1, batch, seq_len, seq_len, num_heads, sink_start,
                     sink_end, sink_q_start, sink_q_end, 0, scale_log2,
                     comfy::hip_backend::sol::kSolBf16, n_tok, stream, order, true, topk_count);
     sol_check(hipMemcpyAsync(vamax_out, w + p.statsV, stats_bytes, hipMemcpyDeviceToDevice, stream),
@@ -368,16 +376,17 @@ extern "C" void launch_sol_attn_core(void* workspace, void* out, const void* vsc
 extern "C" void launch_sol_attn(const void* q, const void* k, const void* v, void* out,
                                 void* workspace, int batch, int seq_len, int key_len,
                                 int num_heads, int head_dim, int elem, float tau, float scale,
-                                const void* key_bias, const void* blen, int tail,
+                                const void* key_bias, const void* blen, int tail, int route,
                                 int sink_start, int sink_end, int sink_q_start, int sink_q_end,
                                 int q_offset, int64_t qs_b, int64_t qs_t, int64_t qs_h,
                                 int64_t ks_b,
                                 int64_t ks_t, int64_t ks_h, int64_t vs_b, int64_t vs_t,
                                 int64_t vs_h, int n_tok, hipStream_t stream,
-                                const void* order,   // [B*H, T] int32 per-head row order, or nullptr
+                                const void* order,   // [B*H, T] int32 per-head row order (-1: empty), or nullptr
                                 int topk_count) {    // >= 0: top-k with this many blocks beyond the sinks
     if (head_dim != HD)
-        throw std::runtime_error("sol_attn supports head_dim 128, got " + std::to_string(head_dim));
+        throw std::runtime_error("sol_attn: built for head_dim " + std::to_string(HD) + ", got " +
+                                 std::to_string(head_dim));
     validate_shape(batch, seq_len, key_len, num_heads);
     validate_token_aug(n_tok);
 
@@ -392,7 +401,7 @@ extern "C" void launch_sol_attn(const void* q, const void* k, const void* v, voi
                           ks_h, vs_b, vs_t, vs_h, tau, scale_log2, elem, stream);
     launch_sol_vtranspose(v, w + p.vsc, w + p.vTi, n_tok ? w + p.vRow : nullptr, batch, key_len,
                           p.Tp, num_heads, vs_b, vs_t, vs_h, elem, stream, order);
-    run_route_exact(p, w, out, blen, tail, batch, seq_len, key_len, num_heads, sink_start,
+    run_route_exact(p, w, out, blen, tail, route, batch, seq_len, key_len, num_heads, sink_start,
                     sink_end, sink_q_start, sink_q_end, q_offset, scale_log2, elem, n_tok, stream,
                     order, false, topk_count);
 }
@@ -412,6 +421,7 @@ extern "C" void sol_group_features(const void* staging, const void* dir8, const 
     check_launch("sol_group_features");
 }
 
+#if SOL_HEAD_DIM == 128
 // Row-order planner: the last levels of the grouping tree, in place on perm (group_leaves).
 extern "C" void sol_group_leaves(const void* feat, void* perm, int bh, int n, int size, int total,
                                  hipStream_t stream) {
@@ -421,6 +431,7 @@ extern "C" void sol_group_leaves(const void* feat, void* perm, int bh, int n, in
     launch_sol_group_leaves(feat, perm, bh, n, size, total, stream);
     check_launch("sol_group_leaves");
 }
+#endif
 
 // The staged raster carriers -> the kernels' carriers and block statistics in `order`,
 // for launch_sol_attn_core with the same order; `staging` is free again once this has run.

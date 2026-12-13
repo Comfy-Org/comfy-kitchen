@@ -183,7 +183,7 @@ __device__ __forceinline__ void qk_int_sv_i8_attn_body(
                   head_id * num_warp_block_q + bx * num_warps_q +
                   get_warp_idx_q<num_warps_q, num_warps_k>();
   } else if constexpr (Q_GRAN == QuantGranularity::kPerThread) {
-    if constexpr (mask_mode == MaskMode::kPreparedKey || CTA_Q == 64) {
+    if constexpr (mask_mode == MaskMode::kPreparedKey || CTA_Q < 128) {
       // Q scales are packed in 128-row blocks even when attention uses
       // smaller query tiles. D=128 also shares one scale across two warps.
       constexpr uint32_t quant_warp_q = head_dim == 256 ? 16 : 32;

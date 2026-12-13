@@ -57,6 +57,23 @@ assert status["unavailable_reason"] == "PyTorch ROCm/HIP runtime not available"
     )
 
 
+def test_rocm_runtime_does_not_register_cuda_backend(monkeypatch):
+    """ROCm reports its arch through the CUDA capability, so a registered CUDA backend passes SM gates."""
+    from comfy_kitchen.backends import cuda as cuda_backend
+    from comfy_kitchen.registry import BackendRegistry
+
+    fresh = BackendRegistry()
+    monkeypatch.setattr(cuda_backend, "registry", fresh)
+    monkeypatch.setattr(cuda_backend, "_EXT_AVAILABLE", True)
+    monkeypatch.setattr(torch.version, "hip", "7.0", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    cuda_backend._register()
+
+    assert "cuda" not in fresh._backends
+    assert fresh._unavailable["cuda"] == "PyTorch ROCm/HIP build"
+
+
 def test_scaled_mm_does_not_probe_hip_on_non_rocm_runtime(monkeypatch):
     """Keep the HIP routing check off NVIDIA's latency-sensitive FP8 path."""
     if getattr(torch.version, "hip", None):
