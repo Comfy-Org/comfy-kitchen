@@ -92,7 +92,7 @@ constexpr int KT = 4;                 // key tiles per staged buffer
 constexpr int RTHREADS = RW * 32;
 
 __device__ __forceinline__ void ldsm_x4(uint32_t* r, const void* p) {
-#if SOL_SM80
+#if SOL_SUPPORTED_ARCH
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((uint32_t)__cvta_generic_to_shared(p)));
@@ -105,6 +105,8 @@ __device__ __forceinline__ void mma_f16(float* d, const uint32_t* a, const uint3
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#elif __CUDA_ARCH__ == 750
+    comfy::turing::mma_f16(d, a, b);
 #endif
 }
 
@@ -117,7 +119,7 @@ __global__ void __launch_bounds__(RTHREADS) vsa2_router_kernel(
     const int32_t* __restrict__ live,   // [N_v] bit j: window j of the tile holds a token
     float* __restrict__ scores,         // [B*H, N_v, N_v]
     int NV, float scale_log2) {
-#if SOL_SM80
+#if SOL_SUPPORTED_ARCH
     __shared__ __align__(16) __half sK[2][KT * G * HD];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, qd = lane & 3;

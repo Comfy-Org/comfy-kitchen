@@ -29,11 +29,48 @@
 #include "../rope_math.h"
 #include "sage_common.h"
 
+// Head width of this build: CMake compiles every sol_attn*.hip once per width. A width's helpers sit in
+// their own namespace, and outside 128 the functions other translation units call carry the width in
+// their name. What does not depend on the width is the 128 build's alone (SOL_HEAD_DIM == 128 in the
+// sources) and keeps its name.
+#ifndef SOL_HEAD_DIM
+#define SOL_HEAD_DIM 128
+#endif
+#define SOL_CAT_(a, b) a##b
+#define SOL_CAT(a, b) SOL_CAT_(a, b)
+#if SOL_HEAD_DIM != 128
+#define SOL_HD(name) SOL_CAT(name##_hd, SOL_HEAD_DIM)
+#define launch_sol_preprocess SOL_HD(launch_sol_preprocess)
+#define sol_preprocess_scratch_bytes SOL_HD(sol_preprocess_scratch_bytes)
+#define launch_sol_producer SOL_HD(launch_sol_producer)
+#define launch_sol_finish SOL_HD(launch_sol_finish)
+#define launch_sol_vtranspose SOL_HD(launch_sol_vtranspose)
+#define launch_sol_route SOL_HD(launch_sol_route)
+#define launch_sol_exact SOL_HD(launch_sol_exact)
+#define launch_sol_summary SOL_HD(launch_sol_summary)
+#define launch_sol_group_features SOL_HD(launch_sol_group_features)
+#define launch_sol_reorder SOL_HD(launch_sol_reorder)
+#define launch_sol_token SOL_HD(launch_sol_token)
+#define sol_token_splits SOL_HD(sol_token_splits)
+#define sol_attn_plan SOL_HD(sol_attn_plan)
+#define sol_producer_begin SOL_HD(sol_producer_begin)
+#define sol_producer_chunk SOL_HD(sol_producer_chunk)
+#define sol_group_features SOL_HD(sol_group_features)
+#define sol_attn_reorder SOL_HD(sol_attn_reorder)
+#define launch_sol_attn_core SOL_HD(launch_sol_attn_core)
+#define launch_sol_attn SOL_HD(launch_sol_attn)
+#endif
+
 namespace comfy::hip_backend::sol {
+inline namespace SOL_CAT(hd, SOL_HEAD_DIM) {
 
 using namespace comfy::hip_backend::sage;
 
-constexpr int kHeadDim = 128;  // the only head_dim these kernels handle
+constexpr int kHeadDim = SOL_HEAD_DIM;
+// kHeadDim rounded up to a power of two
+constexpr int kHeadPow2 = kHeadDim > 128 ? 256 : kHeadDim > 64 ? 128 : 64;
+static_assert(kHeadDim % 32 == 0 && kHeadDim >= 64 && kHeadDim <= 256,
+              "kHeadDim: a multiple of 32 in [64, 256]");
 constexpr int kBlock = 64;     // Sol-Attn's routing granularity, in tokens
 
 // Finite, so kNeg - kNeg == 0 (unlike -inf) and every masked score survives the
@@ -80,14 +117,14 @@ __forceinline__ __device__ int8_t q8(float x, float inv) {
     return static_cast<int8_t>(imax(-127, imin(127, r)));
 }
 
-// 128-thread reductions, one thread per channel; every thread gets the result and
+// Reductions over the block, one thread per channel; every thread gets the result and
 // `s` is free on return.
-__forceinline__ __device__ float block_max128(float x, float* s) {
+__forceinline__ __device__ float block_max(float x, float* s) {
     const int d = threadIdx.x;
     s[d] = x;
     __syncthreads();
-    for (int w = 64; w; w >>= 1) {
-        if (d < w) s[d] = fmaxf(s[d], s[d + w]);
+    for (int w = kHeadPow2 / 2; w; w >>= 1) {
+        if (d < w && d + w < kHeadDim) s[d] = fmaxf(s[d], s[d + w]);
         __syncthreads();
     }
     const float r = s[0];
@@ -95,12 +132,12 @@ __forceinline__ __device__ float block_max128(float x, float* s) {
     return r;
 }
 
-__forceinline__ __device__ float block_sum128(float x, float* s) {
+__forceinline__ __device__ float block_sum(float x, float* s) {
     const int d = threadIdx.x;
     s[d] = x;
     __syncthreads();
-    for (int w = 64; w; w >>= 1) {
-        if (d < w) s[d] += s[d + w];
+    for (int w = kHeadPow2 / 2; w; w >>= 1) {
+        if (d < w && d + w < kHeadDim) s[d] += s[d + w];
         __syncthreads();
     }
     const float r = s[0];
@@ -128,23 +165,24 @@ __forceinline__ __device__ void stage_tile64(T* tile, const T* __restrict__ src,
     }
 }
 
-// Transposed V carriers, [B*H][block][channel][64 keys]: a block's 128 channel rows are one
-// 8 KB run, so a tile copy reads whole cache lines instead of 128 half lines Tp apart.
+// Transposed V carriers, [B*H][block][channel][64 keys]: a block's kHeadDim channel rows are one
+// run, so a tile copy reads whole cache lines instead of half lines Tp apart.
 // Offset of (block, channel) within one (b, h).
 __host__ __device__ __forceinline__ int64_t vt_at(int64_t block, int channel) {
     return (block * kHeadDim + channel) * kBlock;
 }
 
-// stage_tile64 through a row table: tile row t is source row rows[t] (src points at row 0).
+// stage_tile64 through a row table: tile row t is source row rows[t] (src points at row 0), zero for -1.
 template <typename T>
 __forceinline__ __device__ void stage_tile64_rows(T* tile, const T* __restrict__ src,
                                                   int64_t stride, const int32_t* __restrict__ rows,
                                                   int len) {
     for (int idx = threadIdx.x; idx < kBlock * (kHeadDim / 8); idx += kHeadDim) {
         const int t = idx / (kHeadDim / 8), c8 = (idx % (kHeadDim / 8)) * 8;
+        const int32_t row = t < len ? rows[t] : -1;
         uint4 val = make_uint4(0u, 0u, 0u, 0u);
-        if (t < len) {
-            val = *reinterpret_cast<const uint4*>(src + static_cast<int64_t>(rows[t]) * stride + c8);
+        if (row >= 0) {
+            val = *reinterpret_cast<const uint4*>(src + static_cast<int64_t>(row) * stride + c8);
         }
         *reinterpret_cast<uint4*>(tile + t * kLdTile + c8) = val;
     }
@@ -189,7 +227,7 @@ __forceinline__ __device__ float centroid_quant(const T* tile, int len, float* s
     float c = 0.f;
     for (int t = 0; t < len; ++t) c += static_cast<float>(tile[t * kLdTile + d]);
     c /= static_cast<float>(len);
-    const float csc = fmaxf(block_max128(fabsf(c), sred) / 127.0f, 1e-8f);
+    const float csc = fmaxf(block_max(fabsf(c), sred) / 127.0f, 1e-8f);
     int8_t* s8 = reinterpret_cast<int8_t*>(sred);
     s8[d] = q8(c, 1.f / csc);
     __syncthreads();
@@ -237,58 +275,62 @@ __forceinline__ __device__ void quant_k_rows(const T* tile, int len,
 // Fused per-head RMSNorm + RoPE in place, over split-half pairs (c, c + rot/2) or
 // interleaved pairs (2c, 2c + 1). The split-half form matches ops/rms_rope.hip
 // including its bf16 rounding between norm and rotation. One wave per token, lane
-// owns channels 4 * lane .. +3.
+// owns kHeadDim / 32 channels in a row (interleaved pairs: an even count).
 __forceinline__ __device__ void norm_rope_rows(__bf16* tile, int ld, int len,
                                                const float* __restrict__ fab_t0,
                                                const __bf16* __restrict__ w, float eps, int rot,
                                                bool split_half) {
     // fab [T, rot, 2] is per-channel: out[c] = f.x * n[c] + f.y * n[partner(c)]
+    constexpr int CPL = kHeadDim / 32;  // channels per lane
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
-    const int nw = static_cast<int>(blockDim.x >> 5), c0 = lane * 4;
-    float wreg[4];
+    const int nw = static_cast<int>(blockDim.x >> 5), c0 = lane * CPL;
+    float wreg[CPL];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) wreg[i] = static_cast<float>(w[c0 + i]);
+    for (int i = 0; i < CPL; ++i) wreg[i] = static_cast<float>(w[c0 + i]);
     for (int t = wp; t < len; t += nw) {
         __bf16* row = tile + t * ld;
-        float x[4];
+        float x[CPL];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) x[i] = static_cast<float>(row[c0 + i]);
-        float ss = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3];
+        for (int i = 0; i < CPL; ++i) x[i] = static_cast<float>(row[c0 + i]);
+        float ss = x[0] * x[0] + x[1] * x[1];
+#pragma unroll
+        for (int i = 2; i < CPL; ++i) ss += x[i] * x[i];
 #pragma unroll
         for (int off = 16; off; off >>= 1) ss += __shfl_xor(ss, off, 32);
         const float rrms = rsqrtf(ss / static_cast<float>(kHeadDim) + eps);
-        float n[4];
+        float n[CPL];
         // round_bf16, not a __bf16 round trip: -ffast-math folds the cast away.
 #pragma unroll
-        for (int i = 0; i < 4; ++i) n[i] = round_bf16(x[i] * rrms * wreg[i]);
-        float p[4];
+        for (int i = 0; i < CPL; ++i) n[i] = round_bf16(x[i] * rrms * wreg[i]);
+        float p[CPL];
         if (split_half) {
             // Explicit source lane: an xor shuffle is only correct for power-of-two
-            // offsets and rot/8 need not be one (H3 rot=96 -> 12).
-            const int poff = rot >> 3;
+            // offsets and a pair's lane distance need not be one (H3 rot=96 -> 12).
+            const int poff = (rot >> 1) / CPL;
             const int src = (c0 < (rot >> 1)) ? lane + poff : (c0 < rot ? lane - poff : lane);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) p[i] = __shfl(n[i], src, 32);
+            for (int i = 0; i < CPL; ++i) p[i] = __shfl(n[i], src, 32);
         } else {
-            // an interleaved lane holds both channels of its two pairs
+            // an interleaved lane holds both channels of its pairs
 #pragma unroll
-            for (int i = 0; i < 4; ++i) p[i] = n[i ^ 1];
+            for (int i = 0; i < CPL; ++i) p[i] = n[(i ^ 1) % CPL];
         }
-        float out[4];
+        float out[CPL];
         if (c0 < rot) {
             const float* fr = fab_t0 + static_cast<int64_t>(t) * (rot * 2) + c0 * 2;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < CPL; ++i) {
                 const float2 f = *reinterpret_cast<const float2*>(fr + i * 2);
                 out[i] = f.x * n[i] + f.y * p[i];
             }
         } else {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) out[i] = n[i];
+            for (int i = 0; i < CPL; ++i) out[i] = n[i];
         }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) row[c0 + i] = static_cast<__bf16>(out[i]);
+        for (int i = 0; i < CPL; ++i) row[c0 + i] = static_cast<__bf16>(out[i]);
     }
 }
 
+}  // namespace hd<kHeadDim>
 }  // namespace comfy::hip_backend::sol
