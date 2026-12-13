@@ -158,7 +158,7 @@ def w4a8_int8_linear(
 class AsymW4A8Int8Layout(QuantizedLayout):
     """Grouped W4A8 (or uniform W6A8) weights run through the selected INT8 backend."""
 
-    MIN_SM_VERSION = (8, 0)
+    MIN_SM_VERSION = (7, 5)
     QUANTIZES_INPUT = False
 
     @dataclass(frozen=True)
@@ -280,6 +280,8 @@ class AsymW4A8Int8Layout(QuantizedLayout):
             or not qdata.is_cuda
             or torch.version.hip is not None
             or not registry.is_available("cuda")
+            # The canonical single-token GEMV is faster on both GTX 16-series
+            # and T4. Already-packed weights still use the native SM75 kernels.
             or torch.cuda.get_device_capability(qdata.device) < (8, 0)
         ):
             return weight

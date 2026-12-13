@@ -83,7 +83,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     const uint32_t* __restrict__ sum_bits,  // [B*H,NQ,ceil(NTB/32)] unrouted blocks per query block
     int NPAD)
 {
-#if SOL_SM80
+#if SOL_SUPPORTED_ARCH
 #if SOL_HEAD_DIM > 128
     extern __shared__ __align__(16) int8_t sT[];
 #else
@@ -323,7 +323,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
             orow[c + 1] = from_f32<TOut>(o_acc[nt][rr * 2 + 1] * inv * vsc[vsc_base + c + 1]);
         }
     }
-#endif  // SOL_SM80
+#endif  // SOL_SUPPORTED_ARCH
 }
 
 }  // namespace
@@ -351,10 +351,12 @@ void launch_sol_exact(
         (const int8_t*)sum_k, (const float2*)sum_sb, (const int8_t*)sum_vT,            \
         (const uint32_t*)sum_bits, NPAD)
     if (ord) {
-        if (elem == sol::SOL_FP16) { SOLX_LAUNCH(__half, true); }
+        if (elem == sol::SOL_FP32) { SOLX_LAUNCH(float, true); }
+        else if (elem == sol::SOL_FP16) { SOLX_LAUNCH(__half, true); }
         else { SOLX_LAUNCH(__nv_bfloat16, true); }
     } else {
-        if (elem == sol::SOL_FP16) { SOLX_LAUNCH(__half, false); }
+        if (elem == sol::SOL_FP32) { SOLX_LAUNCH(float, false); }
+        else if (elem == sol::SOL_FP16) { SOLX_LAUNCH(__half, false); }
         else { SOLX_LAUNCH(__nv_bfloat16, false); }
     }
 #undef SOLX_LAUNCH
