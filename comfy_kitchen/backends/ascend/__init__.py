@@ -28,6 +28,7 @@ from comfy_kitchen.constraints import (
     MinDims,
     ParamConstraint,
     ValidationResult,
+    na3d_common_call_rule,
 )
 from comfy_kitchen.registry import registry
 from comfy_kitchen.tensor.int8_utils import _build_hadamard, _rotate_activation
@@ -84,6 +85,21 @@ _ASCEND_ROPE_AVAILABLE = (
     and _operator_has_parameter(torch_npu.npu_rotary_mul, "rotary_mode")
 )
 _ASCEND_RMS_ROPE_AVAILABLE = _ASCEND_ROPE_AVAILABLE and hasattr(torch_npu, "npu_rms_norm")
+
+_ASCEND_NA3D_AVAILABLE = (
+    _ASCEND_DEVICE_AVAILABLE
+    and callable(getattr(torch_npu, "npu_fusion_attention", None))
+    and all(
+        _operator_has_parameter(torch_npu.npu_fusion_attention, name)
+        for name in ("query", "key", "value", "head_num", "input_layout", "atten_mask", "scale", "keep_prob")
+    )
+    and callable(getattr(torch_npu, "get_npu_format", None))
+    and hasattr(getattr(torch_npu, "Format", None), "ND")
+)
+if _ASCEND_NA3D_AVAILABLE:
+    from .na import na3d, validate_na3d
+
+    __all__ += ["na3d"]
 
 if _ASCEND_ROPE_AVAILABLE:
     from .rope import (
@@ -665,6 +681,14 @@ def _build_constraints() -> dict[str, FunctionConstraints]:
                     call_rules=(_validate_deterministic_quantization,),
                 ),
             }
+        )
+
+    if _ASCEND_NA3D_AVAILABLE:
+        na_tensor = ParamConstraint(dtypes=ascend_linear_floats, shape_rules=(ExactDims(6),))
+        constraints["na3d"] = FunctionConstraints(
+            params={"q": na_tensor, "k": na_tensor, "v": na_tensor},
+            default_devices=ascend_devices,
+            call_rules=(na3d_common_call_rule, validate_na3d),
         )
 
     rope_tensors = {
