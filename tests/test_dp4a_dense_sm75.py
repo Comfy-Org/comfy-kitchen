@@ -339,7 +339,7 @@ def test_unified_dp4a_50x_bitwise_determinism_and_cuda_graph(m: int):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_dp4a_byte_offset_int8_weight_view():
-    """Regression test for A1-14: contiguous INT8 view at byte offset 1 must realign before int32 view."""
+    """Regression test: contiguous INT8 view at byte offset 1 must realign before int32 view."""
     dev = torch.device("cuda:0")
     buf = torch.arange(32, dtype=torch.int8, device=dev)
     w_offset = buf[1:17].view(1, 16)
@@ -355,7 +355,7 @@ def test_dp4a_byte_offset_int8_weight_view():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("tile_m", ["unified", 8, 16, "auto"])
 def test_dp4a_wide_dot_k140000_no_int32_overflow(tile_m):
-    """Regression test for A1-10: K=140000 with 127*127*K=2,258,060,000 must not overflow int32."""
+    """Regression test: K=140000 with 127*127*K=2,258,060,000 must not overflow int32."""
     dev = torch.device("cuda:0")
     k = 140_000
     x_i8 = torch.full((1, k), 127, dtype=torch.int8, device=dev).view(torch.int32)
@@ -378,7 +378,7 @@ def test_dp4a_wide_dot_k140000_no_int32_overflow(tile_m):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_dp4a_tiny_zero_and_nonfinite_quantization_cpu_gpu_parity():
-    """Regression test for A1-11: tiny rows must not turn zeros into +127; NaN/Inf policy must match CPU/GPU."""
+    """Regression test: tiny rows must not turn zeros into +127; NaN/Inf policy must match CPU/GPU."""
     dev = torch.device("cuda:0")
     x = torch.zeros((4, 16), dtype=torch.float32)
     # Row 0: tiny row with amax = 1e-39 (127 / amax overflows FP32!)
@@ -422,7 +422,7 @@ def test_dp4a_tiny_zero_and_nonfinite_quantization_cpu_gpu_parity():
 
 
 def test_dp4a_cpu_fallback_signature_and_out_buffer_parity():
-    """Regression test for A1-17: CPU fallback accepts tile_m and honors out buffer via registry."""
+    """Regression test: CPU fallback accepts tile_m and honors out buffer via registry."""
     from comfy_kitchen.registry import registry
 
     torch.manual_seed(41217)
@@ -438,3 +438,20 @@ def test_dp4a_cpu_fallback_signature_and_out_buffer_parity():
     y_out = impl(x, w_i8, w_sc, out=out_buf, tile_m=16)
     assert y_out is out_buf
     assert torch.equal(out_buf, y_ref)
+
+
+def test_dp4a_safe_k_cap_prevents_worst_case_per_lane_overflow():
+    """Safe DP4A K cap must keep ceil(K / 512) * 16 * 128^2 strictly below INT32_MAX."""
+    from comfy_kitchen.backends.nvrtc.dp4a_dense_kernels import _MAX_SAFE_DP4A_K
+
+    assert _MAX_SAFE_DP4A_K == 4_193_792
+    max_per_lane_groups = (_MAX_SAFE_DP4A_K + 511) // 512
+    assert max_per_lane_groups * 16 * 128 * 128 <= (1 << 31) - 1
+    # K = 4,194,240 would give lanes 0..27 8192 groups -> 2^31 overflow; must be rejected.
+    if torch.cuda.is_available():
+        dev = torch.device("cuda:0")
+        w_view = torch.zeros((1, 1), dtype=torch.int8, device=dev).expand(1, 4_194_240)
+        x_view = torch.zeros((1, 1), dtype=torch.float32, device=dev).expand(1, 4_194_240)
+        w_sc = torch.ones((1,), dtype=torch.float32, device=dev)
+        with pytest.raises(ValueError, match="exceeds safe int32"):
+            w8a8_dp4a_dense_cuda(x_view, w_view, w_sc)

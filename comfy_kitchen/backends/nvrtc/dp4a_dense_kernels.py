@@ -775,9 +775,10 @@ def detect_sm75_subarch(device: torch.device | int | None = None) -> str:
 
 
 # Maximum K guaranteed safe against per-lane int32 DP4A accumulator overflow even for worst-case
-# int8 (-128 * -128 = 16384): each warp lane accumulates at most ceil(K / 512) * 16 products,
+# int8 (-128 * -128 = 16384): each of the 32 warp lanes accumulates at most ceil(K / 512) groups
+# of 16 products (8191 * 16 * 16384 = 2,147,221,504 <= 2^31 - 1; 8192 groups would overflow),
 # and cross-lane reduction is performed in int64.
-_MAX_SAFE_DP4A_K = 4_194_240
+_MAX_SAFE_DP4A_K = 4_193_792
 
 
 def _quantize_rows_i8_cpu_core(x_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
