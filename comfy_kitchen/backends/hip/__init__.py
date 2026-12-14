@@ -2547,11 +2547,11 @@ def _wmma_fp16_conv3d(x, weight, bias, residual, stride, out=None):
         return None  # torch's conv reports the bad stride
     z, p, q = (d - t) // sd + 1, (h - r) // sh + 1, (w - s) // sw + 1
     supported = (
-        x.dtype == torch.float16 and weight.dtype == torch.float16
+        x.dtype in (torch.float16, torch.bfloat16) and weight.dtype == x.dtype
         and weight.device == x.device and weight.shape[1] == c
         and (c % 8 == 0 or c < 8) and k % 8 == 0 and d >= t and h >= r and w >= s
-        and (bias is None or (bias.dtype == torch.float16 and bias.shape == (k,)))
-        and (residual is None or (residual.dtype == torch.float16
+        and (bias is None or (bias.dtype == x.dtype and bias.shape == (k,)))
+        and (residual is None or (residual.dtype == x.dtype
                                   and residual.shape == (n, k, z, p, q)))
     )
     if not supported:
@@ -2572,10 +2572,10 @@ def _wmma_fp16_conv3d(x, weight, bias, residual, stride, out=None):
     residual = (None if residual is None
                 else residual.to(device=x.device).contiguous(memory_format=cl))
     if out is None:
-        out = torch.empty((n, k, z, p, q), dtype=torch.float16, device=x.device, memory_format=cl)
+        out = torch.empty((n, k, z, p, q), dtype=x.dtype, device=x.device, memory_format=cl)
     else:
-        if out.shape != (n, k, z, p, q) or out.dtype != torch.float16 or out.device != x.device:
-            raise ValueError("fp16_conv3d: out must be an fp16 [N, K, Z, P, Q] tensor on x's device")
+        if out.shape != (n, k, z, p, q) or out.dtype != x.dtype or out.device != x.device:
+            raise ValueError("fp16_conv3d: out must be an [N, K, Z, P, Q] tensor of x's dtype on x's device")
         # the epilogue writes a packed [N*Z*P*Q, K] matrix, so besides a packed tensor only a
         # frame window of a single batch fits
         if not out.is_contiguous(memory_format=cl) and _ndhwc_strides(out) != (
@@ -2602,7 +2602,7 @@ def fp16_conv3d(
     residual: torch.Tensor | None,
     stride: list[int],
 ) -> torch.Tensor:
-    """FP16 conv3d with fused bias/residual, channels_last_3d in and out; torch's
+    """FP16 or BF16 conv3d with fused bias/residual, channels_last_3d in and out; torch's
     conv when the kernel declines the shape."""
     bias = None if bias is None else bias.to(device=x.device)
     residual = None if residual is None else residual.to(device=x.device)
@@ -4124,12 +4124,14 @@ def _build_constraints(has_wmma: bool = True) -> dict:
         ),
         "fp16_conv3d": FunctionConstraints(
             params={
-                "x": ParamConstraint(dtypes=frozenset({torch.float16}), shape_rules=(ExactDims(5),)),
-                "weight": ParamConstraint(
-                    dtypes=frozenset({torch.float16}), shape_rules=(ExactDims(5),)
+                "x": ParamConstraint(
+                    dtypes=frozenset({torch.float16, torch.bfloat16}), shape_rules=(ExactDims(5),)
                 ),
-                "bias": ParamConstraint(dtypes=frozenset({torch.float16, type(None)})),
-                "residual": ParamConstraint(dtypes=frozenset({torch.float16, type(None)})),
+                "weight": ParamConstraint(
+                    dtypes=frozenset({torch.float16, torch.bfloat16}), shape_rules=(ExactDims(5),)
+                ),
+                "bias": ParamConstraint(dtypes=frozenset({torch.float16, torch.bfloat16, type(None)})),
+                "residual": ParamConstraint(dtypes=frozenset({torch.float16, torch.bfloat16, type(None)})),
             },
             default_devices=dev,
         ),
