@@ -534,16 +534,27 @@ __device__ __forceinline__ void ck_mt8_gqa_i8_s1_core(
                 uint4 qv = __ldg(reinterpret_cast<const uint4*>(Q + ((int64_t)m * H_q + qh) * 256LL) + lane);
                 float2 q0 = ck_gqa_unpack_h16x2<IO_MODE>(qv.x), q1 = ck_gqa_unpack_h16x2<IO_MODE>(qv.y);
                 float2 q2 = ck_gqa_unpack_h16x2<IO_MODE>(qv.z), q3 = ck_gqa_unpack_h16x2<IO_MODE>(qv.w);
-                float am = fmaxf(
-                    fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q1.x), fabsf(q1.y))),
-                    fmaxf(fmaxf(fabsf(q2.x), fabsf(q2.y)), fmaxf(fabsf(q3.x), fabsf(q3.y)))
-                );
-                am = ck_gqa_warp_max(am);
-                float qsc = (am > 0.0f) ? (am * (1.0f / 127.0f) * scale) : 0.0f;
-                float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
-                q_i8_lo[u] = ck_gqa_pack4_i8(q0.x, q0.y, q1.x, q1.y, inv);
-                q_i8_hi[u] = ck_gqa_pack4_i8(q2.x, q2.y, q3.x, q3.y, inv);
-                if (my_u == u) q_sc_my = qsc;
+                bool lane_nonfinite = !isfinite(q0.x) || !isfinite(q0.y)
+                                   || !isfinite(q1.x) || !isfinite(q1.y)
+                                   || !isfinite(q2.x) || !isfinite(q2.y)
+                                   || !isfinite(q3.x) || !isfinite(q3.y);
+                bool row_nonfinite = (__any_sync(0xFFFFFFFFu, lane_nonfinite) != 0);
+                if (row_nonfinite) {
+                    q_i8_lo[u] = 0;
+                    q_i8_hi[u] = 0;
+                    if (my_u == u) q_sc_my = __int_as_float(0x7fc00000);
+                } else {
+                    float am = fmaxf(
+                        fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q1.x), fabsf(q1.y))),
+                        fmaxf(fmaxf(fabsf(q2.x), fabsf(q2.y)), fmaxf(fabsf(q3.x), fabsf(q3.y)))
+                    );
+                    am = ck_gqa_warp_max(am);
+                    float qsc = (am > 0.0f) ? (am * (1.0f / 127.0f) * scale) : 0.0f;
+                    float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                    q_i8_lo[u] = ck_gqa_pack4_i8(q0.x, q0.y, q1.x, q1.y, inv);
+                    q_i8_hi[u] = ck_gqa_pack4_i8(q2.x, q2.y, q3.x, q3.y, inv);
+                    if (my_u == u) q_sc_my = qsc;
+                }
             } else {
                 q_i8_lo[u] = 0; q_i8_hi[u] = 0;
             }
@@ -709,8 +720,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_mt8_gqa_d256_s2_merge(
     uint16_t*    __restrict__ out,
     int M, int H_q, int n_splits, int io_mode
 ) {
-    const int h = (int)blockIdx.x;
-    const int m = (int)blockIdx.y;
+    const int64_t hm = (int64_t)blockIdx.x;
+    const int m = (int)(hm / H_q);
+    const int h = (int)(hm - (int64_t)m * H_q);
     const int d = (int)threadIdx.x;
     if (h >= H_q || m >= M || d >= 256) return;
 
@@ -897,7 +909,7 @@ def _ensure_dynamic_smem(rt: NvrtcModuleRuntime, dev_idx: int) -> None:
 def _get_mt8_gqa_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     rt = get_nvrtc_module(
-        "comfy_kitchen.nvrtc.mt8_butterfly_gqa.v1",
+        "comfy_kitchen.nvrtc.mt8_butterfly_gqa.v2",
         MT8_BUTTERFLY_GQA_SRC,
         MT8_BUTTERFLY_GQA_KERNELS,
         "mt8_butterfly_gqa_kernels.cu",
@@ -1149,7 +1161,7 @@ def mt8_butterfly_gqa_d256_cuda(
         )
         rt.launch(
             "ck_mt8_gqa_d256_s2_merge",
-            (h_q, m, 1),
+            (m * h_q, 1, 1),
             (256, 1, 1),
             [
                 ctypes.c_uint64(part_o.data_ptr()),
@@ -1210,10 +1222,13 @@ def mt8_butterfly_gqa_d256_int8_cpu(
         return torch.zeros((m, h_q, 256), dtype=q.dtype, device=q.device)
     sc = (1.0 / math.sqrt(256.0)) if scale is None else float(scale)
     qf = q.float()
-    qam = qf.abs().amax(dim=-1, keepdim=True)
+    row_nonfinite = ~torch.isfinite(qf).all(dim=-1, keepdim=True)
+    qf_safe = torch.where(row_nonfinite, torch.zeros_like(qf), qf)
+    qam = qf_safe.abs().amax(dim=-1, keepdim=True)
     qsc = torch.where(qam > 0.0, qam / 127.0, torch.zeros_like(qam))
     qinv = torch.where(qam > 0.0, 127.0 / qam.clamp_min(1e-38), torch.zeros_like(qam))
-    q_deq = torch.round(qf * qinv).clamp(-127, 127) * qsc
+    q_deq = torch.round(qf_safe * qinv).clamp(-127, 127) * qsc
+    q_deq = torch.where(row_nonfinite, torch.full_like(q_deq, float("nan")), q_deq)
     k_deq = k_i8.contiguous().view(torch.int8).reshape(h_kv, s, 256).float() * k_sc.float().unsqueeze(-1)
     v_deq = v_i8.contiguous().view(torch.int8).reshape(h_kv, s, 256).float() * v_sc.float().unsqueeze(-1)
     res = _gqa_fp32_reference(q_deq, k_deq, v_deq, causal=causal, scale=sc).to(q.dtype)
@@ -1328,7 +1343,7 @@ def mt8_butterfly_gqa_d256_int8_cuda(
         )
         rt.launch(
             "ck_mt8_gqa_d256_s2_merge",
-            (h_q, m, 1),
+            (m * h_q, 1, 1),
             (256, 1, 1),
             [
                 ctypes.c_uint64(part_o.data_ptr()),

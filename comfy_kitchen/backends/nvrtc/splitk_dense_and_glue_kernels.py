@@ -1171,6 +1171,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_moe_epilogue_rmsnorm_qua
     const float*    __restrict__ topk_weights, // [M, 8] FP32 or nullptr (unweighted 0.125 mean)
     const float*    __restrict__ shared_gate,  // [M] FP32 pre-sigmoid logit or nullptr (1.0)
     int M,
+    int total_rows,
     float eps
 ) {
     const int m = (int)blockIdx.x;
@@ -1199,16 +1200,18 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_moe_epilogue_rmsnorm_qua
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         int r = sm_rows[k];
-        float wk = sm_w[k];
-        uint4 v = __ldg(dn_u4 + (int64_t)r * 256LL + tid);
-        acc[0] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.x & 0xFFFFu)), wk, acc[0]);
-        acc[1] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.x >> 16)),      wk, acc[1]);
-        acc[2] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.y & 0xFFFFu)), wk, acc[2]);
-        acc[3] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.y >> 16)),      wk, acc[3]);
-        acc[4] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.z & 0xFFFFu)), wk, acc[4]);
-        acc[5] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.z >> 16)),      wk, acc[5]);
-        acc[6] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.w & 0xFFFFu)), wk, acc[6]);
-        acc[7] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.w >> 16)),      wk, acc[7]);
+        if (r >= 0 && r < total_rows) {
+            float wk = sm_w[k];
+            uint4 v = __ldg(dn_u4 + (int64_t)r * 256LL + tid);
+            acc[0] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.x & 0xFFFFu)), wk, acc[0]);
+            acc[1] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.x >> 16)),      wk, acc[1]);
+            acc[2] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.y & 0xFFFFu)), wk, acc[2]);
+            acc[3] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.y >> 16)),      wk, acc[3]);
+            acc[4] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.z & 0xFFFFu)), wk, acc[4]);
+            acc[5] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.z >> 16)),      wk, acc[5]);
+            acc[6] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.w & 0xFFFFu)), wk, acc[6]);
+            acc[7] = fmaf(ck_gl_bf16_to_f32((uint16_t)(v.w >> 16)),      wk, acc[7]);
+        }
     }
 
     uint4 sh_u = __ldg(reinterpret_cast<const uint4*>(y_sh) + (int64_t)m * 256LL + tid);
@@ -1288,16 +1291,21 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_moe_epilogue_rmsnorm_qua
 }
 
 // =========================================================================
-// 3. Fused Register-Stationary GDN State Recurrence + in_proj_ab Gate/Decay
+// 3. Fused Read-Only BF16 State Linear Projection + in_proj_ab Sigmoid Gating
+//    Computes y[m, h, j] = (sum_k q[m, h, k] * state[h, k, j])
+//                        * sigmoid(a[m, h]) * (0.5 + 0.5 * sigmoid(b[m, h]))
+//    NOTE: Reads a const BF16 state tensor; does NOT perform Qwen4 FP32
+//    gated-delta-rule decay, delta update, or in-place state writeback.
 // =========================================================================
 extern "C" __global__ void __launch_bounds__(128, 4) ck_gdn_state_ab_bf16(
     const uint16_t* __restrict__ qkvz,      // [M, 6144] BF16 (q=[0..4095], ab=[4096..4159])
-    const uint16_t* __restrict__ state,     // [32, 128, 128] BF16
+    const uint16_t* __restrict__ state,     // [32, 128, 128] BF16 (const)
     uint16_t*       __restrict__ y_out,     // [M, 4096] BF16
     int M
 ) {
-    const int h = (int)blockIdx.x;
-    const int m = (int)blockIdx.y;
+    const int64_t bid = (int64_t)blockIdx.x;
+    const int m = (int)(bid >> 5);
+    const int h = (int)(bid & 31);
     if (h >= 32 || m >= M) return;
     const int j = (int)threadIdx.x;
 
@@ -1328,14 +1336,15 @@ extern "C" __global__ void __launch_bounds__(128, 4) ck_gdn_state_ab_bf16(
 
 extern "C" __global__ void __launch_bounds__(64, 8) ck_gdn_state_ab_bf16_s64(
     const uint16_t* __restrict__ qkvz,      // [M, 6144] BF16
-    const uint16_t* __restrict__ state,     // [32, 128, 128] BF16
+    const uint16_t* __restrict__ state,     // [32, 128, 128] BF16 (const)
     uint16_t*       __restrict__ y_out,     // [M, 4096] BF16
     int M
 ) {
-    const int hb = (int)blockIdx.x;
+    const int64_t bid = (int64_t)blockIdx.x;
+    const int m = (int)(bid >> 6);
+    const int hb = (int)(bid & 63);
     const int h = hb >> 1;
     const int half = hb & 1;
-    const int m = (int)blockIdx.y;
     if (h >= 32 || m >= M) return;
     const int tid = (int)threadIdx.x;
     const int j = half * 64 + tid;
@@ -1555,7 +1564,9 @@ extern "C" __global__ void __launch_bounds__(128, 6) ck_swiglu_quant_moe_and_sha
         const int lane = tid;
         const int row = blk / n_g128;
         const int g = blk - row * n_g128;
-        const int w4_tok_end = (k_w4 > 0 && expert_offsets != 0) ? __ldg(expert_offsets + k_w4) : 0;
+        int w4_tok_end = (k_w4 > 0 && expert_offsets != 0) ? __ldg(expert_offsets + k_w4) : 0;
+        if (w4_tok_end < 0) w4_tok_end = 0;
+        if (w4_tok_end > T) w4_tok_end = T;
         const int k0 = g * 128 + lane * 4;
         const int64_t row_base = (int64_t)row * (int64_t)(K << 1);
         const uint2 gb = __ldg(reinterpret_cast<const uint2*>(moe_gu + row_base + k0));
@@ -1624,7 +1635,7 @@ def _get_splitk_dense_runtime(device: torch.device | int | None = None) -> Nvrtc
 
 def _get_fused_glue_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.fused_glue.v1",
+        "comfy_kitchen.nvrtc.fused_glue.v2",
         FUSED_GLUE_SRC,
         FUSED_GLUE_KERNELS,
         "fused_glue_kernels.cu",
@@ -1663,7 +1674,41 @@ def choose_splitk_dense_variant(m: int, n: int, k: int, num_sms: int = 128) -> t
     return f"ck_w8a8_dp4a_r4_sk1_tm{tm}", 4, tm
 
 
-_MAX_SAFE_DP4A_K = 4_194_240
+# Maximum K guaranteed safe against per-lane int32 DP4A accumulator overflow even for worst-case
+# int8 (-128 * -128 = 16384): each warp lane accumulates at most ceil(K / 512) groups of 16 products
+# (8191 * 16 * 16384 = 2,147,221,504 <= 2^31 - 1), with cross-lane reduction in int64.
+_MAX_SAFE_DP4A_K = 4_193_792
+
+
+def _aligned_contiguous(
+    t: torch.Tensor, align_bytes: int, dtype: torch.dtype | None = None
+) -> torch.Tensor:
+    """Return a contiguous tensor whose base pointer is aligned to ``align_bytes``."""
+    out = t if dtype is None or t.dtype == dtype else t.to(dtype)
+    if not out.is_contiguous():
+        out = out.contiguous()
+    if out.numel() > 0 and align_bytes > 1 and (out.data_ptr() % align_bytes) != 0:
+        out = out.clone()
+    return out
+
+
+def _require_output_buffer(
+    t: torch.Tensor,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    name: str,
+    align_bytes: int = 4,
+) -> None:
+    """Validate an output or in-place tensor's exact shape, dtype, contiguity, and alignment."""
+    if tuple(t.shape) != shape or t.dtype != dtype or not t.is_contiguous():
+        raise ValueError(
+            f"{name} must be contiguous {dtype} with shape {shape}, "
+            f"got {tuple(t.shape)} {t.dtype} contiguous={t.is_contiguous()}"
+        )
+    if t.numel() > 0 and align_bytes > 1 and (t.data_ptr() % align_bytes) != 0:
+        raise ValueError(
+            f"{name} data pointer must be {align_bytes}-byte aligned for vectorized stores"
+        )
 
 
 @contextlib.contextmanager
@@ -1982,30 +2027,62 @@ def hc_res_rmsnorm_triple_quant_cuda(
     dev = assert_same_cuda_device(
         h_st, y_att, hc_mix, rms_w, x_tok_i8x4, x_tok_sc, x_w4_i8x4, x_w4_sc, x_st_i8x4, x_st_sc
     )
-    m = int(y_att.shape[0])
+    if h_st.ndim != 3 or int(h_st.shape[0]) != 4 or int(h_st.shape[2]) != 2048:
+        raise ValueError(f"Expected h_st [4, M, 2048], got {tuple(h_st.shape)}")
+    m = int(h_st.shape[1])
+    if y_att.shape != (m, 2048) or y_att.dtype != torch.bfloat16:
+        raise ValueError(f"Expected bfloat16 y_att {(m, 2048)}, got {tuple(y_att.shape)} {y_att.dtype}")
+    if hc_mix.shape != (4, 4) or hc_mix.dtype != torch.bfloat16:
+        raise ValueError(f"Expected bfloat16 hc_mix (4, 4), got {tuple(hc_mix.shape)} {hc_mix.dtype}")
+    if rms_w.shape != (2048,) or rms_w.dtype != torch.bfloat16:
+        raise ValueError(f"Expected bfloat16 rms_w (2048,), got {tuple(rms_w.shape)} {rms_w.dtype}")
+    _require_output_buffer(h_st, (4, m, 2048), torch.bfloat16, "h_st", align_bytes=8)
+    _require_output_buffer(x_tok_i8x4, (m, 512), torch.int32, "x_tok_i8x4", align_bytes=4)
+    _require_output_buffer(x_tok_sc, (m,), torch.float32, "x_tok_sc", align_bytes=4)
+    _require_output_buffer(x_w4_i8x4, (m, 512), torch.int32, "x_w4_i8x4", align_bytes=4)
+    _require_output_buffer(x_w4_sc, (m, 16), torch.float32, "x_w4_sc", align_bytes=4)
+    _require_output_buffer(x_st_i8x4, (m, 512), torch.int32, "x_st_i8x4", align_bytes=4)
+    _require_output_buffer(x_st_sc, (m, 16), torch.float32, "x_st_sc", align_bytes=4)
     if m == 0:
         return
-    rt = _get_fused_glue_runtime(dev)
-    rt.launch(
-        "ck_hc_res_rmsnorm_triple_quant_d2048",
-        (m, 1, 1),
-        (256, 1, 1),
-        [
-            ctypes.c_uint64(h_st.data_ptr()),
-            ctypes.c_uint64(y_att.data_ptr()),
-            ctypes.c_uint64(hc_mix.data_ptr()),
-            ctypes.c_uint64(rms_w.data_ptr()),
-            ctypes.c_uint64(x_tok_i8x4.data_ptr()),
-            ctypes.c_uint64(x_tok_sc.data_ptr()),
-            ctypes.c_uint64(x_w4_i8x4.data_ptr()),
-            ctypes.c_uint64(x_w4_sc.data_ptr()),
-            ctypes.c_uint64(x_st_i8x4.data_ptr()),
-            ctypes.c_uint64(x_st_sc.data_ptr()),
-            ctypes.c_int32(m),
-            ctypes.c_float(eps),
-        ],
-        stream_ptr=stream_ptr,
-    )
+    with _cuda_stream_scope(
+        dev,
+        stream_ptr,
+        h_st,
+        y_att,
+        hc_mix,
+        rms_w,
+        x_tok_i8x4,
+        x_tok_sc,
+        x_w4_i8x4,
+        x_w4_sc,
+        x_st_i8x4,
+        x_st_sc,
+    ) as eff_stream:
+        y_att_c = _aligned_contiguous(y_att, 8)
+        hc_mix_c = _aligned_contiguous(hc_mix, 2)
+        rms_w_c = _aligned_contiguous(rms_w, 8)
+        rt = _get_fused_glue_runtime(dev)
+        rt.launch(
+            "ck_hc_res_rmsnorm_triple_quant_d2048",
+            (m, 1, 1),
+            (256, 1, 1),
+            [
+                ctypes.c_uint64(h_st.data_ptr()),
+                ctypes.c_uint64(y_att_c.data_ptr()),
+                ctypes.c_uint64(hc_mix_c.data_ptr()),
+                ctypes.c_uint64(rms_w_c.data_ptr()),
+                ctypes.c_uint64(x_tok_i8x4.data_ptr()),
+                ctypes.c_uint64(x_tok_sc.data_ptr()),
+                ctypes.c_uint64(x_w4_i8x4.data_ptr()),
+                ctypes.c_uint64(x_w4_sc.data_ptr()),
+                ctypes.c_uint64(x_st_i8x4.data_ptr()),
+                ctypes.c_uint64(x_st_sc.data_ptr()),
+                ctypes.c_int32(m),
+                ctypes.c_float(eps),
+            ],
+            stream_ptr=eff_stream,
+        )
 
 
 def moe_epilogue_rmsnorm_quant_cpu(
@@ -2029,8 +2106,31 @@ def moe_epilogue_rmsnorm_quant_cpu(
     falls back to unweighted uniform ``1/8`` expert averaging and ungated shared add.
     """
     _ = stream_ptr
+    if y_sh.ndim != 2 or int(y_sh.shape[1]) != 2048:
+        raise ValueError(f"Expected y_sh [M, 2048], got {tuple(y_sh.shape)}")
     m = int(y_sh.shape[0])
-    gathered = dn_flat.float()[tok_row_idx.long()]  # [M, 8, D]
+    if dn_flat.ndim != 2 or int(dn_flat.shape[1]) != 2048:
+        raise ValueError(f"Expected dn_flat [T, 2048], got {tuple(dn_flat.shape)}")
+    if tok_row_idx.shape != (m, 8) or tok_row_idx.dtype != torch.int32:
+        raise ValueError(f"Expected int32 tok_row_idx {(m, 8)}, got {tuple(tok_row_idx.shape)} {tok_row_idx.dtype}")
+    if rms_w.shape != (2048,):
+        raise ValueError(f"Expected rms_w (2048,), got {tuple(rms_w.shape)}")
+    if h_st.shape != (4, m, 2048):
+        raise ValueError(f"Expected h_st {(4, m, 2048)}, got {tuple(h_st.shape)}")
+    if x_next_i8x4.shape != (m, 512) or x_next_sc.shape != (m,):
+        raise ValueError(
+            f"Expected x_next_i8x4 {(m, 512)} and x_next_sc {(m,)}, "
+            f"got {tuple(x_next_i8x4.shape)} and {tuple(x_next_sc.shape)}"
+        )
+    if m == 0:
+        return
+    total_rows = int(dn_flat.shape[0])
+    valid = (tok_row_idx >= 0) & (tok_row_idx < total_rows)
+    if total_rows > 0:
+        safe_idx = tok_row_idx.long().clamp(0, total_rows - 1)
+        gathered = dn_flat.float()[safe_idx] * valid.unsqueeze(-1).float()  # [M, 8, 2048]
+    else:
+        gathered = torch.zeros((m, 8, 2048), dtype=torch.float32, device=dn_flat.device)
     if topk_weights is not None:
         if topk_weights.shape != (m, 8):
             raise ValueError(f"Expected topk_weights {(m, 8)}, got {tuple(topk_weights.shape)}")
@@ -2079,34 +2179,51 @@ def moe_epilogue_rmsnorm_quant_cuda(
     dev = assert_same_cuda_device(
         dn_flat, tok_row_idx, y_sh, rms_w, h_st, x_next_i8x4, x_next_sc, topk_weights, shared_gate
     )
+    if y_sh.ndim != 2 or int(y_sh.shape[1]) != 2048 or y_sh.dtype != torch.bfloat16:
+        raise ValueError(f"Expected bfloat16 y_sh [M, 2048], got {tuple(y_sh.shape)} {y_sh.dtype}")
     m = int(y_sh.shape[0])
+    if dn_flat.ndim != 2 or int(dn_flat.shape[1]) != 2048 or dn_flat.dtype != torch.bfloat16:
+        raise ValueError(f"Expected bfloat16 dn_flat [T, 2048], got {tuple(dn_flat.shape)} {dn_flat.dtype}")
+    total_rows = int(dn_flat.shape[0])
+    if tok_row_idx.shape != (m, 8) or tok_row_idx.dtype != torch.int32:
+        raise ValueError(f"Expected int32 tok_row_idx {(m, 8)}, got {tuple(tok_row_idx.shape)} {tok_row_idx.dtype}")
+    if rms_w.shape != (2048,) or rms_w.dtype != torch.bfloat16:
+        raise ValueError(f"Expected bfloat16 rms_w (2048,), got {tuple(rms_w.shape)} {rms_w.dtype}")
+    _require_output_buffer(h_st, (4, m, 2048), torch.bfloat16, "h_st", align_bytes=16)
+    _require_output_buffer(x_next_i8x4, (m, 512), torch.int32, "x_next_i8x4", align_bytes=8)
+    _require_output_buffer(x_next_sc, (m,), torch.float32, "x_next_sc", align_bytes=4)
     if topk_weights is not None and topk_weights.shape != (m, 8):
         raise ValueError(f"Expected topk_weights {(m, 8)}, got {tuple(topk_weights.shape)}")
-    if shared_gate is not None and shared_gate.numel() != m:
-        raise ValueError(f"Expected shared_gate with {m} elements, got {tuple(shared_gate.shape)}")
+    if shared_gate is not None and (shared_gate.numel() != m or shared_gate.ndim not in (1, 2)):
+        raise ValueError(f"Expected 1D/2D shared_gate with {m} elements, got {tuple(shared_gate.shape)}")
     if m == 0:
         return
     with _cuda_stream_scope(
         dev, stream_ptr, dn_flat, tok_row_idx, y_sh, rms_w, h_st, x_next_i8x4, x_next_sc, topk_weights, shared_gate
     ) as eff_stream:
-        tw_c = topk_weights.float().contiguous() if topk_weights is not None else None
-        sg_c = shared_gate.float().reshape(m).contiguous() if shared_gate is not None else None
+        dn_c = _aligned_contiguous(dn_flat, 16)
+        tri_c = _aligned_contiguous(tok_row_idx, 4)
+        y_sh_c = _aligned_contiguous(y_sh, 16)
+        rms_c = _aligned_contiguous(rms_w, 16)
+        tw_c = _aligned_contiguous(topk_weights, 4, torch.float32) if topk_weights is not None else None
+        sg_c = _aligned_contiguous(shared_gate.reshape(m), 4, torch.float32) if shared_gate is not None else None
         rt = _get_fused_glue_runtime(dev)
         rt.launch(
             "ck_moe_epilogue_rmsnorm_quant_d2048",
             (m, 1, 1),
             (256, 1, 1),
             [
-                ctypes.c_uint64(dn_flat.data_ptr()),
-                ctypes.c_uint64(tok_row_idx.data_ptr()),
-                ctypes.c_uint64(y_sh.data_ptr()),
-                ctypes.c_uint64(rms_w.data_ptr()),
+                ctypes.c_uint64(dn_c.data_ptr()),
+                ctypes.c_uint64(tri_c.data_ptr()),
+                ctypes.c_uint64(y_sh_c.data_ptr()),
+                ctypes.c_uint64(rms_c.data_ptr()),
                 ctypes.c_uint64(h_st.data_ptr()),
                 ctypes.c_uint64(x_next_i8x4.data_ptr()),
                 ctypes.c_uint64(x_next_sc.data_ptr()),
                 ctypes.c_uint64(tw_c.data_ptr() if tw_c is not None else 0),
                 ctypes.c_uint64(sg_c.data_ptr() if sg_c is not None else 0),
                 ctypes.c_int32(m),
+                ctypes.c_int32(total_rows),
                 ctypes.c_float(eps),
             ],
             stream_ptr=eff_stream,
@@ -2120,9 +2237,28 @@ def gdn_state_ab_bf16_cpu(
     *,
     split64: bool = True,
 ) -> torch.Tensor:
-    """CPU reference for register-stationary GDN state recurrence + ``in_proj_ab`` gating."""
+    """CPU reference for read-only BF16 linear state projection + ``in_proj_ab`` sigmoid gating.
+
+    Computes ``y[m, h, j] = (sum_k q[m, h, k] * state[h, k, j]) * sigmoid(a[m, h]) * (0.5 + 0.5 * sigmoid(b[m, h]))``
+    where ``qkvz`` has exact shape ``[M, 6144]`` (``q = qkvz[:, :4096]``, ``a = qkvz[:, 4096:4128]``,
+    ``b = qkvz[:, 4128:4160]``) and ``state`` is a read-only ``[32, 128, 128]`` BF16 matrix.
+
+    Note: This is a read-only linear state projection helper, NOT the full Qwen4 FP32
+    gated-delta-rule recurrence (which applies L2 normalization, decay, delta update, and
+    in-place FP32 state writeback).
+    """
     _ = split64
+    if qkvz.ndim != 2 or int(qkvz.shape[1]) != 6144 or qkvz.dtype != torch.bfloat16:
+        raise ValueError(f"gdn_state_ab_bf16 requires bfloat16 qkvz [M, 6144], got {tuple(qkvz.shape)} {qkvz.dtype}")
+    if tuple(state.shape) != (32, 128, 128) or state.dtype != torch.bfloat16:
+        raise ValueError(
+            f"gdn_state_ab_bf16 requires bfloat16 state (32, 128, 128), got {tuple(state.shape)} {state.dtype}"
+        )
     m = int(qkvz.shape[0])
+    if y_out is not None and (tuple(y_out.shape) != (m, 4096) or y_out.dtype != torch.bfloat16):
+        raise ValueError(f"y_out must be bfloat16 {(m, 4096)}, got {tuple(y_out.shape)} {y_out.dtype}")
+    if m == 0:
+        return y_out if y_out is not None else torch.empty((0, 4096), dtype=torch.bfloat16, device=qkvz.device)
     q_ref = qkvz[:, :4096].float().reshape(m, 32, 128)
     a_ref = torch.sigmoid(qkvz[:, 4096:4128].float())
     b_ref = 0.5 + 0.5 * torch.sigmoid(qkvz[:, 4128:4160].float())
@@ -2142,42 +2278,56 @@ def gdn_state_ab_bf16_cuda(
     split64: bool = True,
     stream_ptr: int | None = None,
 ) -> torch.Tensor:
-    """Launch fused GDN state recurrence + ``in_proj_ab`` gating directly reading ``qkvz``."""
+    """Launch read-only BF16 linear state projection + ``in_proj_ab`` sigmoid gating.
+
+    Reads ``qkvz [M, 6144]`` BF16 and read-only ``state [32, 128, 128]`` BF16 to compute
+    ``y[m, h, j] = (sum_k q[m, h, k] * state[h, k, j]) * sigmoid(a[m, h]) * (0.5 + 0.5 * sigmoid(b[m, h]))``.
+    Does NOT perform Qwen4 FP32 gated-delta-rule decay, delta correction, or state writeback.
+    """
     dev = assert_same_cuda_device(qkvz, state, y_out)
-    q_c = qkvz.contiguous()
-    s_c = state.contiguous()
-    m = int(q_c.shape[0])
-    if y_out is None:
-        y_out = torch.empty((m, 4096), dtype=torch.bfloat16, device=dev)
-    if m == 0:
-        return y_out
-    rt = _get_fused_glue_runtime(dev)
-    if split64 and m <= 4:
-        rt.launch(
-            "ck_gdn_state_ab_bf16_s64",
-            (64, m, 1),
-            (64, 1, 1),
-            [
-                ctypes.c_uint64(q_c.data_ptr()),
-                ctypes.c_uint64(s_c.data_ptr()),
-                ctypes.c_uint64(y_out.data_ptr()),
-                ctypes.c_int32(m),
-            ],
-            stream_ptr=stream_ptr,
+    if qkvz.ndim != 2 or int(qkvz.shape[1]) != 6144 or qkvz.dtype != torch.bfloat16:
+        raise ValueError(f"gdn_state_ab_bf16 requires bfloat16 qkvz [M, 6144], got {tuple(qkvz.shape)} {qkvz.dtype}")
+    if tuple(state.shape) != (32, 128, 128) or state.dtype != torch.bfloat16:
+        raise ValueError(
+            f"gdn_state_ab_bf16 requires bfloat16 state (32, 128, 128), got {tuple(state.shape)} {state.dtype}"
         )
-    else:
-        rt.launch(
-            "ck_gdn_state_ab_bf16",
-            (32, m, 1),
-            (128, 1, 1),
-            [
-                ctypes.c_uint64(q_c.data_ptr()),
-                ctypes.c_uint64(s_c.data_ptr()),
-                ctypes.c_uint64(y_out.data_ptr()),
-                ctypes.c_int32(m),
-            ],
-            stream_ptr=stream_ptr,
-        )
+    m = int(qkvz.shape[0])
+    if y_out is not None:
+        _require_output_buffer(y_out, (m, 4096), torch.bfloat16, "y_out", align_bytes=2)
+    with _cuda_stream_scope(dev, stream_ptr, qkvz, state, y_out) as eff_stream:
+        if y_out is None:
+            y_out = torch.empty((m, 4096), dtype=torch.bfloat16, device=dev)
+        if m == 0:
+            return y_out
+        q_c = _aligned_contiguous(qkvz, 2)
+        s_c = _aligned_contiguous(state, 2)
+        rt = _get_fused_glue_runtime(dev)
+        if split64 and m <= 4:
+            rt.launch(
+                "ck_gdn_state_ab_bf16_s64",
+                (m * 64, 1, 1),
+                (64, 1, 1),
+                [
+                    ctypes.c_uint64(q_c.data_ptr()),
+                    ctypes.c_uint64(s_c.data_ptr()),
+                    ctypes.c_uint64(y_out.data_ptr()),
+                    ctypes.c_int32(m),
+                ],
+                stream_ptr=eff_stream,
+            )
+        else:
+            rt.launch(
+                "ck_gdn_state_ab_bf16",
+                (m * 32, 1, 1),
+                (128, 1, 1),
+                [
+                    ctypes.c_uint64(q_c.data_ptr()),
+                    ctypes.c_uint64(s_c.data_ptr()),
+                    ctypes.c_uint64(y_out.data_ptr()),
+                    ctypes.c_int32(m),
+                ],
+                stream_ptr=eff_stream,
+            )
     return y_out
 
 
@@ -2270,7 +2420,21 @@ def swiglu_quant_tok_bf16_i8_cpu(
     x_sc: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """CPU reference for fused SwiGLU + per-token symmetric INT8 quantization."""
-    h = int(gate_up.shape[1]) // 2
+    if gate_up.ndim != 2 or gate_up.dtype != torch.bfloat16:
+        raise ValueError(f"Expected 2D bfloat16 gate_up [M, 2*H], got {tuple(gate_up.shape)} {gate_up.dtype}")
+    width = int(gate_up.shape[1])
+    if width % 8 != 0:
+        raise ValueError(f"gate_up width 2*H must be a multiple of 8 (H % 4 == 0), got {width}")
+    m = int(gate_up.shape[0])
+    h = width // 2
+    if x_i8x4 is not None and (tuple(x_i8x4.shape) != (m, h // 4) or x_i8x4.dtype != torch.int32):
+        raise ValueError(f"x_i8x4 must be int32 {(m, h // 4)}, got {tuple(x_i8x4.shape)} {x_i8x4.dtype}")
+    if x_sc is not None and (tuple(x_sc.shape) != (m,) or x_sc.dtype != torch.float32):
+        raise ValueError(f"x_sc must be float32 {(m,)}, got {tuple(x_sc.shape)} {x_sc.dtype}")
+    if m == 0 or h == 0:
+        q = x_i8x4 if x_i8x4 is not None else torch.empty((m, h // 4), dtype=torch.int32, device=gate_up.device)
+        sc = x_sc if x_sc is not None else torch.empty((m,), dtype=torch.float32, device=gate_up.device)
+        return q, sc
     act = fn.silu(gate_up[:, :h].float()) * gate_up[:, h:].float()
     q, sc = quant_tok_to_i8_cpu(act)
     if x_i8x4 is not None:
@@ -2291,31 +2455,39 @@ def swiglu_quant_tok_bf16_i8_cuda(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch single-pass fused SwiGLU + per-token INT8 quant (``H % 4 == 0``, fast path ``H == 512``)."""
     dev = assert_same_cuda_device(gate_up, x_i8x4, x_sc)
-    gu_c = gate_up.contiguous()
-    m = int(gu_c.shape[0])
-    h = int(gu_c.shape[1]) // 2
-    if h % 4 != 0:
-        raise ValueError(f"H must be a multiple of 4, got H={h}")
-    if x_i8x4 is None:
-        x_i8x4 = torch.empty((m, h // 4), dtype=torch.int32, device=dev)
-    if x_sc is None:
-        x_sc = torch.empty((m,), dtype=torch.float32, device=dev)
-    if m == 0 or h == 0:
-        return x_i8x4, x_sc
-    rt = _get_fused_glue_runtime(dev)
-    rt.launch(
-        "ck_swiglu_quant_tok_bf16_i8",
-        (m, 1, 1),
-        (256, 1, 1),
-        [
-            ctypes.c_uint64(gu_c.data_ptr()),
-            ctypes.c_uint64(x_i8x4.data_ptr()),
-            ctypes.c_uint64(x_sc.data_ptr()),
-            ctypes.c_int32(m),
-            ctypes.c_int32(h),
-        ],
-        stream_ptr=stream_ptr,
-    )
+    if gate_up.ndim != 2 or gate_up.dtype != torch.bfloat16:
+        raise ValueError(f"Expected 2D bfloat16 gate_up [M, 2*H], got {tuple(gate_up.shape)} {gate_up.dtype}")
+    width = int(gate_up.shape[1])
+    if width % 8 != 0:
+        raise ValueError(f"gate_up width 2*H must be a multiple of 8 (H % 4 == 0), got {width}")
+    m = int(gate_up.shape[0])
+    h = width // 2
+    if x_i8x4 is not None:
+        _require_output_buffer(x_i8x4, (m, h // 4), torch.int32, "x_i8x4", align_bytes=4)
+    if x_sc is not None:
+        _require_output_buffer(x_sc, (m,), torch.float32, "x_sc", align_bytes=4)
+    with _cuda_stream_scope(dev, stream_ptr, gate_up, x_i8x4, x_sc) as eff_stream:
+        if x_i8x4 is None:
+            x_i8x4 = torch.empty((m, h // 4), dtype=torch.int32, device=dev)
+        if x_sc is None:
+            x_sc = torch.empty((m,), dtype=torch.float32, device=dev)
+        if m == 0 or h == 0:
+            return x_i8x4, x_sc
+        gu_c = _aligned_contiguous(gate_up, 8)
+        rt = _get_fused_glue_runtime(dev)
+        rt.launch(
+            "ck_swiglu_quant_tok_bf16_i8",
+            (m, 1, 1),
+            (256, 1, 1),
+            [
+                ctypes.c_uint64(gu_c.data_ptr()),
+                ctypes.c_uint64(x_i8x4.data_ptr()),
+                ctypes.c_uint64(x_sc.data_ptr()),
+                ctypes.c_int32(m),
+                ctypes.c_int32(h),
+            ],
+            stream_ptr=eff_stream,
+        )
     return x_i8x4, x_sc
 
 
@@ -2330,10 +2502,28 @@ def swiglu_quant_moe_and_shared_cpu(
     k_w4: int,
 ) -> None:
     """CPU reference for fused MoE SwiGLU-k128-Quant (with selective FWHT-128) + Shared Expert SwiGLU."""
+    if moe_gu.ndim != 2 or moe_gu.dtype != torch.bfloat16 or int(moe_gu.shape[1]) % 256 != 0:
+        raise ValueError(f"Expected bfloat16 moe_gu [T, 2*K] with K%128==0, got {tuple(moe_gu.shape)} {moe_gu.dtype}")
+    if sh_gu.ndim != 2 or sh_gu.dtype != torch.bfloat16 or int(sh_gu.shape[1]) != 1024:
+        raise ValueError(f"Expected bfloat16 sh_gu [M, 1024], got {tuple(sh_gu.shape)} {sh_gu.dtype}")
+    if expert_offsets.ndim != 1 or expert_offsets.dtype != torch.int32:
+        raise ValueError(f"Expected 1D int32 expert_offsets, got {tuple(expert_offsets.shape)} {expert_offsets.dtype}")
+    if k_w4 < 0 or (k_w4 > 0 and int(expert_offsets.shape[0]) <= k_w4):
+        raise ValueError(f"k_w4={k_w4} out of range for expert_offsets len={int(expert_offsets.shape[0])}")
     t_rows = int(moe_gu.shape[0])
     k = int(moe_gu.shape[1]) // 2
+    m = int(sh_gu.shape[0])
+    if tuple(moe_i8x4.shape) != (t_rows, k // 4) or moe_i8x4.dtype != torch.int32:
+        raise ValueError(f"moe_i8x4 must be int32 {(t_rows, k // 4)}, got {tuple(moe_i8x4.shape)} {moe_i8x4.dtype}")
+    if tuple(moe_sc.shape) != (t_rows, k // 128) or moe_sc.dtype != torch.float32:
+        raise ValueError(f"moe_sc must be float32 {(t_rows, k // 128)}, got {tuple(moe_sc.shape)} {moe_sc.dtype}")
+    if tuple(sh_i8x4.shape) != (m, 128) or sh_i8x4.dtype != torch.int32:
+        raise ValueError(f"sh_i8x4 must be int32 {(m, 128)}, got {tuple(sh_i8x4.shape)} {sh_i8x4.dtype}")
+    if tuple(sh_sc.shape) != (m,) or sh_sc.dtype != torch.float32:
+        raise ValueError(f"sh_sc must be float32 {(m,)}, got {tuple(sh_sc.shape)} {sh_sc.dtype}")
     w4_tok_end = int(expert_offsets[k_w4].item()) if (k_w4 > 0 and expert_offsets.numel() > k_w4) else 0
-    if t_rows > 0:
+    w4_tok_end = max(0, min(t_rows, w4_tok_end))
+    if t_rows > 0 and k > 0:
         act = fn.silu(moe_gu[:, :k].float()) * moe_gu[:, k:].float()
         if w4_tok_end < t_rows:
             act_rot = act.clone()
@@ -2343,7 +2533,7 @@ def swiglu_quant_moe_and_shared_cpu(
         mq, msc = _quant_k128_torch(act_rot)
         moe_i8x4.copy_(mq)
         moe_sc.copy_(msc)
-    if int(sh_gu.shape[0]) > 0:
+    if m > 0:
         swiglu_quant_tok_bf16_i8_cpu(sh_gu, sh_i8x4, sh_sc)
 
 
@@ -2361,34 +2551,50 @@ def swiglu_quant_moe_and_shared_cuda(
 ) -> None:
     """Launch fused MoE SwiGLU-k128-Quant + Shared Expert SwiGLU-Tok-Quant in a single grid."""
     dev = assert_same_cuda_device(moe_gu, expert_offsets, moe_i8x4, moe_sc, sh_gu, sh_i8x4, sh_sc)
+    if moe_gu.ndim != 2 or moe_gu.dtype != torch.bfloat16 or int(moe_gu.shape[1]) % 256 != 0:
+        raise ValueError(f"Expected bfloat16 moe_gu [T, 2*K] with K%128==0, got {tuple(moe_gu.shape)} {moe_gu.dtype}")
+    if sh_gu.ndim != 2 or sh_gu.dtype != torch.bfloat16 or int(sh_gu.shape[1]) != 1024:
+        raise ValueError(f"Expected bfloat16 sh_gu [M, 1024], got {tuple(sh_gu.shape)} {sh_gu.dtype}")
+    if expert_offsets.ndim != 1 or expert_offsets.dtype != torch.int32:
+        raise ValueError(f"Expected 1D int32 expert_offsets, got {tuple(expert_offsets.shape)} {expert_offsets.dtype}")
+    if k_w4 < 0 or (k_w4 > 0 and int(expert_offsets.shape[0]) <= k_w4):
+        raise ValueError(f"k_w4={k_w4} out of range for expert_offsets len={int(expert_offsets.shape[0])}")
     t_rows = int(moe_gu.shape[0])
     k = int(moe_gu.shape[1]) // 2
     m = int(sh_gu.shape[0])
-    if k % 128 != 0:
-        raise ValueError(f"MoE hidden K must be a multiple of 128, got K={k}")
+    _require_output_buffer(moe_i8x4, (t_rows, k // 4), torch.int32, "moe_i8x4", align_bytes=4)
+    _require_output_buffer(moe_sc, (t_rows, k // 128), torch.float32, "moe_sc", align_bytes=4)
+    _require_output_buffer(sh_i8x4, (m, 128), torch.int32, "sh_i8x4", align_bytes=4)
+    _require_output_buffer(sh_sc, (m,), torch.float32, "sh_sc", align_bytes=4)
     grid_x = t_rows * (k // 128) + m
     if grid_x == 0:
         return
-    rt = _get_fused_glue_runtime(dev)
-    rt.launch(
-        "ck_swiglu_quant_moe_and_shared_bf16",
-        (grid_x, 1, 1),
-        (128, 1, 1),
-        [
-            ctypes.c_uint64(moe_gu.data_ptr()),
-            ctypes.c_uint64(expert_offsets.data_ptr()),
-            ctypes.c_uint64(moe_i8x4.data_ptr()),
-            ctypes.c_uint64(moe_sc.data_ptr()),
-            ctypes.c_uint64(sh_gu.data_ptr()),
-            ctypes.c_uint64(sh_i8x4.data_ptr()),
-            ctypes.c_uint64(sh_sc.data_ptr()),
-            ctypes.c_int32(t_rows),
-            ctypes.c_int32(k_w4),
-            ctypes.c_int32(k),
-            ctypes.c_int32(m),
-        ],
-        stream_ptr=stream_ptr,
-    )
+    with _cuda_stream_scope(
+        dev, stream_ptr, moe_gu, expert_offsets, moe_i8x4, moe_sc, sh_gu, sh_i8x4, sh_sc
+    ) as eff_stream:
+        moe_gu_c = _aligned_contiguous(moe_gu, 8)
+        eoff_c = _aligned_contiguous(expert_offsets, 4)
+        sh_gu_c = _aligned_contiguous(sh_gu, 8)
+        rt = _get_fused_glue_runtime(dev)
+        rt.launch(
+            "ck_swiglu_quant_moe_and_shared_bf16",
+            (grid_x, 1, 1),
+            (128, 1, 1),
+            [
+                ctypes.c_uint64(moe_gu_c.data_ptr()),
+                ctypes.c_uint64(eoff_c.data_ptr()),
+                ctypes.c_uint64(moe_i8x4.data_ptr()),
+                ctypes.c_uint64(moe_sc.data_ptr()),
+                ctypes.c_uint64(sh_gu_c.data_ptr()),
+                ctypes.c_uint64(sh_i8x4.data_ptr()),
+                ctypes.c_uint64(sh_sc.data_ptr()),
+                ctypes.c_int32(t_rows),
+                ctypes.c_int32(k_w4),
+                ctypes.c_int32(k),
+                ctypes.c_int32(m),
+            ],
+            stream_ptr=eff_stream,
+        )
 
 
 # ---------------------------------------------------------------------------
