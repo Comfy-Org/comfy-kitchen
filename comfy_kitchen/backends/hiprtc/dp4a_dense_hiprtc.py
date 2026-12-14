@@ -1075,6 +1075,24 @@ def w8a8_dp4a_dense_cpu(
 # ---------------------------------------------------------------------------
 
 
+def _buffer_nbytes(buf: Any) -> int | None:
+    """Return buffer byte capacity for DeviceBuffer / torch.Tensor / ndarray, or None for raw pointers."""
+    if buf is None:
+        return None
+    nbytes = getattr(buf, "nbytes", None)
+    if isinstance(nbytes, int):
+        return nbytes
+    if hasattr(buf, "numel") and hasattr(buf, "element_size"):
+        return int(buf.numel()) * int(buf.element_size())
+    return None
+
+
+def _require_buffer_capacity(buf: Any, min_bytes: int, name: str) -> None:
+    cap = _buffer_nbytes(buf)
+    if cap is not None and cap < min_bytes:
+        raise ValueError(f"{name} capacity {cap} bytes is smaller than required {min_bytes} bytes")
+
+
 def quant_act_per_token_i8_hip(
     rt: HipRtcRuntime,
     x_buf: Any,
@@ -1089,6 +1107,12 @@ def quant_act_per_token_i8_hip(
     """Launch dynamic per-token symmetric INT8 activation quantization on HIP."""
     if k % 4 != 0:
         raise ValueError(f"K must be a multiple of 4, got K={k}")
+    if input_dtype not in ("fp16", "fp32"):
+        raise ValueError(f"Unsupported input_dtype={input_dtype!r}; expected 'fp16' or 'fp32'")
+    elem_bytes = 2 if input_dtype == "fp16" else 4
+    _require_buffer_capacity(x_buf, m * k * elem_bytes, "x_buf")
+    _require_buffer_capacity(out_i8x4, m * k, "out_i8x4")
+    _require_buffer_capacity(out_sc, m * 4, "out_sc")
     mod_w64 = get_dp4a_dense_module(rt, 64)
     kname = "k_quant_act_per_token_fp16" if input_dtype == "fp16" else "k_quant_act_per_token_fp32"
     mod_w64.get_kernel(kname).launch(
@@ -1117,6 +1141,8 @@ def select_dense_kernel(
     has_wmma = bool(caps["supports_wmma_gfx11"])
 
     if g32:
+        if mode == "wmma":
+            raise ValueError("mode='wmma' is incompatible with g32=True")
         if k % 32 != 0:
             raise ValueError(f"g32 mode requires K % 32 == 0, got K={k}")
         if mode == "w32_sk4" and not has_w32:
@@ -1127,15 +1153,17 @@ def select_dense_kernel(
             return 32, f"k_dp4a_w32_oproj_sk4_g32_{tag}", (n, 1, 1), (128, 1, 1)
         return 64, f"k_dp4a_w64_oproj_sk4_g32_{tag}", (n, 1, 1), (256, 1, 1)
 
-    if k % 16 != 0:
-        return 64, "k_dp4a_w64_generic", ((n + 1) // 2, 1, 1), (128, 1, 1)
-
     if mode == "wmma":
         if not has_wmma:
             raise ValueError(f"mode='wmma' (gfx11 INT8 WMMA) is unsupported on architecture {arch!r}")
+        if k % 16 != 0:
+            raise ValueError(f"mode='wmma' requires K % 16 == 0, got K={k}")
         two_m = m > 16
         kname = "k_wmma16_lds_m32" if two_m else "k_wmma16_lds_m16"
         return 32, kname, ((n + 63) // 64, 1, 1), (128, 1, 1)
+
+    if k % 16 != 0:
+        return 64, "k_dp4a_w64_generic", ((n + 1) // 2, 1, 1), (128, 1, 1)
 
     if mode.startswith("w32_") and not has_w32:
         raise ValueError(f"mode={mode!r} requires Wave32, unsupported on architecture {arch!r}")
@@ -1250,9 +1278,22 @@ def w8a8_dp4a_dense_hip(
     """Launch W8A8 ``v_dot4_i32_i8`` dense GEMM/GEMV on HIP; returns selected kernel name."""
     if k % 4 != 0:
         raise ValueError(f"K must be a multiple of 4, got K={k}")
-    # Select architecture/wave/kernel BEFORE compiling — compile ONLY the selected module.
+    # Validate buffer capacities & scale shapes BEFORE compilation/launch.
+    _require_buffer_capacity(x_i8, m * k, "x_i8")
+    _require_buffer_capacity(y_out, m * n * 2, "y_out")
+    if g32:
+        if k % 32 != 0:
+            raise ValueError(f"g32=True requires K % 32 == 0, got K={k}")
+        req_sc = m * (k // 32) * 4
+        _require_buffer_capacity(x_sc, req_sc, "x_sc (g32)")
+        sc_shape = getattr(x_sc, "shape", None)
+        if sc_shape is not None and tuple(sc_shape) != (m, k // 32):
+            raise ValueError(f"g32=True requires x_sc shape {(m, k // 32)}, got {tuple(sc_shape)}")
+    else:
+        _require_buffer_capacity(x_sc, m * 4, "x_sc")
+    # Select architecture/wave/kernel BEFORE compiling — match module strictly to resolved kernel!
     wave, kname, grid, block = select_dense_kernel(rt.arch, m, n, k, mode=mode, g32=g32)
-    mod = get_dp4a_dense_module(rt, wave, wmma=(mode == "wmma"))
+    mod = get_dp4a_dense_module(rt, wave, wmma=kname.startswith("k_wmma"))
     kern = mod.get_kernel(kname)
 
     if g32 or kname.startswith("k_dp4a_w64_shgu_sk2"):

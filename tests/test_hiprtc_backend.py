@@ -797,3 +797,161 @@ def test_hip_longctx_gqa_and_hipgraph_and_zero_scratch(hip_runtime: HipRtcRuntim
         assert meta["scratch_bytes"] == 0, f"Scratch spill in {nm}: {meta}"
         assert meta["vgpr_spill"] == 0, f"VGPR spill in {nm}: {meta}"
         assert meta["sgpr_spill"] == 0, f"SGPR spill in {nm}: {meta}"
+
+
+def test_hiprtc_g32_validation_capacity_wmma_and_split_selector():
+    """Verify g32 scale/capacity validation, WMMA compatibility checks, and GQA split keyword dispatch."""
+    import ctypes
+    from comfy_kitchen.backends.hiprtc.dp4a_dense_hiprtc import (
+        quant_act_per_token_i8_hip,
+        select_dense_kernel,
+        w8a8_dp4a_dense_hip,
+    )
+    from comfy_kitchen.backends.hiprtc.hiprtc_runtime import HipRtcRuntime
+
+    # 1. WMMA rejects non-multiple-of-16 K and g32=True before compilation.
+    with pytest.raises(ValueError, match="K % 16"):
+        select_dense_kernel("gfx1100", 16, 64, 20, mode="wmma")
+    with pytest.raises(ValueError, match="incompatible with g32"):
+        select_dense_kernel("gfx1100", 16, 64, 64, mode="wmma", g32=True)
+
+    # 2. GQA split selector with keyword arguments gives 120 splits for 64K ctx on 40-WGP (80-CU).
+    assert choose_qsa_gqa_splits(1, 16, 65536, num_wgps=40, h_kv=2) == 120
+
+    # 3. Buffer capacity validation rejects undersized quantizer / dense / g32 buffers before launch.
+    class _StubBuf:
+        def __init__(self, nbytes: int, shape=None):
+            self.nbytes = nbytes
+            if shape is not None:
+                self.shape = shape
+
+    rt = HipRtcRuntime.__new__(HipRtcRuntime)
+    rt.arch = "gfx1100"
+    with pytest.raises(ValueError, match="out_i8x4 capacity"):
+        quant_act_per_token_i8_hip(rt, _StubBuf(1 * 64 * 2), _StubBuf(4), _StubBuf(4), 1, 64)
+    with pytest.raises(ValueError, match="out_sc capacity"):
+        quant_act_per_token_i8_hip(rt, _StubBuf(1 * 64 * 2), _StubBuf(64), _StubBuf(1), 1, 64)
+    with pytest.raises(ValueError, match="x_sc \\(g32\\) capacity"):
+        w8a8_dp4a_dense_hip(
+            rt, _StubBuf(4096), _StubBuf(4), _StubBuf(4096), _StubBuf(4), _StubBuf(2), 1, 1, 4096, g32=True
+        )
+    with pytest.raises(ValueError, match="y_out capacity"):
+        w8a8_dp4a_dense_hip(
+            rt, _StubBuf(64), _StubBuf(4), _StubBuf(64 * 4), _StubBuf(16), _StubBuf(2), 1, 4, 64, g32=False
+        )
+
+    # 4. Torch HIP wrapper rejects unquantized g32=True before launching kernel.
+    torch = pytest.importorskip("torch")
+    import comfy_kitchen.backends.hiprtc as hiprtc_pkg
+
+    hip_fn = hiprtc_pkg._HIP_MODULE.w8a8_dp4a_dense
+    if torch.cuda.is_available():
+        dev = torch.device("cuda:0")
+        x_f16 = torch.zeros((1, 4096), dtype=torch.float16, device=dev)
+        w_i8 = torch.zeros((1, 4096), dtype=torch.int8, device=dev)
+        w_sc = torch.ones((1,), dtype=torch.float32, device=dev)
+        with pytest.raises(ValueError, match="g32=True requires prequantized"):
+            hip_fn(x_f16, w_i8, w_sc, g32=True)
+        # Also reject undersized preallocated out on quantizer
+        q_fn = hiprtc_pkg._HIP_MODULE.quant_act_per_token_i8
+        with pytest.raises(ValueError, match="out_i8x4 must be contiguous"):
+            q_fn(x_f16, out_i8x4=torch.empty((1, 1), dtype=torch.int32, device=dev))
+    del ctypes
+
+
+def test_hiprtc_cache_verification_and_device_scope_restore(tmp_path):
+    """Verify strict scratch revalidation on cache hit and HIP device save/restore across load/launch."""
+    import ctypes
+    import threading
+    import comfy_kitchen.backends.hiprtc.hiprtc_runtime as rt_mod
+    from comfy_kitchen.backends.hiprtc.hiprtc_runtime import HipRtcRuntime, KernelMeta
+
+    dev_state = {"cur": 0, "set_calls": [], "launch_dev": None, "load_dev": None}
+
+    class _MockHip:
+        def hipGetDevice(self, out_ptr):
+            out_ptr._obj.value = dev_state["cur"]
+            return 0
+
+        def hipSetDevice(self, dev_id):
+            dev_state["set_calls"].append(int(dev_id))
+            dev_state["cur"] = int(dev_id)
+            return 0
+
+        def hipModuleLoadData(self, mod_ptr, _hsaco):
+            dev_state["load_dev"] = dev_state["cur"]
+            mod_ptr._obj.value = 0xABCDE
+            return 0
+
+        def hipModuleUnload(self, _mod):
+            return 0
+
+        def hipModuleLaunchKernel(self, *_args):
+            dev_state["launch_dev"] = dev_state["cur"]
+            return 0
+
+    rt = HipRtcRuntime.__new__(HipRtcRuntime)
+    rt.device_id = 1
+    rt.arch = "gfx1100"
+    rt.hip = _MockHip()
+    rt.stream = ctypes.c_void_p(0x10)
+    rt.llvm_readobj = "/bin/true"
+    rt.cache_dir = tmp_path
+    rt._modules = []
+    rt._module_cache = {}
+    rt._cache_lock = threading.Lock()
+    rt._key_locks = {}
+
+    src = 'extern "C" __global__ void k_spill() {}'
+    name = "spill_cache.hip"
+    full_src = HIPRTC_PREAMBLE + "\n" + src
+    opts = [
+        "--offload-arch=gfx1100",
+        "-O3",
+        "-mwavefrontsize64",
+        "-ffast-math",
+        "-DCK_HAS_SUDOT4=1",
+        "-DCK_HAS_SDOT4=0",
+        "-DCK_HAS_WMMA_GFX11=1",
+    ]
+    key = rt._cache_key(full_src, opts, name)
+    (tmp_path / f"{key}.hsaco").write_bytes(b"\x7fELF_FAKE")
+
+    orig_parse = rt_mod.parse_hsaco_metadata
+    try:
+        rt_mod.parse_hsaco_metadata = lambda _hsaco, _readobj=None: {  # type: ignore[assignment]
+            "k_spill": KernelMeta(
+                name="k_spill",
+                scratch_bytes=32,
+                vgpr_count=32,
+                sgpr_count=16,
+                vgpr_spill_count=1,
+                sgpr_spill_count=0,
+                lds_bytes=0,
+                wavefront_size=64,
+            )
+        }
+        # First call with verification disabled loads on device 1 and restores device 0.
+        hm = rt.compile_module(src, wave=64, name=name, verify_zero_scratch_flag=False)
+        assert hm is not None
+        assert dev_state["load_dev"] == 1
+        assert dev_state["cur"] == 0
+
+        # Subsequent stricter call hits cache but MUST still enforce scratch verification!
+        with pytest.raises(RuntimeError, match="spill"):
+            rt.compile_module(src, wave=64, name=name, verify_zero_scratch_flag=True)
+
+        # Launch switches to device 1 and restores device 0 afterward.
+        rt.launch_kernel(ctypes.c_void_p(0x99), (1, 1, 1), (64, 1, 1), [1])
+        assert dev_state["launch_dev"] == 1
+        assert dev_state["cur"] == 0
+    finally:
+        rt_mod.parse_hsaco_metadata = orig_parse
+
+
+def test_rocm_init_priority_retains_hiprtc_amd():
+    """Verify comfy_kitchen/__init__.py preserves hiprtc_amd when configuring ROCm priority."""
+    from pathlib import Path
+
+    init_src = (Path(__file__).resolve().parents[1] / "comfy_kitchen" / "__init__.py").read_text(encoding="utf-8")
+    assert '"hip", "hiprtc_amd"' in init_src

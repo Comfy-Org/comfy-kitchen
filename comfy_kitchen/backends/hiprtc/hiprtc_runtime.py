@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -771,33 +772,65 @@ class HipRtcRuntime:
         self._check_hip(self.hip.hipGetDeviceCount(ctypes.byref(cnt)), "hipGetDeviceCount")
         if cnt.value <= self.device_id:
             raise RuntimeError(f"Requested device {self.device_id}, but hipGetDeviceCount={cnt.value}")
-        self._check_hip(self.hip.hipSetDevice(self.device_id), "hipSetDevice")
 
-        name_buf = ctypes.create_string_buffer(256)
-        self._check_hip(self.hip.hipDeviceGetName(name_buf, 256, self.device_id), "hipDeviceGetName")
-        self.device_name = name_buf.value.decode("utf-8", errors="replace")
-        self.arch = _normalize_gcn_arch(arch) if arch else detect_amd_arch(self.hip, self.device_id)
-        mp_count = self._query_mp_count()
-        if self.arch.startswith(("gfx10", "gfx11", "gfx12")):
-            # On RDNA 2/3/3.5/4, hipDeviceAttributeMultiprocessorCount reports WGP count (1 WGP = 2 CUs).
-            self.wgp_count = mp_count
-            self.cu_count = mp_count * 2
-        else:
-            self.cu_count = mp_count
-            self.wgp_count = mp_count
+        with self._device_scope():
+            name_buf = ctypes.create_string_buffer(256)
+            self._check_hip(self.hip.hipDeviceGetName(name_buf, 256, self.device_id), "hipDeviceGetName")
+            self.device_name = name_buf.value.decode("utf-8", errors="replace")
+            self.arch = _normalize_gcn_arch(arch) if arch else detect_amd_arch(self.hip, self.device_id)
+            mp_count = self._query_mp_count()
+            if self.arch.startswith(("gfx10", "gfx11", "gfx12")):
+                # On RDNA 2/3/3.5/4, hipDeviceAttributeMultiprocessorCount reports WGP count (1 WGP = 2 CUs).
+                self.wgp_count = mp_count
+                self.cu_count = mp_count * 2
+            else:
+                self.cu_count = mp_count
+                self.wgp_count = mp_count
 
-        self.stream = ctypes.c_void_p()
-        self._check_hip(self.hip.hipStreamCreate(ctypes.byref(self.stream)), "hipStreamCreate")
+            self.stream = ctypes.c_void_p()
+            self._check_hip(self.hip.hipStreamCreate(ctypes.byref(self.stream)), "hipStreamCreate")
 
-        self.ev_start = ctypes.c_void_p()
-        self.ev_end = ctypes.c_void_p()
-        self._check_hip(self.hip.hipEventCreate(ctypes.byref(self.ev_start)), "hipEventCreate(start)")
-        self._check_hip(self.hip.hipEventCreate(ctypes.byref(self.ev_end)), "hipEventCreate(end)")
+            self.ev_start = ctypes.c_void_p()
+            self.ev_end = ctypes.c_void_p()
+            self._check_hip(self.hip.hipEventCreate(ctypes.byref(self.ev_start)), "hipEventCreate(start)")
+            self._check_hip(self.hip.hipEventCreate(ctypes.byref(self.ev_end)), "hipEventCreate(end)")
 
         self._modules: list[HipModule] = []
         self._module_cache: dict[str, HipModule] = {}
         self._cache_lock = threading.Lock()
+        self._key_locks: dict[str, threading.Lock] = {}
         self._closed = False
+
+    @contextlib.contextmanager
+    def _device_scope(self):
+        """Temporarily bind the thread's current HIP device to ``self.device_id`` and restore it."""
+        hip = getattr(self, "hip", None)
+        dev_id = getattr(self, "device_id", None)
+        if hip is None or dev_id is None or not hasattr(hip, "hipSetDevice"):
+            yield
+            return
+        prev = ctypes.c_int(-1)
+        has_prev = hasattr(hip, "hipGetDevice") and (hip.hipGetDevice(ctypes.byref(prev)) == 0)
+        switched = (not has_prev) or (prev.value != dev_id)
+        if switched:
+            self._check_hip(hip.hipSetDevice(dev_id), f"hipSetDevice({dev_id})")
+        try:
+            yield
+        finally:
+            if switched and has_prev and prev.value >= 0:
+                hip.hipSetDevice(prev.value)
+
+    def _get_key_lock(self, key: str) -> threading.Lock:
+        with self._cache_lock:
+            locks = getattr(self, "_key_locks", None)
+            if locks is None:
+                locks = {}
+                self._key_locks = locks
+            lk = locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                locks[key] = lk
+            return lk
 
     def _query_mp_count(self) -> int:
         # hipDeviceAttributeMultiprocessorCount = 63
@@ -818,6 +851,8 @@ class HipRtcRuntime:
         h.hipInit.restype = ctypes.c_int
         h.hipGetDeviceCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
         h.hipGetDeviceCount.restype = ctypes.c_int
+        h.hipGetDevice.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        h.hipGetDevice.restype = ctypes.c_int
         h.hipSetDevice.argtypes = [ctypes.c_int]
         h.hipSetDevice.restype = ctypes.c_int
         h.hipDeviceGetName.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
@@ -1018,70 +1053,92 @@ class HipRtcRuntime:
         ]
         key = self._cache_key(full_src, opts_list, name)
 
+        def _maybe_verify(hm_obj: HipModule) -> None:
+            if verify_zero_scratch_flag and self.llvm_readobj and not getattr(hm_obj, "_zero_scratch_verified", False):
+                hm_obj.verify_zero_scratch()
+                hm_obj._zero_scratch_verified = True
+
         if use_cache:
             with self._cache_lock:
                 cached = self._module_cache.get(key)
+            if cached is not None:
+                _maybe_verify(cached)
+                return cached
+
+        key_lock = self._get_key_lock(key) if use_cache else contextlib.nullcontext()
+        with key_lock:
+            if use_cache:
+                with self._cache_lock:
+                    cached = self._module_cache.get(key)
                 if cached is not None:
+                    _maybe_verify(cached)
                     return cached
 
-        hsaco: bytes | None = None
-        disk_path = (self.cache_dir / f"{key}.hsaco") if (use_cache and self.cache_dir is not None) else None
-        if disk_path is not None and disk_path.exists():
-            hsaco = disk_path.read_bytes()
+            hsaco: bytes | None = None
+            disk_path = (self.cache_dir / f"{key}.hsaco") if (use_cache and self.cache_dir is not None) else None
+            if disk_path is not None and disk_path.exists():
+                hsaco = disk_path.read_bytes()
 
-        if hsaco is None:
-            prog = ctypes.c_void_p()
-            rc = self.hiprtc.hiprtcCreateProgram(
-                ctypes.byref(prog),
-                full_src.encode("utf-8"),
-                name.encode("utf-8"),
-                0, None, None,
-            )
-            self._check_rtc(rc, "hiprtcCreateProgram")
+            if hsaco is None:
+                prog = ctypes.c_void_p()
+                rc = self.hiprtc.hiprtcCreateProgram(
+                    ctypes.byref(prog),
+                    full_src.encode("utf-8"),
+                    name.encode("utf-8"),
+                    0, None, None,
+                )
+                self._check_rtc(rc, "hiprtcCreateProgram")
 
-            c_opts = (ctypes.c_char_p * len(opts_list))(*[o.encode("utf-8") for o in opts_list])
-            rc_comp = self.hiprtc.hiprtcCompileProgram(prog, len(opts_list), c_opts)
+                c_opts = (ctypes.c_char_p * len(opts_list))(*[o.encode("utf-8") for o in opts_list])
+                rc_comp = self.hiprtc.hiprtcCompileProgram(prog, len(opts_list), c_opts)
 
-            log_sz = ctypes.c_size_t(0)
-            self.hiprtc.hiprtcGetProgramLogSize(prog, ctypes.byref(log_sz))
-            log_str = ""
-            if log_sz.value > 1:
-                log_buf = ctypes.create_string_buffer(log_sz.value)
-                self.hiprtc.hiprtcGetProgramLog(prog, log_buf)
-                log_str = log_buf.value.decode("utf-8", errors="replace")
+                log_sz = ctypes.c_size_t(0)
+                self.hiprtc.hiprtcGetProgramLogSize(prog, ctypes.byref(log_sz))
+                log_str = ""
+                if log_sz.value > 1:
+                    log_buf = ctypes.create_string_buffer(log_sz.value)
+                    self.hiprtc.hiprtcGetProgramLog(prog, log_buf)
+                    log_str = log_buf.value.decode("utf-8", errors="replace")
 
-            if rc_comp != 0:
+                if rc_comp != 0:
+                    self.hiprtc.hiprtcDestroyProgram(ctypes.byref(prog))
+                    self._check_rtc(rc_comp, f"hiprtcCompileProgram({name}, wave={wave})", log_str)
+
+                code_sz = ctypes.c_size_t(0)
+                self._check_rtc(self.hiprtc.hiprtcGetCodeSize(prog, ctypes.byref(code_sz)), "hiprtcGetCodeSize")
+                code_buf = ctypes.create_string_buffer(code_sz.value)
+                self._check_rtc(self.hiprtc.hiprtcGetCode(prog, code_buf), "hiprtcGetCode")
+                hsaco = bytes(code_buf.raw)
                 self.hiprtc.hiprtcDestroyProgram(ctypes.byref(prog))
-                self._check_rtc(rc_comp, f"hiprtcCompileProgram({name}, wave={wave})", log_str)
 
-            code_sz = ctypes.c_size_t(0)
-            self._check_rtc(self.hiprtc.hiprtcGetCodeSize(prog, ctypes.byref(code_sz)), "hiprtcGetCodeSize")
-            code_buf = ctypes.create_string_buffer(code_sz.value)
-            self._check_rtc(self.hiprtc.hiprtcGetCode(prog, code_buf), "hiprtcGetCode")
-            hsaco = bytes(code_buf.raw)
-            self.hiprtc.hiprtcDestroyProgram(ctypes.byref(prog))
+                if disk_path is not None:
+                    tmp_name = f"{disk_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+                    tmp_path = disk_path.with_name(tmp_name)
+                    try:
+                        tmp_path.write_bytes(hsaco)
+                        tmp_path.replace(disk_path)
+                    except Exception:
+                        with contextlib.suppress(OSError):
+                            tmp_path.unlink()
+                        raise
 
-            if disk_path is not None:
-                tmp_path = disk_path.with_suffix(".tmp")
-                tmp_path.write_bytes(hsaco)
-                tmp_path.replace(disk_path)
-
-        metas = parse_hsaco_metadata(hsaco, self.llvm_readobj)
-        mod = ctypes.c_void_p()
-        self._check_hip(self.hip.hipModuleLoadData(ctypes.byref(mod), hsaco), f"hipModuleLoadData({name})")
-        hm = HipModule(self, mod, hsaco, metas)
-        try:
-            if verify_zero_scratch_flag and self.llvm_readobj:
-                hm.verify_zero_scratch()
-        except Exception:
-            with contextlib.suppress(Exception):
-                self.hip.hipModuleUnload(mod)
-            raise
-        with self._cache_lock:
-            self._modules.append(hm)
-            if use_cache:
-                self._module_cache[key] = hm
-        return hm
+            metas = parse_hsaco_metadata(hsaco, self.llvm_readobj)
+            mod = ctypes.c_void_p()
+            with self._device_scope():
+                self._check_hip(self.hip.hipModuleLoadData(ctypes.byref(mod), hsaco), f"hipModuleLoadData({name})")
+            hm = HipModule(self, mod, hsaco, metas)
+            hm._zero_scratch_verified = False
+            try:
+                _maybe_verify(hm)
+            except Exception:
+                with contextlib.suppress(Exception), self._device_scope():
+                    self.hip.hipModuleUnload(mod)
+                raise
+            with self._cache_lock:
+                self._modules.append(hm)
+                if use_cache:
+                    self._module_cache[key] = hm
+            return hm
 
     def launch_kernel(
         self,
@@ -1092,15 +1149,30 @@ class HipRtcRuntime:
         stream: ctypes.c_void_p | int | None = None,
         shared_mem: int = 0,
     ) -> None:
+        dev_id = getattr(self, "device_id", None)
         c_vals = []
         for a in args:
             if isinstance(a, DeviceBuffer):
+                if dev_id is not None and getattr(a.rt, "device_id", dev_id) != dev_id:
+                    raise ValueError(
+                        f"DeviceBuffer on HIP device {a.rt.device_id} cannot launch on runtime device {dev_id}"
+                    )
                 c_vals.append(ctypes.c_void_p(a.ptr))
             elif a is None:
                 c_vals.append(ctypes.c_void_p(0))
             elif isinstance(a, ctypes._SimpleCData):
                 c_vals.append(a)
             elif hasattr(a, "data_ptr") and callable(a.data_ptr):
+                if (
+                    dev_id is not None
+                    and getattr(a, "is_cuda", False)
+                    and getattr(a, "device", None) is not None
+                ):
+                    t_idx = getattr(a.device, "index", None)
+                    if t_idx is not None and int(t_idx) != dev_id:
+                        raise ValueError(
+                            f"Tensor on HIP device {t_idx} cannot launch on runtime device {dev_id}"
+                        )
                 c_vals.append(ctypes.c_void_p(int(a.data_ptr())))
             elif isinstance(a, bool):
                 c_vals.append(ctypes.c_int(1 if a else 0))
@@ -1116,13 +1188,14 @@ class HipRtcRuntime:
         else:
             torch_st = _resolve_torch_tensor_stream(args)
             st = torch_st if torch_st is not None else self.stream
-        rc = self.hip.hipModuleLaunchKernel(
-            func,
-            int(grid[0]), int(grid[1]), int(grid[2]),
-            int(block[0]), int(block[1]), int(block[2]),
-            int(shared_mem), st,
-            ptrs, None,
-        )
+        with self._device_scope():
+            rc = self.hip.hipModuleLaunchKernel(
+                func,
+                int(grid[0]), int(grid[1]), int(grid[2]),
+                int(block[0]), int(block[1]), int(block[2]),
+                int(shared_mem), st,
+                ptrs, None,
+            )
         self._check_hip(rc, "hipModuleLaunchKernel")
 
     def create_stream(self) -> ctypes.c_void_p:

@@ -176,9 +176,17 @@ def _register_torch_ops() -> None:
         q = torch.where((amax > 0.0).unsqueeze(1), q, torch.zeros_like(q)).to(torch.int8).contiguous()
         q_i32 = q.view(torch.int32).reshape(m, k // 4)
         if out_i8x4 is not None:
+            if tuple(out_i8x4.shape) != (m, k // 4) or out_i8x4.dtype != torch.int32:
+                raise ValueError(
+                    f"out_i8x4 must be int32 {(m, k // 4)}, got {tuple(out_i8x4.shape)} {out_i8x4.dtype}"
+                )
             out_i8x4.copy_(q_i32)
             q_i32 = out_i8x4
         if out_sc is not None:
+            if tuple(out_sc.shape) != (m,) or out_sc.dtype != torch.float32:
+                raise ValueError(
+                    f"out_sc must be float32 {(m,)}, got {tuple(out_sc.shape)} {out_sc.dtype}"
+                )
             out_sc.copy_(sc)
             sc = out_sc
         return q_i32, sc.contiguous()
@@ -195,8 +203,30 @@ def _register_torch_ops() -> None:
             raise ValueError(f"Expected 2D x [M, K] with K % 4 == 0, got {tuple(x.shape)}")
         if x.dtype not in (torch.float16, torch.float32):
             raise ValueError(f"Unsupported dtype {x.dtype}; expected float16 or float32")
+        m, k = int(x.shape[0]), int(x.shape[1])
+        if out_i8x4 is not None and (
+            not out_i8x4.is_cuda
+            or out_i8x4.device != x.device
+            or tuple(out_i8x4.shape) != (m, k // 4)
+            or out_i8x4.dtype != torch.int32
+            or not out_i8x4.is_contiguous()
+        ):
+            raise ValueError(
+                f"out_i8x4 must be contiguous int32 {(m, k // 4)} on {x.device}, "
+                f"got {tuple(out_i8x4.shape)} {out_i8x4.dtype} on {out_i8x4.device}"
+            )
+        if out_sc is not None and (
+            not out_sc.is_cuda
+            or out_sc.device != x.device
+            or tuple(out_sc.shape) != (m,)
+            or out_sc.dtype != torch.float32
+            or not out_sc.is_contiguous()
+        ):
+            raise ValueError(
+                f"out_sc must be contiguous float32 {(m,)} on {x.device}, "
+                f"got {tuple(out_sc.shape)} {out_sc.dtype} on {out_sc.device}"
+            )
         x_c = x.contiguous()
-        m, k = int(x_c.shape[0]), int(x_c.shape[1])
         if out_i8x4 is None:
             out_i8x4 = torch.empty((m, k // 4), device=x_c.device, dtype=torch.int32)
         if out_sc is None:
@@ -259,9 +289,13 @@ def _register_torch_ops() -> None:
         del tile_m
         if not x.is_cuda:
             raise ValueError("w8a8_dp4a_dense (hiprtc_amd) requires HIP GPU tensors")
+        if w_i8.ndim != 2:
+            raise ValueError(f"Expected 2D w_i8, got {tuple(w_i8.shape)}")
         w_c = w_i8.contiguous()
         if w_c.dtype == torch.int8:
             n, k = int(w_c.shape[0]), int(w_c.shape[1])
+            if k % 4 != 0:
+                raise ValueError(f"K must be a multiple of 4, got K={k}")
             if (w_c.data_ptr() & 15) != 0 or (w_c.storage_offset() & 3) != 0:
                 w_c = w_c.clone()
             w_i32 = w_c.view(torch.int32)
@@ -270,20 +304,72 @@ def _register_torch_ops() -> None:
             w_i32 = w_c.clone() if (w_c.data_ptr() & 15) != 0 else w_c
         else:
             raise ValueError(f"Expected int8 or int32 w_i8, got {w_c.dtype}")
-        if x_i8x4 is None or x_sc is None:
-            x_i8x4, x_sc = _quant_act_torch_hip(x)
-        else:
+
+        if g32:
+            if k % 32 != 0:
+                raise ValueError(f"g32=True requires K % 32 == 0, got K={k}")
+            if x_i8x4 is None or x_sc is None:
+                raise ValueError(
+                    "g32=True requires prequantized x_i8x4 [M, K//4] int32 and group-32 x_sc [M, K//32] float32; "
+                    "unquantized FP16/FP32 activations are not supported in g32 mode"
+                )
+            if x_i8x4.ndim != 2 or x_i8x4.dtype != torch.int32 or int(x_i8x4.shape[1]) != k // 4:
+                raise ValueError(
+                    f"g32=True requires int32 x_i8x4 [M, {k // 4}], got {tuple(x_i8x4.shape)} {x_i8x4.dtype}"
+                )
+            m = int(x_i8x4.shape[0])
+            if tuple(x_sc.shape) != (m, k // 32) or x_sc.dtype != torch.float32:
+                raise ValueError(
+                    f"g32=True requires float32 x_sc {(m, k // 32)}, got {tuple(x_sc.shape)} {x_sc.dtype}"
+                )
             x_i8x4 = x_i8x4.contiguous()
             x_sc = x_sc.contiguous()
             if (x_i8x4.data_ptr() & 15) != 0:
                 x_i8x4 = x_i8x4.clone()
-        m = int(x_i8x4.shape[0])
+        elif x_i8x4 is None and x_sc is None:
+            if x.ndim != 2 or int(x.shape[1]) != k:
+                raise ValueError(f"Expected 2D x [M, {k}], got {tuple(x.shape)}")
+            x_i8x4, x_sc = _quant_act_torch_hip(x)
+            m = int(x_i8x4.shape[0])
+        elif x_i8x4 is not None and x_sc is not None:
+            if x_i8x4.ndim != 2 or x_i8x4.dtype != torch.int32 or int(x_i8x4.shape[1]) != k // 4:
+                raise ValueError(
+                    f"Expected int32 x_i8x4 [M, {k // 4}], got {tuple(x_i8x4.shape)} {x_i8x4.dtype}"
+                )
+            m = int(x_i8x4.shape[0])
+            if tuple(x_sc.shape) != (m,) or x_sc.dtype != torch.float32:
+                raise ValueError(
+                    f"Expected float32 x_sc {(m,)}, got {tuple(x_sc.shape)} {x_sc.dtype}"
+                )
+            x_i8x4 = x_i8x4.contiguous()
+            x_sc = x_sc.contiguous()
+            if (x_i8x4.data_ptr() & 15) != 0:
+                x_i8x4 = x_i8x4.clone()
+        else:
+            raise ValueError("Provide both x_i8x4 and x_sc together, or neither")
+
+        if tuple(w_sc.shape) != (n,):
+            raise ValueError(f"Expected w_sc {(n,)}, got {tuple(w_sc.shape)}")
         w_sc_c = w_sc.to(torch.float32).contiguous()
+        if bias is not None and tuple(bias.shape) != (n,):
+            raise ValueError(f"Expected bias {(n,)}, got {tuple(bias.shape)}")
         bias_c = bias.to(torch.float16).contiguous() if bias is not None else None
         target_dtype = out.dtype if out is not None else (out_dtype if out_dtype is not None else torch.float16)
         if target_dtype != torch.float16:
             raise ValueError(f"hiprtc_amd w8a8_dp4a_dense emits float16, got {target_dtype}")
-        if out is None:
+        if out is not None:
+            if (
+                not out.is_cuda
+                or out.device != x.device
+                or tuple(out.shape) != (m, n)
+                or out.dtype != torch.float16
+                or not out.is_contiguous()
+            ):
+                raise ValueError(
+                    f"out must be contiguous float16 {(m, n)} on {x.device}, "
+                    f"got {tuple(out.shape)} {out.dtype} on {out.device}"
+                )
+        else:
             out = torch.empty((m, n), device=x.device, dtype=torch.float16)
         if m == 0 or n == 0:
             return out
@@ -352,13 +438,29 @@ def _register_torch_ops() -> None:
         h_kv, ctx, dk = int(k_c.shape[0]), int(k_c.shape[1]), int(k_c.shape[2])
         if d != 256 or dk != 256 or tuple(v_c.shape) != (h_kv, ctx, 256):
             raise ValueError("Expected d=256 and matching K/V shapes")
-        if out is None:
+        if out is not None:
+            if (
+                not out.is_cuda
+                or out.device != q_c.device
+                or tuple(out.shape) != (m, h_q, 256)
+                or out.dtype != torch.float16
+                or not out.is_contiguous()
+            ):
+                raise ValueError(
+                    f"out must be contiguous float16 {(m, h_q, 256)} on {q_c.device}, "
+                    f"got {tuple(out.shape)} {out.dtype} on {out.device}"
+                )
+        else:
             out = torch.empty((m, h_q, 256), device=q_c.device, dtype=torch.float16)
         if m == 0 or ctx == 0:
             out.zero_()
             return out
         rt = get_default_runtime(q_c.device.index or 0)
-        sp = choose_qsa_gqa_splits(ctx, m, rt.cu_count) if n_splits is None else max(1, int(n_splits))
+        sp = (
+            choose_qsa_gqa_splits(m, h_q, ctx, num_wgps=rt.wgp_count, h_kv=h_kv)
+            if n_splits is None
+            else max(1, int(n_splits))
+        )
         part_o = torch.empty((m, h_q, sp, 256), device=q_c.device, dtype=torch.float32)
         part_m = torch.empty((m, h_q, sp), device=q_c.device, dtype=torch.float32)
         part_l = torch.empty((m, h_q, sp), device=q_c.device, dtype=torch.float32)
