@@ -16,7 +16,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "comfy-kitchen"
-version = "0.2.44"
+# Fork patch: version lives in [tool.comfy-kitchen] below and is injected via
+# setup.py, so COMFY_KITCHEN_LOCAL_VERSION (a PEP 440 local label) can reach the
+# wheel. On rebase, update the number in [tool.comfy-kitchen] to upstream's.
+dynamic = ["version"]
 description = "Fast Kernel Library for ComfyUI with multiple compute backends"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -52,6 +55,9 @@ dev = [
 build = [
     "nanobind>=2.0.0",
 ]
+
+[tool.comfy-kitchen]
+version = "0.2.44"
 
 [tool.setuptools]
 # MANIFEST.in makes native sources available to source builds. Wheels need only

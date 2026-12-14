@@ -1,0 +1,2116 @@
+{
+  "gfx1030": {
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi16EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      84,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      358,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelI6__halfLi16EEEvPKT_S5_S5_PKfS7_S5_PfS8_PKiS8_PS3_S5_S5_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIDF16bLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIfLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ]
+  },
+  "gfx1031": {
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi16EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      84,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      358,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelI6__halfLi16EEEvPKT_S5_S5_PKfS7_S5_PfS8_PKiS8_PS3_S5_S5_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIDF16bLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIfLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ]
+  },
+  "gfx1032": {
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi16EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      84,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      358,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelI6__halfLi16EEEvPKT_S5_S5_PKfS7_S5_PfS8_PKiS8_PS3_S5_S5_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIDF16bLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIfLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ]
+  },
+  "gfx1033": {
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi16EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      84,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      358,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelI6__halfLi16EEEvPKT_S5_S5_PKfS7_S5_PfS8_PKiS8_PS3_S5_S5_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIDF16bLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIfLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ]
+  },
+  "gfx1034": {
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi16EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      84,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      358,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelI6__halfLi16EEEvPKT_S5_S5_PKfS7_S5_PfS8_PKiS8_PS3_S5_S5_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIDF16bLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIfLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ]
+  },
+  "gfx1035": {
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi16EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      84,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      358,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelI6__halfLi16EEEvPKT_S5_S5_PKfS7_S5_PfS8_PKiS8_PS3_S5_S5_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIDF16bLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIfLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ]
+  },
+  "gfx1036": {
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi16EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      84,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      358,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelI6__halfLi16EEEvPKT_S5_S5_PKfS7_S5_PfS8_PKiS8_PS3_S5_S5_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIDF16bLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIfLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ]
+  },
+  "gfx1100": {
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      16,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      221,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      16,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      221,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      16,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      223,
+      0
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_route_kernelEPKaPKfS4_S6_PKDF16bS6_S6_PtPiPDF16bPfSC_SC_PjPKiiiiiiiiiiiif": [
+      16,
+      15
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_token_kernelILi2EEEvPKaPKfS5_PK15HIP_vector_typeIfLj2EES5_PKjPKtPKiS7_PjSI_PiPDF16bPfSL_iiiiiiiif": [
+      13,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      296,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      312,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi32ELNS1_8MaskModeE0EDF16bLb1EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      28,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      94,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      697,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      708,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      46,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      30,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      94,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      28,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      22,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      94,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      164,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      166,
+      0
+    ]
+  },
+  "gfx1101": {
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      16,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      221,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      16,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      221,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      16,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      223,
+      0
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_route_kernelEPKaPKfS4_S6_PKDF16bS6_S6_PtPiPDF16bPfSC_SC_PjPKiiiiiiiiiiiif": [
+      16,
+      15
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_token_kernelILi2EEEvPKaPKfS5_PK15HIP_vector_typeIfLj2EES5_PKjPKtPKiS7_PjSI_PiPDF16bPfSL_iiiiiiiif": [
+      13,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      296,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      312,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi32ELNS1_8MaskModeE0EDF16bLb1EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      28,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      94,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      697,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      708,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      46,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      30,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      94,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      28,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      22,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      94,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      164,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      166,
+      0
+    ]
+  },
+  "gfx1102": {
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      634,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      620,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi16EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      84,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      331,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      87,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      362,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelI6__halfLi16EEEvPKT_S5_S5_PKfS7_S5_PfS8_PKiS8_PS3_S5_S5_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIDF16bLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      3,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIfLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_route_kernelEPKaPKfS4_S6_PKDF16bS6_S6_PtPiPDF16bPfSC_SC_PjPKiiiiiiiiiiiif": [
+      16,
+      14
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_token_kernelILi2EEEvPKaPKfS5_PK15HIP_vector_typeIfLj2EES5_PKjPKtPKiS7_PjSI_PiPDF16bPfSL_iiiiiiiif": [
+      13,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      279,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      280,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi32ELNS1_8MaskModeE0EDF16bLb1EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      20,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      92,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      101,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      100,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      702,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      708,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      51,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      88,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      46,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      30,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      106,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      99,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      101,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      100,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      138,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      139,
+      0
+    ]
+  },
+  "gfx1103": {
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      634,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      620,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi16EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      84,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      331,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      87,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      85,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      362,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelI6__halfLi16EEEvPKT_S5_S5_PKfS7_S5_PfS8_PKiS8_PS3_S5_S5_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIDF16bLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      3,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIfLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_route_kernelEPKaPKfS4_S6_PKDF16bS6_S6_PtPiPDF16bPfSC_SC_PjPKiiiiiiiiiiiif": [
+      16,
+      14
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_token_kernelILi2EEEvPKaPKfS5_PK15HIP_vector_typeIfLj2EES5_PKjPKtPKiS7_PjSI_PiPDF16bPfSL_iiiiiiiif": [
+      13,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      279,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      280,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi32ELNS1_8MaskModeE0EDF16bLb1EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      20,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      92,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      101,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      100,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      702,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      708,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      51,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      88,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      46,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      30,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      106,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      99,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      101,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      100,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      138,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      139,
+      0
+    ]
+  },
+  "gfx1150": {
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      634,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      620,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi16EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      84,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      88,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      328,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      86,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      364,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIDF16bLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_route_kernelEPKaPKfS4_S6_PKDF16bS6_S6_PtPiPDF16bPfSC_SC_PjPKiiiiiiiiiiiif": [
+      16,
+      14
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_token_kernelILi2EEEvPKaPKfS5_PK15HIP_vector_typeIfLj2EES5_PKjPKtPKiS7_PjSI_PiPDF16bPfSL_iiiiiiiif": [
+      13,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      275,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      276,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi32ELNS1_8MaskModeE0EDF16bLb1EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      20,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      92,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      101,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      100,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      702,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      708,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      51,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      88,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      46,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      30,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      106,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      99,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      101,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      100,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      140,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      140,
+      0
+    ]
+  },
+  "gfx1151": {
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      15,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      221,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      14,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      221,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      14,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      223,
+      0
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_route_kernelEPKaPKfS4_S6_PKDF16bS6_S6_PtPiPDF16bPfSC_SC_PjPKiiiiiiiiiiiif": [
+      16,
+      15
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_token_kernelILi2EEEvPKaPKfS5_PK15HIP_vector_typeIfLj2EES5_PKjPKtPKiS7_PjSI_PiPDF16bPfSL_iiiiiiiif": [
+      13,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      296,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      312,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi32ELNS1_8MaskModeE0EDF16bLb1EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      28,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      94,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      697,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      708,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      46,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      30,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      94,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      28,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      22,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      102,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      94,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      164,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      166,
+      0
+    ]
+  },
+  "gfx1152": {
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      634,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      620,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi16EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      84,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      88,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      328,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      86,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      364,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIDF16bLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_route_kernelEPKaPKfS4_S6_PKDF16bS6_S6_PtPiPDF16bPfSC_SC_PjPKiiiiiiiiiiiif": [
+      16,
+      14
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_token_kernelILi2EEEvPKaPKfS5_PK15HIP_vector_typeIfLj2EES5_PKjPKtPKiS7_PjSI_PiPDF16bPfSL_iiiiiiiif": [
+      13,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      275,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      276,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi32ELNS1_8MaskModeE0EDF16bLb1EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      20,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      92,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      101,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      100,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      702,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      708,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      51,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      88,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      46,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      30,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      106,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      99,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      101,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      100,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      140,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      140,
+      0
+    ]
+  },
+  "gfx1153": {
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      634,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseE6__halfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES6_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      618,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEDF16bLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi128ELi4ELi4ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      139,
+      3678
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi128ELi128ELi64ELi4ELi2ELi2ELi4EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      620,
+      106
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi128ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      0,
+      147
+    ],
+    "_ZN5comfy11hip_backend16gemm_wmma_kernelINS0_6MmaFp8ENS0_13EpiTensorwiseEfLi64ELi64ELi64ELi2ELi2ELi2ELi2EPKhLb0ELb0EEEvNS0_12GemmOperandAIT9_E4typeES5_PT1_iiiiT0_": [
+      111,
+      44
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi16EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      84,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      330,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      88,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      328,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi16EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      86,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      364,
+      0
+    ],
+    "_ZN5comfy11hip_backend34gated_delta_decode_deferred_kernelIDF16bLi16EEEvPKT_S4_S4_PKfS6_S4_PfS7_PKiS7_PS2_S4_S4_fiiiiiiiif": [
+      1,
+      0
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_route_kernelEPKaPKfS4_S6_PKDF16bS6_S6_PtPiPDF16bPfSC_SC_PjPKiiiiiiiiiiiif": [
+      16,
+      14
+    ],
+    "_ZN5comfy11hip_backend3sol12_GLOBAL__N_116sol_token_kernelILi2EEEvPKaPKfS5_PK15HIP_vector_typeIfLj2EES5_PKjPKtPKiS7_PjSI_PiPDF16bPfSL_iiiiiiiif": [
+      13,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      275,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      276,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi32ELNS1_8MaskModeE0EDF16bLb1EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      20,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      97,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE0EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      92,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      101,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      100,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      702,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      708,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      51,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      88,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      46,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      30,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      106,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      99,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      104,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      103,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      101,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      100,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      140,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      140,
+      0
+    ]
+  },
+  "gfx1200": {
+    "_ZN5comfy11hip_backend12_GLOBAL__N_119flash_decode_kernelILi128ELi8ELb0ELb1EEEvPKDF16bS4_S4_PKiPDF16bPfS8_S8_iiiiiilllllllllll": [
+      0,
+      2
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      18,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      219,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      191,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      191,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      196,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      196,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      67,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      9,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      67,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      8,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      456,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      427,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      61,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      20,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      50,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      3,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      61,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      67,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      9,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      67,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      8,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      73,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      73,
+      0
+    ]
+  },
+  "gfx1201": {
+    "_ZN5comfy11hip_backend12_GLOBAL__N_119flash_decode_kernelILi128ELi8ELb0ELb1EEEvPKDF16bS4_S4_PKiPDF16bPfS8_S8_iiiiiilllllllllll": [
+      0,
+      2
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi32EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      18,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelI6__halfLi64EEEvPKT_S5_S5_S5_PKfS7_PfPS3_S8_S5_S5_fiiiiiiiif": [
+      219,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIDF16bLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      191,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi32EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      12,
+      0
+    ],
+    "_ZN5comfy11hip_backend31gated_delta_decode_fused_kernelIfLi64EEEvPKT_S4_S4_S4_PKfS6_PfPS2_S7_S4_S4_fiiiiiiiif": [
+      191,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      196,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi128ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      196,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      67,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE10EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      9,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      67,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE11EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      8,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      456,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      427,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE4E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      61,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE5E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      20,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      50,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE6EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      3,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE7E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      61,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      67,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE8EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      9,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      67,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi256ELi64ELNS1_8MaskModeE9EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      8,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2E6__halfLb0EEEvPKaS7_S7_PT2_PKfSB_SB_PKvlllliiiiiillllllllllfPKlPfi": [
+      73,
+      0
+    ],
+    "_ZN5comfy11hip_backend4sage12_GLOBAL__N_116int8_attn_kernelILi64ELi64ELNS1_8MaskModeE2EDF16bLb0EEEvPKaS6_S6_PT2_PKfSA_SA_PKvlllliiiiiillllllllllfPKlPfi": [
+      73,
+      0
+    ]
+  }
+}

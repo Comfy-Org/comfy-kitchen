@@ -1,0 +1,132 @@
+name: Build halo wheels (HIP-only, pip ROCm SDK)
+
+# Fork-specific counterpart to build-wheels.yml: no CUDA, toolchain comes from the
+# pip ROCm SDK (see FORK.md), and every wheel must pass the spill gate in
+# tools/wheel_spill_check.py before it is attached to the release.
+
+on:
+  push:
+    tags:
+      - "tn*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SDK_VERSION: 10.3.0rc0
+  SDK_INDEX: https://rc.repo.amd.com/rocm/whl-next/
+
+jobs:
+  linux_hip:
+    name: Linux HIP wheel
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install setuptools wheel nanobind cmake ninja
+          # setup.py takes torch's include paths from an installed torch; the
+          # extension is abi3 and never links a CUDA/ROCm torch here.
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          # the `rocm` meta wheel carries the rocm_sdk entry point setup.py probes;
+          # it is not pulled in by --no-deps and PyPI holds placeholders for these.
+          pip install --no-deps --pre \
+            "rocm==$SDK_VERSION" "rocm-sdk-core==$SDK_VERSION" "rocm-sdk-devel==$SDK_VERSION" \
+            --index-url "$SDK_INDEX"
+          python -m rocm_sdk path --root
+      - name: Build
+        env:
+          COMFY_KITCHEN_LOCAL_VERSION: rocm10.3.0.${{ github.ref_name }}
+        run: python setup.py bdist_wheel build_ext --no-cuda --hip
+      - name: Spill gate
+        run: |
+          python tools/wheel_spill_check.py dist/*.whl \
+            --baseline tools/spill_baseline_0.2.42.json \
+            --exceptions tools/spill_exceptions.json \
+            --require-all-baseline-archs \
+            --json spill_report_linux.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux
+          path: dist/*.whl
+
+  windows_hip:
+    name: Windows HIP wheel
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build deps
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install setuptools wheel nanobind cmake ninja
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          # Same AMD SDK, Windows flavor: the rocm metapackage lives on AMD's
+          # release directory, not PyPI (PyPI holds placeholders under these
+          # names). [libraries] is required for the devel tree to unpack.
+          # rocm[libraries,devel] pulls core, devel and the rocm meta wheel; the
+          # meta is required (it carries `python -m rocm_sdk`). rc.repo first,
+          # AMD's radeon release dir as fallback, never PyPI (placeholder projects).
+          pip install --pre --no-build-isolation \
+            --index-url "$SDK_INDEX" \
+            "rocm[libraries,devel]==$SDK_VERSION" || \
+          pip install --no-index --no-build-isolation \
+            --find-links "https://repo.radeon.com/rocm/windows/rocm-rel-${SDK_VERSION%rc0}/" \
+            "rocm[libraries,devel]"
+          python -m rocm_sdk path --root
+      - name: Build
+        shell: bash
+        env:
+          COMFY_KITCHEN_BUILD_HIP: "1"
+          COMFY_KITCHEN_LOCAL_VERSION: rocm10.3.0.${{ github.ref_name }}
+        run: python setup.py bdist_wheel build_ext --no-cuda --hip
+      # Advisory only: the allocator cliff the gate exists for is a property of the
+      # device clang, identical to Linux's from the same SDK wheel; host-toolchain
+      # drift measured so far is +-2 SGPR on kernels we do not dispatch. The map is
+      # still published for the record. Release-blocking gate = the Linux job.
+      - name: Spill map (advisory)
+        shell: bash
+        continue-on-error: true
+        run: |
+          python tools/wheel_spill_check.py dist/*.whl \
+            --baseline tools/spill_baseline_0.2.42.json \
+            --exceptions tools/spill_exceptions.json \
+            --require-all-baseline-archs \
+            --json spill_report_windows.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spill-report-windows
+          path: spill_report_windows.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows
+          path: dist/*.whl
+
+  release:
+    name: Attach wheels to release
+    if: startsWith(github.ref, 'refs/tags/tn')
+    needs: [linux_hip, windows_hip]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: wheelhouse
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: wheelhouse/*.whl

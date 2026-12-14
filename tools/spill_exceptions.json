@@ -1,0 +1,32 @@
+[
+  {
+    "name_substr": "sol_route_kernel",
+    "max_v": 6,
+    "max_s": 15,
+    "reason": "route gained spills in 0.2.43 on every toolchain; ~0.2% of an attention call"
+  },
+  {
+    "name_substr": "EpiTensorwise",
+    "max_v": 233,
+    "max_s": 0,
+    "reason": "fp8 tensorwise GEMM spills under newer clang; fp8 is not dispatched on our parts and is being replaced by int8"
+  },
+  {
+    "name_substr": "int8_attn_kernel",
+    "max_v": 114,
+    "max_s": 0,
+    "reason": "spills in the 0.2.42 floor already (30..708 per instantiation); the 10.3 SDK removes the worst (702/708->98, 456->18) and drifts at most +14 on a few mid-size instantiations on gfx1102/1103"
+  },
+  {
+    "name_substr": "gated_delta_decode_fused_kernel",
+    "max_v": 80,
+    "max_s": 0,
+    "reason": "spills in the floor (223); this build lowers it to ~71"
+  },
+  {
+    "name_substr": "gated_delta_decode_deferred_kernel",
+    "max_v": 0,
+    "max_s": 2,
+    "reason": "new kernel name since the floor; <=8-byte SGPR scratch on gfx1200/1201, MSVC host builds drift one SGPR above gcc's"
+  }
+]

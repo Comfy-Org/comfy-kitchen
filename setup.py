@@ -777,17 +777,26 @@ def get_packages():
 
 extensions = get_extensions()
 
+# Fork patch: resolve the version here so COMFY_KITCHEN_LOCAL_VERSION (a PEP 440
+# local label) reaches the wheel in every build mode; pyproject declares
+# dynamic = ["version"]. Falls back to [project].version so this setup.py also
+# builds a pure upstream checkout, where the fork tables are absent.
+with open("pyproject.toml", "rb") as f:
+    pyproject = tomllib.load(f)
+project_meta = pyproject.get("project", {})
+version = (pyproject.get("tool", {}).get("comfy-kitchen", {}).get("version")
+           or project_meta["version"])
+local_version = os.environ.get("COMFY_KITCHEN_LOCAL_VERSION", "")
+if local_version:
+    version = f"{version}+{local_version.lstrip('+')}"
+
 setup_kwargs = {
     "ext_modules": extensions,
     "cmdclass": get_cmdclass(has_extensions=bool(extensions)),
+    "version": version,
 }
 
 if BUILD_NO_CUDA and not extensions:
-    with open("pyproject.toml", "rb") as f:
-        pyproject = tomllib.load(f)
-
-    project_meta = pyproject.get("project", {})
-    version = project_meta["version"]
     description = project_meta.get("description", "")
 
     setup_kwargs.update({
