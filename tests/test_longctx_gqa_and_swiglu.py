@@ -364,7 +364,7 @@ def test_fused_swiglu_amax_bf16_5x_determinism_3d_and_cuda_graph():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("h", [512, 520, 514])
 def test_swiglu_preserves_nan_and_neg_inf_in_bf16_and_row_amax(h: int):
-    """Regression test for A1-12: NaN and -Inf gates must propagate NaN into both BF16 output and row_amax."""
+    """Regression test: NaN and -Inf gates must propagate NaN into both BF16 output and row_amax."""
     dev = torch.device("cuda:0")
     gu = torch.ones((2, 2 * h), device=dev, dtype=torch.bfloat16)
     gu[0, 3] = float("nan")
@@ -382,7 +382,7 @@ def test_swiglu_preserves_nan_and_neg_inf_in_bf16_and_row_amax(h: int):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("h", [512, 520, 14])
 def test_swiglu_two_byte_offset_bf16_views_alignment_safe(h: int):
-    """Regression test for A1-14: 2-byte offset BF16 views must execute safely via scalar fallback."""
+    """Regression test: 2-byte offset BF16 views must execute safely via scalar fallback."""
     dev = torch.device("cuda:0")
     torch.manual_seed(41314 + h)
     gu_buf = torch.randn((2 * (2 * h) + 2,), device=dev, dtype=torch.bfloat16)
@@ -404,7 +404,7 @@ def test_swiglu_two_byte_offset_bf16_views_alignment_safe(h: int):
 @pytest.mark.parametrize("impl", ["warp_split", "coop_tk64", "coop_tk32", "auto"])
 @pytest.mark.parametrize("n_splits", [1, 2, 4])
 def test_gqa_extreme_negative_finite_scores_return_ones(impl: str, n_splits: int):
-    """Regression test for A1-13: Q=1e16, K=-1e16, V=1 (BF16) must return 1.0, not 0.0."""
+    """Regression test: Q=1e16, K=-1e16, V=1 (BF16) must return 1.0, not 0.0."""
     dev = torch.device("cuda:0")
     m, s, h_q, h_kv, d = 3, 3, 8, 2, 256
     q = torch.full((m, h_q, d), 1e16, device=dev, dtype=torch.bfloat16)
@@ -418,7 +418,7 @@ def test_gqa_extreme_negative_finite_scores_return_ones(impl: str, n_splits: int
 
 
 def test_longctx_cpu_fallback_signature_and_buffer_parity():
-    """Regression test for A1-17: CPU fallback accepts impl/n_splits/out/row_amax via registry."""
+    """Regression test: CPU fallback accepts impl/n_splits/out/row_amax via registry."""
     from comfy_kitchen.registry import registry
 
     torch.manual_seed(41317)
