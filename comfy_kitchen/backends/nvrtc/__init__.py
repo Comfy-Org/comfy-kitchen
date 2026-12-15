@@ -102,6 +102,7 @@ def register_nvrtc_op(
 
 # Auto-register NVRTC kernel modules.
 from . import blackwell_kernels as _blackwell_kernels  # noqa: E402, F401
+from . import spec_verify_kernels as _spec_verify_kernels  # noqa: E402, F401
 
 
 _sync_registry()
