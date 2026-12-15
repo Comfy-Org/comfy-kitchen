@@ -116,3 +116,11 @@ __all__ = [
     "safe_int",
     "static_audit_nvrtc_source",
 ]
+
+# Auto-register NVRTC kernel modules (dynamic discovery prevents cross-PR merge conflicts).
+import importlib as _importlib  # noqa: E402
+import pkgutil as _pkgutil  # noqa: E402
+
+for _mod_info in sorted(_pkgutil.iter_modules(__path__), key=lambda m: m.name):
+    if _mod_info.name.endswith("_kernels"):
+        _importlib.import_module(f".{_mod_info.name}", __name__)
