@@ -100,6 +100,9 @@ def register_nvrtc_op(
         _CPU_CAPABILITIES[name] = cpu_constraints
     _sync_registry()
 
+# Auto-register NVRTC kernel modules.
+from . import sub4_dcc_kernels as _sub4_dcc_kernels  # noqa: E402, F401
+
 
 _sync_registry()
 
