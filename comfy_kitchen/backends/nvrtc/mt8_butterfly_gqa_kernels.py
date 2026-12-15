@@ -202,7 +202,8 @@ __device__ __forceinline__ float ck_gqa_dot_u4_h16(
 
 // =========================================================================
 // 1. FP16 / BF16 Cooperative Split-KV GQA d=256 Stage 1 (MT=1, MT=4, MT=8)
-//    Grid = (n_splits, H_kv, 1), Block = (256, 1, 1) -> 8 warps = up to 8 Q-heads/KV-head.
+//    Grid = (n_splits, H_kv, grid_z), Block = (256, 1, 1) -> 8 warps = up to 8 Q-heads/KV-head.
+//    Supports parallel query-grid prefill across blockIdx.z with causal early-exit.
 // =========================================================================
 template <int IO_MODE, int TILE_K, int USE_DYN_SMEM, int MT>
 __device__ __forceinline__ void ck_mt8_gqa_f16_s1_core(
@@ -230,12 +231,18 @@ __device__ __forceinline__ void ck_mt8_gqa_f16_s1_core(
 
     if (tn <= 0) {
         if (valid_q) {
-            for (int m = 0; m < M; ++m) {
-                int64_t idx = ((int64_t)m * H_q + qh) * n_splits + sp;
-                if (lane == 0) { part_m[idx] = NEG_INF; part_l[idx] = 0.0f; }
-                float* op = part_o + idx * 256LL + lane * 8;
+            for (int mb = (int)blockIdx.z * MT; mb < M; mb += (int)gridDim.z * MT) {
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) op[i] = 0.0f;
+                for (int u = 0; u < MT; ++u) {
+                    const int m = mb + u;
+                    if (m < M) {
+                        int64_t idx = ((int64_t)m * H_q + qh) * n_splits + sp;
+                        if (lane == 0) { part_m[idx] = NEG_INF; part_l[idx] = 0.0f; }
+                        float* op = part_o + idx * 256LL + lane * 8;
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) op[i] = 0.0f;
+                    }
+                }
             }
         }
         return;
@@ -250,8 +257,18 @@ __device__ __forceinline__ void ck_mt8_gqa_f16_s1_core(
     const uint4* V_h = reinterpret_cast<const uint4*>(V_cache + (int64_t)kh * ctx * 256LL);
 
     if (MT == 1) {
-        for (int m = 0; m < M; ++m) {
+        for (int m = (int)blockIdx.z; m < M; m += (int)gridDim.z) {
             const int lim_m = causal ? (ctx - M + 1 + m) : ctx;
+            if (causal && t0 >= lim_m) {
+                if (valid_q) {
+                    int64_t idx = ((int64_t)m * H_q + qh) * n_splits + sp;
+                    if (lane == 0) { part_m[idx] = NEG_INF; part_l[idx] = 0.0f; }
+                    float* op = part_o + idx * 256LL + lane * 8;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) op[i] = 0.0f;
+                }
+                continue;
+            }
             float qf[8], o[8];
             float m_max = NEG_INF, l_sum = 0.0f;
             if (valid_q) {
@@ -334,9 +351,29 @@ __device__ __forceinline__ void ck_mt8_gqa_f16_s1_core(
     }
 
     const int my_u = lane & (MT - 1);
-    for (int mb = 0; mb < M; mb += MT) {
+    for (int mb = (int)blockIdx.z * MT; mb < M; mb += (int)gridDim.z * MT) {
         const int base_lim = causal ? (ctx - M + 1 + mb) : ctx;
         const int max_lim_blk = causal ? (base_lim + MT - 1) : ctx;
+        if (causal && t0 >= max_lim_blk) {
+            if (valid_q) {
+                if (lane < MT && (mb + lane) < M) {
+                    int64_t idx = ((int64_t)(mb + lane) * H_q + qh) * n_splits + sp;
+                    part_m[idx] = NEG_INF;
+                    part_l[idx] = 0.0f;
+                }
+                #pragma unroll
+                for (int u = 0; u < MT; ++u) {
+                    const int m = mb + u;
+                    if (m < M) {
+                        int64_t idx = ((int64_t)m * H_q + qh) * n_splits + sp;
+                        float* op = part_o + idx * 256LL + lane * 8;
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) op[i] = 0.0f;
+                    }
+                }
+            }
+            continue;
+        }
 
         uint4 qp[MT];
         float o[MT][8];
@@ -472,14 +509,15 @@ __device__ __forceinline__ void ck_mt8_gqa_f16_s1_core(
 template <int IO_MODE, int MT, int TILE_K>
 __device__ __forceinline__ void ck_mt8_gqa_i8_s1_core(
     const uint16_t* __restrict__ Q,       // [M, H_q, 256] FP16/BF16
-    const int32_t*  __restrict__ K_i8,    // [H_kv, ctx, 64] int32 (256 int8)
-    const float*    __restrict__ K_sc,    // [H_kv, ctx]
-    const int32_t*  __restrict__ V_i8,    // [H_kv, ctx, 64] int32 (256 int8)
-    const float*    __restrict__ V_sc,    // [H_kv, ctx]
+    const int32_t*  __restrict__ K_i8,    // [H_kv, >=ctx, 64] int32 (256 int8), head stride = k_h_stride
+    const float*    __restrict__ K_sc,    // [H_kv, >=ctx], head stride = ks_h_stride
+    const int32_t*  __restrict__ V_i8,    // [H_kv, >=ctx, 64] int32 (256 int8), head stride = v_h_stride
+    const float*    __restrict__ V_sc,    // [H_kv, >=ctx], head stride = vs_h_stride
     float*          __restrict__ part_o,  // [M, H_q, n_splits, 256]
     float*          __restrict__ part_m,  // [M, H_q, n_splits]
     float*          __restrict__ part_l,  // [M, H_q, n_splits]
-    int M, int H_q, int H_kv, int ctx, int n_splits, int causal, float scale
+    int M, int H_q, int H_kv, int ctx, int n_splits, int causal, float scale,
+    int64_t k_h_stride, int64_t ks_h_stride, int64_t v_h_stride, int64_t vs_h_stride
 ) {
     const float NEG_INF = -__int_as_float(0x7f800000);
     const int sp = (int)blockIdx.x;
@@ -497,12 +535,18 @@ __device__ __forceinline__ void ck_mt8_gqa_i8_s1_core(
 
     if (tn <= 0) {
         if (valid_q) {
-            for (int m = 0; m < M; ++m) {
-                int64_t idx = ((int64_t)m * H_q + qh) * n_splits + sp;
-                if (lane == 0) { part_m[idx] = NEG_INF; part_l[idx] = 0.0f; }
-                float* op = part_o + idx * 256LL + lane * 8;
+            for (int mb = (int)blockIdx.z * MT; mb < M; mb += (int)gridDim.z * MT) {
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) op[i] = 0.0f;
+                for (int u = 0; u < MT; ++u) {
+                    const int m = mb + u;
+                    if (m < M) {
+                        int64_t idx = ((int64_t)m * H_q + qh) * n_splits + sp;
+                        if (lane == 0) { part_m[idx] = NEG_INF; part_l[idx] = 0.0f; }
+                        float* op = part_o + idx * 256LL + lane * 8;
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) op[i] = 0.0f;
+                    }
+                }
             }
         }
         return;
@@ -513,15 +557,35 @@ __device__ __forceinline__ void ck_mt8_gqa_i8_s1_core(
     __shared__ float sKs[TILE_K];
     __shared__ float sVs[TILE_K];
 
-    const uint2* K_h = reinterpret_cast<const uint2*>(K_i8 + (int64_t)kh * ctx * 64LL);
-    const uint2* V_h = reinterpret_cast<const uint2*>(V_i8 + (int64_t)kh * ctx * 64LL);
-    const float* Ks_h = K_sc + (int64_t)kh * ctx;
-    const float* Vs_h = V_sc + (int64_t)kh * ctx;
+    const uint2* K_h = reinterpret_cast<const uint2*>(K_i8 + (int64_t)kh * k_h_stride);
+    const uint2* V_h = reinterpret_cast<const uint2*>(V_i8 + (int64_t)kh * v_h_stride);
+    const float* Ks_h = K_sc + (int64_t)kh * ks_h_stride;
+    const float* Vs_h = V_sc + (int64_t)kh * vs_h_stride;
 
     const int my_u = (MT == 1) ? 0 : (lane & (MT - 1));
-    for (int mb = 0; mb < M; mb += MT) {
+    for (int mb = (int)blockIdx.z * MT; mb < M; mb += (int)gridDim.z * MT) {
         const int base_lim = causal ? (ctx - M + 1 + mb) : ctx;
         const int max_lim_blk = causal ? (base_lim + MT - 1) : ctx;
+        if (causal && t0 >= max_lim_blk) {
+            if (valid_q) {
+                if (lane < MT && (mb + lane) < M) {
+                    int64_t idx = ((int64_t)(mb + lane) * H_q + qh) * n_splits + sp;
+                    part_m[idx] = NEG_INF;
+                    part_l[idx] = 0.0f;
+                }
+                #pragma unroll
+                for (int u = 0; u < MT; ++u) {
+                    const int m = mb + u;
+                    if (m < M) {
+                        int64_t idx = ((int64_t)m * H_q + qh) * n_splits + sp;
+                        float* op = part_o + idx * 256LL + lane * 8;
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) op[i] = 0.0f;
+                    }
+                }
+            }
+            continue;
+        }
 
         int32_t q_i8_lo[MT], q_i8_hi[MT];
         float q_sc_my = 0.0f;
@@ -819,33 +883,39 @@ extern "C" __global__ void __launch_bounds__(256, 1) ck_mt8_gqa_tk32_mt8_f16(
 
 extern "C" __global__ void __launch_bounds__(256, 2) ck_mt8_gqa_i8_mt1_bf16(
     const uint16_t* Q, const int32_t* Ki, const float* Ks, const int32_t* Vi, const float* Vs,
-    float* po, float* pm, float* pl, int M, int Hq, int Hkv, int ctx, int nsp, int c, float sc
-) { ck_mt8_gqa_i8_s1_core<1, 1, 32>(Q, Ki, Ks, Vi, Vs, po, pm, pl, M, Hq, Hkv, ctx, nsp, c, sc); }
+    float* po, float* pm, float* pl, int M, int Hq, int Hkv, int ctx, int nsp, int c, float sc,
+    int64_t khs, int64_t kshs, int64_t vhs, int64_t vshs
+) { ck_mt8_gqa_i8_s1_core<1, 1, 32>(Q, Ki, Ks, Vi, Vs, po, pm, pl, M, Hq, Hkv, ctx, nsp, c, sc, khs, kshs, vhs, vshs); }
 
 extern "C" __global__ void __launch_bounds__(256, 2) ck_mt8_gqa_i8_mt4_bf16(
     const uint16_t* Q, const int32_t* Ki, const float* Ks, const int32_t* Vi, const float* Vs,
-    float* po, float* pm, float* pl, int M, int Hq, int Hkv, int ctx, int nsp, int c, float sc
-) { ck_mt8_gqa_i8_s1_core<1, 4, 32>(Q, Ki, Ks, Vi, Vs, po, pm, pl, M, Hq, Hkv, ctx, nsp, c, sc); }
+    float* po, float* pm, float* pl, int M, int Hq, int Hkv, int ctx, int nsp, int c, float sc,
+    int64_t khs, int64_t kshs, int64_t vhs, int64_t vshs
+) { ck_mt8_gqa_i8_s1_core<1, 4, 32>(Q, Ki, Ks, Vi, Vs, po, pm, pl, M, Hq, Hkv, ctx, nsp, c, sc, khs, kshs, vhs, vshs); }
 
 extern "C" __global__ void __launch_bounds__(256, 1) ck_mt8_gqa_i8_mt8_bf16(
     const uint16_t* Q, const int32_t* Ki, const float* Ks, const int32_t* Vi, const float* Vs,
-    float* po, float* pm, float* pl, int M, int Hq, int Hkv, int ctx, int nsp, int c, float sc
-) { ck_mt8_gqa_i8_s1_core<1, 8, 64>(Q, Ki, Ks, Vi, Vs, po, pm, pl, M, Hq, Hkv, ctx, nsp, c, sc); }
+    float* po, float* pm, float* pl, int M, int Hq, int Hkv, int ctx, int nsp, int c, float sc,
+    int64_t khs, int64_t kshs, int64_t vhs, int64_t vshs
+) { ck_mt8_gqa_i8_s1_core<1, 8, 64>(Q, Ki, Ks, Vi, Vs, po, pm, pl, M, Hq, Hkv, ctx, nsp, c, sc, khs, kshs, vhs, vshs); }
 
 extern "C" __global__ void __launch_bounds__(256, 2) ck_mt8_gqa_i8_mt1_f16(
     const uint16_t* Q, const int32_t* Ki, const float* Ks, const int32_t* Vi, const float* Vs,
-    float* po, float* pm, float* pl, int M, int Hq, int Hkv, int ctx, int nsp, int c, float sc
-) { ck_mt8_gqa_i8_s1_core<0, 1, 32>(Q, Ki, Ks, Vi, Vs, po, pm, pl, M, Hq, Hkv, ctx, nsp, c, sc); }
+    float* po, float* pm, float* pl, int M, int Hq, int Hkv, int ctx, int nsp, int c, float sc,
+    int64_t khs, int64_t kshs, int64_t vhs, int64_t vshs
+) { ck_mt8_gqa_i8_s1_core<0, 1, 32>(Q, Ki, Ks, Vi, Vs, po, pm, pl, M, Hq, Hkv, ctx, nsp, c, sc, khs, kshs, vhs, vshs); }
 
 extern "C" __global__ void __launch_bounds__(256, 2) ck_mt8_gqa_i8_mt4_f16(
     const uint16_t* Q, const int32_t* Ki, const float* Ks, const int32_t* Vi, const float* Vs,
-    float* po, float* pm, float* pl, int M, int Hq, int Hkv, int ctx, int nsp, int c, float sc
-) { ck_mt8_gqa_i8_s1_core<0, 4, 32>(Q, Ki, Ks, Vi, Vs, po, pm, pl, M, Hq, Hkv, ctx, nsp, c, sc); }
+    float* po, float* pm, float* pl, int M, int Hq, int Hkv, int ctx, int nsp, int c, float sc,
+    int64_t khs, int64_t kshs, int64_t vhs, int64_t vshs
+) { ck_mt8_gqa_i8_s1_core<0, 4, 32>(Q, Ki, Ks, Vi, Vs, po, pm, pl, M, Hq, Hkv, ctx, nsp, c, sc, khs, kshs, vhs, vshs); }
 
 extern "C" __global__ void __launch_bounds__(256, 1) ck_mt8_gqa_i8_mt8_f16(
     const uint16_t* Q, const int32_t* Ki, const float* Ks, const int32_t* Vi, const float* Vs,
-    float* po, float* pm, float* pl, int M, int Hq, int Hkv, int ctx, int nsp, int c, float sc
-) { ck_mt8_gqa_i8_s1_core<0, 8, 64>(Q, Ki, Ks, Vi, Vs, po, pm, pl, M, Hq, Hkv, ctx, nsp, c, sc); }
+    float* po, float* pm, float* pl, int M, int Hq, int Hkv, int ctx, int nsp, int c, float sc,
+    int64_t khs, int64_t kshs, int64_t vhs, int64_t vshs
+) { ck_mt8_gqa_i8_s1_core<0, 8, 64>(Q, Ki, Ks, Vi, Vs, po, pm, pl, M, Hq, Hkv, ctx, nsp, c, sc, khs, kshs, vhs, vshs); }
 """
 
 MT8_BUTTERFLY_GQA_KERNELS = (
@@ -909,7 +979,7 @@ def _ensure_dynamic_smem(rt: NvrtcModuleRuntime, dev_idx: int) -> None:
 def _get_mt8_gqa_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     rt = get_nvrtc_module(
-        "comfy_kitchen.nvrtc.mt8_butterfly_gqa.v2",
+        "comfy_kitchen.nvrtc.mt8_butterfly_gqa.v3",
         MT8_BUTTERFLY_GQA_SRC,
         MT8_BUTTERFLY_GQA_KERNELS,
         "mt8_butterfly_gqa_kernels.cu",
@@ -919,8 +989,33 @@ def _get_mt8_gqa_runtime(device: torch.device | int | None = None) -> NvrtcModul
     return rt
 
 
-def choose_mt8_gqa_splits(ctx: int, num_sms: int, h_kv: int = 2, *, high_occ: bool = True) -> int:
-    """Choose optimal split count: 2 CTAs/SM for high-occupancy tk32/INT8, 1 CTA/SM for tk64."""
+def choose_mt8_gqa_splits(
+    ctx: int,
+    num_sms: int,
+    h_kv: int = 2,
+    *,
+    high_occ: bool = True,
+    m: int = 1,
+    mt: int = 8,
+    q_grid: bool = False,
+) -> int:
+    """Choose optimal split count: 2 CTAs/SM for high-occupancy tk32/INT8, 1 CTA/SM for tk64.
+
+    When parallel query-grid prefill is active (``q_grid=True`` and ``m > mt``),
+    scales ``n_splits`` down to avoid redundant partial workspace traffic while
+    keeping SMs saturated across causal triangular work.
+    """
+    q_tiles = (m + mt - 1) // mt if (q_grid and m > mt) else 1
+    if q_tiles > 1:
+        mult = 2 if high_occ else 1
+        target_blocks = max(num_sms * mult, 64)
+        base_blocks = max(1, h_kv * q_tiles)
+        sp = max(1, (target_blocks + base_blocks - 1) // base_blocks)
+        if ctx >= 4096 and sp < 4:
+            sp = min(4, max(1, ctx // 512))
+        elif ctx >= 1024 and sp < 2 and q_tiles <= 256:
+            sp = 2
+        return min(sp, 8, max(1, (ctx + 63) // 64))
     if ctx <= 1024:
         return min(max(8, (num_sms + h_kv - 1) // h_kv), max(1, (ctx + 63) // 64))
     mult = 2 if high_occ else 1
@@ -1023,10 +1118,11 @@ def mt8_butterfly_gqa_d256_cpu(
     out: torch.Tensor | None = None,
     workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     mt_override: int | None = None,
+    q_grid: bool = True,
     stream_ptr: int | None = None,
 ) -> torch.Tensor:
     """CPU reference for FP16/BF16 ``d=256`` Split-KV GQA."""
-    _ = (n_splits, workspace, stream_ptr)
+    _ = (n_splits, workspace, q_grid, stream_ptr)
     if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
         raise ValueError("Expected 3D tensors: q[M, H_q, 256], k/v[H_kv, ctx, 256]")
     if q.dtype not in (torch.float16, torch.bfloat16):
@@ -1070,6 +1166,7 @@ def mt8_butterfly_gqa_d256_cuda(
     out: torch.Tensor | None = None,
     workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     mt_override: int | None = None,
+    q_grid: bool = True,
     stream_ptr: int | None = None,
 ) -> torch.Tensor:
     """Launch true ``MT=8`` Butterfly Reduce-Scatter FP16/BF16 Split-KV GQA (``d=256``)."""
@@ -1100,8 +1197,12 @@ def mt8_butterfly_gqa_d256_cuda(
     if mt not in (1, 4, 8):
         raise ValueError(f"mt_override must be 1, 4, or 8; got {mt}")
     use_tk64 = (props.major >= 8) and (mt == 8)
+    q_grid_active = bool(q_grid) and (m > mt) and (m >= 32 or ctx <= 8192)
+    grid_z = min(65535, (m + mt - 1) // mt) if q_grid_active else 1
     if n_splits is None:
-        n_splits = choose_mt8_gqa_splits(ctx, props.multi_processor_count, h_kv, high_occ=(not use_tk64))
+        n_splits = choose_mt8_gqa_splits(
+            ctx, props.multi_processor_count, h_kv, high_occ=(not use_tk64), m=m, mt=mt, q_grid=(grid_z > 1)
+        )
     else:
         n_splits = max(1, int(n_splits))
     sc = (1.0 / math.sqrt(256.0)) if scale is None else float(scale)
@@ -1139,7 +1240,7 @@ def mt8_butterfly_gqa_d256_cuda(
         rt = _get_mt8_gqa_runtime(dev)
         rt.launch(
             kname,
-            (n_splits, h_kv, 1),
+            (n_splits, h_kv, grid_z),
             (256, 1, 1),
             [
                 ctypes.c_uint64(q_c.data_ptr()),
@@ -1178,6 +1279,32 @@ def mt8_butterfly_gqa_d256_cuda(
     return out
 
 
+def _prepare_kv_i8_strided(t: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Return ``(tensor, head_stride_i32)`` with zero copy when ``[S, 64]`` is contiguous and 16B-aligned."""
+    if (
+        int(t.stride(2)) == 1
+        and int(t.stride(1)) == 64
+        and int(t.stride(0)) >= 0
+        and (int(t.stride(0)) % 4) == 0
+        and (t.data_ptr() & 15) == 0
+    ):
+        return t, int(t.stride(0))
+    tc = t.contiguous()
+    if (tc.data_ptr() & 15) != 0:
+        tc = tc.clone()
+    return tc, int(tc.stride(0))
+
+
+def _prepare_kv_sc_strided(t: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Return ``(tensor, head_stride_f32)`` with zero copy when inner dim ``S`` is contiguous."""
+    if int(t.stride(1)) == 1 and int(t.stride(0)) >= 0 and (t.data_ptr() & 3) == 0:
+        return t, int(t.stride(0))
+    tc = t.contiguous()
+    if (tc.data_ptr() & 3) != 0:
+        tc = tc.clone()
+    return tc, int(tc.stride(0))
+
+
 def mt8_butterfly_gqa_d256_int8_cpu(
     q: torch.Tensor,
     k_i8: torch.Tensor,
@@ -1191,10 +1318,12 @@ def mt8_butterfly_gqa_d256_int8_cpu(
     out: torch.Tensor | None = None,
     workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     mt_override: int | None = None,
+    q_grid: bool = True,
+    kv_len: int | None = None,
     stream_ptr: int | None = None,
 ) -> torch.Tensor:
     """CPU reference for ``INT8-DP4A`` KV ``d=256`` Split-KV GQA (matching on-the-fly Q quant)."""
-    _ = (n_splits, workspace, stream_ptr)
+    _ = (n_splits, workspace, q_grid, stream_ptr)
     if q.ndim != 3 or q.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError(f"Expected 3D float16/bfloat16 q [M, H_q, 256], got {tuple(q.shape)} {q.dtype}")
     m, h_q, d = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
@@ -1202,13 +1331,19 @@ def mt8_butterfly_gqa_d256_int8_cpu(
         raise ValueError(f"Expected head_dim == 256, got {d}")
     if k_i8.ndim != 3 or k_i8.dtype != torch.int32 or int(k_i8.shape[2]) != 64:
         raise ValueError(f"Expected 3D int32 k_i8 [H_kv, S, 64], got {tuple(k_i8.shape)} {k_i8.dtype}")
-    h_kv, s = int(k_i8.shape[0]), int(k_i8.shape[1])
-    if v_i8.shape != (h_kv, s, 64) or v_i8.dtype != torch.int32:
-        raise ValueError(f"Expected int32 v_i8 {(h_kv, s, 64)}, got {tuple(v_i8.shape)} {v_i8.dtype}")
-    if k_sc.shape != (h_kv, s) or k_sc.dtype != torch.float32:
-        raise ValueError(f"Expected float32 k_sc {(h_kv, s)}, got {tuple(k_sc.shape)} {k_sc.dtype}")
-    if v_sc.shape != (h_kv, s) or v_sc.dtype != torch.float32:
-        raise ValueError(f"Expected float32 v_sc {(h_kv, s)}, got {tuple(v_sc.shape)} {v_sc.dtype}")
+    h_kv, s_cap = int(k_i8.shape[0]), int(k_i8.shape[1])
+    if v_i8.shape != (h_kv, s_cap, 64) or v_i8.dtype != torch.int32:
+        raise ValueError(f"Expected int32 v_i8 {(h_kv, s_cap, 64)}, got {tuple(v_i8.shape)} {v_i8.dtype}")
+    if k_sc.shape != (h_kv, s_cap) or k_sc.dtype != torch.float32:
+        raise ValueError(f"Expected float32 k_sc {(h_kv, s_cap)}, got {tuple(k_sc.shape)} {k_sc.dtype}")
+    if v_sc.shape != (h_kv, s_cap) or v_sc.dtype != torch.float32:
+        raise ValueError(f"Expected float32 v_sc {(h_kv, s_cap)}, got {tuple(v_sc.shape)} {v_sc.dtype}")
+    if kv_len is None:
+        s = s_cap
+    else:
+        s = int(kv_len)
+        if s < 0 or s > s_cap:
+            raise ValueError(f"kv_len={s} out of range [0, {s_cap}]")
     if h_kv <= 0 or h_q <= 0 or h_q % h_kv != 0 or (h_q // h_kv) > 8:
         raise ValueError(f"Expected H_q % H_kv == 0 and group_size <= 8, got H_q={h_q}, H_kv={h_kv}")
     if mt_override is not None and mt_override not in (1, 4, 8):
@@ -1229,8 +1364,8 @@ def mt8_butterfly_gqa_d256_int8_cpu(
     qinv = torch.where(qam > 0.0, 127.0 / qam.clamp_min(1e-38), torch.zeros_like(qam))
     q_deq = torch.round(qf_safe * qinv).clamp(-127, 127) * qsc
     q_deq = torch.where(row_nonfinite, torch.full_like(q_deq, float("nan")), q_deq)
-    k_deq = k_i8.contiguous().view(torch.int8).reshape(h_kv, s, 256).float() * k_sc.float().unsqueeze(-1)
-    v_deq = v_i8.contiguous().view(torch.int8).reshape(h_kv, s, 256).float() * v_sc.float().unsqueeze(-1)
+    k_deq = k_i8[:, :s, :].contiguous().view(torch.int8).reshape(h_kv, s, 256).float() * k_sc[:, :s].float().unsqueeze(-1)
+    v_deq = v_i8[:, :s, :].contiguous().view(torch.int8).reshape(h_kv, s, 256).float() * v_sc[:, :s].float().unsqueeze(-1)
     res = _gqa_fp32_reference(q_deq, k_deq, v_deq, causal=causal, scale=sc).to(q.dtype)
     if out is not None:
         out.copy_(res)
@@ -1238,7 +1373,7 @@ def mt8_butterfly_gqa_d256_int8_cpu(
     return res
 
 
-def mt8_butterfly_gqa_d256_int8_cuda(
+def _launch_mt8_gqa_i8_stage1(
     q: torch.Tensor,
     k_i8: torch.Tensor,
     k_sc: torch.Tensor,
@@ -1248,12 +1383,14 @@ def mt8_butterfly_gqa_d256_int8_cuda(
     causal: bool = True,
     n_splits: int | None = None,
     scale: float | None = None,
-    out: torch.Tensor | None = None,
     workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     mt_override: int | None = None,
+    q_grid: bool = True,
+    force_q_grid: bool = False,
+    kv_len: int | None = None,
     stream_ptr: int | None = None,
-) -> torch.Tensor:
-    """Launch ``INT8-DP4A`` KV Butterfly Reduce-Scatter Split-KV GQA (``d=256``)."""
+    out: torch.Tensor | None = None,
+) -> tuple[torch.device, int, int, int, int, int, int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     ws_tensors = tuple(workspace) if workspace is not None else ()
     dev = assert_same_cuda_device(q, k_i8, k_sc, v_i8, v_sc, out, *ws_tensors)
     if q.ndim != 3 or q.dtype not in (torch.float16, torch.bfloat16):
@@ -1263,64 +1400,70 @@ def mt8_butterfly_gqa_d256_int8_cuda(
         raise ValueError(f"Expected head_dim == 256, got {d}")
     if k_i8.ndim != 3 or k_i8.dtype != torch.int32 or int(k_i8.shape[2]) != 64:
         raise ValueError(f"Expected 3D int32 k_i8 [H_kv, S, 64], got {tuple(k_i8.shape)} {k_i8.dtype}")
-    h_kv, ctx = int(k_i8.shape[0]), int(k_i8.shape[1])
-    if v_i8.shape != (h_kv, ctx, 64) or v_i8.dtype != torch.int32:
-        raise ValueError(f"Expected int32 v_i8 {(h_kv, ctx, 64)}, got {tuple(v_i8.shape)} {v_i8.dtype}")
-    if k_sc.shape != (h_kv, ctx) or k_sc.dtype != torch.float32:
-        raise ValueError(f"Expected float32 k_sc {(h_kv, ctx)}, got {tuple(k_sc.shape)} {k_sc.dtype}")
-    if v_sc.shape != (h_kv, ctx) or v_sc.dtype != torch.float32:
-        raise ValueError(f"Expected float32 v_sc {(h_kv, ctx)}, got {tuple(v_sc.shape)} {v_sc.dtype}")
+    h_kv, s_cap = int(k_i8.shape[0]), int(k_i8.shape[1])
+    if v_i8.shape != (h_kv, s_cap, 64) or v_i8.dtype != torch.int32:
+        raise ValueError(f"Expected int32 v_i8 {(h_kv, s_cap, 64)}, got {tuple(v_i8.shape)} {v_i8.dtype}")
+    if k_sc.shape != (h_kv, s_cap) or k_sc.dtype != torch.float32:
+        raise ValueError(f"Expected float32 k_sc {(h_kv, s_cap)}, got {tuple(k_sc.shape)} {k_sc.dtype}")
+    if v_sc.shape != (h_kv, s_cap) or v_sc.dtype != torch.float32:
+        raise ValueError(f"Expected float32 v_sc {(h_kv, s_cap)}, got {tuple(v_sc.shape)} {v_sc.dtype}")
+    if kv_len is None:
+        ctx = s_cap
+    else:
+        ctx = int(kv_len)
+        if ctx < 0 or ctx > s_cap:
+            raise ValueError(f"kv_len={ctx} out of range [0, {s_cap}]")
     if h_kv <= 0 or h_q <= 0 or h_q % h_kv != 0 or (h_q // h_kv) > 8:
         raise ValueError(f"Expected H_q % H_kv == 0 and group_size <= 8, got H_q={h_q}, H_kv={h_kv}")
     if out is not None and (out.shape != (m, h_q, 256) or out.dtype != q.dtype or not out.is_contiguous()):
         raise ValueError(f"out must be contiguous {q.dtype} {(m, h_q, 256)}, got {tuple(out.shape)} {out.dtype}")
 
     props = torch.cuda.get_device_properties(dev)
+    mt = mt_override if mt_override is not None else (1 if m == 1 else (4 if m <= 4 else 8))
+    if mt not in (1, 4, 8):
+        raise ValueError(f"mt_override must be 1, 4, or 8; got {mt}")
+    q_grid_active = (m > mt) if force_q_grid else (bool(q_grid) and (m > mt) and (m >= 32 or ctx <= 8192))
+    grid_z = min(65535, (m + mt - 1) // mt) if q_grid_active else 1
+
     if n_splits is None:
-        n_splits = choose_mt8_gqa_splits(ctx, props.multi_processor_count, h_kv)
+        n_splits = choose_mt8_gqa_splits(
+            ctx, props.multi_processor_count, h_kv, high_occ=(mt != 8), m=m, mt=mt, q_grid=(grid_z > 1)
+        )
     else:
         n_splits = max(1, int(n_splits))
     sc = (1.0 / math.sqrt(256.0)) if scale is None else float(scale)
 
-    mt = mt_override if mt_override is not None else (1 if m == 1 else (4 if m <= 4 else 8))
-    if mt not in (1, 4, 8):
-        raise ValueError(f"mt_override must be 1, 4, or 8; got {mt}")
-
     if workspace is not None:
         part_o, part_m, part_l = _validate_gqa_workspace(workspace, m, h_q, n_splits)
+    else:
+        part_o = part_m = part_l = None
 
     with _cuda_stream_scope(dev, stream_ptr, q, k_i8, k_sc, v_i8, v_sc, out, *ws_tensors) as eff_stream:
-        if out is None:
-            out = torch.empty((m, h_q, 256), dtype=q.dtype, device=dev)
-        if m == 0 or ctx == 0:
-            out.zero_()
-            return out
-
-        q_c = q.contiguous()
-        ki_c = k_i8.contiguous()
-        ks_c = k_sc.contiguous()
-        vi_c = v_i8.contiguous()
-        vs_c = v_sc.contiguous()
-        if (q_c.data_ptr() & 15) != 0:
-            q_c = q_c.clone()
-        if (ki_c.data_ptr() & 15) != 0:
-            ki_c = ki_c.clone()
-        if (vi_c.data_ptr() & 15) != 0:
-            vi_c = vi_c.clone()
-
-        if workspace is None:
+        if part_o is None or part_m is None or part_l is None:
             part_o = torch.empty((m, h_q, n_splits, 256), dtype=torch.float32, device=dev)
             part_m = torch.empty((m, h_q, n_splits), dtype=torch.float32, device=dev)
             part_l = torch.empty((m, h_q, n_splits), dtype=torch.float32, device=dev)
+        if m == 0 or ctx == 0:
+            part_o.zero_()
+            part_m.fill_(float("-inf"))
+            part_l.zero_()
+            return dev, m, h_q, h_kv, ctx, n_splits, eff_stream, (part_o, part_m, part_l)
+
+        q_c = q.contiguous()
+        if (q_c.data_ptr() & 15) != 0:
+            q_c = q_c.clone()
+        ki_c, k_h_stride = _prepare_kv_i8_strided(k_i8)
+        ks_c, ks_h_stride = _prepare_kv_sc_strided(k_sc)
+        vi_c, v_h_stride = _prepare_kv_i8_strided(v_i8)
+        vs_c, vs_h_stride = _prepare_kv_sc_strided(v_sc)
 
         suf = "bf16" if q_c.dtype == torch.bfloat16 else "f16"
-        io_mode = 1 if q_c.dtype == torch.bfloat16 else 0
         kname = f"ck_mt8_gqa_i8_mt{mt}_{suf}"
 
         rt = _get_mt8_gqa_runtime(dev)
         rt.launch(
             kname,
-            (n_splits, h_kv, 1),
+            (n_splits, h_kv, grid_z),
             (256, 1, 1),
             [
                 ctypes.c_uint64(q_c.data_ptr()),
@@ -1338,9 +1481,97 @@ def mt8_butterfly_gqa_d256_int8_cuda(
                 ctypes.c_int32(n_splits),
                 ctypes.c_int32(1 if causal else 0),
                 ctypes.c_float(sc),
+                ctypes.c_int64(k_h_stride),
+                ctypes.c_int64(ks_h_stride),
+                ctypes.c_int64(v_h_stride),
+                ctypes.c_int64(vs_h_stride),
             ],
             stream_ptr=eff_stream,
         )
+    return dev, m, h_q, h_kv, ctx, n_splits, eff_stream, (part_o, part_m, part_l)
+
+
+def mt8_butterfly_gqa_d256_int8_stage1_cuda(
+    q: torch.Tensor,
+    k_i8: torch.Tensor,
+    k_sc: torch.Tensor,
+    v_i8: torch.Tensor,
+    v_sc: torch.Tensor,
+    *,
+    causal: bool = True,
+    n_splits: int | None = None,
+    scale: float | None = None,
+    workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    mt_override: int | None = None,
+    q_grid: bool = True,
+    kv_len: int | None = None,
+    stream_ptr: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run Stage-1 ``INT8-DP4A`` split-KV GQA and return ``(part_o, part_m, part_l)`` partials.
+
+    Supports optional ``kv_len`` and non-contiguous ``[H_kv, S_cap, 64]`` slabs with zero tail
+    copies. Composes directly with :func:`gqa_d256_sink_merge_bf16_cuda`.
+    """
+    _, _, _, _, _, _, _, partials = _launch_mt8_gqa_i8_stage1(
+        q,
+        k_i8,
+        k_sc,
+        v_i8,
+        v_sc,
+        causal=causal,
+        n_splits=n_splits,
+        scale=scale,
+        workspace=workspace,
+        mt_override=mt_override,
+        q_grid=q_grid,
+        kv_len=kv_len,
+        stream_ptr=stream_ptr,
+    )
+    return partials
+
+
+def mt8_butterfly_gqa_d256_int8_cuda(
+    q: torch.Tensor,
+    k_i8: torch.Tensor,
+    k_sc: torch.Tensor,
+    v_i8: torch.Tensor,
+    v_sc: torch.Tensor,
+    *,
+    causal: bool = True,
+    n_splits: int | None = None,
+    scale: float | None = None,
+    out: torch.Tensor | None = None,
+    workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    mt_override: int | None = None,
+    q_grid: bool = True,
+    kv_len: int | None = None,
+    stream_ptr: int | None = None,
+) -> torch.Tensor:
+    """Launch ``INT8-DP4A`` KV Butterfly Reduce-Scatter Split-KV GQA (``d=256``)."""
+    dev, m, h_q, _, ctx, eff_splits, eff_stream, (part_o, part_m, part_l) = _launch_mt8_gqa_i8_stage1(
+        q,
+        k_i8,
+        k_sc,
+        v_i8,
+        v_sc,
+        causal=causal,
+        n_splits=n_splits,
+        scale=scale,
+        workspace=workspace,
+        mt_override=mt_override,
+        q_grid=q_grid,
+        kv_len=kv_len,
+        stream_ptr=stream_ptr,
+        out=out,
+    )
+    with _cuda_stream_scope(dev, eff_stream, part_o, part_m, part_l, out) as launch_stream:
+        if out is None:
+            out = torch.empty((m, h_q, 256), dtype=q.dtype, device=dev)
+        if m == 0 or ctx == 0:
+            out.zero_()
+            return out
+        io_mode = 1 if q.dtype == torch.bfloat16 else 0
+        rt = _get_mt8_gqa_runtime(dev)
         rt.launch(
             "ck_mt8_gqa_d256_s2_merge",
             (m * h_q, 1, 1),
@@ -1352,10 +1583,150 @@ def mt8_butterfly_gqa_d256_int8_cuda(
                 ctypes.c_uint64(out.data_ptr()),
                 ctypes.c_int32(m),
                 ctypes.c_int32(h_q),
-                ctypes.c_int32(n_splits),
+                ctypes.c_int32(eff_splits),
                 ctypes.c_int32(io_mode),
             ],
-            stream_ptr=eff_stream,
+            stream_ptr=launch_stream,
+        )
+    return out
+
+
+def qsa_gqa_d256_i8_prefill_stage1_cuda(
+    q: torch.Tensor,
+    k_i8: torch.Tensor,
+    k_sc: torch.Tensor,
+    v_i8: torch.Tensor,
+    v_sc: torch.Tensor,
+    *,
+    causal: bool = True,
+    n_splits: int | None = None,
+    scale: float | None = None,
+    workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    mt_override: int | None = None,
+    kv_len: int | None = None,
+    stream_ptr: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run Stage-1-only parallel query-grid ``INT8-DP4A`` GQA prefill returning ``(part_o, part_m, part_l)``.
+
+    Skips the final Stage-2 merge so sink-prefix prefill callers can feed partials directly
+    into :func:`gqa_d256_sink_merge_bf16_cuda`. Supports strided KV slabs via ``kv_len``.
+    """
+    _, _, _, _, _, _, _, partials = _launch_mt8_gqa_i8_stage1(
+        q,
+        k_i8,
+        k_sc,
+        v_i8,
+        v_sc,
+        causal=causal,
+        n_splits=n_splits,
+        scale=scale,
+        workspace=workspace,
+        mt_override=mt_override,
+        q_grid=True,
+        force_q_grid=True,
+        kv_len=kv_len,
+        stream_ptr=stream_ptr,
+    )
+    return partials
+
+
+def qsa_gqa_d256_i8_prefill_cpu(
+    q: torch.Tensor,
+    k_i8: torch.Tensor,
+    k_sc: torch.Tensor,
+    v_i8: torch.Tensor,
+    v_sc: torch.Tensor,
+    *,
+    causal: bool = True,
+    n_splits: int | None = None,
+    scale: float | None = None,
+    out: torch.Tensor | None = None,
+    workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    mt_override: int | None = None,
+    kv_len: int | None = None,
+    stream_ptr: int | None = None,
+) -> torch.Tensor:
+    """CPU reference for parallel query-grid ``INT8-DP4A`` GQA prefill (``d=256``)."""
+    return mt8_butterfly_gqa_d256_int8_cpu(
+        q,
+        k_i8,
+        k_sc,
+        v_i8,
+        v_sc,
+        causal=causal,
+        n_splits=n_splits,
+        scale=scale,
+        out=out,
+        workspace=workspace,
+        mt_override=mt_override,
+        q_grid=True,
+        kv_len=kv_len,
+        stream_ptr=stream_ptr,
+    )
+
+
+def qsa_gqa_d256_i8_prefill_cuda(
+    q: torch.Tensor,
+    k_i8: torch.Tensor,
+    k_sc: torch.Tensor,
+    v_i8: torch.Tensor,
+    v_sc: torch.Tensor,
+    *,
+    causal: bool = True,
+    n_splits: int | None = None,
+    scale: float | None = None,
+    out: torch.Tensor | None = None,
+    workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    mt_override: int | None = None,
+    kv_len: int | None = None,
+    stream_ptr: int | None = None,
+) -> torch.Tensor:
+    """Launch parallel query-grid ``INT8-DP4A`` GQA prefill (``d=256``).
+
+    Partitions query tiles across ``blockIdx.z`` with causal early-exit, empty-split
+    handling, zero-copy strided KV slab reading via ``kv_len``, and ``-inf`` partition
+    initialization (``0 B`` spills).
+    """
+    dev, m, h_q, _, ctx, eff_splits, eff_stream, (part_o, part_m, part_l) = _launch_mt8_gqa_i8_stage1(
+        q,
+        k_i8,
+        k_sc,
+        v_i8,
+        v_sc,
+        causal=causal,
+        n_splits=n_splits,
+        scale=scale,
+        workspace=workspace,
+        mt_override=mt_override,
+        q_grid=True,
+        force_q_grid=True,
+        kv_len=kv_len,
+        stream_ptr=stream_ptr,
+        out=out,
+    )
+    with _cuda_stream_scope(dev, eff_stream, part_o, part_m, part_l, out) as launch_stream:
+        if out is None:
+            out = torch.empty((m, h_q, 256), dtype=q.dtype, device=dev)
+        if m == 0 or ctx == 0:
+            out.zero_()
+            return out
+        io_mode = 1 if q.dtype == torch.bfloat16 else 0
+        rt = _get_mt8_gqa_runtime(dev)
+        rt.launch(
+            "ck_mt8_gqa_d256_s2_merge",
+            (m * h_q, 1, 1),
+            (256, 1, 1),
+            [
+                ctypes.c_uint64(part_o.data_ptr()),
+                ctypes.c_uint64(part_m.data_ptr()),
+                ctypes.c_uint64(part_l.data_ptr()),
+                ctypes.c_uint64(out.data_ptr()),
+                ctypes.c_int32(m),
+                ctypes.c_int32(h_q),
+                ctypes.c_int32(eff_splits),
+                ctypes.c_int32(io_mode),
+            ],
+            stream_ptr=launch_stream,
         )
     return out
 
@@ -1394,6 +1765,26 @@ register_nvrtc_op(
     cpu_constraints=FunctionConstraints(params=_GQA_INT8_PARAMS, default_devices={"cpu"}),
 )
 
+register_nvrtc_op(
+    "qsa_gqa_d256_i8_prefill",
+    cuda_fn=qsa_gqa_d256_i8_prefill_cuda,
+    cpu_fn=qsa_gqa_d256_i8_prefill_cpu,
+    cuda_constraints=FunctionConstraints(params=_GQA_INT8_PARAMS, default_devices={"cuda"}),
+    cpu_constraints=FunctionConstraints(params=_GQA_INT8_PARAMS, default_devices={"cpu"}),
+)
+
+register_nvrtc_op(
+    "qsa_gqa_d256_i8_prefill_stage1",
+    cuda_fn=qsa_gqa_d256_i8_prefill_stage1_cuda,
+    cuda_constraints=FunctionConstraints(params=_GQA_INT8_PARAMS, default_devices={"cuda"}),
+)
+
+register_nvrtc_op(
+    "mt8_butterfly_gqa_d256_int8_stage1",
+    cuda_fn=mt8_butterfly_gqa_d256_int8_stage1_cuda,
+    cuda_constraints=FunctionConstraints(params=_GQA_INT8_PARAMS, default_devices={"cuda"}),
+)
+
 __all__ = [
     "MT8_BUTTERFLY_GQA_KERNELS",
     "MT8_BUTTERFLY_GQA_SRC",
@@ -1403,5 +1794,9 @@ __all__ = [
     "mt8_butterfly_gqa_d256_cuda",
     "mt8_butterfly_gqa_d256_int8_cpu",
     "mt8_butterfly_gqa_d256_int8_cuda",
+    "mt8_butterfly_gqa_d256_int8_stage1_cuda",
+    "qsa_gqa_d256_i8_prefill_cpu",
+    "qsa_gqa_d256_i8_prefill_cuda",
+    "qsa_gqa_d256_i8_prefill_stage1_cuda",
     "quantize_kv_per_token_i8",
 ]
