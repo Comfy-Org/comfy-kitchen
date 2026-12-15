@@ -11,6 +11,11 @@ CUDA-Graph capture safe):
   (``0 <= S_sink <= 32``) and merges it with split-KV GQA partial outputs
   ``(part_o, part_m, part_l)`` via exact FP32 online log-sum-exp in a single
   kernel launch.
+- **Graph-Safe INT8 Sink-5 KV Append Step** (``qwen4_kv_append_int8_sink5_step``):
+  Single-launch device-indexed KV append writing BF16/FP16 directly into the
+  sink prefix for ``pos < sink_len`` or quantizing per-(head, token) symmetric
+  INT8 (butterfly packed ``int32`` + FP32 scale) into the tail buffer for
+  ``pos >= sink_len`` with zero host sync.
 """
 from __future__ import annotations
 
@@ -167,9 +172,145 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_gqa_d256_sink_merge_bf16
     const float res = (l_glob > 0.0f) ? (o_glob / l_glob) : 0.0f;
     Out[q_base + d] = (io_mode == 0) ? ck_sink_f32_to_f16(res) : ck_sink_f32_to_bf16(res);
 }
+
+// =========================================================================
+// Graph-Safe INT8 Sink-5 KV Append Step (Zero Host Sync, 0 B Spills)
+// Grid = (2 * H_kv, 1, 1), Block = (256, 1, 1).
+// blockIdx.x < H_kv handles K; blockIdx.x >= H_kv handles V.
+// =========================================================================
+extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_kv_append_int8_sink5_step(
+    const uint16_t* __restrict__ Xk,       // [H_kv, D] BF16/FP16
+    const uint16_t* __restrict__ Xv,       // [H_kv, D] BF16/FP16
+    uint16_t*       __restrict__ K_sink,   // [H_kv, sink_len, D] BF16/FP16
+    uint16_t*       __restrict__ V_sink,   // [H_kv, sink_len, D] BF16/FP16
+    int32_t*        __restrict__ K_i8,     // [H_kv, tail_cap, D/4] int32
+    float*          __restrict__ K_sc,     // [H_kv, tail_cap] fp32
+    int32_t*        __restrict__ V_i8,     // [H_kv, tail_cap, D/4] int32
+    float*          __restrict__ V_sc,     // [H_kv, tail_cap] fp32
+    const void*     __restrict__ Kv_pos,   // [1] int64 or int32 on device
+    int H_kv, int D, int sink_len, int tail_cap,
+    int io_mode, int clamp_finite, int kv_pos_is_i64
+) {
+    const int blk = (int)blockIdx.x;
+    const int is_v = (blk >= H_kv) ? 1 : 0;
+    const int h = is_v ? (blk - H_kv) : blk;
+    if (h >= H_kv) return;
+
+    const int64_t pos = kv_pos_is_i64
+        ? reinterpret_cast<const int64_t*>(Kv_pos)[0]
+        : (int64_t)reinterpret_cast<const int32_t*>(Kv_pos)[0];
+    if (pos < 0) return;
+
+    const int tid = (int)threadIdx.x;
+    const uint16_t* src = (is_v ? Xv : Xk) + (int64_t)h * D;
+
+    if (pos < (int64_t)sink_len) {
+        uint16_t* dst = (is_v ? V_sink : K_sink) + ((int64_t)h * sink_len + pos) * D;
+        for (int d = tid; d < D; d += 256) {
+            dst[d] = __ldg(src + d);
+        }
+        return;
+    }
+
+    const int64_t tail_pos = pos - (int64_t)sink_len;
+    if (tail_pos >= (int64_t)tail_cap) return;
+
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float sm_max[8];
+
+    float local_max = 0.0f;
+    float cached_v = 0.0f;
+    if (D == 256) {
+        const uint16_t raw = __ldg(src + tid);
+        float v = (io_mode == 0) ? ck_sink_f16_to_f32(raw) : ck_sink_bf16_to_f32(raw);
+        if (clamp_finite) {
+            if (isnan(v)) {
+                v = 0.0f;
+            } else {
+                v = fmaxf(-65504.0f, fminf(65504.0f, v));
+            }
+        }
+        cached_v = v;
+        local_max = fabsf(v);
+    } else {
+        for (int d = tid; d < D; d += 256) {
+            const uint16_t raw = __ldg(src + d);
+            float v = (io_mode == 0) ? ck_sink_f16_to_f32(raw) : ck_sink_bf16_to_f32(raw);
+            if (clamp_finite) {
+                if (isnan(v)) {
+                    v = 0.0f;
+                } else {
+                    v = fmaxf(-65504.0f, fminf(65504.0f, v));
+                }
+            }
+            const float av = fabsf(v);
+            if (av > local_max) local_max = av;
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, local_max, off);
+        if (ov > local_max) local_max = ov;
+    }
+    if (lane == 0) sm_max[wid] = local_max;
+    __syncthreads();
+
+    float amax = sm_max[0];
+    #pragma unroll
+    for (int w = 1; w < 8; ++w) {
+        if (sm_max[w] > amax) amax = sm_max[w];
+    }
+    const float sc = amax * (1.0f / 127.0f);
+    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+
+    int32_t* dst_i8 = (is_v ? V_i8 : K_i8) + ((int64_t)h * tail_cap + tail_pos) * (D >> 2);
+    float* dst_sc = (is_v ? V_sc : K_sc) + (int64_t)h * tail_cap + tail_pos;
+    if (tid == 0) {
+        dst_sc[0] = sc;
+    }
+
+    if (D == 256) {
+        const int q0 = __float2int_rn(fmaxf(-127.0f, fminf(127.0f, cached_v * inv_sc))) & 0xFF;
+        const int q1 = __shfl_down_sync(0xFFFFFFFFu, q0, 1);
+        const int q2 = __shfl_down_sync(0xFFFFFFFFu, q0, 2);
+        const int q3 = __shfl_down_sync(0xFFFFFFFFu, q0, 3);
+        if ((lane & 3) == 0) {
+            dst_i8[tid >> 2] = (int32_t)(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+        }
+        return;
+    }
+
+    for (int base = 0; base < D; base += 256) {
+        const int d = base + tid;
+        int q0 = 0;
+        if (d < D) {
+            const uint16_t raw = __ldg(src + d);
+            float v = (io_mode == 0) ? ck_sink_f16_to_f32(raw) : ck_sink_bf16_to_f32(raw);
+            if (clamp_finite) {
+                if (isnan(v)) {
+                    v = 0.0f;
+                } else {
+                    v = fmaxf(-65504.0f, fminf(65504.0f, v));
+                }
+            }
+            q0 = __float2int_rn(fmaxf(-127.0f, fminf(127.0f, v * inv_sc))) & 0xFF;
+        }
+        const int q1 = __shfl_down_sync(0xFFFFFFFFu, q0, 1);
+        const int q2 = __shfl_down_sync(0xFFFFFFFFu, q0, 2);
+        const int q3 = __shfl_down_sync(0xFFFFFFFFu, q0, 3);
+        if ((lane & 3) == 0 && d < D) {
+            dst_i8[d >> 2] = (int32_t)(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+        }
+    }
+}
 """
 
-GQA_SINK_MERGE_KERNELS = ("ck_gqa_d256_sink_merge_bf16",)
+GQA_SINK_MERGE_KERNELS = (
+    "ck_gqa_d256_sink_merge_bf16",
+    "ck_qwen4_kv_append_int8_sink5_step",
+)
 
 
 def _get_gqa_sink_merge_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
@@ -400,6 +541,185 @@ def gqa_d256_sink_merge_bf16_cuda(
     return out
 
 
+def _validate_kv_append_int8_sink5_inputs(
+    xk: torch.Tensor,
+    xv: torch.Tensor,
+    k_sink: torch.Tensor,
+    v_sink: torch.Tensor,
+    k_i8: torch.Tensor,
+    k_sc: torch.Tensor,
+    v_i8: torch.Tensor,
+    v_sc: torch.Tensor,
+    kv_pos: torch.Tensor,
+) -> tuple[int, int, int, int]:
+    if xk.dtype not in (torch.bfloat16, torch.float16) or xv.dtype != xk.dtype:
+        raise ValueError(f"xk and xv must be matching bfloat16/float16, got {xk.dtype}, {xv.dtype}")
+    if xk.ndim == 4:
+        if int(xk.shape[0]) != 1 or int(xk.shape[2]) != 1:
+            raise ValueError(f"4D xk must have shape [1, H_kv, 1, D], got {tuple(xk.shape)}")
+        h_kv, d = int(xk.shape[1]), int(xk.shape[3])
+    elif xk.ndim == 2:
+        h_kv, d = int(xk.shape[0]), int(xk.shape[1])
+    else:
+        raise ValueError(f"xk must be [1, H_kv, 1, D] or [H_kv, D], got {tuple(xk.shape)}")
+    if tuple(xv.shape) != tuple(xk.shape):
+        raise ValueError(f"xv shape {tuple(xv.shape)} must match xk shape {tuple(xk.shape)}")
+    if h_kv <= 0 or d <= 0 or (d % 4) != 0:
+        raise ValueError(f"Expected H_kv > 0 and D positive multiple of 4, got H_kv={h_kv}, D={d}")
+
+    def _unpack_sink(t: torch.Tensor, name: str) -> int:
+        if t.dtype != xk.dtype or not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous {xk.dtype}, got {t.dtype} contiguous={t.is_contiguous()}")
+        if t.ndim == 4 and int(t.shape[0]) == 1 and int(t.shape[1]) == h_kv and int(t.shape[3]) == d:
+            return int(t.shape[2])
+        if t.ndim == 3 and int(t.shape[0]) == h_kv and int(t.shape[2]) == d:
+            return int(t.shape[1])
+        raise ValueError(
+            f"{name} must be [{h_kv}, sink_len, {d}] or [1, {h_kv}, sink_len, {d}], got {tuple(t.shape)}"
+        )
+
+    sink_len = _unpack_sink(k_sink, "k_sink")
+    if _unpack_sink(v_sink, "v_sink") != sink_len:
+        raise ValueError(f"v_sink shape {tuple(v_sink.shape)} must match k_sink sink_len={sink_len}")
+
+    def _unpack_i8(t: torch.Tensor, name: str) -> int:
+        if t.dtype != torch.int32 or not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous int32, got {t.dtype} contiguous={t.is_contiguous()}")
+        if t.ndim == 4 and int(t.shape[0]) == 1 and int(t.shape[1]) == h_kv and int(t.shape[3]) == (d // 4):
+            return int(t.shape[2])
+        if t.ndim == 3 and int(t.shape[0]) == h_kv and int(t.shape[2]) == (d // 4):
+            return int(t.shape[1])
+        raise ValueError(
+            f"{name} must be [{h_kv}, tail_cap, {d // 4}] or [1, {h_kv}, tail_cap, {d // 4}], got {tuple(t.shape)}"
+        )
+
+    def _unpack_sc(t: torch.Tensor, name: str) -> int:
+        if t.dtype != torch.float32 or not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous float32, got {t.dtype} contiguous={t.is_contiguous()}")
+        if t.ndim == 3 and int(t.shape[0]) == 1 and int(t.shape[1]) == h_kv:
+            return int(t.shape[2])
+        if t.ndim == 2 and int(t.shape[0]) == h_kv:
+            return int(t.shape[1])
+        raise ValueError(
+            f"{name} must be [{h_kv}, tail_cap] or [1, {h_kv}, tail_cap], got {tuple(t.shape)}"
+        )
+
+    tail_cap = _unpack_i8(k_i8, "k_i8")
+    if (
+        _unpack_i8(v_i8, "v_i8") != tail_cap
+        or _unpack_sc(k_sc, "k_sc") != tail_cap
+        or _unpack_sc(v_sc, "v_sc") != tail_cap
+    ):
+        raise ValueError(f"k_i8, v_i8, k_sc, v_sc must all share tail_cap={tail_cap}")
+
+    if kv_pos.numel() != 1 or kv_pos.dtype not in (torch.int64, torch.int32):
+        raise ValueError(f"kv_pos must be 1-element int64/int32, got {tuple(kv_pos.shape)} {kv_pos.dtype}")
+    return h_kv, d, sink_len, tail_cap
+
+
+def qwen4_kv_append_int8_sink5_step_cpu(
+    xk: torch.Tensor,
+    xv: torch.Tensor,
+    k_sink: torch.Tensor,
+    v_sink: torch.Tensor,
+    k_i8: torch.Tensor,
+    k_sc: torch.Tensor,
+    v_i8: torch.Tensor,
+    v_sc: torch.Tensor,
+    kv_pos: torch.Tensor,
+    *,
+    clamp_finite: bool = True,
+    stream_ptr: int | None = None,
+) -> None:
+    """CPU reference for graph-safe single-step int8_sink5 KV append."""
+    del stream_ptr
+    h_kv, d, sink_len, tail_cap = _validate_kv_append_int8_sink5_inputs(
+        xk, xv, k_sink, v_sink, k_i8, k_sc, v_i8, v_sc, kv_pos
+    )
+    pos = int(kv_pos.reshape(-1)[0].item())
+    if pos < 0:
+        return
+
+    xk_2 = xk.reshape(h_kv, d)
+    xv_2 = xv.reshape(h_kv, d)
+    if pos < sink_len:
+        k_sink.reshape(h_kv, sink_len, d)[:, pos, :] = xk_2
+        v_sink.reshape(h_kv, sink_len, d)[:, pos, :] = xv_2
+        return
+
+    tail_pos = pos - sink_len
+    if tail_pos >= tail_cap:
+        return
+
+    def _quant(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        vf = t.float()
+        if clamp_finite:
+            vf = torch.nan_to_num(vf, nan=0.0, posinf=65504.0, neginf=-65504.0).clamp(-65504.0, 65504.0)
+        am = vf.abs().amax(dim=-1)
+        sc = am * (1.0 / 127.0)
+        inv = torch.where(sc > 0.0, 1.0 / sc, torch.zeros_like(sc))
+        q = torch.round((vf * inv.unsqueeze(-1)).clamp(-127.0, 127.0)).to(torch.int8)
+        return q.contiguous().view(torch.int32), sc.contiguous()
+
+    kq, ksc_v = _quant(xk_2)
+    vq, vsc_v = _quant(xv_2)
+    k_i8.reshape(h_kv, tail_cap, d // 4)[:, tail_pos, :] = kq
+    k_sc.reshape(h_kv, tail_cap)[:, tail_pos] = ksc_v
+    v_i8.reshape(h_kv, tail_cap, d // 4)[:, tail_pos, :] = vq
+    v_sc.reshape(h_kv, tail_cap)[:, tail_pos] = vsc_v
+
+
+def qwen4_kv_append_int8_sink5_step_cuda(
+    xk: torch.Tensor,
+    xv: torch.Tensor,
+    k_sink: torch.Tensor,
+    v_sink: torch.Tensor,
+    k_i8: torch.Tensor,
+    k_sc: torch.Tensor,
+    v_i8: torch.Tensor,
+    v_sc: torch.Tensor,
+    kv_pos: torch.Tensor,
+    *,
+    clamp_finite: bool = True,
+    stream_ptr: int | None = None,
+) -> None:
+    """Single-launch graph-safe int8_sink5 KV append step (CUDA NVRTC, ``0 B`` spills)."""
+    dev = assert_same_cuda_device(xk, xv, k_sink, v_sink, k_i8, k_sc, v_i8, v_sc, kv_pos)
+    h_kv, d, sink_len, tail_cap = _validate_kv_append_int8_sink5_inputs(
+        xk, xv, k_sink, v_sink, k_i8, k_sc, v_i8, v_sc, kv_pos
+    )
+    with _cuda_stream_scope(dev, stream_ptr, xk, xv, k_sink, v_sink, k_i8, k_sc, v_i8, v_sc, kv_pos) as eff_stream:
+        xk_c = xk.reshape(h_kv, d).contiguous()
+        xv_c = xv.reshape(h_kv, d).contiguous()
+        pos_c = kv_pos.reshape(1).contiguous()
+        io_mode = 1 if xk_c.dtype == torch.bfloat16 else 0
+        rt = _get_gqa_sink_merge_runtime(dev)
+        rt.launch(
+            "ck_qwen4_kv_append_int8_sink5_step",
+            (2 * h_kv, 1, 1),
+            (256, 1, 1),
+            [
+                ctypes.c_uint64(xk_c.data_ptr()),
+                ctypes.c_uint64(xv_c.data_ptr()),
+                ctypes.c_uint64(k_sink.data_ptr()),
+                ctypes.c_uint64(v_sink.data_ptr()),
+                ctypes.c_uint64(k_i8.data_ptr()),
+                ctypes.c_uint64(k_sc.data_ptr()),
+                ctypes.c_uint64(v_i8.data_ptr()),
+                ctypes.c_uint64(v_sc.data_ptr()),
+                ctypes.c_uint64(pos_c.data_ptr()),
+                ctypes.c_int32(h_kv),
+                ctypes.c_int32(d),
+                ctypes.c_int32(sink_len),
+                ctypes.c_int32(tail_cap),
+                ctypes.c_int32(io_mode),
+                ctypes.c_int32(1 if clamp_finite else 0),
+                ctypes.c_int32(1 if pos_c.dtype == torch.int64 else 0),
+            ],
+            stream_ptr=eff_stream,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Backend Registration (nvrtc_cuda + nvrtc_cpu)
 # ---------------------------------------------------------------------------
@@ -418,10 +738,32 @@ register_nvrtc_op(
     cpu_constraints=FunctionConstraints(params=_SINK_MERGE_PARAMS, default_devices={"cpu"}),
 )
 
+_KV_APPEND_SINK5_PARAMS = {
+    "xk": ParamConstraint(dtypes=frozenset({torch.float16, torch.bfloat16}), shape_rules=()),
+    "xv": ParamConstraint(dtypes=frozenset({torch.float16, torch.bfloat16}), shape_rules=()),
+    "k_sink": ParamConstraint(dtypes=frozenset({torch.float16, torch.bfloat16}), shape_rules=()),
+    "v_sink": ParamConstraint(dtypes=frozenset({torch.float16, torch.bfloat16}), shape_rules=()),
+    "k_i8": ParamConstraint(dtypes=frozenset({torch.int32}), shape_rules=()),
+    "k_sc": ParamConstraint(dtypes=frozenset({torch.float32}), shape_rules=()),
+    "v_i8": ParamConstraint(dtypes=frozenset({torch.int32}), shape_rules=()),
+    "v_sc": ParamConstraint(dtypes=frozenset({torch.float32}), shape_rules=()),
+    "kv_pos": ParamConstraint(dtypes=frozenset({torch.int32, torch.int64}), shape_rules=()),
+}
+
+register_nvrtc_op(
+    "qwen4_kv_append_int8_sink5_step",
+    cuda_fn=qwen4_kv_append_int8_sink5_step_cuda,
+    cpu_fn=qwen4_kv_append_int8_sink5_step_cpu,
+    cuda_constraints=FunctionConstraints(params=_KV_APPEND_SINK5_PARAMS, default_devices={"cuda"}),
+    cpu_constraints=FunctionConstraints(params=_KV_APPEND_SINK5_PARAMS, default_devices={"cpu"}),
+)
+
 __all__ = [
     "GQA_SINK_MERGE_KERNELS",
     "GQA_SINK_MERGE_SRC",
     "_get_gqa_sink_merge_runtime",
     "gqa_d256_sink_merge_bf16_cpu",
     "gqa_d256_sink_merge_bf16_cuda",
+    "qwen4_kv_append_int8_sink5_step_cpu",
+    "qwen4_kv_append_int8_sink5_step_cuda",
 ]

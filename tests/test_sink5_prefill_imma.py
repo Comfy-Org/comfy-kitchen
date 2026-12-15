@@ -21,6 +21,8 @@ from comfy_kitchen.backends.nvrtc.gqa_sink_merge_kernels import (
     _get_gqa_sink_merge_runtime,
     gqa_d256_sink_merge_bf16_cpu,
     gqa_d256_sink_merge_bf16_cuda,
+    qwen4_kv_append_int8_sink5_step_cpu,
+    qwen4_kv_append_int8_sink5_step_cuda,
 )
 from comfy_kitchen.backends.nvrtc.mt8_butterfly_gqa_kernels import (
     MT8_BUTTERFLY_GQA_SRC,
@@ -36,6 +38,7 @@ from comfy_kitchen.backends.nvrtc.mt8_butterfly_gqa_kernels import (
     quantize_kv_per_token_i8,
 )
 from comfy_kitchen.backends.nvrtc.nvfp4_moe_kernels import _get_nvfp4_moe_runtime
+from comfy_kitchen.backends.nvrtc.qwen4_decode_glue_kernels import _get_qwen4_decode_glue_runtime
 from comfy_kitchen.backends.nvrtc.qwen4_gdn_kernels import _get_qwen4_gdn_runtime
 from comfy_kitchen.backends.nvrtc.runtime import (
     nvrtc_compile_to_ptx,
@@ -95,6 +98,7 @@ def test_static_source_audit_clean():
 def test_dispatch_heuristics_and_registry_cpu():
     for op in (
         "gqa_d256_sink_merge_bf16",
+        "qwen4_kv_append_int8_sink5_step",
         "qsa_gqa_d256_i8_prefill",
         "w8a8_imma_dense",
     ):
@@ -183,6 +187,7 @@ def test_live_local_size_bytes_zero_across_branch_nvrtc_modules():
         ("nvfp4_moe", _get_nvfp4_moe_runtime(dev)),
         ("w8a8_g32_dense", _get_w8a8_g32_dense_runtime(dev)),
         ("qwen4_gdn", _get_qwen4_gdn_runtime(dev)),
+        ("qwen4_decode_glue", _get_qwen4_decode_glue_runtime(dev)),
         ("device_routing", _get_device_routing_runtime(dev)),
         ("dyn2tier_moe", _get_dyn2tier_runtime(dev)),
         ("dyn2tier_grouped", _get_dyn2tier_grouped_runtime(dev)),
@@ -535,3 +540,170 @@ def test_sink5_strided_kv_and_imma_cuda_graph_capture_and_replay():
     torch.cuda.synchronize()
     assert torch.equal(att_out, ref_att)
     assert torch.equal(imma_out, ref_imma)
+
+
+# ---------------------------------------------------------------------------
+# 7. Graph-Safe int8_sink5 KV Append + Device kv_len_tensor GQA Stage1
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("pos_dtype", (torch.int64, torch.int32))
+@pytest.mark.parametrize("kv_dtype", (torch.bfloat16, torch.float16))
+def test_qwen4_kv_append_int8_sink5_step_parity(pos_dtype: torch.dtype, kv_dtype: torch.dtype):
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9101)
+    h_kv, d, sink_len, tail_cap = 2, 256, 5, 32
+
+    ks_cpu = torch.zeros((1, h_kv, sink_len, d), dtype=kv_dtype)
+    vs_cpu = torch.zeros((1, h_kv, sink_len, d), dtype=kv_dtype)
+    ki_cpu = torch.zeros((1, h_kv, tail_cap, d // 4), dtype=torch.int32)
+    ksc_cpu = torch.zeros((1, h_kv, tail_cap), dtype=torch.float32)
+    vi_cpu = torch.zeros((1, h_kv, tail_cap, d // 4), dtype=torch.int32)
+    vsc_cpu = torch.zeros((1, h_kv, tail_cap), dtype=torch.float32)
+
+    ks_gpu = ks_cpu.to(dev)
+    vs_gpu = vs_cpu.to(dev)
+    ki_gpu = ki_cpu.to(dev)
+    ksc_gpu = ksc_cpu.to(dev)
+    vi_gpu = vi_cpu.to(dev)
+    vsc_gpu = vsc_cpu.to(dev)
+
+    for step in range(16):
+        xk = (torch.randn((1, h_kv, 1, d)) * 1.5).to(kv_dtype)
+        xv = (torch.randn((1, h_kv, 1, d)) * 1.5).to(kv_dtype)
+        if step == 8:
+            # Verify NaN/Inf finite clamping on tail step
+            xk[0, 0, 0, 3] = float("nan")
+            xv[0, 1, 0, 7] = float("inf")
+        pos_t = torch.tensor([step], dtype=pos_dtype)
+
+        qwen4_kv_append_int8_sink5_step_cpu(xk, xv, ks_cpu, vs_cpu, ki_cpu, ksc_cpu, vi_cpu, vsc_cpu, pos_t)
+        qwen4_kv_append_int8_sink5_step_cuda(
+            xk.to(dev), xv.to(dev), ks_gpu, vs_gpu, ki_gpu, ksc_gpu, vi_gpu, vsc_gpu, pos_t.to(dev)
+        )
+
+    assert torch.equal(ks_gpu.cpu(), ks_cpu)
+    assert torch.equal(vs_gpu.cpu(), vs_cpu)
+    assert torch.allclose(ksc_gpu.cpu(), ksc_cpu, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(vsc_gpu.cpu(), vsc_cpu, atol=1e-6, rtol=1e-6)
+    k_diff = (ki_gpu.cpu().view(torch.int8).int() - ki_cpu.view(torch.int8).int()).abs().max().item()
+    v_diff = (vi_gpu.cpu().view(torch.int8).int() - vi_cpu.view(torch.int8).int()).abs().max().item()
+    assert k_diff <= 1 and v_diff <= 1, f"k_diff={k_diff}, v_diff={v_diff}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("kv_len_val", (0, 1, 5, 17, 64, 512, 2048))
+@pytest.mark.parametrize("len_dtype", (torch.int32, torch.int64))
+def test_mt8_gqa_i8_stage1_device_kv_len_tensor_parity(kv_len_val: int, len_dtype: torch.dtype):
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9200 + kv_len_val)
+    h_q, h_kv, s_cap, n_splits = 16, 2, 2048, 8
+
+    q = (torch.randn((1, h_q, 256), device=dev) * 0.3).to(torch.bfloat16)
+    k_sink = (torch.randn((h_kv, 5, 256), device=dev) * 0.3).to(torch.bfloat16)
+    v_sink = (torch.randn((h_kv, 5, 256), device=dev) * 0.3).to(torch.bfloat16)
+    ki, ksc, vi, vsc = quantize_kv_per_token_i8(
+        (torch.randn((h_kv, s_cap, 256), device=dev) * 0.3).to(torch.bfloat16),
+        (torch.randn((h_kv, s_cap, 256), device=dev) * 0.3).to(torch.bfloat16),
+    )
+
+    po_s, pm_s, pl_s = mt8_butterfly_gqa_d256_int8_stage1_cuda(
+        q, ki, ksc, vi, vsc, causal=True, n_splits=n_splits, kv_len=kv_len_val
+    )
+    out_scalar = gqa_d256_sink_merge_bf16_cuda(q, k_sink, v_sink, po_s, pm_s, pl_s)
+
+    kv_len_t = torch.tensor([kv_len_val], dtype=len_dtype, device=dev)
+    po_d, pm_d, pl_d = mt8_butterfly_gqa_d256_int8_stage1_cuda(
+        q, ki, ksc, vi, vsc, causal=True, n_splits=n_splits, kv_len_tensor=kv_len_t
+    )
+    out_dev = gqa_d256_sink_merge_bf16_cuda(q, k_sink, v_sink, po_d, pm_d, pl_d)
+
+    assert torch.equal(out_dev, out_scalar), (
+        f"Mismatch at kv_len={kv_len_val}: max_diff={(out_dev.float() - out_scalar.float()).abs().max().item()}"
+    )
+    # Also verify direct full Stage1+Stage2 mt8_butterfly_gqa_d256_int8_cuda with kv_len_tensor
+    full_scalar = mt8_butterfly_gqa_d256_int8_cuda(
+        q, ki, ksc, vi, vsc, causal=True, n_splits=n_splits, kv_len=kv_len_val
+    )
+    full_dev = mt8_butterfly_gqa_d256_int8_cuda(
+        q, ki, ksc, vi, vsc, causal=True, n_splits=n_splits, kv_len_tensor=kv_len_t
+    )
+    assert torch.equal(full_dev, full_scalar)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_int8_sink5_full_decode_step_cuda_graph_capture_and_replay():
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9303)
+    h_q, h_kv, sink_len, tail_cap, n_splits = 16, 2, 5, 64, 8
+
+    k_sink = torch.zeros((h_kv, sink_len, 256), dtype=torch.bfloat16, device=dev)
+    v_sink = torch.zeros((h_kv, sink_len, 256), dtype=torch.bfloat16, device=dev)
+    k_i8 = torch.zeros((h_kv, tail_cap, 64), dtype=torch.int32, device=dev)
+    k_sc = torch.zeros((h_kv, tail_cap), dtype=torch.float32, device=dev)
+    v_i8 = torch.zeros((h_kv, tail_cap, 64), dtype=torch.int32, device=dev)
+    v_sc = torch.zeros((h_kv, tail_cap), dtype=torch.float32, device=dev)
+
+    # Pre-populate the 5 BF16 sink positions (prefill)
+    for p in range(sink_len):
+        xk_p = (torch.randn((1, h_kv, 1, 256), device=dev) * 0.3).to(torch.bfloat16)
+        xv_p = (torch.randn((1, h_kv, 1, 256), device=dev) * 0.3).to(torch.bfloat16)
+        qwen4_kv_append_int8_sink5_step_cuda(
+            xk_p, xv_p, k_sink, v_sink, k_i8, k_sc, v_i8, v_sc, torch.tensor([p], dtype=torch.int64, device=dev)
+        )
+
+    q_buf = (torch.randn((1, h_q, 256), device=dev) * 0.3).to(torch.bfloat16)
+    xk_buf = (torch.randn((1, h_kv, 1, 256), device=dev) * 0.3).to(torch.bfloat16)
+    xv_buf = (torch.randn((1, h_kv, 1, 256), device=dev) * 0.3).to(torch.bfloat16)
+    kv_pos = torch.tensor([sink_len], dtype=torch.int64, device=dev)
+    tail_len = torch.tensor([1], dtype=torch.int32, device=dev)
+    ws = (
+        torch.empty((1, h_q, n_splits, 256), dtype=torch.float32, device=dev),
+        torch.empty((1, h_q, n_splits), dtype=torch.float32, device=dev),
+        torch.empty((1, h_q, n_splits), dtype=torch.float32, device=dev),
+    )
+    out_buf = torch.empty((1, h_q, 256), dtype=torch.bfloat16, device=dev)
+
+    def _graph_step():
+        qwen4_kv_append_int8_sink5_step_cuda(xk_buf, xv_buf, k_sink, v_sink, k_i8, k_sc, v_i8, v_sc, kv_pos)
+        po, pm, pl = mt8_butterfly_gqa_d256_int8_stage1_cuda(
+            q_buf, k_i8, k_sc, v_i8, v_sc,
+            causal=True, n_splits=n_splits, workspace=ws, kv_len_tensor=tail_len,
+        )
+        gqa_d256_sink_merge_bf16_cuda(q_buf, k_sink, v_sink, po, pm, pl, out=out_buf)
+
+    # Warmup & capture
+    _graph_step()
+    torch.cuda.synchronize()
+    k_i8.zero_()
+    k_sc.zero_()
+    v_i8.zero_()
+    v_sc.zero_()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _graph_step()
+    torch.cuda.synchronize()
+
+    # Replay across 12 decode steps (positions 5..16, tail_len 1..12) and verify exact parity vs eager scalar!
+    k_i8.zero_()
+    k_sc.zero_()
+    v_i8.zero_()
+    v_sc.zero_()
+    for t in range(12):
+        pos = sink_len + t
+        cur_tail = t + 1
+        kv_pos.fill_(pos)
+        tail_len.fill_(cur_tail)
+        q_buf.copy_((torch.randn((1, h_q, 256), device=dev) * 0.3).to(torch.bfloat16))
+        xk_buf.copy_((torch.randn((1, h_kv, 1, 256), device=dev) * 0.3).to(torch.bfloat16))
+        xv_buf.copy_((torch.randn((1, h_kv, 1, 256), device=dev) * 0.3).to(torch.bfloat16))
+        graph.replay()
+        torch.cuda.synchronize()
+
+        po_e, pm_e, pl_e = mt8_butterfly_gqa_d256_int8_stage1_cuda(
+            q_buf, k_i8, k_sc, v_i8, v_sc, causal=True, n_splits=n_splits, kv_len=cur_tail
+        )
+        out_eager = gqa_d256_sink_merge_bf16_cuda(q_buf, k_sink, v_sink, po_e, pm_e, pl_e)
+        assert torch.equal(out_buf, out_eager), f"Graph replay mismatch at decode step t={t}"
