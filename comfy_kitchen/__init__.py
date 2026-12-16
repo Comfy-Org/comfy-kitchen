@@ -57,13 +57,21 @@ from .tensor.w4a8_int8 import (
 # an unrelated GPU runtime merely because a combined wheel contains the module.
 if getattr(torch.version, "hip", None):
     from .backends import hip as _hip_backend
+    from .backends import hiprtc as _hiprtc_backend  # noqa: F401
 
     # The HIP backend registers only on a supported AMD device (RDNA2/3/3.5/4),
-    # and advertises only the ops that device can run; prefer it where it registers.
+    # and advertises only the ops that device can run; prefer it where it registers,
+    # keeping hiprtc_amd in the ROCm priority chain for HIPRTC-registered ops.
     if registry.is_available("hip"):
-        registry.set_priority(["hip", "cuda", "triton", "eager"])
+        registry.set_priority(
+            ["hip", "hiprtc_amd", "cuda", "triton", "eager", "hiprtc_cpu", "nvrtc_cpu"]
+        )
         sol_attn_chunked = _hip_backend.sol_attn_chunked
         _memmove_ = _hip_backend.memmove_
+    elif registry.is_available("hiprtc_amd"):
+        registry.set_priority(
+            ["hiprtc_amd", "cuda", "triton", "eager", "hiprtc_cpu", "nvrtc_cpu"]
+        )
 else:
     registry.mark_unavailable("hip", "PyTorch ROCm/HIP runtime not available")
 
