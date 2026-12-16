@@ -27,11 +27,13 @@ from comfy_kitchen.backends.nvrtc.gqa_sink_merge_kernels import (
 from comfy_kitchen.backends.nvrtc.mt8_butterfly_gqa_kernels import (
     MT8_BUTTERFLY_GQA_SRC,
     _get_mt8_gqa_runtime,
+    choose_graph_safe_gqa_splits,
     mt8_butterfly_gqa_d256_cpu,
     mt8_butterfly_gqa_d256_cuda,
     mt8_butterfly_gqa_d256_int8_cpu,
     mt8_butterfly_gqa_d256_int8_cuda,
     mt8_butterfly_gqa_d256_int8_stage1_cuda,
+    mt8_butterfly_gqa_d256_stage1_cuda,
     qsa_gqa_d256_i8_prefill_cpu,
     qsa_gqa_d256_i8_prefill_cuda,
     qsa_gqa_d256_i8_prefill_stage1_cuda,
@@ -707,3 +709,97 @@ def test_int8_sink5_full_decode_step_cuda_graph_capture_and_replay():
         )
         out_eager = gqa_d256_sink_merge_bf16_cuda(q_buf, k_sink, v_sink, po_e, pm_e, pl_e)
         assert torch.equal(out_buf, out_eager), f"Graph replay mismatch at decode step t={t}"
+
+
+def test_choose_graph_safe_gqa_splits_scaling():
+    assert choose_graph_safe_gqa_splits(28, h_kv=2, s_cap=4096) == 28
+    assert choose_graph_safe_gqa_splits(188, h_kv=2, s_cap=4096) == 64
+    assert choose_graph_safe_gqa_splits(8, h_kv=2, s_cap=4096) == 8
+    assert choose_graph_safe_gqa_splits(28, h_kv=2, s_cap=16) == 16
+    assert choose_graph_safe_gqa_splits(28, h_kv=4, s_cap=4096) == 14
+
+
+def test_mt8_gqa_bf16_cpu_kv_len_and_tensor():
+    torch.manual_seed(9401)
+    q = (torch.randn((1, 16, 256)) * 0.3).to(torch.bfloat16)
+    k = (torch.randn((2, 64, 256)) * 0.3).to(torch.bfloat16)
+    v = (torch.randn((2, 64, 256)) * 0.3).to(torch.bfloat16)
+
+    out_slice = mt8_butterfly_gqa_d256_cpu(q, k[:, :19, :], v[:, :19, :], causal=True)
+    out_scalar = mt8_butterfly_gqa_d256_cpu(q, k, v, causal=True, kv_len=19)
+    out_tensor = mt8_butterfly_gqa_d256_cpu(q, k, v, causal=True, kv_len_tensor=torch.tensor([19], dtype=torch.int32))
+    assert torch.equal(out_scalar, out_slice)
+    assert torch.equal(out_tensor, out_slice)
+
+    out_zero = mt8_butterfly_gqa_d256_cpu(q, k, v, causal=True, kv_len_tensor=torch.tensor([0], dtype=torch.int64))
+    assert torch.equal(out_zero, torch.zeros_like(q))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("kv_len_val", (0, 1, 5, 17, 64, 512, 2048))
+@pytest.mark.parametrize("len_dtype", (torch.int32, torch.int64))
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
+def test_mt8_gqa_f16_device_kv_len_tensor_parity(kv_len_val: int, len_dtype: torch.dtype, dtype: torch.dtype):
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9500 + kv_len_val)
+    h_q, h_kv, s_cap = 16, 2, 2048
+
+    q = (torch.randn((1, h_q, 256), device=dev) * 0.3).to(dtype)
+    k = (torch.randn((h_kv, s_cap, 256), device=dev) * 0.3).to(dtype)
+    v = (torch.randn((h_kv, s_cap, 256), device=dev) * 0.3).to(dtype)
+
+    props = torch.cuda.get_device_properties(dev)
+    exp_splits = choose_graph_safe_gqa_splits(props.multi_processor_count, h_kv, s_cap)
+
+    kv_len_t = torch.tensor([kv_len_val], dtype=len_dtype, device=dev)
+    _, pm, _ = mt8_butterfly_gqa_d256_stage1_cuda(q, k, v, causal=True, kv_len_tensor=kv_len_t)
+    assert int(pm.shape[2]) == exp_splits
+
+    out_dev = mt8_butterfly_gqa_d256_cuda(q, k, v, causal=True, kv_len_tensor=kv_len_t)
+    out_scalar = mt8_butterfly_gqa_d256_cuda(q, k, v, causal=True, n_splits=exp_splits, kv_len=kv_len_val)
+    assert torch.equal(out_dev, out_scalar), (
+        f"Mismatch at kv_len={kv_len_val} dtype={dtype}: "
+        f"max_diff={(out_dev.float() - out_scalar.float()).abs().max().item()}"
+    )
+
+    ref_cpu = mt8_butterfly_gqa_d256_cpu(q.cpu(), k.cpu(), v.cpu(), causal=True, kv_len=kv_len_val).to(dev)
+    diff = (out_dev.float() - ref_cpu.float()).abs().max().item()
+    assert diff < (2e-2 if dtype == torch.bfloat16 else 5e-3), f"diff={diff} at kv_len={kv_len_val}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_mt8_gqa_bf16_device_kv_len_cuda_graph_capture_and_replay():
+    dev = torch.device("cuda:0")
+    torch.manual_seed(9601)
+    h_q, h_kv, s_cap = 16, 2, 128
+
+    k_buf = torch.zeros((h_kv, s_cap, 256), dtype=torch.bfloat16, device=dev)
+    v_buf = torch.zeros((h_kv, s_cap, 256), dtype=torch.bfloat16, device=dev)
+    q_buf = (torch.randn((1, h_q, 256), device=dev) * 0.3).to(torch.bfloat16)
+    kv_len_t = torch.tensor([1], dtype=torch.int32, device=dev)
+    out_buf = torch.empty((1, h_q, 256), dtype=torch.bfloat16, device=dev)
+
+    # Warmup and capture with auto SM-scaled n_splits
+    mt8_butterfly_gqa_d256_cuda(q_buf, k_buf, v_buf, causal=True, kv_len_tensor=kv_len_t, out=out_buf)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mt8_butterfly_gqa_d256_cuda(q_buf, k_buf, v_buf, causal=True, kv_len_tensor=kv_len_t, out=out_buf)
+    torch.cuda.synchronize()
+
+    props = torch.cuda.get_device_properties(dev)
+    exp_splits = choose_graph_safe_gqa_splits(props.multi_processor_count, h_kv, s_cap)
+
+    for step in range(1, 13):
+        k_buf[:, step - 1, :].copy_((torch.randn((h_kv, 256), device=dev) * 0.3).to(torch.bfloat16))
+        v_buf[:, step - 1, :].copy_((torch.randn((h_kv, 256), device=dev) * 0.3).to(torch.bfloat16))
+        q_buf.copy_((torch.randn((1, h_q, 256), device=dev) * 0.3).to(torch.bfloat16))
+        kv_len_t.fill_(step)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        out_eager = mt8_butterfly_gqa_d256_cuda(
+            q_buf, k_buf, v_buf, causal=True, n_splits=exp_splits, kv_len=step
+        )
+        assert torch.equal(out_buf, out_eager), f"Graph replay mismatch at step={step}"
