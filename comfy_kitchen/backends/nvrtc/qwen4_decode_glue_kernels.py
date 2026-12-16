@@ -1403,6 +1403,114 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_qwen4_sigmoid_mul_quant_
         Out_sc[global_g] = sc;
     }
 }
+
+// =========================================================================
+// 11. Batch-Invariant Small-M BF16 Linear (1 <= M <= 5, K % 8 == 0)
+//     1 warp per output row reading W[row, :] ONCE as uint4 (8 BF16/lane).
+//     Explicit scalar accumulators a0..a4 guarantee 0 B spills and exact
+//     bitwise M=1 == M=2..5 invariance (eliminating cuBLAS GEMV vs WMMA drift).
+// =========================================================================
+extern "C" __global__ void __launch_bounds__(128, 8) ck_qwen4_bf16_linear_smallm(
+    const uint16_t* __restrict__ X,   // [M, K] bf16
+    const uint16_t* __restrict__ W,   // [N, K] bf16
+    uint16_t*       __restrict__ Y,   // [M, N] bf16
+    int M, int N, int K
+) {
+    const int warps_per_cta = (int)(blockDim.x >> 5);
+    const int wid = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int row = (int)blockIdx.x * warps_per_cta + wid;
+    if (row >= N) return;
+
+    const int k_u4 = K >> 3;
+    const uint4* w_row = reinterpret_cast<const uint4*>(W) + (int64_t)row * k_u4;
+    const uint4* xb = reinterpret_cast<const uint4*>(X);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    #pragma unroll 1
+    for (int u = lane; u < k_u4; u += 32) {
+        const uint4 wv = __ldg(w_row + u);
+        a0 += ck_q4g_bf16_u4_dot(wv, __ldg(xb + u));
+        if (M > 1) a1 += ck_q4g_bf16_u4_dot(wv, __ldg(xb + (int64_t)k_u4 + u));
+        if (M > 2) a2 += ck_q4g_bf16_u4_dot(wv, __ldg(xb + (int64_t)2 * k_u4 + u));
+        if (M > 3) a3 += ck_q4g_bf16_u4_dot(wv, __ldg(xb + (int64_t)3 * k_u4 + u));
+        if (M > 4) a4 += ck_q4g_bf16_u4_dot(wv, __ldg(xb + (int64_t)4 * k_u4 + u));
+    }
+    const float t0 = ck_q4g_warp_sum(a0);
+    if (lane == 0) Y[(int64_t)row] = ck_q4g_f32_to_bf16(t0);
+    if (M > 1) {
+        const float t1 = ck_q4g_warp_sum(a1);
+        if (lane == 0) Y[(int64_t)N + row] = ck_q4g_f32_to_bf16(t1);
+    }
+    if (M > 2) {
+        const float t2 = ck_q4g_warp_sum(a2);
+        if (lane == 0) Y[(int64_t)2 * N + row] = ck_q4g_f32_to_bf16(t2);
+    }
+    if (M > 3) {
+        const float t3 = ck_q4g_warp_sum(a3);
+        if (lane == 0) Y[(int64_t)3 * N + row] = ck_q4g_f32_to_bf16(t3);
+    }
+    if (M > 4) {
+        const float t4 = ck_q4g_warp_sum(a4);
+        if (lane == 0) Y[(int64_t)4 * N + row] = ck_q4g_f32_to_bf16(t4);
+    }
+}
+
+// 1-row-per-CTA high-occupancy variant for small N (N <= 1024, e.g. router gate [256, 2048],
+// in_proj_ba [64, 2048], index_qk_proj [640, 2048]): 256 threads/CTA reads 2048 BF16 elements
+// in a single coalesced uint4 load per thread. 0 B spills, exact bitwise M=1 == M=2..5.
+extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_bf16_linear_smallm_1row(
+    const uint16_t* __restrict__ X,   // [M, K] bf16
+    const uint16_t* __restrict__ W,   // [N, K] bf16
+    uint16_t*       __restrict__ Y,   // [M, N] bf16
+    int M, int N, int K
+) {
+    const int row = (int)blockIdx.x;
+    if (row >= N) return;
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int k_u4 = K >> 3;
+
+    const uint4* w_row = reinterpret_cast<const uint4*>(W) + (int64_t)row * k_u4;
+    const uint4* xb = reinterpret_cast<const uint4*>(X);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    #pragma unroll 1
+    for (int u = tid; u < k_u4; u += 256) {
+        const uint4 wv = __ldg(w_row + u);
+        a0 += ck_q4g_bf16_u4_dot(wv, __ldg(xb + u));
+        if (M > 1) a1 += ck_q4g_bf16_u4_dot(wv, __ldg(xb + (int64_t)k_u4 + u));
+        if (M > 2) a2 += ck_q4g_bf16_u4_dot(wv, __ldg(xb + (int64_t)2 * k_u4 + u));
+        if (M > 3) a3 += ck_q4g_bf16_u4_dot(wv, __ldg(xb + (int64_t)3 * k_u4 + u));
+        if (M > 4) a4 += ck_q4g_bf16_u4_dot(wv, __ldg(xb + (int64_t)4 * k_u4 + u));
+    }
+    __shared__ float sm[5][8];
+    a0 = ck_q4g_warp_sum(a0);
+    if (lane == 0) sm[0][wid] = a0;
+    if (M > 1) {
+        a1 = ck_q4g_warp_sum(a1);
+        if (lane == 0) sm[1][wid] = a1;
+    }
+    if (M > 2) {
+        a2 = ck_q4g_warp_sum(a2);
+        if (lane == 0) sm[2][wid] = a2;
+    }
+    if (M > 3) {
+        a3 = ck_q4g_warp_sum(a3);
+        if (lane == 0) sm[3][wid] = a3;
+    }
+    if (M > 4) {
+        a4 = ck_q4g_warp_sum(a4);
+        if (lane == 0) sm[4][wid] = a4;
+    }
+    __syncthreads();
+    if (tid < M) {
+        const float tot = (sm[tid][0] + sm[tid][1]) + (sm[tid][2] + sm[tid][3])
+                        + (sm[tid][4] + sm[tid][5]) + (sm[tid][6] + sm[tid][7]);
+        Y[(int64_t)tid * N + row] = ck_q4g_f32_to_bf16(tot);
+    }
+}
 """
 
 QWEN4_DECODE_GLUE_KERNELS = (
@@ -1420,6 +1528,8 @@ QWEN4_DECODE_GLUE_KERNELS = (
     "ck_qwen4_gdn_norm_gate_quant_g32_i8",
     "ck_qwen4_qsa_qknorm_rope_kv_bf16",
     "ck_qwen4_sigmoid_mul_quant_g32_i8",
+    "ck_qwen4_bf16_linear_smallm",
+    "ck_qwen4_bf16_linear_smallm_1row",
 )
 
 _DTYPE_TO_MODE = {
@@ -1432,7 +1542,7 @@ _DTYPE_TO_MODE = {
 def _get_qwen4_decode_glue_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.qwen4_decode_glue.v4",
+        "comfy_kitchen.nvrtc.qwen4_decode_glue.v6",
         QWEN4_DECODE_GLUE_SRC,
         QWEN4_DECODE_GLUE_KERNELS,
         "qwen4_decode_glue_kernels.cu",
@@ -2906,10 +3016,116 @@ register_nvrtc_op(
     cpu_constraints=FunctionConstraints(params=_SIGMOID_MUL_QUANT_G32_PARAMS, default_devices={"cpu"}),
 )
 
+
+def qwen4_bf16_linear_smallm_cpu(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    stream_ptr: int | None = None,
+) -> torch.Tensor:
+    """CPU reference for batch-invariant small-M BF16 linear ``x @ weight.T``."""
+    _ = stream_ptr
+    if x.ndim < 2 or weight.ndim != 2 or x.shape[-1] != weight.shape[1]:
+        raise ValueError(f"Incompatible shapes x={tuple(x.shape)} weight={tuple(weight.shape)}")
+    y = torch.nn.functional.linear(x.float(), weight.float()).to(torch.bfloat16)
+    if out is not None:
+        out.copy_(y)
+        return out
+    return y
+
+
+def qwen4_bf16_linear_smallm_cuda(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    stream_ptr: int | None = None,
+) -> torch.Tensor:
+    """Batch-invariant small-M (1 <= M <= 5) BF16 linear (CUDA NVRTC, ``0 B`` spills)."""
+    dev = assert_same_cuda_device(x, weight, out)
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise ValueError(f"Expected bfloat16 x and weight, got {x.dtype}, {weight.dtype}")
+    if x.ndim < 2 or weight.ndim != 2:
+        raise ValueError(f"Expected >=2D x and 2D weight, got {tuple(x.shape)}, {tuple(weight.shape)}")
+    k = int(x.shape[-1])
+    n, wk = int(weight.shape[0]), int(weight.shape[1])
+    if wk != k or k <= 0 or (k % 8) != 0:
+        raise ValueError(f"Expected matching K divisible by 8, got x K={k} weight=({n}, {wk})")
+    orig_prefix = tuple(x.shape[:-1])
+    m = 1
+    for d in orig_prefix:
+        m *= int(d)
+    if m < 1 or m > 5:
+        y = torch.nn.functional.linear(x, weight)
+        if out is not None:
+            out.copy_(y)
+            return out
+        return y
+    with _cuda_stream_scope(dev, stream_ptr, x, weight, out) as eff_stream:
+        x_c = x.reshape(m, k).contiguous()
+        if (x_c.data_ptr() & 15) != 0:
+            x_c = x_c.clone()
+        w_c = weight.contiguous()
+        if (w_c.data_ptr() & 15) != 0:
+            w_c = w_c.clone()
+        if out is None:
+            y_2d = torch.empty((m, n), device=dev, dtype=torch.bfloat16)
+        else:
+            y_2d = out.reshape(m, n)
+        rt = _get_qwen4_decode_glue_runtime(dev)
+        if n <= 1024 and k >= 1024:
+            rt.launch(
+                "ck_qwen4_bf16_linear_smallm_1row",
+                (n, 1, 1),
+                (256, 1, 1),
+                [
+                    ctypes.c_uint64(x_c.data_ptr()),
+                    ctypes.c_uint64(w_c.data_ptr()),
+                    ctypes.c_uint64(y_2d.data_ptr()),
+                    ctypes.c_int32(m),
+                    ctypes.c_int32(n),
+                    ctypes.c_int32(k),
+                ],
+                stream_ptr=eff_stream,
+            )
+        else:
+            warps_per_cta = 1 if n <= 512 else (2 if n <= 2048 else 4)
+            rt.launch(
+                "ck_qwen4_bf16_linear_smallm",
+                ((n + warps_per_cta - 1) // warps_per_cta, 1, 1),
+                (warps_per_cta * 32, 1, 1),
+                [
+                    ctypes.c_uint64(x_c.data_ptr()),
+                    ctypes.c_uint64(w_c.data_ptr()),
+                    ctypes.c_uint64(y_2d.data_ptr()),
+                    ctypes.c_int32(m),
+                    ctypes.c_int32(n),
+                    ctypes.c_int32(k),
+                ],
+                stream_ptr=eff_stream,
+            )
+    return out if out is not None else y_2d.view(*orig_prefix, n)
+
+
+_BF16_LINEAR_SMALLM_PARAMS = {
+    "x": ParamConstraint(dtypes=frozenset({torch.bfloat16}), shape_rules=()),
+    "weight": ParamConstraint(dtypes=frozenset({torch.bfloat16}), shape_rules=()),
+}
+register_nvrtc_op(
+    "qwen4_bf16_linear_smallm",
+    cuda_fn=qwen4_bf16_linear_smallm_cuda,
+    cpu_fn=qwen4_bf16_linear_smallm_cpu,
+    cuda_constraints=FunctionConstraints(params=_BF16_LINEAR_SMALLM_PARAMS, default_devices={"cuda"}),
+    cpu_constraints=FunctionConstraints(params=_BF16_LINEAR_SMALLM_PARAMS, default_devices={"cpu"}),
+)
+
 __all__ = [
     "QWEN4_DECODE_GLUE_KERNELS",
     "QWEN4_DECODE_GLUE_SRC",
     "_get_qwen4_decode_glue_runtime",
+    "qwen4_bf16_linear_smallm_cpu",
+    "qwen4_bf16_linear_smallm_cuda",
     "qwen4_gdn_norm_gate_quant_g32_i8_cpu",
     "qwen4_gdn_norm_gate_quant_g32_i8_cuda",
     "qwen4_hc_post_combine_bf16_cpu",

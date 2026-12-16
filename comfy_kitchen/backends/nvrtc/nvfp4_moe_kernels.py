@@ -45,7 +45,7 @@ from .runtime import (
 NVFP4_LINEAR_LAYOUT = "nvfp4_linear_lo_first"
 NVFP4_COMFY_LAYOUT = "nvfp4_comfy_hi_first_blocked"
 
-_NVFP4_MOE_MODULE_KEY = "comfy_kitchen.nvrtc.nvfp4_moe_grouped_dp4a_ws.v2"
+_NVFP4_MOE_MODULE_KEY = "comfy_kitchen.nvrtc.nvfp4_moe_grouped_dp4a_ws.v3"
 
 _DTYPE_TO_MODE = {
     torch.float16: 0,
@@ -373,8 +373,8 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
         const bool active = (g32 < n_k32);
         uint4 p = active ? __ldg(wr_hw + g32) : make_uint4(0u, 0u, 0u, 0u);
         uint32_t sb = active ? (uint32_t)__ldg(sr_hw + g32) : 0u;
-        float wsc_lo = active ? ck_w4_e4m3_to_f32(sb & 0xFFu) * gs_half : 0.0f;
-        float wsc_hi = active ? ck_w4_e4m3_to_f32(sb >> 8) * gs_half : 0.0f;
+        float wsc_lo = active ? ck_w4_e4m3_to_f32(sb & 0xFFu) : 0.0f;
+        float wsc_hi = active ? ck_w4_e4m3_to_f32(sb >> 8) : 0.0f;
         int32_t a0 = ck_w4_e2m1_4nib_to_s8x4(p.x & 0xFFFFu);
         int32_t a1 = ck_w4_e2m1_4nib_to_s8x4(p.x >> 16);
         int32_t a2 = ck_w4_e2m1_4nib_to_s8x4(p.y & 0xFFFFu);
@@ -390,7 +390,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
             float acc = 0.0f;
             if (active) {
                 const int4* xr_i4 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)(x_row0 + t) * (int64_t)k4);
-                float xsc_val = __ldg(x_sc + (int64_t)(x_row0 + t) * (int64_t)n_g128 + g128);
+                float xsc_val = __ldg(x_sc + (int64_t)(x_row0 + t) * (int64_t)n_g128 + g128) * gs_half;
                 int4 xv0 = __ldg(xr_i4 + g16_lo);
                 int32_t d0 = ck_w4_dp4a(a0, xv0.x, 0);
                 d0 = ck_w4_dp4a(a1, xv0.y, d0);
@@ -566,8 +566,8 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
                         uint32_t p0b = (h == 0) ? p0.y : p0.w;
                         uint32_t p1a = (h == 0) ? p1.x : p1.z;
                         uint32_t p1b = (h == 0) ? p1.y : p1.w;
-                        float wsc0 = ck_w4_e4m3_to_f32((h == 0) ? (sb0 & 0xFFu) : (sb0 >> 8)) * gs_half;
-                        float wsc1 = ck_w4_e4m3_to_f32((h == 0) ? (sb1 & 0xFFu) : (sb1 >> 8)) * gs_half;
+                        float wsc0 = ck_w4_e4m3_to_f32((h == 0) ? (sb0 & 0xFFu) : (sb0 >> 8));
+                        float wsc1 = ck_w4_e4m3_to_f32((h == 0) ? (sb1 & 0xFFu) : (sb1 >> 8));
                         int32_t a0 = ck_w4_e2m1_4nib_to_s8x4(p0a & 0xFFFFu);
                         int32_t a1 = ck_w4_e2m1_4nib_to_s8x4(p0a >> 16);
                         int32_t a2 = ck_w4_e2m1_4nib_to_s8x4(p0b & 0xFFFFu);
@@ -582,7 +582,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
                             if (m < rem) {
                                 const int4* xr_i4 = reinterpret_cast<const int4*>(x_t + (int64_t)m * k4);
                                 int4 xv = __ldg(xr_i4 + g16);
-                                float xsc_val = __ldg(xsc_t + (int64_t)m * n_g128 + g128);
+                                float xsc_val = __ldg(xsc_t + (int64_t)m * n_g128 + g128) * gs_half;
                                 int32_t d0 = ck_w4_dp4a(a0, xv.x, 0);
                                 d0 = ck_w4_dp4a(a1, xv.y, d0);
                                 d0 = ck_w4_dp4a(a2, xv.z, d0);

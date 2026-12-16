@@ -692,6 +692,197 @@ extern "C" __global__ void __launch_bounds__(32, 1) ck_device_route_topk8_compac
         }
     }
 }
+
+// Single-CTA warp-parallel top-8 + softmax + compaction for 2 <= M <= 8
+// (eliminates 2nd kernel launch and 256-iteration serial compaction loop; 0 B spills).
+extern "C" __global__ void __launch_bounds__(256, 1) ck_device_route_topk8_compact_256_smallm(
+    const void*    __restrict__ logits,         // [M, 256] fp16/bf16/fp32
+    const int32_t* __restrict__ tier_slot,      // [256] int32
+    float*         __restrict__ topk_weights,   // [M, 8] fp32
+    int32_t*       __restrict__ expert_offsets, // [cap_w4 + cap_st + 1]
+    int32_t*       __restrict__ expert_ids,     // [cap_w4 + cap_st]
+    int32_t*       __restrict__ gather_tok_idx, // [M * 8]
+    int32_t*       __restrict__ tok_row_idx,    // [M, 8]
+    int M, int n_w4, int cap_w4, int cap_st, int in_mode
+) {
+    const int wid = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int base = lane << 3;
+    __shared__ int32_t sm_sl[64];
+    __shared__ int32_t sm_sorted_sl[64];
+
+    if (wid < M) {
+        const int64_t row_off = (int64_t)wid * 256LL;
+        float v0, v1, v2, v3, v4, v5, v6, v7;
+        if (in_mode == 1) {
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(logits) + row_off) + lane);
+            v0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+            v1 = __uint_as_float(raw.x & 0xFFFF0000u);
+            v2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+            v3 = __uint_as_float(raw.y & 0xFFFF0000u);
+            v4 = __uint_as_float((raw.z & 0xFFFFu) << 16);
+            v5 = __uint_as_float(raw.z & 0xFFFF0000u);
+            v6 = __uint_as_float((raw.w & 0xFFFFu) << 16);
+            v7 = __uint_as_float(raw.w & 0xFFFF0000u);
+        } else if (in_mode == 0) {
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(logits) + row_off) + lane);
+            uint16_t h0 = (uint16_t)(raw.x & 0xFFFFu), h1 = (uint16_t)(raw.x >> 16);
+            uint16_t h2 = (uint16_t)(raw.y & 0xFFFFu), h3 = (uint16_t)(raw.y >> 16);
+            uint16_t h4 = (uint16_t)(raw.z & 0xFFFFu), h5 = (uint16_t)(raw.z >> 16);
+            uint16_t h6 = (uint16_t)(raw.w & 0xFFFFu), h7 = (uint16_t)(raw.w >> 16);
+            asm("cvt.f32.f16 %0, %1;" : "=f"(v0) : "h"(h0));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(v1) : "h"(h1));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(v2) : "h"(h2));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(v3) : "h"(h3));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(v4) : "h"(h4));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(v5) : "h"(h5));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(v6) : "h"(h6));
+            asm("cvt.f32.f16 %0, %1;" : "=f"(v7) : "h"(h7));
+        } else {
+            const float4* fp = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(logits) + row_off);
+            const float4 fa = __ldg(fp + (lane << 1));
+            const float4 fb = __ldg(fp + (lane << 1) + 1);
+            v0 = fa.x; v1 = fa.y; v2 = fa.z; v3 = fa.w;
+            v4 = fb.x; v5 = fb.y; v6 = fb.z; v7 = fb.w;
+        }
+
+        uint64_t k0 = ck_route_f32_key(v0, base + 0);
+        uint64_t k1 = ck_route_f32_key(v1, base + 1);
+        uint64_t k2 = ck_route_f32_key(v2, base + 2);
+        uint64_t k3 = ck_route_f32_key(v3, base + 3);
+        uint64_t k4 = ck_route_f32_key(v4, base + 4);
+        uint64_t k5 = ck_route_f32_key(v5, base + 5);
+        uint64_t k6 = ck_route_f32_key(v6, base + 6);
+        uint64_t k7 = ck_route_f32_key(v7, base + 7);
+
+        float my_topv = 0.0f;
+        int my_tope = -1;
+        #pragma unroll
+        for (int step = 0; step < 8; ++step) {
+            uint64_t m01 = (k0 > k1) ? k0 : k1;
+            uint64_t m23 = (k2 > k3) ? k2 : k3;
+            uint64_t m45 = (k4 > k5) ? k4 : k5;
+            uint64_t m67 = (k6 > k7) ? k6 : k7;
+            uint64_t m03 = (m01 > m23) ? m01 : m23;
+            uint64_t m47 = (m45 > m67) ? m45 : m67;
+            uint64_t best = (m03 > m47) ? m03 : m47;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                uint64_t ob = __shfl_xor_sync(0xFFFFFFFFu, best, off);
+                if (ob > best) best = ob;
+            }
+            if (lane == step) {
+                my_topv = ck_route_key_to_f32(best);
+                my_tope = 256 - (int)(uint32_t)(best & 0xFFFFFFFFu);
+            }
+            if (k0 == best) k0 = 0ULL;
+            else if (k1 == best) k1 = 0ULL;
+            else if (k2 == best) k2 = 0ULL;
+            else if (k3 == best) k3 = 0ULL;
+            else if (k4 == best) k4 = 0ULL;
+            else if (k5 == best) k5 = 0ULL;
+            else if (k6 == best) k6 = 0ULL;
+            else if (k7 == best) k7 = 0ULL;
+        }
+
+        const bool is_nan = (lane < 8) && isnan(my_topv);
+        const bool is_pinf = (lane < 8) && isinf(my_topv) && (my_topv > 0.0f);
+        const uint32_t nan_mask = __ballot_sync(0xFFFFFFFFu, is_nan) & 0xFFu;
+        const uint32_t pinf_mask = __ballot_sync(0xFFFFFFFFu, is_pinf) & 0xFFu;
+        float mx = (lane < 8) ? my_topv : -3.402823466e38f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, mx, off);
+            if (ov > mx) mx = ov;
+        }
+        if (lane < 8) {
+            float w_out;
+            if (nan_mask != 0u) {
+                w_out = __uint_as_float(0x7FC00000u);
+            } else if (pinf_mask != 0u) {
+                const float w_inf = 1.0f / (float)__popc(pinf_mask);
+                w_out = is_pinf ? w_inf : 0.0f;
+            } else if (!isfinite(mx)) {
+                w_out = 0.125f;
+            } else {
+                float ex = (my_topv == mx) ? 1.0f : expf(my_topv - mx);
+                float sum = ex;
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    sum += __shfl_xor_sync(0xFFu, sum, off);
+                }
+                w_out = (sum > 0.0f) ? (ex / sum) : 0.125f;
+            }
+            topk_weights[wid * 8 + lane] = w_out;
+            int sl = 256;
+            if (my_tope >= 0 && my_tope < 256) {
+                int cand = __ldg(tier_slot + my_tope);
+                if (cand >= 0 && cand < 256) sl = cand;
+            }
+            sm_sl[wid * 8 + lane] = sl;
+        }
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        const int T = M * 8;
+        for (int idx = lane; idx < T; idx += 32) {
+            const int s = sm_sl[idx];
+            if (s < 256) {
+                int r = 0;
+                for (int j = 0; j < T; ++j) {
+                    const int sj = sm_sl[j];
+                    if (sj < s || (sj == s && j < idx)) r++;
+                }
+                sm_sorted_sl[r] = s;
+                gather_tok_idx[r] = idx >> 3;
+                tok_row_idx[idx] = r;
+            } else {
+                tok_row_idx[idx] = -1;
+            }
+        }
+        __syncwarp(0xFFFFFFFFu);
+
+        if (lane == 0) {
+            int n_valid = 0;
+            for (int i = 0; i < T; ++i) {
+                if (sm_sl[i] < 256) n_valid++;
+            }
+            int w4_b = 0;
+            int st_b = 0;
+            int prev_s = -1;
+            int w4_end = 0;
+            for (int r = 0; r < n_valid; ++r) {
+                const int s = sm_sorted_sl[r];
+                if (s < n_w4) {
+                    if (s != prev_s) {
+                        expert_offsets[w4_b] = r;
+                        expert_ids[w4_b] = s;
+                        w4_b++;
+                        prev_s = s;
+                    }
+                    w4_end = r + 1;
+                } else {
+                    if (s != prev_s) {
+                        expert_offsets[cap_w4 + st_b] = r;
+                        expert_ids[cap_w4 + st_b] = s - n_w4;
+                        st_b++;
+                        prev_s = s;
+                    }
+                }
+            }
+            for (int b = w4_b; b < cap_w4; ++b) {
+                expert_offsets[b] = w4_end;
+                expert_ids[b] = 0;
+            }
+            for (int b = st_b; b < cap_st; ++b) {
+                expert_offsets[cap_w4 + b] = n_valid;
+                expert_ids[cap_w4 + b] = 0;
+            }
+            expert_offsets[cap_w4 + cap_st] = n_valid;
+        }
+    }
+}
 """
 
 DEVICE_ROUTING_KERNELS = (
@@ -701,13 +892,14 @@ DEVICE_ROUTING_KERNELS = (
     "ck_route_prefill_scatter_256",
     "ck_device_topk8_256",
     "ck_device_route_topk8_compact_256_m1",
+    "ck_device_route_topk8_compact_256_smallm",
 )
 
 
 def _get_device_routing_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.device_routing_256.v4",
+        "comfy_kitchen.nvrtc.device_routing_256.v5",
         DEVICE_ROUTING_SRC,
         DEVICE_ROUTING_KERNELS,
         "device_routing_kernels.cu",
@@ -1273,6 +1465,31 @@ def device_route_topk8_compact_256_cuda(
                     ctypes.c_uint64(expert_ids.data_ptr()),
                     ctypes.c_uint64(gather_tok_idx.data_ptr()),
                     ctypes.c_uint64(tok_row_idx.data_ptr()),
+                    ctypes.c_int32(n_w4_i),
+                    ctypes.c_int32(cap_w4_i),
+                    ctypes.c_int32(cap_st_i),
+                    ctypes.c_int32(in_mode),
+                ],
+                stream_ptr=eff_stream,
+            )
+            return topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx
+
+        if 2 <= m <= 8 and cap_w4_i >= m * 8 and (n_w4_i == 256 or cap_st_i >= m * 8):
+            if (rl_c.data_ptr() & 15) != 0:
+                rl_c = rl_c.clone()
+            rt.launch(
+                "ck_device_route_topk8_compact_256_smallm",
+                (1, 1, 1),
+                (m * 32, 1, 1),
+                [
+                    ctypes.c_uint64(rl_c.data_ptr()),
+                    ctypes.c_uint64(ts_c.data_ptr()),
+                    ctypes.c_uint64(topk_weights.data_ptr()),
+                    ctypes.c_uint64(expert_offsets.data_ptr()),
+                    ctypes.c_uint64(expert_ids.data_ptr()),
+                    ctypes.c_uint64(gather_tok_idx.data_ptr()),
+                    ctypes.c_uint64(tok_row_idx.data_ptr()),
+                    ctypes.c_int32(m),
                     ctypes.c_int32(n_w4_i),
                     ctypes.c_int32(cap_w4_i),
                     ctypes.c_int32(cap_st_i),

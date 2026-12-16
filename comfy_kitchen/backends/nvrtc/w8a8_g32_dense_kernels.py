@@ -501,6 +501,265 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1_m
         ck_g32_store_out(Y_sel, (int64_t)row, tot + b_val, out_mode);
     }
 }
+
+// =========================================================================
+// 2c. Dedicated Low-Register Small-M (M in 2..5) Group-32 W8A8-DP4A GEMM
+//     Reads each weight row ONCE across M tokens using explicit scalar
+//     accumulators (0 B spills, dynamic CTA sizing for high SM occupancy,
+//     100% bitwise identical to M=1).
+// =========================================================================
+extern "C" __global__ void __launch_bounds__(128, 6) ck_w8a8_g32_dp4a_dense_smallm(
+    const int32_t*  __restrict__ X_i8,
+    const float*    __restrict__ x_sc,
+    const int32_t*  __restrict__ W_i8,
+    const uint16_t* __restrict__ w_amax_f16,
+    const float*    __restrict__ bias,
+    void*           __restrict__ Y,
+    int M, int N, int n_groups, int out_mode
+) {
+    const int warps_per_cta = (int)(blockDim.x >> 5);
+    const int wid = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int row = (int)blockIdx.x * warps_per_cta + wid;
+    if (row >= N) return;
+
+    const int pair = lane >> 1;
+    const int half = lane & 1;
+    const int n_u4 = n_groups << 1;
+
+    const uint4* w_row = reinterpret_cast<const uint4*>(W_i8) + (int64_t)row * n_u4;
+    const uint16_t* ws_row = w_amax_f16 + (int64_t)row * n_groups;
+    const uint4* xb = reinterpret_cast<const uint4*>(X_i8);
+    const float b_val = (bias != 0) ? __ldg(bias + row) : 0.0f;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    #pragma unroll 1
+    for (int g0 = 0; g0 < n_groups; g0 += 16) {
+        const int g = g0 + pair;
+        const int u = (g << 1) + half;
+        uint4 wv = {0u, 0u, 0u, 0u};
+        float ws = 0.0f;
+        if (g < n_groups) {
+            wv = __ldg(w_row + u);
+            if (half == 0) {
+                ws = ck_g32_f16_to_f32(__ldg(ws_row + g));
+            }
+        }
+        {
+            int32_t d = 0;
+            if (g < n_groups) {
+                const uint4 xv = __ldg(xb + u);
+                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+            }
+            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+            if (half == 0 && g < n_groups) a0 = fmaf((float)df, ws * __ldg(x_sc + g), a0);
+        }
+        {
+            int32_t d = 0;
+            if (g < n_groups) {
+                const uint4 xv = __ldg(xb + (int64_t)n_u4 + u);
+                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+            }
+            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+            if (half == 0 && g < n_groups) a1 = fmaf((float)df, ws * __ldg(x_sc + n_groups + g), a1);
+        }
+        if (M > 2) {
+            int32_t d = 0;
+            if (g < n_groups) {
+                const uint4 xv = __ldg(xb + (int64_t)2 * n_u4 + u);
+                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+            }
+            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+            if (half == 0 && g < n_groups) a2 = fmaf((float)df, ws * __ldg(x_sc + 2 * n_groups + g), a2);
+        }
+        if (M > 3) {
+            int32_t d = 0;
+            if (g < n_groups) {
+                const uint4 xv = __ldg(xb + (int64_t)3 * n_u4 + u);
+                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+            }
+            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+            if (half == 0 && g < n_groups) a3 = fmaf((float)df, ws * __ldg(x_sc + 3 * n_groups + g), a3);
+        }
+        if (M > 4) {
+            int32_t d = 0;
+            if (g < n_groups) {
+                const uint4 xv = __ldg(xb + (int64_t)4 * n_u4 + u);
+                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+            }
+            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+            if (half == 0 && g < n_groups) a4 = fmaf((float)df, ws * __ldg(x_sc + 4 * n_groups + g), a4);
+        }
+    }
+    const float t0 = ck_g32_warp_sum_f32(a0);
+    const float t1 = ck_g32_warp_sum_f32(a1);
+    if (lane == 0) {
+        ck_g32_store_out(Y, (int64_t)row, t0 + b_val, out_mode);
+        ck_g32_store_out(Y, (int64_t)N + row, t1 + b_val, out_mode);
+    }
+    if (M > 2) {
+        const float t2 = ck_g32_warp_sum_f32(a2);
+        if (lane == 0) ck_g32_store_out(Y, (int64_t)2 * N + row, t2 + b_val, out_mode);
+    }
+    if (M > 3) {
+        const float t3 = ck_g32_warp_sum_f32(a3);
+        if (lane == 0) ck_g32_store_out(Y, (int64_t)3 * N + row, t3 + b_val, out_mode);
+    }
+    if (M > 4) {
+        const float t4 = ck_g32_warp_sum_f32(a4);
+        if (lane == 0) ck_g32_store_out(Y, (int64_t)4 * N + row, t4 + b_val, out_mode);
+    }
+}
+
+// =========================================================================
+// 2d. Single-Launch Multi-Projection Small-M (M in 2..5) Group-32 GEMM
+// =========================================================================
+extern "C" __global__ void __launch_bounds__(128, 6) ck_w8a8_g32_dp4a_dense_smallm_multi3(
+    const int32_t*  __restrict__ X_i8,
+    const float*    __restrict__ x_sc,
+    const int32_t*  __restrict__ W0, const uint16_t* __restrict__ WS0, const float* __restrict__ B0, void* __restrict__ Y0, int N0,
+    const int32_t*  __restrict__ W1, const uint16_t* __restrict__ WS1, const float* __restrict__ B1, void* __restrict__ Y1, int N1,
+    const int32_t*  __restrict__ W2, const uint16_t* __restrict__ WS2, const float* __restrict__ B2, void* __restrict__ Y2, int N2,
+    int M, int n_groups, int out_mode
+) {
+    const int warps_per_cta = (int)(blockDim.x >> 5);
+    const int wid = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int g_row = (int)blockIdx.x * warps_per_cta + wid;
+
+    const int32_t* W_sel;
+    const uint16_t* WS_sel;
+    const float* B_sel;
+    void* Y_sel;
+    int row;
+    int N_sel;
+    if (g_row < N0) {
+        row = g_row; W_sel = W0; WS_sel = WS0; B_sel = B0; Y_sel = Y0; N_sel = N0;
+    } else if (g_row < N0 + N1) {
+        row = g_row - N0; W_sel = W1; WS_sel = WS1; B_sel = B1; Y_sel = Y1; N_sel = N1;
+    } else if (g_row < N0 + N1 + N2) {
+        row = g_row - N0 - N1; W_sel = W2; WS_sel = WS2; B_sel = B2; Y_sel = Y2; N_sel = N2;
+    } else {
+        return;
+    }
+
+    const int pair = lane >> 1;
+    const int half = lane & 1;
+    const int n_u4 = n_groups << 1;
+
+    const uint4* w_row = reinterpret_cast<const uint4*>(W_sel) + (int64_t)row * n_u4;
+    const uint16_t* ws_row = WS_sel + (int64_t)row * n_groups;
+    const uint4* xb = reinterpret_cast<const uint4*>(X_i8);
+    const float b_val = (B_sel != 0) ? __ldg(B_sel + row) : 0.0f;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+    #pragma unroll 1
+    for (int g0 = 0; g0 < n_groups; g0 += 16) {
+        const int g = g0 + pair;
+        const int u = (g << 1) + half;
+        uint4 wv = {0u, 0u, 0u, 0u};
+        float ws = 0.0f;
+        if (g < n_groups) {
+            wv = __ldg(w_row + u);
+            if (half == 0) {
+                ws = ck_g32_f16_to_f32(__ldg(ws_row + g));
+            }
+        }
+        {
+            int32_t d = 0;
+            if (g < n_groups) {
+                const uint4 xv = __ldg(xb + u);
+                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+            }
+            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+            if (half == 0 && g < n_groups) a0 = fmaf((float)df, ws * __ldg(x_sc + g), a0);
+        }
+        {
+            int32_t d = 0;
+            if (g < n_groups) {
+                const uint4 xv = __ldg(xb + (int64_t)n_u4 + u);
+                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+            }
+            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+            if (half == 0 && g < n_groups) a1 = fmaf((float)df, ws * __ldg(x_sc + n_groups + g), a1);
+        }
+        if (M > 2) {
+            int32_t d = 0;
+            if (g < n_groups) {
+                const uint4 xv = __ldg(xb + (int64_t)2 * n_u4 + u);
+                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+            }
+            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+            if (half == 0 && g < n_groups) a2 = fmaf((float)df, ws * __ldg(x_sc + 2 * n_groups + g), a2);
+        }
+        if (M > 3) {
+            int32_t d = 0;
+            if (g < n_groups) {
+                const uint4 xv = __ldg(xb + (int64_t)3 * n_u4 + u);
+                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+            }
+            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+            if (half == 0 && g < n_groups) a3 = fmaf((float)df, ws * __ldg(x_sc + 3 * n_groups + g), a3);
+        }
+        if (M > 4) {
+            int32_t d = 0;
+            if (g < n_groups) {
+                const uint4 xv = __ldg(xb + (int64_t)4 * n_u4 + u);
+                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+            }
+            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+            if (half == 0 && g < n_groups) a4 = fmaf((float)df, ws * __ldg(x_sc + 4 * n_groups + g), a4);
+        }
+    }
+    const float t0 = ck_g32_warp_sum_f32(a0);
+    const float t1 = ck_g32_warp_sum_f32(a1);
+    if (lane == 0) {
+        ck_g32_store_out(Y_sel, (int64_t)row, t0 + b_val, out_mode);
+        ck_g32_store_out(Y_sel, (int64_t)N_sel + row, t1 + b_val, out_mode);
+    }
+    if (M > 2) {
+        const float t2 = ck_g32_warp_sum_f32(a2);
+        if (lane == 0) ck_g32_store_out(Y_sel, (int64_t)2 * N_sel + row, t2 + b_val, out_mode);
+    }
+    if (M > 3) {
+        const float t3 = ck_g32_warp_sum_f32(a3);
+        if (lane == 0) ck_g32_store_out(Y_sel, (int64_t)3 * N_sel + row, t3 + b_val, out_mode);
+    }
+    if (M > 4) {
+        const float t4 = ck_g32_warp_sum_f32(a4);
+        if (lane == 0) ck_g32_store_out(Y_sel, (int64_t)4 * N_sel + row, t4 + b_val, out_mode);
+    }
+}
 """
 
 W8A8_G32_DENSE_KERNELS = (
@@ -508,6 +767,8 @@ W8A8_G32_DENSE_KERNELS = (
     "ck_w8a8_g32_dp4a_dense",
     "ck_w8a8_g32_dp4a_dense_m1",
     "ck_w8a8_g32_dp4a_dense_m1_multi3",
+    "ck_w8a8_g32_dp4a_dense_smallm",
+    "ck_w8a8_g32_dp4a_dense_smallm_multi3",
 )
 
 _DTYPE_TO_MODE = {
@@ -520,7 +781,7 @@ _DTYPE_TO_MODE = {
 def _get_w8a8_g32_dense_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.w8a8_g32_dense.v4",
+        "comfy_kitchen.nvrtc.w8a8_g32_dense.v5",
         W8A8_G32_DENSE_SRC,
         W8A8_G32_DENSE_KERNELS,
         "w8a8_g32_dense_kernels.cu",
@@ -930,6 +1191,31 @@ def w8a8_g32_dp4a_dense_cuda(
                 ],
                 stream_ptr=eff_stream,
             )
+        elif 2 <= m <= 5:
+            if n <= 1024:
+                warps_per_cta = 1
+            elif n <= 4096:
+                warps_per_cta = 2
+            else:
+                warps_per_cta = 4
+            rt.launch(
+                "ck_w8a8_g32_dp4a_dense_smallm",
+                ((n + warps_per_cta - 1) // warps_per_cta, 1, 1),
+                (warps_per_cta * 32, 1, 1),
+                [
+                    ctypes.c_uint64(xi_c.data_ptr()),
+                    ctypes.c_uint64(xsc_c.data_ptr()),
+                    ctypes.c_uint64(w_i32.data_ptr()),
+                    ctypes.c_uint64(ws_c.data_ptr()),
+                    ctypes.c_uint64(bias_c.data_ptr() if bias_c is not None else 0),
+                    ctypes.c_uint64(out.data_ptr()),
+                    ctypes.c_int32(m),
+                    ctypes.c_int32(n),
+                    ctypes.c_int32(n_groups),
+                    ctypes.c_int32(_DTYPE_TO_MODE[target_dtype]),
+                ],
+                stream_ptr=eff_stream,
+            )
         else:
             rt.launch(
                 "ck_w8a8_g32_dp4a_dense",
@@ -1083,7 +1369,7 @@ def w8a8_g32_dp4a_dense_prequant_multi_cuda(
     b_tup = biases if biases is not None else (None,) * n_proj
     if len(b_tup) != n_proj:
         raise ValueError("biases must match length of weights")
-    if x_i8x4.ndim != 2 or x_i8x4.dtype != torch.int32 or int(x_i8x4.shape[0]) != 1 or n_proj not in (2, 3):
+    if x_i8x4.ndim != 2 or x_i8x4.dtype != torch.int32 or not (1 <= int(x_i8x4.shape[0]) <= 5) or n_proj not in (2, 3):
         return tuple(
             w8a8_g32_dp4a_dense_prequant_cuda(
                 x_i8x4, x_sc, w, ws, bias=b, out_dtype=out_dtype, stream_ptr=stream_ptr
@@ -1093,12 +1379,13 @@ def w8a8_g32_dp4a_dense_prequant_multi_cuda(
     if out_dtype not in _DTYPE_TO_MODE:
         raise ValueError(f"Unsupported out_dtype={out_dtype}")
 
+    m = int(x_i8x4.shape[0])
     k = int(x_i8x4.shape[1]) * 4
     if k <= 0 or (k % 32) != 0:
         raise ValueError(f"K must be a positive multiple of 32, got K={k}")
     n_groups = k // 32
-    if x_sc.shape != (1, n_groups) or x_sc.dtype != torch.float32:
-        raise ValueError(f"Expected float32 x_sc (1, {n_groups}), got {tuple(x_sc.shape)} {x_sc.dtype}")
+    if x_sc.shape != (m, n_groups) or x_sc.dtype != torch.float32:
+        raise ValueError(f"Expected float32 x_sc ({m}, {n_groups}), got {tuple(x_sc.shape)} {x_sc.dtype}")
 
     dev = assert_same_cuda_device(x_i8x4, x_sc, *weights, *w_amaxes, *b_tup)
     with _cuda_stream_scope(dev, stream_ptr, x_i8x4, x_sc, *weights, *w_amaxes, *b_tup) as eff_stream:
@@ -1130,7 +1417,7 @@ def w8a8_g32_dp4a_dense_prequant_multi_cuda(
                 if b_c.shape != (n_i,) or b_c.dtype != torch.float32:
                     raise ValueError(f"Projection {idx} bias must be float32 {(n_i,)}")
                 keep_refs.append(b_c)
-            y_i = torch.empty((1, n_i), device=dev, dtype=out_dtype)
+            y_i = torch.empty((m, n_i), device=dev, dtype=out_dtype)
             keep_refs.extend((w_i32, ws_c))
             outs.append(y_i)
             w_ptrs[idx] = w_i32.data_ptr()
@@ -1143,21 +1430,39 @@ def w8a8_g32_dp4a_dense_prequant_multi_cuda(
         if total_n > 0:
             warps_per_cta = 1 if total_n <= 1024 else (2 if total_n <= 4096 else 4)
             rt = _get_w8a8_g32_dense_runtime(dev)
-            rt.launch(
-                "ck_w8a8_g32_dp4a_dense_m1_multi3",
-                ((total_n + warps_per_cta - 1) // warps_per_cta, 1, 1),
-                (warps_per_cta * 32, 1, 1),
-                [
-                    ctypes.c_uint64(xi_c.data_ptr()),
-                    ctypes.c_uint64(xsc_c.data_ptr()),
-                    ctypes.c_uint64(w_ptrs[0]), ctypes.c_uint64(ws_ptrs[0]), ctypes.c_uint64(b_ptrs[0]), ctypes.c_uint64(y_ptrs[0]), ctypes.c_int32(n_dims[0]),
-                    ctypes.c_uint64(w_ptrs[1]), ctypes.c_uint64(ws_ptrs[1]), ctypes.c_uint64(b_ptrs[1]), ctypes.c_uint64(y_ptrs[1]), ctypes.c_int32(n_dims[1]),
-                    ctypes.c_uint64(w_ptrs[2]), ctypes.c_uint64(ws_ptrs[2]), ctypes.c_uint64(b_ptrs[2]), ctypes.c_uint64(y_ptrs[2]), ctypes.c_int32(n_dims[2]),
-                    ctypes.c_int32(n_groups),
-                    ctypes.c_int32(_DTYPE_TO_MODE[out_dtype]),
-                ],
-                stream_ptr=eff_stream,
-            )
+            if m == 1:
+                rt.launch(
+                    "ck_w8a8_g32_dp4a_dense_m1_multi3",
+                    ((total_n + warps_per_cta - 1) // warps_per_cta, 1, 1),
+                    (warps_per_cta * 32, 1, 1),
+                    [
+                        ctypes.c_uint64(xi_c.data_ptr()),
+                        ctypes.c_uint64(xsc_c.data_ptr()),
+                        ctypes.c_uint64(w_ptrs[0]), ctypes.c_uint64(ws_ptrs[0]), ctypes.c_uint64(b_ptrs[0]), ctypes.c_uint64(y_ptrs[0]), ctypes.c_int32(n_dims[0]),
+                        ctypes.c_uint64(w_ptrs[1]), ctypes.c_uint64(ws_ptrs[1]), ctypes.c_uint64(b_ptrs[1]), ctypes.c_uint64(y_ptrs[1]), ctypes.c_int32(n_dims[1]),
+                        ctypes.c_uint64(w_ptrs[2]), ctypes.c_uint64(ws_ptrs[2]), ctypes.c_uint64(b_ptrs[2]), ctypes.c_uint64(y_ptrs[2]), ctypes.c_int32(n_dims[2]),
+                        ctypes.c_int32(n_groups),
+                        ctypes.c_int32(_DTYPE_TO_MODE[out_dtype]),
+                    ],
+                    stream_ptr=eff_stream,
+                )
+            else:
+                rt.launch(
+                    "ck_w8a8_g32_dp4a_dense_smallm_multi3",
+                    ((total_n + warps_per_cta - 1) // warps_per_cta, 1, 1),
+                    (warps_per_cta * 32, 1, 1),
+                    [
+                        ctypes.c_uint64(xi_c.data_ptr()),
+                        ctypes.c_uint64(xsc_c.data_ptr()),
+                        ctypes.c_uint64(w_ptrs[0]), ctypes.c_uint64(ws_ptrs[0]), ctypes.c_uint64(b_ptrs[0]), ctypes.c_uint64(y_ptrs[0]), ctypes.c_int32(n_dims[0]),
+                        ctypes.c_uint64(w_ptrs[1]), ctypes.c_uint64(ws_ptrs[1]), ctypes.c_uint64(b_ptrs[1]), ctypes.c_uint64(y_ptrs[1]), ctypes.c_int32(n_dims[1]),
+                        ctypes.c_uint64(w_ptrs[2]), ctypes.c_uint64(ws_ptrs[2]), ctypes.c_uint64(b_ptrs[2]), ctypes.c_uint64(y_ptrs[2]), ctypes.c_int32(n_dims[2]),
+                        ctypes.c_int32(m),
+                        ctypes.c_int32(n_groups),
+                        ctypes.c_int32(_DTYPE_TO_MODE[out_dtype]),
+                    ],
+                    stream_ptr=eff_stream,
+                )
     return tuple(outs)
 
 
