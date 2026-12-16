@@ -911,7 +911,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) ck_w8a8_dp4a_r4_sk1_tm4(
     const float* b, void* Y, int M, int N, int K4, int out_mode
 ) { ck_dp4a_r4_sk1_core<4>(X, xs, W, ws, b, Y, M, N, K4, out_mode); }
 
-extern "C" __global__ void __launch_bounds__(128, 4) ck_w8a8_dp4a_r4_sk1_tm8(
+extern "C" __global__ void __launch_bounds__(128, 2) ck_w8a8_dp4a_r4_sk1_tm8(
     const int32_t* X, const float* xs, const int32_t* W, const float* ws,
     const float* b, void* Y, int M, int N, int K4, int out_mode
 ) { ck_dp4a_r4_sk1_core<8>(X, xs, W, ws, b, Y, M, N, K4, out_mode); }
