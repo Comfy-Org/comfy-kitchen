@@ -251,6 +251,33 @@ def test_hc_pre_mix_parity(
         assert inj_gpu is None and inj_ref is None
 
 
+@_SKIP_NO_CUDA
+@pytest.mark.parametrize("nw_dtype", (torch.bfloat16, torch.float32))
+@pytest.mark.parametrize("separate_inject", (False, True))
+def test_hc_pre_mix_splitc_m1_equals_smallm_bitwise(nw_dtype: torch.dtype, separate_inject: bool):
+    torch.manual_seed(109)
+    dev = torch.device("cuda")
+    c, h, r = 4, 2048, 256
+    ch = c * h
+    x4 = torch.randn(1, 4, c, h, dtype=torch.bfloat16, device=dev)
+    nw = (torch.randn(c, h, device=dev) * 0.2).to(nw_dtype)
+    w_down = (torch.randn(r, ch, device=dev) * (1.0 / math.sqrt(ch))).to(torch.bfloat16)
+    w_up = (torch.randn(ch, r, device=dev) * (1.0 / math.sqrt(r))).to(torch.bfloat16)
+    w_inj = (torch.randn(c, ch, device=dev) * (1.0 / math.sqrt(ch))).to(torch.bfloat16)
+    if separate_inject:
+        w_arg, w_inj_arg = w_down, w_inj
+    else:
+        w_arg, w_inj_arg = torch.cat([w_down, w_inj], dim=0).contiguous(), None
+
+    mix4, inj4 = qwen4_hc_pre_mix_bf16_cuda(x4, nw, w_arg, w_up, w_inj_arg)
+    assert inj4 is not None
+    for idx in (0, 2, 3):
+        mix1, inj1 = qwen4_hc_pre_mix_bf16_cuda(x4[:, idx : idx + 1].contiguous(), nw, w_arg, w_up, w_inj_arg)
+        assert inj1 is not None
+        assert torch.equal(mix4[:, idx : idx + 1], mix1)
+        assert torch.equal(inj4[:, idx : idx + 1], inj1)
+
+
 # =============================================================================
 # 5. Op 3: qwen4_hc_post_combine_bf16
 # =============================================================================

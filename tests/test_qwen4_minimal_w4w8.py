@@ -270,7 +270,7 @@ def test_live_local_size_bytes_zero_minimal():
                 assert rc == 0, f"cuFuncGetAttribute failed for {mod_name}.{kname}: rc={rc}"
                 assert local_bytes.value == 0, f"{mod_name}.{kname} reported LOCAL_SIZE_BYTES={local_bytes.value}"
                 total_funcs += 1
-    assert total_funcs == 22
+    assert total_funcs == 25
 
 
 # =============================================================================
@@ -404,12 +404,30 @@ def test_w8a8_g32_dp4a_parity_and_prequant(m: int, n: int, k: int, dtype: torch.
 
 
 @_SKIP_NO_CUDA
-def test_w8a8_g32_m1_equals_mb_bitwise_invariance():
-    g = torch.Generator().manual_seed(777)
-    x = torch.randn(11, 512, generator=g, dtype=torch.bfloat16).cuda()
-    w_i8, w_amax, _ = quantize_weights_g32_i8(torch.randn(256, 512, generator=g) * 0.05)
+@pytest.mark.parametrize("k_dim", [512, 2048, 4096])
+def test_w8a8_g32_m1_equals_mb_bitwise_invariance(k_dim: int):
+    from comfy_kitchen.backends.nvrtc.w8a8_g32_dense_kernels import (
+        w8a8_g32_dp4a_dense_prequant_multi_cuda,
+    )
+
+    g = torch.Generator().manual_seed(777 + k_dim)
+    x = torch.randn(11, k_dim, generator=g, dtype=torch.bfloat16).cuda()
+    w_i8, w_amax, _ = quantize_weights_g32_i8(torch.randn(256, k_dim, generator=g) * 0.05)
+    w2_i8, w2_amax, _ = quantize_weights_g32_i8(torch.randn(128, k_dim, generator=g) * 0.05)
     w_i8_c, w_amax_c = w_i8.cuda(), w_amax.cuda()
+    w2_i8_c, w2_amax_c = w2_i8.cuda(), w2_amax.cuda()
+
     y_batch = w8a8_g32_dp4a_dense_cuda(x, w_i8_c, w_amax_c, out_dtype=torch.bfloat16)
+    for m_sub in (2, 3, 4, 5):
+        y_small = w8a8_g32_dp4a_dense_cuda(x[:m_sub], w_i8_c, w_amax_c, out_dtype=torch.bfloat16)
+        assert torch.equal(y_batch[:m_sub], y_small)
+        xi_s, xsc_s = quant_act_g32_i8_cuda(x[:m_sub])
+        ym0, ym1 = w8a8_g32_dp4a_dense_prequant_multi_cuda(
+            xi_s, xsc_s, (w_i8_c, w2_i8_c), (w_amax_c, w2_amax_c), out_dtype=torch.bfloat16
+        )
+        assert torch.equal(ym0, y_small)
+        y2_ref = w8a8_g32_dp4a_dense_cuda(x[:m_sub], w2_i8_c, w2_amax_c, out_dtype=torch.bfloat16)
+        assert torch.equal(ym1, y2_ref)
     for row in (0, 5, 10):
         y_single = w8a8_g32_dp4a_dense_cuda(x[row : row + 1], w_i8_c, w_amax_c, out_dtype=torch.bfloat16)
         assert torch.equal(y_batch[row : row + 1], y_single)

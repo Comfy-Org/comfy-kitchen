@@ -339,6 +339,27 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1(
     const float b_val = (bias != 0) ? __ldg(bias + row) : 0.0f;
 
     float acc = 0.0f;
+    if (n_groups == 16) {
+        const int u = (pair << 1) + half;
+        const uint4 wv = __ldg(w_row + u);
+        uint16_t ws_h = 0;
+        if (half == 0) ws_h = __ldg(ws_row + pair);
+        const uint4 xv = __ldg(x_row + u);
+        int32_t d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+        d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+        d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+        d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+        const int32_t d_full = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+        if (half == 0) {
+            acc = (float)d_full * (ck_g32_f16_to_f32(ws_h) * __ldg(x_sc + pair));
+        }
+        const float tot = ck_g32_warp_sum_f32(acc);
+        if (lane == 0) {
+            ck_g32_store_out(Y, (int64_t)row, tot + b_val, out_mode);
+        }
+        return;
+    }
+
     int g0 = 0;
     #pragma unroll 1
     for (; g0 + 31 < n_groups; g0 += 32) {
@@ -348,8 +369,13 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1(
         const int ub = (gb << 1) + half;
 
         const uint4 wva = __ldg(w_row + ua);
-        const uint4 xva = __ldg(x_row + ua);
         const uint4 wvb = __ldg(w_row + ub);
+        uint16_t wsa_h = 0, wsb_h = 0;
+        if (half == 0) {
+            wsa_h = __ldg(ws_row + ga);
+            wsb_h = __ldg(ws_row + gb);
+        }
+        const uint4 xva = __ldg(x_row + ua);
         const uint4 xvb = __ldg(x_row + ub);
 
         int32_t da = ck_g32_dp4a_s32((int32_t)xva.x, (int32_t)wva.x, 0);
@@ -365,9 +391,9 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1(
         const int32_t db_full = db + __shfl_xor_sync(0xFFFFFFFFu, db, 1);
 
         if (half == 0) {
-            const float wsa = ck_g32_f16_to_f32(__ldg(ws_row + ga));
+            const float wsa = ck_g32_f16_to_f32(wsa_h);
             const float xsa = __ldg(x_sc + ga);
-            const float wsb = ck_g32_f16_to_f32(__ldg(ws_row + gb));
+            const float wsb = ck_g32_f16_to_f32(wsb_h);
             const float xsb = __ldg(x_sc + gb);
             acc = fmaf((float)da_full, wsa * xsa, acc);
             acc = fmaf((float)db_full, wsb * xsb, acc);
@@ -377,9 +403,11 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1(
     for (; g0 < n_groups; g0 += 16) {
         const int g = g0 + pair;
         int32_t d = 0;
+        uint16_t ws_h = 0;
         if (g < n_groups) {
             const int u = (g << 1) + half;
             const uint4 wv = __ldg(w_row + u);
+            if (half == 0) ws_h = __ldg(ws_row + g);
             const uint4 xv = __ldg(x_row + u);
             d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
             d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
@@ -388,7 +416,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1(
         }
         const int32_t d_full = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
         if (half == 0 && g < n_groups) {
-            const float ws = ck_g32_f16_to_f32(__ldg(ws_row + g));
+            const float ws = ck_g32_f16_to_f32(ws_h);
             const float xs = __ldg(x_sc + g);
             acc = fmaf((float)d_full, ws * xs, acc);
         }
@@ -451,8 +479,13 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1_m
         const int ub = (gb << 1) + half;
 
         const uint4 wva = __ldg(w_row + ua);
-        const uint4 xva = __ldg(x_row + ua);
         const uint4 wvb = __ldg(w_row + ub);
+        uint16_t wsa_h = 0, wsb_h = 0;
+        if (half == 0) {
+            wsa_h = __ldg(ws_row + ga);
+            wsb_h = __ldg(ws_row + gb);
+        }
+        const uint4 xva = __ldg(x_row + ua);
         const uint4 xvb = __ldg(x_row + ub);
 
         int32_t da = ck_g32_dp4a_s32((int32_t)xva.x, (int32_t)wva.x, 0);
@@ -468,9 +501,9 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1_m
         const int32_t db_full = db + __shfl_xor_sync(0xFFFFFFFFu, db, 1);
 
         if (half == 0) {
-            const float wsa = ck_g32_f16_to_f32(__ldg(ws_row + ga));
+            const float wsa = ck_g32_f16_to_f32(wsa_h);
             const float xsa = __ldg(x_sc + ga);
-            const float wsb = ck_g32_f16_to_f32(__ldg(ws_row + gb));
+            const float wsb = ck_g32_f16_to_f32(wsb_h);
             const float xsb = __ldg(x_sc + gb);
             acc = fmaf((float)da_full, wsa * xsa, acc);
             acc = fmaf((float)db_full, wsb * xsb, acc);
@@ -480,9 +513,11 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1_m
     for (; g0 < n_groups; g0 += 16) {
         const int g = g0 + pair;
         int32_t d = 0;
+        uint16_t ws_h = 0;
         if (g < n_groups) {
             const int u = (g << 1) + half;
             const uint4 wv = __ldg(w_row + u);
+            if (half == 0) ws_h = __ldg(ws_row + g);
             const uint4 xv = __ldg(x_row + u);
             d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
             d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
@@ -491,7 +526,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1_m
         }
         const int32_t d_full = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
         if (half == 0 && g < n_groups) {
-            const float ws = ck_g32_f16_to_f32(__ldg(ws_row + g));
+            const float ws = ck_g32_f16_to_f32(ws_h);
             const float xs = __ldg(x_sc + g);
             acc = fmaf((float)d_full, ws * xs, acc);
         }
@@ -504,10 +539,121 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1_m
 
 // =========================================================================
 // 2c. Dedicated Low-Register Small-M (M in 2..5) Group-32 W8A8-DP4A GEMM
-//     Reads each weight row ONCE across M tokens using explicit scalar
-//     accumulators (0 B spills, dynamic CTA sizing for high SM occupancy,
+//     Templated per M_VAL (2..5) with 2x K-unrolling, hoisted weight-scale
+//     loads, and a branchless n_groups == 16 fast path (0 B spills,
 //     100% bitwise identical to M=1).
 // =========================================================================
+template<int M_VAL>
+static __device__ __forceinline__ void ck_g32_smallm_row_body(
+    const int32_t*  __restrict__ X_i8,
+    const float*    __restrict__ x_sc,
+    const uint4*    __restrict__ w_row,
+    const uint16_t* __restrict__ ws_row,
+    float b_val,
+    void*           __restrict__ Y_sel,
+    int row, int N_sel, int n_groups, int out_mode, int lane
+) {
+    const int pair = lane >> 1;
+    const int half = lane & 1;
+    const int n_u4 = n_groups << 1;
+    const uint4* xb = reinterpret_cast<const uint4*>(X_i8);
+
+    float acc[M_VAL];
+    #pragma unroll
+    for (int t = 0; t < M_VAL; ++t) acc[t] = 0.0f;
+
+    if (n_groups == 16) {
+        const int u = (pair << 1) + half;
+        const uint4 wv = __ldg(w_row + u);
+        float ws = 0.0f;
+        if (half == 0) ws = ck_g32_f16_to_f32(__ldg(ws_row + pair));
+        #pragma unroll
+        for (int t = 0; t < M_VAL; ++t) {
+            const uint4 xv = __ldg(xb + (int64_t)t * n_u4 + u);
+            int32_t d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+            d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+            d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+            d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+            if (half == 0) acc[t] = (float)df * (ws * __ldg(x_sc + (int64_t)t * 16 + pair));
+        }
+        #pragma unroll
+        for (int t = 0; t < M_VAL; ++t) {
+            const float tot = ck_g32_warp_sum_f32(acc[t]);
+            if (lane == 0) ck_g32_store_out(Y_sel, (int64_t)t * N_sel + row, tot + b_val, out_mode);
+        }
+        return;
+    }
+
+    int g0 = 0;
+    #pragma unroll 1
+    for (; g0 + 31 < n_groups; g0 += 32) {
+        const int ga = g0 + pair;
+        const int gb = g0 + 16 + pair;
+        const int ua = (ga << 1) + half;
+        const int ub = (gb << 1) + half;
+
+        const uint4 wva = __ldg(w_row + ua);
+        const uint4 wvb = __ldg(w_row + ub);
+        float wsa = 0.0f, wsb = 0.0f;
+        if (half == 0) {
+            wsa = ck_g32_f16_to_f32(__ldg(ws_row + ga));
+            wsb = ck_g32_f16_to_f32(__ldg(ws_row + gb));
+        }
+        #pragma unroll
+        for (int t = 0; t < M_VAL; ++t) {
+            const uint4 xva = __ldg(xb + (int64_t)t * n_u4 + ua);
+            int32_t da = ck_g32_dp4a_s32((int32_t)xva.x, (int32_t)wva.x, 0);
+            da = ck_g32_dp4a_s32((int32_t)xva.y, (int32_t)wva.y, da);
+            da = ck_g32_dp4a_s32((int32_t)xva.z, (int32_t)wva.z, da);
+            da = ck_g32_dp4a_s32((int32_t)xva.w, (int32_t)wva.w, da);
+            const int32_t dfa = da + __shfl_xor_sync(0xFFFFFFFFu, da, 1);
+            if (half == 0) acc[t] = fmaf((float)dfa, wsa * __ldg(x_sc + (int64_t)t * n_groups + ga), acc[t]);
+        }
+        #pragma unroll
+        for (int t = 0; t < M_VAL; ++t) {
+            const uint4 xvb = __ldg(xb + (int64_t)t * n_u4 + ub);
+            int32_t db = ck_g32_dp4a_s32((int32_t)xvb.x, (int32_t)wvb.x, 0);
+            db = ck_g32_dp4a_s32((int32_t)xvb.y, (int32_t)wvb.y, db);
+            db = ck_g32_dp4a_s32((int32_t)xvb.z, (int32_t)wvb.z, db);
+            db = ck_g32_dp4a_s32((int32_t)xvb.w, (int32_t)wvb.w, db);
+            const int32_t dfb = db + __shfl_xor_sync(0xFFFFFFFFu, db, 1);
+            if (half == 0) acc[t] = fmaf((float)dfb, wsb * __ldg(x_sc + (int64_t)t * n_groups + gb), acc[t]);
+        }
+    }
+    #pragma unroll 1
+    for (; g0 < n_groups; g0 += 16) {
+        const int g = g0 + pair;
+        const int u = (g << 1) + half;
+        uint4 wv = {0u, 0u, 0u, 0u};
+        float ws = 0.0f;
+        if (g < n_groups) {
+            wv = __ldg(w_row + u);
+            if (half == 0) ws = ck_g32_f16_to_f32(__ldg(ws_row + g));
+        }
+        #pragma unroll
+        for (int t = 0; t < M_VAL; ++t) {
+            int32_t d = 0;
+            if (g < n_groups) {
+                const uint4 xv = __ldg(xb + (int64_t)t * n_u4 + u);
+                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+            }
+            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+            if (half == 0 && g < n_groups) {
+                acc[t] = fmaf((float)df, ws * __ldg(x_sc + (int64_t)t * n_groups + g), acc[t]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < M_VAL; ++t) {
+        const float tot = ck_g32_warp_sum_f32(acc[t]);
+        if (lane == 0) ck_g32_store_out(Y_sel, (int64_t)t * N_sel + row, tot + b_val, out_mode);
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(128, 6) ck_w8a8_g32_dp4a_dense_smallm(
     const int32_t*  __restrict__ X_i8,
     const float*    __restrict__ x_sc,
@@ -522,108 +668,14 @@ extern "C" __global__ void __launch_bounds__(128, 6) ck_w8a8_g32_dp4a_dense_smal
     const int lane = (int)(threadIdx.x & 31);
     const int row = (int)blockIdx.x * warps_per_cta + wid;
     if (row >= N) return;
-
-    const int pair = lane >> 1;
-    const int half = lane & 1;
     const int n_u4 = n_groups << 1;
-
     const uint4* w_row = reinterpret_cast<const uint4*>(W_i8) + (int64_t)row * n_u4;
     const uint16_t* ws_row = w_amax_f16 + (int64_t)row * n_groups;
-    const uint4* xb = reinterpret_cast<const uint4*>(X_i8);
     const float b_val = (bias != 0) ? __ldg(bias + row) : 0.0f;
-
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
-    #pragma unroll 1
-    for (int g0 = 0; g0 < n_groups; g0 += 16) {
-        const int g = g0 + pair;
-        const int u = (g << 1) + half;
-        uint4 wv = {0u, 0u, 0u, 0u};
-        float ws = 0.0f;
-        if (g < n_groups) {
-            wv = __ldg(w_row + u);
-            if (half == 0) {
-                ws = ck_g32_f16_to_f32(__ldg(ws_row + g));
-            }
-        }
-        {
-            int32_t d = 0;
-            if (g < n_groups) {
-                const uint4 xv = __ldg(xb + u);
-                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
-                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
-            }
-            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
-            if (half == 0 && g < n_groups) a0 = fmaf((float)df, ws * __ldg(x_sc + g), a0);
-        }
-        {
-            int32_t d = 0;
-            if (g < n_groups) {
-                const uint4 xv = __ldg(xb + (int64_t)n_u4 + u);
-                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
-                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
-            }
-            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
-            if (half == 0 && g < n_groups) a1 = fmaf((float)df, ws * __ldg(x_sc + n_groups + g), a1);
-        }
-        if (M > 2) {
-            int32_t d = 0;
-            if (g < n_groups) {
-                const uint4 xv = __ldg(xb + (int64_t)2 * n_u4 + u);
-                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
-                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
-            }
-            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
-            if (half == 0 && g < n_groups) a2 = fmaf((float)df, ws * __ldg(x_sc + 2 * n_groups + g), a2);
-        }
-        if (M > 3) {
-            int32_t d = 0;
-            if (g < n_groups) {
-                const uint4 xv = __ldg(xb + (int64_t)3 * n_u4 + u);
-                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
-                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
-            }
-            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
-            if (half == 0 && g < n_groups) a3 = fmaf((float)df, ws * __ldg(x_sc + 3 * n_groups + g), a3);
-        }
-        if (M > 4) {
-            int32_t d = 0;
-            if (g < n_groups) {
-                const uint4 xv = __ldg(xb + (int64_t)4 * n_u4 + u);
-                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
-                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
-            }
-            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
-            if (half == 0 && g < n_groups) a4 = fmaf((float)df, ws * __ldg(x_sc + 4 * n_groups + g), a4);
-        }
-    }
-    const float t0 = ck_g32_warp_sum_f32(a0);
-    const float t1 = ck_g32_warp_sum_f32(a1);
-    if (lane == 0) {
-        ck_g32_store_out(Y, (int64_t)row, t0 + b_val, out_mode);
-        ck_g32_store_out(Y, (int64_t)N + row, t1 + b_val, out_mode);
-    }
-    if (M > 2) {
-        const float t2 = ck_g32_warp_sum_f32(a2);
-        if (lane == 0) ck_g32_store_out(Y, (int64_t)2 * N + row, t2 + b_val, out_mode);
-    }
-    if (M > 3) {
-        const float t3 = ck_g32_warp_sum_f32(a3);
-        if (lane == 0) ck_g32_store_out(Y, (int64_t)3 * N + row, t3 + b_val, out_mode);
-    }
-    if (M > 4) {
-        const float t4 = ck_g32_warp_sum_f32(a4);
-        if (lane == 0) ck_g32_store_out(Y, (int64_t)4 * N + row, t4 + b_val, out_mode);
-    }
+    if (M == 2) ck_g32_smallm_row_body<2>(X_i8, x_sc, w_row, ws_row, b_val, Y, row, N, n_groups, out_mode, lane);
+    else if (M == 3) ck_g32_smallm_row_body<3>(X_i8, x_sc, w_row, ws_row, b_val, Y, row, N, n_groups, out_mode, lane);
+    else if (M == 4) ck_g32_smallm_row_body<4>(X_i8, x_sc, w_row, ws_row, b_val, Y, row, N, n_groups, out_mode, lane);
+    else ck_g32_smallm_row_body<5>(X_i8, x_sc, w_row, ws_row, b_val, Y, row, N, n_groups, out_mode, lane);
 }
 
 // =========================================================================
@@ -657,108 +709,14 @@ extern "C" __global__ void __launch_bounds__(128, 6) ck_w8a8_g32_dp4a_dense_smal
     } else {
         return;
     }
-
-    const int pair = lane >> 1;
-    const int half = lane & 1;
     const int n_u4 = n_groups << 1;
-
     const uint4* w_row = reinterpret_cast<const uint4*>(W_sel) + (int64_t)row * n_u4;
     const uint16_t* ws_row = WS_sel + (int64_t)row * n_groups;
-    const uint4* xb = reinterpret_cast<const uint4*>(X_i8);
     const float b_val = (B_sel != 0) ? __ldg(B_sel + row) : 0.0f;
-
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
-    #pragma unroll 1
-    for (int g0 = 0; g0 < n_groups; g0 += 16) {
-        const int g = g0 + pair;
-        const int u = (g << 1) + half;
-        uint4 wv = {0u, 0u, 0u, 0u};
-        float ws = 0.0f;
-        if (g < n_groups) {
-            wv = __ldg(w_row + u);
-            if (half == 0) {
-                ws = ck_g32_f16_to_f32(__ldg(ws_row + g));
-            }
-        }
-        {
-            int32_t d = 0;
-            if (g < n_groups) {
-                const uint4 xv = __ldg(xb + u);
-                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
-                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
-            }
-            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
-            if (half == 0 && g < n_groups) a0 = fmaf((float)df, ws * __ldg(x_sc + g), a0);
-        }
-        {
-            int32_t d = 0;
-            if (g < n_groups) {
-                const uint4 xv = __ldg(xb + (int64_t)n_u4 + u);
-                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
-                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
-            }
-            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
-            if (half == 0 && g < n_groups) a1 = fmaf((float)df, ws * __ldg(x_sc + n_groups + g), a1);
-        }
-        if (M > 2) {
-            int32_t d = 0;
-            if (g < n_groups) {
-                const uint4 xv = __ldg(xb + (int64_t)2 * n_u4 + u);
-                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
-                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
-            }
-            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
-            if (half == 0 && g < n_groups) a2 = fmaf((float)df, ws * __ldg(x_sc + 2 * n_groups + g), a2);
-        }
-        if (M > 3) {
-            int32_t d = 0;
-            if (g < n_groups) {
-                const uint4 xv = __ldg(xb + (int64_t)3 * n_u4 + u);
-                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
-                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
-            }
-            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
-            if (half == 0 && g < n_groups) a3 = fmaf((float)df, ws * __ldg(x_sc + 3 * n_groups + g), a3);
-        }
-        if (M > 4) {
-            int32_t d = 0;
-            if (g < n_groups) {
-                const uint4 xv = __ldg(xb + (int64_t)4 * n_u4 + u);
-                d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
-                d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
-                d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
-            }
-            const int32_t df = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
-            if (half == 0 && g < n_groups) a4 = fmaf((float)df, ws * __ldg(x_sc + 4 * n_groups + g), a4);
-        }
-    }
-    const float t0 = ck_g32_warp_sum_f32(a0);
-    const float t1 = ck_g32_warp_sum_f32(a1);
-    if (lane == 0) {
-        ck_g32_store_out(Y_sel, (int64_t)row, t0 + b_val, out_mode);
-        ck_g32_store_out(Y_sel, (int64_t)N_sel + row, t1 + b_val, out_mode);
-    }
-    if (M > 2) {
-        const float t2 = ck_g32_warp_sum_f32(a2);
-        if (lane == 0) ck_g32_store_out(Y_sel, (int64_t)2 * N_sel + row, t2 + b_val, out_mode);
-    }
-    if (M > 3) {
-        const float t3 = ck_g32_warp_sum_f32(a3);
-        if (lane == 0) ck_g32_store_out(Y_sel, (int64_t)3 * N_sel + row, t3 + b_val, out_mode);
-    }
-    if (M > 4) {
-        const float t4 = ck_g32_warp_sum_f32(a4);
-        if (lane == 0) ck_g32_store_out(Y_sel, (int64_t)4 * N_sel + row, t4 + b_val, out_mode);
-    }
+    if (M == 2) ck_g32_smallm_row_body<2>(X_i8, x_sc, w_row, ws_row, b_val, Y_sel, row, N_sel, n_groups, out_mode, lane);
+    else if (M == 3) ck_g32_smallm_row_body<3>(X_i8, x_sc, w_row, ws_row, b_val, Y_sel, row, N_sel, n_groups, out_mode, lane);
+    else if (M == 4) ck_g32_smallm_row_body<4>(X_i8, x_sc, w_row, ws_row, b_val, Y_sel, row, N_sel, n_groups, out_mode, lane);
+    else ck_g32_smallm_row_body<5>(X_i8, x_sc, w_row, ws_row, b_val, Y_sel, row, N_sel, n_groups, out_mode, lane);
 }
 """
 
@@ -781,7 +739,7 @@ _DTYPE_TO_MODE = {
 def _get_w8a8_g32_dense_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.w8a8_g32_dense.v5",
+        "comfy_kitchen.nvrtc.w8a8_g32_dense.v6",
         W8A8_G32_DENSE_SRC,
         W8A8_G32_DENSE_KERNELS,
         "w8a8_g32_dense_kernels.cu",
