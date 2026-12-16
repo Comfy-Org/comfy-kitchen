@@ -45,7 +45,7 @@ from .runtime import (
 NVFP4_LINEAR_LAYOUT = "nvfp4_linear_lo_first"
 NVFP4_COMFY_LAYOUT = "nvfp4_comfy_hi_first_blocked"
 
-_NVFP4_MOE_MODULE_KEY = "comfy_kitchen.nvrtc.nvfp4_moe_grouped_dp4a_ws.v1"
+_NVFP4_MOE_MODULE_KEY = "comfy_kitchen.nvrtc.nvfp4_moe_grouped_dp4a_ws.v2"
 
 _DTYPE_TO_MODE = {
     torch.float16: 0,
@@ -640,6 +640,222 @@ ck_nvfp4_moe_grouped_dp4a_ws_bf16(
         xi, xs, eoff, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
     );
 }
+// Dedicated low-register M=1 (broadcast or 1-to-1) NVFP4-E2M1 DP4A MoE kernel.
+// Eliminates m_e==2 and chunk-4 prefill register overhead (~40 regs vs 78 regs),
+// uses 2x K-unrolling for K > 512, and supports 2-warp (4-row) CTAs for high-SM GPUs.
+template<bool OUT_BF16>
+static __device__ __forceinline__ void ck_nvfp4_moe_m1_ws_body(
+    const int32_t*  __restrict__ x_i8x4,
+    const float*    __restrict__ x_sc,
+    const int32_t*  __restrict__ expert_ids,
+    const uint32_t* __restrict__ W4_qdata,
+    const uint8_t*  __restrict__ W4_bscale,
+    const float*    __restrict__ W4_gscale,
+    void*           __restrict__ y_out,
+    int32_t E_active,
+    int32_t N,
+    int32_t K,
+    int32_t T_x,
+    int32_t T_out,
+    int32_t E_slab,
+    int32_t x_broadcast
+) {
+    const int warps_per_cta = (int)(blockDim.x >> 5);
+    const int rows_per_cta  = warps_per_cta << 1;
+    const int n_tiles       = N / rows_per_cta;
+    const int blk           = (int)blockIdx.x;
+    const int e             = blk / n_tiles;
+    const int tile          = blk - e * n_tiles;
+    if (e >= E_active || tile >= n_tiles) return;
+
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int x_row = x_broadcast ? 0 : e;
+    const int y_row = e;
+    if (x_row >= T_x || y_row >= T_out) return;
+
+    const int w4_id = (expert_ids != 0) ? __ldg(expert_ids + e) : e;
+    if (w4_id < 0 || w4_id >= E_slab) return;
+
+    const int k4 = K >> 2;
+    const int n_g128 = K >> 7;
+    const int n_k32 = K >> 5;
+    const float gs_half = __ldg(W4_gscale + w4_id) * 0.5f;
+    const int4* xr0 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)x_row * (int64_t)k4);
+    const float* xs0 = x_sc + (int64_t)x_row * (int64_t)n_g128;
+
+    if (n_k32 <= 16) {
+        const int row_hw = tile * rows_per_cta + warp * 2 + (lane >> 4);
+        const int g32 = lane & 15;
+        const bool active = (g32 < n_k32);
+        float acc = 0.0f;
+        if (active) {
+            const uint4* wr_hw = reinterpret_cast<const uint4*>(W4_qdata) + ((int64_t)w4_id * N + row_hw) * (int64_t)n_k32;
+            const uint16_t* sr_hw = reinterpret_cast<const uint16_t*>(W4_bscale) + ((int64_t)w4_id * N + row_hw) * (int64_t)n_k32;
+            const uint4 p = __ldg(wr_hw + g32);
+            const uint32_t sb = (uint32_t)__ldg(sr_hw + g32);
+            const float xsc_val = __ldg(xs0 + (g32 >> 2)) * gs_half;
+            const int g16_lo = g32 << 1;
+            const int4 xv0 = __ldg(xr0 + g16_lo);
+            const int4 xv1 = __ldg(xr0 + g16_lo + 1);
+            int32_t d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p.x & 0xFFFFu), xv0.x, 0);
+            d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p.x >> 16), xv0.y, d0);
+            d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p.y & 0xFFFFu), xv0.z, d0);
+            d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p.y >> 16), xv0.w, d0);
+            acc = fmaf((float)d0, ck_w4_e4m3_to_f32(sb & 0xFFu) * xsc_val, acc);
+            int32_t d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p.z & 0xFFFFu), xv1.x, 0);
+            d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p.z >> 16), xv1.y, d1);
+            d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p.w & 0xFFFFu), xv1.z, d1);
+            d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p.w >> 16), xv1.w, d1);
+            acc = fmaf((float)d1, ck_w4_e4m3_to_f32(sb >> 8) * xsc_val, acc);
+        }
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+        }
+        if ((lane & 15) == 0) {
+            ck_w4_store_y<OUT_BF16>(y_out, (int64_t)y_row * (int64_t)N + row_hw, acc);
+        }
+        return;
+    }
+
+    const int row0 = tile * rows_per_cta + warp * 2;
+    const int row1 = row0 + 1;
+    const uint4* wr0_u4 = reinterpret_cast<const uint4*>(W4_qdata) + ((int64_t)w4_id * N + row0) * (int64_t)n_k32;
+    const uint4* wr1_u4 = reinterpret_cast<const uint4*>(W4_qdata) + ((int64_t)w4_id * N + row1) * (int64_t)n_k32;
+    const uint16_t* sr0_u16 = reinterpret_cast<const uint16_t*>(W4_bscale) + ((int64_t)w4_id * N + row0) * (int64_t)n_k32;
+    const uint16_t* sr1_u16 = reinterpret_cast<const uint16_t*>(W4_bscale) + ((int64_t)w4_id * N + row1) * (int64_t)n_k32;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    int g32 = lane;
+    #pragma unroll 1
+    for (; g32 + 32 < n_k32; g32 += 64) {
+        const uint4 p0a = __ldg(wr0_u4 + g32);
+        const uint4 p1a = __ldg(wr1_u4 + g32);
+        const uint4 p0b = __ldg(wr0_u4 + g32 + 32);
+        const uint4 p1b = __ldg(wr1_u4 + g32 + 32);
+        const uint32_t sb0a = (uint32_t)__ldg(sr0_u16 + g32);
+        const uint32_t sb1a = (uint32_t)__ldg(sr1_u16 + g32);
+        const uint32_t sb0b = (uint32_t)__ldg(sr0_u16 + g32 + 32);
+        const uint32_t sb1b = (uint32_t)__ldg(sr1_u16 + g32 + 32);
+
+        const float xsc_a = __ldg(xs0 + (g32 >> 2)) * gs_half;
+        const int4 xva0 = __ldg(xr0 + (g32 << 1));
+        const int4 xva1 = __ldg(xr0 + (g32 << 1) + 1);
+        {
+            int32_t d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0a.x & 0xFFFFu), xva0.x, 0);
+            d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0a.x >> 16), xva0.y, d0);
+            d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0a.y & 0xFFFFu), xva0.z, d0);
+            d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0a.y >> 16), xva0.w, d0);
+            acc0 = fmaf((float)d0, ck_w4_e4m3_to_f32(sb0a & 0xFFu) * xsc_a, acc0);
+            int32_t d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1a.x & 0xFFFFu), xva0.x, 0);
+            d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1a.x >> 16), xva0.y, d1);
+            d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1a.y & 0xFFFFu), xva0.z, d1);
+            d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1a.y >> 16), xva0.w, d1);
+            acc1 = fmaf((float)d1, ck_w4_e4m3_to_f32(sb1a & 0xFFu) * xsc_a, acc1);
+            int32_t e0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0a.z & 0xFFFFu), xva1.x, 0);
+            e0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0a.z >> 16), xva1.y, e0);
+            e0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0a.w & 0xFFFFu), xva1.z, e0);
+            e0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0a.w >> 16), xva1.w, e0);
+            acc0 = fmaf((float)e0, ck_w4_e4m3_to_f32(sb0a >> 8) * xsc_a, acc0);
+            int32_t e1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1a.z & 0xFFFFu), xva1.x, 0);
+            e1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1a.z >> 16), xva1.y, e1);
+            e1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1a.w & 0xFFFFu), xva1.z, e1);
+            e1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1a.w >> 16), xva1.w, e1);
+            acc1 = fmaf((float)e1, ck_w4_e4m3_to_f32(sb1a >> 8) * xsc_a, acc1);
+        }
+
+        const int g32b = g32 + 32;
+        const float xsc_b = __ldg(xs0 + (g32b >> 2)) * gs_half;
+        const int4 xvb0 = __ldg(xr0 + (g32b << 1));
+        const int4 xvb1 = __ldg(xr0 + (g32b << 1) + 1);
+        {
+            int32_t d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0b.x & 0xFFFFu), xvb0.x, 0);
+            d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0b.x >> 16), xvb0.y, d0);
+            d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0b.y & 0xFFFFu), xvb0.z, d0);
+            d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0b.y >> 16), xvb0.w, d0);
+            acc0 = fmaf((float)d0, ck_w4_e4m3_to_f32(sb0b & 0xFFu) * xsc_b, acc0);
+            int32_t d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1b.x & 0xFFFFu), xvb0.x, 0);
+            d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1b.x >> 16), xvb0.y, d1);
+            d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1b.y & 0xFFFFu), xvb0.z, d1);
+            d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1b.y >> 16), xvb0.w, d1);
+            acc1 = fmaf((float)d1, ck_w4_e4m3_to_f32(sb1b & 0xFFu) * xsc_b, acc1);
+            int32_t e0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0b.z & 0xFFFFu), xvb1.x, 0);
+            e0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0b.z >> 16), xvb1.y, e0);
+            e0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0b.w & 0xFFFFu), xvb1.z, e0);
+            e0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0b.w >> 16), xvb1.w, e0);
+            acc0 = fmaf((float)e0, ck_w4_e4m3_to_f32(sb0b >> 8) * xsc_b, acc0);
+            int32_t e1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1b.z & 0xFFFFu), xvb1.x, 0);
+            e1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1b.z >> 16), xvb1.y, e1);
+            e1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1b.w & 0xFFFFu), xvb1.z, e1);
+            e1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1b.w >> 16), xvb1.w, e1);
+            acc1 = fmaf((float)e1, ck_w4_e4m3_to_f32(sb1b >> 8) * xsc_b, acc1);
+        }
+    }
+    if (g32 < n_k32) {
+        const uint4 p0 = __ldg(wr0_u4 + g32);
+        const uint4 p1 = __ldg(wr1_u4 + g32);
+        const uint32_t sb0 = (uint32_t)__ldg(sr0_u16 + g32);
+        const uint32_t sb1 = (uint32_t)__ldg(sr1_u16 + g32);
+        const float xsc_val = __ldg(xs0 + (g32 >> 2)) * gs_half;
+        const int4 xv0 = __ldg(xr0 + (g32 << 1));
+        const int4 xv1 = __ldg(xr0 + (g32 << 1) + 1);
+        int32_t d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0.x & 0xFFFFu), xv0.x, 0);
+        d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0.x >> 16), xv0.y, d0);
+        d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0.y & 0xFFFFu), xv0.z, d0);
+        d0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0.y >> 16), xv0.w, d0);
+        acc0 = fmaf((float)d0, ck_w4_e4m3_to_f32(sb0 & 0xFFu) * xsc_val, acc0);
+        int32_t d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1.x & 0xFFFFu), xv0.x, 0);
+        d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1.x >> 16), xv0.y, d1);
+        d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1.y & 0xFFFFu), xv0.z, d1);
+        d1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1.y >> 16), xv0.w, d1);
+        acc1 = fmaf((float)d1, ck_w4_e4m3_to_f32(sb1 & 0xFFu) * xsc_val, acc1);
+        int32_t e0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0.z & 0xFFFFu), xv1.x, 0);
+        e0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0.z >> 16), xv1.y, e0);
+        e0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0.w & 0xFFFFu), xv1.z, e0);
+        e0 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p0.w >> 16), xv1.w, e0);
+        acc0 = fmaf((float)e0, ck_w4_e4m3_to_f32(sb0 >> 8) * xsc_val, acc0);
+        int32_t e1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1.z & 0xFFFFu), xv1.x, 0);
+        e1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1.z >> 16), xv1.y, e1);
+        e1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1.w & 0xFFFFu), xv1.z, e1);
+        e1 = ck_w4_dp4a(ck_w4_e2m1_4nib_to_s8x4(p1.w >> 16), xv1.w, e1);
+        acc1 = fmaf((float)e1, ck_w4_e4m3_to_f32(sb1 >> 8) * xsc_val, acc1);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, off);
+        acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, off);
+    }
+    if (lane == 0) {
+        const int64_t y_base = (int64_t)y_row * (int64_t)N;
+        ck_w4_store_y<OUT_BF16>(y_out, y_base + row0, acc0);
+        ck_w4_store_y<OUT_BF16>(y_out, y_base + row1, acc1);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8)
+ck_nvfp4_moe_m1_dp4a_ws_f32(
+    const int32_t* xi, const float* xs, const int32_t* eids,
+    const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
+    int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
+    int32_t E_slab, int32_t x_broadcast
+) {
+    ck_nvfp4_moe_m1_ws_body<false>(
+        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+    );
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8)
+ck_nvfp4_moe_m1_dp4a_ws_bf16(
+    const int32_t* xi, const float* xs, const int32_t* eids,
+    const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
+    int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
+    int32_t E_slab, int32_t x_broadcast
+) {
+    ck_nvfp4_moe_m1_ws_body<true>(
+        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+    );
+}
 """
 
 NVFP4_MOE_KERNEL_NAMES = (
@@ -647,6 +863,8 @@ NVFP4_MOE_KERNEL_NAMES = (
     "ck_nvfp4_swiglu_quant_k128_i8",
     "ck_nvfp4_moe_grouped_dp4a_ws_f32",
     "ck_nvfp4_moe_grouped_dp4a_ws_bf16",
+    "ck_nvfp4_moe_m1_dp4a_ws_f32",
+    "ck_nvfp4_moe_m1_dp4a_ws_bf16",
 )
 
 
@@ -1321,36 +1539,68 @@ def nvfp4_moe_grouped_dp4a_ws_cuda(
         w4_bs_c = _aligned_contiguous(w4_block_scale, 4)
         w4_gs_c = _aligned_contiguous(w4_global_scale, 4, torch.float32)
 
-        grid_x = e_active * (n // 8)
         rt = _get_nvfp4_moe_runtime(dev)
-        kname = (
-            "ck_nvfp4_moe_grouped_dp4a_ws_bf16"
-            if eff_dtype == torch.bfloat16
-            else "ck_nvfp4_moe_grouped_dp4a_ws_f32"
-        )
-        rt.launch(
-            kname,
-            (_i32(grid_x, "grid_x"), 1, 1),
-            (128, 1, 1),
-            [
-                ctypes.c_uint64(x_i8x4_c.data_ptr()),
-                ctypes.c_uint64(x_sc_c.data_ptr()),
-                ctypes.c_uint64(eoff_c.data_ptr() if eoff_c is not None else 0),
-                ctypes.c_uint64(eids_c.data_ptr() if eids_c is not None else 0),
-                ctypes.c_uint64(w4_q_c.data_ptr()),
-                ctypes.c_uint64(w4_bs_c.data_ptr()),
-                ctypes.c_uint64(w4_gs_c.data_ptr()),
-                ctypes.c_uint64(out.data_ptr()),
-                ctypes.c_int32(_i32(e_active, "E_active")),
-                ctypes.c_int32(_i32(n, "N")),
-                ctypes.c_int32(_i32(k, "K")),
-                ctypes.c_int32(_i32(t_x, "T_x")),
-                ctypes.c_int32(_i32(t_out, "T_out")),
-                ctypes.c_int32(_i32(e_slab, "E_slab")),
-                ctypes.c_int32(1 if x_broadcast else 0),
-            ],
-            stream_ptr=eff_stream,
-        )
+        if eoff_c is None:
+            blk_x = 64 if (k > 512 and (n % 4) == 0) else 128
+            rows_per_cta = (blk_x // 32) * 2
+            grid_x = e_active * (n // rows_per_cta)
+            kname = (
+                "ck_nvfp4_moe_m1_dp4a_ws_bf16"
+                if eff_dtype == torch.bfloat16
+                else "ck_nvfp4_moe_m1_dp4a_ws_f32"
+            )
+            rt.launch(
+                kname,
+                (_i32(grid_x, "grid_x"), 1, 1),
+                (blk_x, 1, 1),
+                [
+                    ctypes.c_uint64(x_i8x4_c.data_ptr()),
+                    ctypes.c_uint64(x_sc_c.data_ptr()),
+                    ctypes.c_uint64(eids_c.data_ptr() if eids_c is not None else 0),
+                    ctypes.c_uint64(w4_q_c.data_ptr()),
+                    ctypes.c_uint64(w4_bs_c.data_ptr()),
+                    ctypes.c_uint64(w4_gs_c.data_ptr()),
+                    ctypes.c_uint64(out.data_ptr()),
+                    ctypes.c_int32(_i32(e_active, "E_active")),
+                    ctypes.c_int32(_i32(n, "N")),
+                    ctypes.c_int32(_i32(k, "K")),
+                    ctypes.c_int32(_i32(t_x, "T_x")),
+                    ctypes.c_int32(_i32(t_out, "T_out")),
+                    ctypes.c_int32(_i32(e_slab, "E_slab")),
+                    ctypes.c_int32(1 if x_broadcast else 0),
+                ],
+                stream_ptr=eff_stream,
+            )
+        else:
+            grid_x = e_active * (n // 8)
+            kname = (
+                "ck_nvfp4_moe_grouped_dp4a_ws_bf16"
+                if eff_dtype == torch.bfloat16
+                else "ck_nvfp4_moe_grouped_dp4a_ws_f32"
+            )
+            rt.launch(
+                kname,
+                (_i32(grid_x, "grid_x"), 1, 1),
+                (128, 1, 1),
+                [
+                    ctypes.c_uint64(x_i8x4_c.data_ptr()),
+                    ctypes.c_uint64(x_sc_c.data_ptr()),
+                    ctypes.c_uint64(eoff_c.data_ptr()),
+                    ctypes.c_uint64(eids_c.data_ptr() if eids_c is not None else 0),
+                    ctypes.c_uint64(w4_q_c.data_ptr()),
+                    ctypes.c_uint64(w4_bs_c.data_ptr()),
+                    ctypes.c_uint64(w4_gs_c.data_ptr()),
+                    ctypes.c_uint64(out.data_ptr()),
+                    ctypes.c_int32(_i32(e_active, "E_active")),
+                    ctypes.c_int32(_i32(n, "N")),
+                    ctypes.c_int32(_i32(k, "K")),
+                    ctypes.c_int32(_i32(t_x, "T_x")),
+                    ctypes.c_int32(_i32(t_out, "T_out")),
+                    ctypes.c_int32(_i32(e_slab, "E_slab")),
+                    ctypes.c_int32(1 if x_broadcast else 0),
+                ],
+                stream_ptr=eff_stream,
+            )
     return out
 
 

@@ -1206,54 +1206,62 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_qwen4_hc_down_inject_spl
     }
 }
 
-// Stage C: Fused Split-K=4 reduce + SiLU + inject write + W_up @ lo + sigmoid + stream mix.
-// Grid = ((H + 1) / 2, M, 1), Block = (64, 1, 1) -> 1024 CTAs for H=2048.
-// Issues all 4 stream uint4 loads upfront when C == 4 for 4x memory-level parallelism.
-extern "C" __global__ void __launch_bounds__(64, 8) ck_qwen4_hc_up_gate_mix_splitk4(
-    const uint16_t* __restrict__ xn,
-    const float*    __restrict__ partials,
-    const uint16_t* __restrict__ W_up,
-    uint16_t*       __restrict__ mixed_out,
-    float*          __restrict__ inj_out,
-    int C, int H, int R, int has_inject
+// Stage C1: Tiny 1-CTA Split-K=4 reduce + SiLU -> lo_buf [M, R] + inj_out [M, C].
+// Grid = (1, M, 1), Block = (256, 1, 1). Computes only R expf() total instead of per-CTA!
+extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_hc_splitk4_reduce_silu(
+    const float* __restrict__ partials,
+    uint16_t*    __restrict__ lo_out,
+    float*       __restrict__ inj_out,
+    int C, int R, int has_inject
 ) {
-    const int wid = (int)(threadIdx.x >> 5);
-    const int lane = (int)(threadIdx.x & 31);
-    const int h = ((int)blockIdx.x << 1) + wid;
+    const int tid = (int)threadIdx.x;
     const int m = (int)blockIdx.y;
     const int n_out = has_inject ? (R + C) : R;
     const float inv_c = 1.0f / (float)C;
     const float4* p_f4 = reinterpret_cast<const float4*>(partials + (int64_t)m * n_out * 4LL);
 
-    // Block 0, warp 0 writes inject_logits from the tail C rows of partials.
-    if (blockIdx.x == 0 && wid == 0 && has_inject && inj_out != 0 && lane < C) {
-        const float4 pv = __ldg(p_f4 + R + lane);
-        inj_out[(int64_t)m * C + lane] = ((pv.x + pv.y) + (pv.z + pv.w)) * inv_c;
+    for (int row = tid; row < n_out; row += 256) {
+        const float4 pv = __ldg(p_f4 + row);
+        const float tot = ((pv.x + pv.y) + (pv.z + pv.w)) * inv_c;
+        if (row < R) {
+            lo_out[(int64_t)m * R + row] = ck_q4g_f32_to_bf16(ck_q4g_silu(tot));
+        } else if (inj_out != 0) {
+            inj_out[(int64_t)m * C + (row - R)] = tot;
+        }
     }
+}
+
+// Stage C2: High-occupancy W_up @ lo + sigmoid + stream mix reading 512 B lo_buf from L1.
+// Grid = ((H + 1) / 2, M, 1), Block = (64, 1, 1) -> 1024 CTAs for H=2048.
+// Issues all 4 stream uint4 loads upfront when C == 4 for 4x memory-level parallelism.
+extern "C" __global__ void __launch_bounds__(64, 8) ck_qwen4_hc_up_gate_mix_v4(
+    const uint16_t* __restrict__ xn,
+    const uint16_t* __restrict__ lo,
+    const uint16_t* __restrict__ W_up,
+    uint16_t*       __restrict__ mixed_out,
+    int C, int H, int R
+) {
+    const int wid = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int h = ((int)blockIdx.x << 1) + wid;
     if (h >= H) return;
+    const int m = (int)blockIdx.y;
+    const float inv_c = 1.0f / (float)C;
 
     const int r_u4 = R >> 3;
-    float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
-    float l4 = 0.0f, l5 = 0.0f, l6 = 0.0f, l7 = 0.0f;
+    const uint4* lo_u4 = reinterpret_cast<const uint4*>(lo + (int64_t)m * R);
+    uint4 lo_v = {0u, 0u, 0u, 0u};
     if (lane < r_u4) {
-        const int r0 = lane << 3;
-        const float4 p0 = __ldg(p_f4 + r0 + 0);
-        const float4 p1 = __ldg(p_f4 + r0 + 1);
-        const float4 p2 = __ldg(p_f4 + r0 + 2);
-        const float4 p3 = __ldg(p_f4 + r0 + 3);
-        const float4 p4 = __ldg(p_f4 + r0 + 4);
-        const float4 p5 = __ldg(p_f4 + r0 + 5);
-        const float4 p6 = __ldg(p_f4 + r0 + 6);
-        const float4 p7 = __ldg(p_f4 + r0 + 7);
-        l0 = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(ck_q4g_silu(((p0.x + p0.y) + (p0.z + p0.w)) * inv_c)));
-        l1 = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(ck_q4g_silu(((p1.x + p1.y) + (p1.z + p1.w)) * inv_c)));
-        l2 = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(ck_q4g_silu(((p2.x + p2.y) + (p2.z + p2.w)) * inv_c)));
-        l3 = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(ck_q4g_silu(((p3.x + p3.y) + (p3.z + p3.w)) * inv_c)));
-        l4 = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(ck_q4g_silu(((p4.x + p4.y) + (p4.z + p4.w)) * inv_c)));
-        l5 = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(ck_q4g_silu(((p5.x + p5.y) + (p5.z + p5.w)) * inv_c)));
-        l6 = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(ck_q4g_silu(((p6.x + p6.y) + (p6.z + p6.w)) * inv_c)));
-        l7 = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(ck_q4g_silu(((p7.x + p7.y) + (p7.z + p7.w)) * inv_c)));
+        lo_v = __ldg(lo_u4 + lane);
     }
+    const float l0 = ck_q4g_bf16_to_f32((uint16_t)(lo_v.x & 0xFFFFu));
+    const float l1 = ck_q4g_bf16_to_f32((uint16_t)(lo_v.x >> 16));
+    const float l2 = ck_q4g_bf16_to_f32((uint16_t)(lo_v.y & 0xFFFFu));
+    const float l3 = ck_q4g_bf16_to_f32((uint16_t)(lo_v.y >> 16));
+    const float l4 = ck_q4g_bf16_to_f32((uint16_t)(lo_v.z & 0xFFFFu));
+    const float l5 = ck_q4g_bf16_to_f32((uint16_t)(lo_v.z >> 16));
+    const float l6 = ck_q4g_bf16_to_f32((uint16_t)(lo_v.w & 0xFFFFu));
+    const float l7 = ck_q4g_bf16_to_f32((uint16_t)(lo_v.w >> 16));
 
     const uint4* w_base = reinterpret_cast<const uint4*>(W_up);
     if (C == 4) {
@@ -1416,7 +1424,8 @@ QWEN4_DECODE_GLUE_KERNELS = (
     "ck_qwen4_hc_norm_down_inject_smem",
     "ck_qwen4_hc_grouped_rmsnorm_v8",
     "ck_qwen4_hc_down_inject_splitk4_bf16",
-    "ck_qwen4_hc_up_gate_mix_splitk4",
+    "ck_qwen4_hc_splitk4_reduce_silu",
+    "ck_qwen4_hc_up_gate_mix_v4",
     "ck_qwen4_hc_grouped_rmsnorm_gen",
     "ck_qwen4_hc_down_inject_gen",
     "ck_qwen4_hc_up_gate_mix",
@@ -1438,7 +1447,7 @@ _DTYPE_TO_MODE = {
 def _get_qwen4_decode_glue_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.qwen4_decode_glue.v2",
+        "comfy_kitchen.nvrtc.qwen4_decode_glue.v3",
         QWEN4_DECODE_GLUE_SRC,
         QWEN4_DECODE_GLUE_KERNELS,
         "qwen4_decode_glue_kernels.cu",
@@ -1836,8 +1845,10 @@ def qwen4_hc_pre_mix_bf16_cuda(
 
         if (h % 8) == 0 and r <= 256 and (r % 8) == 0 and (c * h) >= 2048 and ((c * h) % 32) == 0 and m <= 16:
             # High-occupancy Split-K=4 path: eliminates redundant RMSNorm across CTAs,
-            # fills 188+ SMs with 4 * N_out CTAs, and fuses partial reduction + SiLU + 4x upfront W_up loads.
+            # fills high-SM GPUs with 4 * N_out CTAs, reduces partials once in 1 CTA,
+            # and issues 4x upfront W_up loads reading 512 B lo_buf straight from L1.
             partials_buf = torch.empty((m, n_out, 4), dtype=torch.float32, device=dev)
+            lo_buf = torch.empty((m, r), dtype=torch.bfloat16, device=dev)
             rt.launch(
                 "ck_qwen4_hc_grouped_rmsnorm_v8",
                 (c, m, 1),
@@ -1872,19 +1883,31 @@ def qwen4_hc_pre_mix_bf16_cuda(
                 stream_ptr=eff_stream,
             )
             rt.launch(
-                "ck_qwen4_hc_up_gate_mix_splitk4",
+                "ck_qwen4_hc_splitk4_reduce_silu",
+                (1, m, 1),
+                (256, 1, 1),
+                [
+                    ctypes.c_uint64(partials_buf.data_ptr()),
+                    ctypes.c_uint64(lo_buf.data_ptr()),
+                    ctypes.c_uint64(inj_out.data_ptr() if inj_out is not None else 0),
+                    ctypes.c_int32(c),
+                    ctypes.c_int32(r),
+                    ctypes.c_int32(1 if has_inject else 0),
+                ],
+                stream_ptr=eff_stream,
+            )
+            rt.launch(
+                "ck_qwen4_hc_up_gate_mix_v4",
                 ((h + 1) // 2, m, 1),
                 (64, 1, 1),
                 [
                     ctypes.c_uint64(xn_buf.data_ptr()),
-                    ctypes.c_uint64(partials_buf.data_ptr()),
+                    ctypes.c_uint64(lo_buf.data_ptr()),
                     ctypes.c_uint64(wu_c.data_ptr()),
                     ctypes.c_uint64(mixed_out.data_ptr()),
-                    ctypes.c_uint64(inj_out.data_ptr() if inj_out is not None else 0),
                     ctypes.c_int32(c),
                     ctypes.c_int32(h),
                     ctypes.c_int32(r),
-                    ctypes.c_int32(1 if has_inject else 0),
                 ],
                 stream_ptr=eff_stream,
             )

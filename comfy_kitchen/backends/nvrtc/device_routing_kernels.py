@@ -429,7 +429,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) ck_device_topk8_256(
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256, 1) ck_device_route_topk8_compact_256_m1(
+extern "C" __global__ void __launch_bounds__(32, 1) ck_device_route_topk8_compact_256_m1(
     const void*    __restrict__ logits,         // [1, 256] fp16/bf16/fp32
     const int32_t* __restrict__ tier_slot,      // [256] int32
     float*         __restrict__ topk_weights,   // [1, 8] fp32
@@ -439,27 +439,60 @@ extern "C" __global__ void __launch_bounds__(256, 1) ck_device_route_topk8_compa
     int32_t*       __restrict__ tok_row_idx,    // [1, 8]
     int n_w4, int cap_w4, int cap_st, int in_mode
 ) {
-    const int tid = (int)threadIdx.x;
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
+    const int lane = (int)threadIdx.x;
+    const int base = lane << 3;
 
-    __shared__ float sm_wv[8];
-    __shared__ int32_t sm_wi[8];
-    __shared__ int32_t sm_wa[8];
-    __shared__ float sm_topv[8];
-    __shared__ int32_t sm_tope[8];
-    __shared__ int32_t sm_sarr[8];
-    __shared__ int32_t sm_used[8];
-    __shared__ int32_t sm_pick;
+    // 1 single coalesced 128-bit load per lane (256 logits across 1 warp, zero __syncthreads!).
+    float v0, v1, v2, v3, v4, v5, v6, v7;
+    if (in_mode == 1) {
+        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(logits) + lane);
+        v0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+        v1 = __uint_as_float(raw.x & 0xFFFF0000u);
+        v2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+        v3 = __uint_as_float(raw.y & 0xFFFF0000u);
+        v4 = __uint_as_float((raw.z & 0xFFFFu) << 16);
+        v5 = __uint_as_float(raw.z & 0xFFFF0000u);
+        v6 = __uint_as_float((raw.w & 0xFFFFu) << 16);
+        v7 = __uint_as_float(raw.w & 0xFFFF0000u);
+    } else if (in_mode == 0) {
+        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(logits) + lane);
+        uint16_t h0 = (uint16_t)(raw.x & 0xFFFFu), h1 = (uint16_t)(raw.x >> 16);
+        uint16_t h2 = (uint16_t)(raw.y & 0xFFFFu), h3 = (uint16_t)(raw.y >> 16);
+        uint16_t h4 = (uint16_t)(raw.z & 0xFFFFu), h5 = (uint16_t)(raw.z >> 16);
+        uint16_t h6 = (uint16_t)(raw.w & 0xFFFFu), h7 = (uint16_t)(raw.w >> 16);
+        asm("cvt.f32.f16 %0, %1;" : "=f"(v0) : "h"(h0));
+        asm("cvt.f32.f16 %0, %1;" : "=f"(v1) : "h"(h1));
+        asm("cvt.f32.f16 %0, %1;" : "=f"(v2) : "h"(h2));
+        asm("cvt.f32.f16 %0, %1;" : "=f"(v3) : "h"(h3));
+        asm("cvt.f32.f16 %0, %1;" : "=f"(v4) : "h"(h4));
+        asm("cvt.f32.f16 %0, %1;" : "=f"(v5) : "h"(h5));
+        asm("cvt.f32.f16 %0, %1;" : "=f"(v6) : "h"(h6));
+        asm("cvt.f32.f16 %0, %1;" : "=f"(v7) : "h"(h7));
+    } else {
+        const float4 fa = __ldg(reinterpret_cast<const float4*>(logits) + (lane << 1));
+        const float4 fb = __ldg(reinterpret_cast<const float4*>(logits) + (lane << 1) + 1);
+        v0 = fa.x; v1 = fa.y; v2 = fa.z; v3 = fa.w;
+        v4 = fb.x; v5 = fb.y; v6 = fb.z; v7 = fb.w;
+    }
 
-    float my_v = ck_route_load_logit(logits, (int64_t)tid, in_mode);
-    int my_act = 1;
+    uint32_t alive = 0xFFu;
+    float my_topv = 0.0f;
+    int my_tope = -1;
 
     #pragma unroll 1
     for (int k = 0; k < 8; ++k) {
-        float bv = my_v;
-        int bi = tid;
-        int ba = my_act;
+        float bv = 0.0f;
+        int bi = 256;
+        int ba = 0;
+        if ((alive & 1u) && ck_route_better(v0, base + 0, 1, bv, bi, ba)) { bv = v0; bi = base + 0; ba = 1; }
+        if ((alive & 2u) && ck_route_better(v1, base + 1, 1, bv, bi, ba)) { bv = v1; bi = base + 1; ba = 1; }
+        if ((alive & 4u) && ck_route_better(v2, base + 2, 1, bv, bi, ba)) { bv = v2; bi = base + 2; ba = 1; }
+        if ((alive & 8u) && ck_route_better(v3, base + 3, 1, bv, bi, ba)) { bv = v3; bi = base + 3; ba = 1; }
+        if ((alive & 16u) && ck_route_better(v4, base + 4, 1, bv, bi, ba)) { bv = v4; bi = base + 4; ba = 1; }
+        if ((alive & 32u) && ck_route_better(v5, base + 5, 1, bv, bi, ba)) { bv = v5; bi = base + 5; ba = 1; }
+        if ((alive & 64u) && ck_route_better(v6, base + 6, 1, bv, bi, ba)) { bv = v6; bi = base + 6; ba = 1; }
+        if ((alive & 128u) && ck_route_better(v7, base + 7, 1, bv, bi, ba)) { bv = v7; bi = base + 7; ba = 1; }
+
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
@@ -469,153 +502,112 @@ extern "C" __global__ void __launch_bounds__(256, 1) ck_device_route_topk8_compa
                 bv = ov; bi = oi; ba = oa;
             }
         }
-        if (lane == 0) {
-            sm_wv[wid] = bv;
-            sm_wi[wid] = bi;
-            sm_wa[wid] = ba;
+        if ((bi >> 3) == lane) {
+            alive &= ~(1u << (bi & 7));
         }
-        __syncthreads();
-        if (wid == 0) {
-            float wv = (lane < 8) ? sm_wv[lane] : 0.0f;
-            int wi = (lane < 8) ? sm_wi[lane] : 256;
-            int wa = (lane < 8) ? sm_wa[lane] : 0;
-            #pragma unroll
-            for (int off = 4; off > 0; off >>= 1) {
-                float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
-                int oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
-                int oa = __shfl_xor_sync(0xFFFFFFFFu, wa, off);
-                if (ck_route_better(ov, oi, oa, wv, wi, wa)) {
-                    wv = ov; wi = oi; wa = oa;
-                }
-            }
-            if (lane == 0) {
-                sm_topv[k] = wv;
-                sm_tope[k] = wi;
-                sm_pick = wi;
-            }
-        }
-        __syncthreads();
-        if (tid == sm_pick) {
-            my_act = 0;
+        if (lane == k) {
+            my_topv = bv;
+            my_tope = bi;
         }
     }
 
-    if (wid == 0) {
-        if (lane == 0) {
-            float v[8];
-            float mx = -3.402823466e+38f;
-            int any_nan = 0;
-            int pos_inf_cnt = 0;
+    // Parallel warp softmax across lanes 0..7 (exact NaN / +Inf / -Inf handling, 1 expf/lane).
+    const int is_nan = (lane < 8 && isnan(my_topv)) ? 1 : 0;
+    const int is_pinf = (lane < 8 && !isnan(my_topv) && !isfinite(my_topv) && my_topv > 0.0f) ? 1 : 0;
+    const uint32_t nan_mask = __ballot_sync(0xFFFFFFFFu, is_nan) & 0xFFu;
+    const uint32_t pinf_mask = __ballot_sync(0xFFFFFFFFu, is_pinf) & 0xFFu;
+    float mx = (lane < 8 && !is_nan) ? my_topv : -3.402823466e+38f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, mx, off);
+        if (ov > mx) mx = ov;
+    }
+    if (lane < 8) {
+        if (nan_mask != 0u) {
+            topk_weights[lane] = __uint_as_float(0x7FC00000u);
+        } else if (pinf_mask != 0u) {
+            const float w_inf = 1.0f / (float)__popc(pinf_mask);
+            topk_weights[lane] = is_pinf ? w_inf : 0.0f;
+        } else if (!isfinite(mx)) {
+            topk_weights[lane] = 0.125f;
+        } else {
+            float ex = (my_topv == mx) ? 1.0f : expf(my_topv - mx);
+            float sum = ex;
             #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                float x = sm_topv[k];
-                v[k] = x;
-                if (isnan(x)) {
-                    any_nan = 1;
-                } else {
-                    if (x > mx) mx = x;
-                    if (!isfinite(x) && x > 0.0f) pos_inf_cnt++;
-                }
+            for (int off = 4; off > 0; off >>= 1) {
+                sum += __shfl_xor_sync(0xFFu, sum, off);
             }
-            if (any_nan) {
-                float qnan = __uint_as_float(0x7FC00000u);
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) topk_weights[k] = qnan;
-            } else if (pos_inf_cnt > 0) {
-                float w_inf = 1.0f / (float)pos_inf_cnt;
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    topk_weights[k] = (!isfinite(v[k]) && v[k] > 0.0f) ? w_inf : 0.0f;
+            topk_weights[lane] = (sum > 0.0f) ? (ex / sum) : 0.125f;
+        }
+        gather_tok_idx[lane] = 0;
+    }
+
+    int sl = -1;
+    if (lane < 8 && my_tope >= 0 && my_tope < 256) {
+        int cand = __ldg(tier_slot + my_tope);
+        if (cand >= 0 && cand < 256) sl = cand;
+    }
+    int rank = 0;
+    int dup = 0;
+    const int my_valid = (lane < 8 && sl >= 0) ? 1 : 0;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int sl_j = __shfl_sync(0xFFFFFFFFu, sl, j);
+        if (lane < 8) {
+            if (sl_j < sl) rank++;
+            else if (sl_j == sl && j != lane) dup = 1;
+        }
+    }
+    const uint32_t valid_mask = __ballot_sync(0xFFFFFFFFu, my_valid);
+    const uint32_t dup_mask = __ballot_sync(0xFFFFFFFFu, (lane < 8) && (dup != 0));
+    if ((valid_mask & 0xFFu) == 0xFFu && (dup_mask & 0xFFu) == 0u) {
+        const uint32_t w4_mask = __ballot_sync(0xFFFFFFFFu, (lane < 8) && (sl < n_w4));
+        const int n_w4_act = __popc(w4_mask & 0xFFu);
+        const int n_st_act = 8 - n_w4_act;
+        const int eff_w4 = (n_w4_act < cap_w4) ? n_w4_act : cap_w4;
+        const int eff_st = (n_st_act < cap_st) ? n_st_act : cap_st;
+        const int tot_rows = eff_w4 + eff_st;
+        if (lane < 8) {
+            if (sl < n_w4) {
+                if (rank < cap_w4) {
+                    expert_offsets[rank] = rank;
+                    expert_ids[rank] = sl;
+                    tok_row_idx[lane] = rank;
+                } else {
+                    tok_row_idx[lane] = -1;
                 }
-            } else if (!isfinite(mx)) {
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) topk_weights[k] = 0.125f;
             } else {
-                float sum = 0.0f;
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    float e = (v[k] == mx) ? 1.0f : expf(v[k] - mx);
-                    v[k] = e;
-                    sum += e;
-                }
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    topk_weights[k] = (sum > 0.0f) ? (v[k] / sum) : 0.125f;
-                }
-            }
-        }
-        if (lane < 8) {
-            gather_tok_idx[lane] = 0;
-        }
-        int sl = -1;
-        if (lane < 8) {
-            int e = sm_tope[lane];
-            if (e >= 0 && e < 256) {
-                int cand = __ldg(tier_slot + e);
-                if (cand >= 0 && cand < 256) sl = cand;
-            }
-        }
-        // Check if all 8 slots are valid and distinct (always true for permutation tier_slot).
-        int rank = 0;
-        int dup = 0;
-        const int my_valid = (lane < 8 && sl >= 0) ? 1 : 0;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            int sl_j = __shfl_sync(0xFFFFFFFFu, sl, j);
-            if (lane < 8) {
-                if (sl_j < sl) rank++;
-                else if (sl_j == sl && j != lane) dup = 1;
-            }
-        }
-        const uint32_t valid_mask = __ballot_sync(0xFFFFFFFFu, my_valid);
-        const uint32_t dup_mask = __ballot_sync(0xFFFFFFFFu, (lane < 8) && (dup != 0));
-        if ((valid_mask & 0xFFu) == 0xFFu && (dup_mask & 0xFFu) == 0u) {
-            const uint32_t w4_mask = __ballot_sync(0xFFFFFFFFu, (lane < 8) && (sl < n_w4));
-            const int n_w4_act = __popc(w4_mask & 0xFFu);
-            const int n_st_act = 8 - n_w4_act;
-            const int eff_w4 = (n_w4_act < cap_w4) ? n_w4_act : cap_w4;
-            const int eff_st = (n_st_act < cap_st) ? n_st_act : cap_st;
-            const int tot_rows = eff_w4 + eff_st;
-            if (lane < 8) {
-                if (sl < n_w4) {
-                    if (rank < cap_w4) {
-                        expert_offsets[rank] = rank;
-                        expert_ids[rank] = sl;
-                        tok_row_idx[lane] = rank;
-                    } else {
-                        tok_row_idx[lane] = -1;
-                    }
+                const int st_r = rank - n_w4_act;
+                if (st_r < cap_st) {
+                    const int r = eff_w4 + st_r;
+                    expert_offsets[cap_w4 + st_r] = r;
+                    expert_ids[cap_w4 + st_r] = sl - n_w4;
+                    tok_row_idx[lane] = r;
                 } else {
-                    const int st_r = rank - n_w4_act;
-                    if (st_r < cap_st) {
-                        const int r = eff_w4 + st_r;
-                        expert_offsets[cap_w4 + st_r] = r;
-                        expert_ids[cap_w4 + st_r] = sl - n_w4;
-                        tok_row_idx[lane] = r;
-                    } else {
-                        tok_row_idx[lane] = -1;
-                    }
+                    tok_row_idx[lane] = -1;
                 }
             }
-            for (int b = eff_w4 + lane; b < cap_w4; b += 32) {
-                expert_offsets[b] = eff_w4;
-                expert_ids[b] = 0;
-            }
-            for (int b = eff_st + lane; b < cap_st; b += 32) {
-                expert_offsets[cap_w4 + b] = tot_rows;
-                expert_ids[cap_w4 + b] = 0;
-            }
-            if (lane == 0) {
-                expert_offsets[cap_w4 + cap_st] = tot_rows;
-            }
-        } else if (lane == 0) {
-            // General fallback for non-injective / out-of-range tier_slot entries (uses smem -> 0 B local/stack).
-            for (int i = 0; i < 8; ++i) {
-                int e = sm_tope[i];
-                int cand = (e >= 0 && e < 256) ? __ldg(tier_slot + e) : -1;
-                sm_sarr[i] = (cand >= 0 && cand < 256) ? cand : -1;
-                sm_used[i] = 0;
-            }
+        }
+        for (int b = eff_w4 + lane; b < cap_w4; b += 32) {
+            expert_offsets[b] = eff_w4;
+            expert_ids[b] = 0;
+        }
+        for (int b = eff_st + lane; b < cap_st; b += 32) {
+            expert_offsets[cap_w4 + b] = tot_rows;
+            expert_ids[cap_w4 + b] = 0;
+        }
+        if (lane == 0) {
+            expert_offsets[cap_w4 + cap_st] = tot_rows;
+        }
+    } else {
+        __shared__ int32_t sm_sarr[8];
+        __shared__ int32_t sm_used[8];
+        if (lane < 8) {
+            sm_sarr[lane] = sl;
+            sm_used[lane] = 0;
+        }
+        __syncwarp(0xFFFFFFFFu);
+        if (lane == 0) {
             int w4_b = 0, st_b = 0, row_acc = 0;
             for (int pass = 0; pass < 2; ++pass) {
                 const int lo_s = (pass == 0) ? 0 : n_w4;
@@ -688,7 +680,7 @@ DEVICE_ROUTING_KERNELS = (
 def _get_device_routing_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.device_routing_256.v2",
+        "comfy_kitchen.nvrtc.device_routing_256.v3",
         DEVICE_ROUTING_SRC,
         DEVICE_ROUTING_KERNELS,
         "device_routing_kernels.cu",
@@ -1240,10 +1232,12 @@ def device_route_topk8_compact_256_cuda(
         rt = _get_device_routing_runtime(dev)
         in_mode = _LOGIT_DTYPE_TO_MODE[rl_c.dtype]
         if m == 1:
+            if (rl_c.data_ptr() & 15) != 0:
+                rl_c = rl_c.clone()
             rt.launch(
                 "ck_device_route_topk8_compact_256_m1",
                 (1, 1, 1),
-                (256, 1, 1),
+                (32, 1, 1),
                 [
                     ctypes.c_uint64(rl_c.data_ptr()),
                     ctypes.c_uint64(ts_c.data_ptr()),

@@ -341,6 +341,65 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1(
     float acc = 0.0f;
     int g0 = 0;
     #pragma unroll 1
+    for (; g0 + 63 < n_groups; g0 += 64) {
+        const int ga = g0 + pair;
+        const int gb = g0 + 16 + pair;
+        const int gc = g0 + 32 + pair;
+        const int gd = g0 + 48 + pair;
+        const int ua = (ga << 1) + half;
+        const int ub = (gb << 1) + half;
+        const int uc = (gc << 1) + half;
+        const int ud = (gd << 1) + half;
+
+        const uint4 wva = __ldg(w_row + ua);
+        const uint4 wvb = __ldg(w_row + ub);
+        const uint4 wvc = __ldg(w_row + uc);
+        const uint4 wvd = __ldg(w_row + ud);
+        const uint4 xva = __ldg(x_row + ua);
+        const uint4 xvb = __ldg(x_row + ub);
+        const uint4 xvc = __ldg(x_row + uc);
+        const uint4 xvd = __ldg(x_row + ud);
+
+        int32_t da = ck_g32_dp4a_s32((int32_t)xva.x, (int32_t)wva.x, 0);
+        da = ck_g32_dp4a_s32((int32_t)xva.y, (int32_t)wva.y, da);
+        da = ck_g32_dp4a_s32((int32_t)xva.z, (int32_t)wva.z, da);
+        da = ck_g32_dp4a_s32((int32_t)xva.w, (int32_t)wva.w, da);
+        const int32_t da_full = da + __shfl_xor_sync(0xFFFFFFFFu, da, 1);
+
+        int32_t db = ck_g32_dp4a_s32((int32_t)xvb.x, (int32_t)wvb.x, 0);
+        db = ck_g32_dp4a_s32((int32_t)xvb.y, (int32_t)wvb.y, db);
+        db = ck_g32_dp4a_s32((int32_t)xvb.z, (int32_t)wvb.z, db);
+        db = ck_g32_dp4a_s32((int32_t)xvb.w, (int32_t)wvb.w, db);
+        const int32_t db_full = db + __shfl_xor_sync(0xFFFFFFFFu, db, 1);
+
+        int32_t dc = ck_g32_dp4a_s32((int32_t)xvc.x, (int32_t)wvc.x, 0);
+        dc = ck_g32_dp4a_s32((int32_t)xvc.y, (int32_t)wvc.y, dc);
+        dc = ck_g32_dp4a_s32((int32_t)xvc.z, (int32_t)wvc.z, dc);
+        dc = ck_g32_dp4a_s32((int32_t)xvc.w, (int32_t)wvc.w, dc);
+        const int32_t dc_full = dc + __shfl_xor_sync(0xFFFFFFFFu, dc, 1);
+
+        int32_t dd = ck_g32_dp4a_s32((int32_t)xvd.x, (int32_t)wvd.x, 0);
+        dd = ck_g32_dp4a_s32((int32_t)xvd.y, (int32_t)wvd.y, dd);
+        dd = ck_g32_dp4a_s32((int32_t)xvd.z, (int32_t)wvd.z, dd);
+        dd = ck_g32_dp4a_s32((int32_t)xvd.w, (int32_t)wvd.w, dd);
+        const int32_t dd_full = dd + __shfl_xor_sync(0xFFFFFFFFu, dd, 1);
+
+        if (half == 0) {
+            const float wsa = ck_g32_f16_to_f32(__ldg(ws_row + ga));
+            const float xsa = __ldg(x_sc + ga);
+            const float wsb = ck_g32_f16_to_f32(__ldg(ws_row + gb));
+            const float xsb = __ldg(x_sc + gb);
+            const float wsc = ck_g32_f16_to_f32(__ldg(ws_row + gc));
+            const float xsc = __ldg(x_sc + gc);
+            const float wsd = ck_g32_f16_to_f32(__ldg(ws_row + gd));
+            const float xsd = __ldg(x_sc + gd);
+            acc = fmaf((float)da_full, wsa * xsa, acc);
+            acc = fmaf((float)db_full, wsb * xsb, acc);
+            acc = fmaf((float)dc_full, wsc * xsc, acc);
+            acc = fmaf((float)dd_full, wsd * xsd, acc);
+        }
+    }
+    #pragma unroll 1
     for (; g0 + 31 < n_groups; g0 += 32) {
         const int ga = g0 + pair;
         const int gb = g0 + 16 + pair;
@@ -416,7 +475,7 @@ _DTYPE_TO_MODE = {
 def _get_w8a8_g32_dense_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.w8a8_g32_dense.v2",
+        "comfy_kitchen.nvrtc.w8a8_g32_dense.v3",
         W8A8_G32_DENSE_SRC,
         W8A8_G32_DENSE_KERNELS,
         "w8a8_g32_dense_kernels.cu",
