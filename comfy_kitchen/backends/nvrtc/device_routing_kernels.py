@@ -35,6 +35,7 @@ from .runtime import (
 DEVICE_ROUTING_SRC = r"""
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
 typedef int int32_t;
 typedef long long int64_t;
 
@@ -429,6 +430,26 @@ extern "C" __global__ void __launch_bounds__(256, 2) ck_device_topk8_256(
     }
 }
 
+static __device__ __forceinline__ uint64_t ck_route_f32_key(float v, int idx) {
+    uint32_t u = __float_as_uint(v);
+    uint32_t ord;
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        ord = 0xFFFFFFFFu;
+    } else if ((u & 0x7FFFFFFFu) == 0u) {
+        ord = 0x80000000u;
+    } else {
+        ord = (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
+    }
+    return ((uint64_t)ord << 32) | (uint64_t)(uint32_t)(256 - idx);
+}
+
+static __device__ __forceinline__ float ck_route_key_to_f32(uint64_t key) {
+    uint32_t ord = (uint32_t)(key >> 32);
+    if (ord == 0xFFFFFFFFu) return __uint_as_float(0x7FC00000u);
+    uint32_t u = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : (~ord);
+    return __uint_as_float(u);
+}
+
 extern "C" __global__ void __launch_bounds__(32, 1) ck_device_route_topk8_compact_256_m1(
     const void*    __restrict__ logits,         // [1, 256] fp16/bf16/fp32
     const int32_t* __restrict__ tier_slot,      // [256] int32
@@ -475,39 +496,45 @@ extern "C" __global__ void __launch_bounds__(32, 1) ck_device_route_topk8_compac
         v4 = fb.x; v5 = fb.y; v6 = fb.z; v7 = fb.w;
     }
 
-    uint32_t alive = 0xFFu;
+    uint64_t k0 = ck_route_f32_key(v0, base + 0);
+    uint64_t k1 = ck_route_f32_key(v1, base + 1);
+    uint64_t k2 = ck_route_f32_key(v2, base + 2);
+    uint64_t k3 = ck_route_f32_key(v3, base + 3);
+    uint64_t k4 = ck_route_f32_key(v4, base + 4);
+    uint64_t k5 = ck_route_f32_key(v5, base + 5);
+    uint64_t k6 = ck_route_f32_key(v6, base + 6);
+    uint64_t k7 = ck_route_f32_key(v7, base + 7);
+
     float my_topv = 0.0f;
     int my_tope = -1;
 
-    #pragma unroll 1
-    for (int k = 0; k < 8; ++k) {
-        float bv = 0.0f;
-        int bi = 256;
-        int ba = 0;
-        if ((alive & 1u) && ck_route_better(v0, base + 0, 1, bv, bi, ba)) { bv = v0; bi = base + 0; ba = 1; }
-        if ((alive & 2u) && ck_route_better(v1, base + 1, 1, bv, bi, ba)) { bv = v1; bi = base + 1; ba = 1; }
-        if ((alive & 4u) && ck_route_better(v2, base + 2, 1, bv, bi, ba)) { bv = v2; bi = base + 2; ba = 1; }
-        if ((alive & 8u) && ck_route_better(v3, base + 3, 1, bv, bi, ba)) { bv = v3; bi = base + 3; ba = 1; }
-        if ((alive & 16u) && ck_route_better(v4, base + 4, 1, bv, bi, ba)) { bv = v4; bi = base + 4; ba = 1; }
-        if ((alive & 32u) && ck_route_better(v5, base + 5, 1, bv, bi, ba)) { bv = v5; bi = base + 5; ba = 1; }
-        if ((alive & 64u) && ck_route_better(v6, base + 6, 1, bv, bi, ba)) { bv = v6; bi = base + 6; ba = 1; }
-        if ((alive & 128u) && ck_route_better(v7, base + 7, 1, bv, bi, ba)) { bv = v7; bi = base + 7; ba = 1; }
+    #pragma unroll
+    for (int step = 0; step < 8; ++step) {
+        uint64_t m01 = (k0 > k1) ? k0 : k1;
+        uint64_t m23 = (k2 > k3) ? k2 : k3;
+        uint64_t m45 = (k4 > k5) ? k4 : k5;
+        uint64_t m67 = (k6 > k7) ? k6 : k7;
+        uint64_t m03 = (m01 > m23) ? m01 : m23;
+        uint64_t m47 = (m45 > m67) ? m45 : m67;
+        uint64_t best = (m03 > m47) ? m03 : m47;
 
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
-            int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
-            int oa = __shfl_xor_sync(0xFFFFFFFFu, ba, off);
-            if (ck_route_better(ov, oi, oa, bv, bi, ba)) {
-                bv = ov; bi = oi; ba = oa;
-            }
+            uint64_t o = __shfl_xor_sync(0xFFFFFFFFu, best, off);
+            if (o > best) best = o;
         }
-        if ((bi >> 3) == lane) {
-            alive &= ~(1u << (bi & 7));
-        }
-        if (lane == k) {
-            my_topv = bv;
-            my_tope = bi;
+        const int win_idx = 256 - (int)(uint32_t)(best & 0xFFFFFFFFu);
+        if (k0 == best) k0 = 0ULL;
+        if (k1 == best) k1 = 0ULL;
+        if (k2 == best) k2 = 0ULL;
+        if (k3 == best) k3 = 0ULL;
+        if (k4 == best) k4 = 0ULL;
+        if (k5 == best) k5 = 0ULL;
+        if (k6 == best) k6 = 0ULL;
+        if (k7 == best) k7 = 0ULL;
+        if (lane == step) {
+            my_topv = ck_route_key_to_f32(best);
+            my_tope = win_idx;
         }
     }
 
@@ -680,7 +707,7 @@ DEVICE_ROUTING_KERNELS = (
 def _get_device_routing_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.device_routing_256.v3",
+        "comfy_kitchen.nvrtc.device_routing_256.v4",
         DEVICE_ROUTING_SRC,
         DEVICE_ROUTING_KERNELS,
         "device_routing_kernels.cu",

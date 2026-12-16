@@ -1150,28 +1150,27 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_hc_grouped_rmsnorm
     }
 }
 
-// Stage B: 4-way deterministic Split-K [W_down; W_inject] @ xn -> FP32 partials [M, N_out, 4].
-// Grid = (N_out, 4, M), Block = (128, 1, 1). Reads 16 KiB xn straight from L1/L2 (zero 16 KiB smem!).
-extern "C" __global__ void __launch_bounds__(128, 8) ck_qwen4_hc_down_inject_splitk4_bf16(
+// Stage B: High-occupancy 1-row-per-CTA [W_down; W_inject] @ xn + SiLU -> lo_buf + inj_out.
+// Grid = (N_out, M, 1), Block = (256, 1, 1) -> 260 CTAs x 256 threads (> 188 SMs, 4 upfront uint4/thread).
+// Single launch: eliminates Split-K partials buffer AND separate reduce_silu launch!
+extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_hc_down_inject_1row_bf16(
     const uint16_t* __restrict__ xn,
     const uint16_t* __restrict__ W_down,
     const uint16_t* __restrict__ W_inject,
-    float*          __restrict__ partials,
+    uint16_t*       __restrict__ lo_out,
+    float*          __restrict__ inj_out,
     int C, int H, int R, int has_inject
 ) {
     const int row = (int)blockIdx.x;
-    const int sk = (int)blockIdx.y;
-    const int m = (int)blockIdx.z;
+    const int m = (int)blockIdx.y;
     const int n_out = has_inject ? (R + C) : R;
-    if (row >= n_out || sk >= 4) return;
+    if (row >= n_out) return;
 
     const int tid = (int)threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const int ch_u4 = (C * H) >> 3;
-    const int u_chunk = (ch_u4 + 3) >> 2;
-    const int u0 = sk * u_chunk;
-    const int u1 = (u0 + u_chunk < ch_u4) ? (u0 + u_chunk) : ch_u4;
+    const float inv_c = 1.0f / (float)C;
 
     const uint4* xn_m = reinterpret_cast<const uint4*>(xn) + (int64_t)m * ch_u4;
     const uint4* w_row = (row < R)
@@ -1181,48 +1180,35 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_qwen4_hc_down_inject_spl
             : (reinterpret_cast<const uint4*>(W_down) + (int64_t)row * ch_u4));
 
     float acc = 0.0f;
-    int u = u0 + tid;
-    #pragma unroll 1
-    for (; u + 128 < u1; u += 256) {
-        const uint4 wa = __ldg(w_row + u);
-        const uint4 xa = __ldg(xn_m + u);
-        const uint4 wb = __ldg(w_row + u + 128);
-        const uint4 xb = __ldg(xn_m + u + 128);
-        acc += ck_q4g_bf16_u4_dot(wa, xa);
-        acc += ck_q4g_bf16_u4_dot(wb, xb);
-    }
-    if (u < u1) {
-        acc += ck_q4g_bf16_u4_dot(__ldg(w_row + u), __ldg(xn_m + u));
+    if (ch_u4 == 1024) {
+        // Exact Qwen4 C=4, H=2048 fast path: all 4 uint4 loads issued upfront (4x MLP).
+        const uint4 w0 = __ldg(w_row + tid);
+        const uint4 w1 = __ldg(w_row + tid + 256);
+        const uint4 w2 = __ldg(w_row + tid + 512);
+        const uint4 w3 = __ldg(w_row + tid + 768);
+        const uint4 x0 = __ldg(xn_m + tid);
+        const uint4 x1 = __ldg(xn_m + tid + 256);
+        const uint4 x2 = __ldg(xn_m + tid + 512);
+        const uint4 x3 = __ldg(xn_m + tid + 768);
+        acc += ck_q4g_bf16_u4_dot(w0, x0);
+        acc += ck_q4g_bf16_u4_dot(w1, x1);
+        acc += ck_q4g_bf16_u4_dot(w2, x2);
+        acc += ck_q4g_bf16_u4_dot(w3, x3);
+    } else {
+        #pragma unroll 1
+        for (int u = tid; u < ch_u4; u += 256) {
+            acc += ck_q4g_bf16_u4_dot(__ldg(w_row + u), __ldg(xn_m + u));
+        }
     }
 
-    __shared__ float sm_red[4];
+    __shared__ float sm_red[8];
     acc = ck_q4g_warp_sum(acc);
     if (lane == 0) sm_red[wid] = acc;
     __syncthreads();
 
     if (wid == 0 && lane == 0) {
-        const float tot = (sm_red[0] + sm_red[1]) + (sm_red[2] + sm_red[3]);
-        partials[(((int64_t)m * n_out) + row) * 4LL + sk] = tot;
-    }
-}
-
-// Stage C1: Tiny 1-CTA Split-K=4 reduce + SiLU -> lo_buf [M, R] + inj_out [M, C].
-// Grid = (1, M, 1), Block = (256, 1, 1). Computes only R expf() total instead of per-CTA!
-extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_hc_splitk4_reduce_silu(
-    const float* __restrict__ partials,
-    uint16_t*    __restrict__ lo_out,
-    float*       __restrict__ inj_out,
-    int C, int R, int has_inject
-) {
-    const int tid = (int)threadIdx.x;
-    const int m = (int)blockIdx.y;
-    const int n_out = has_inject ? (R + C) : R;
-    const float inv_c = 1.0f / (float)C;
-    const float4* p_f4 = reinterpret_cast<const float4*>(partials + (int64_t)m * n_out * 4LL);
-
-    for (int row = tid; row < n_out; row += 256) {
-        const float4 pv = __ldg(p_f4 + row);
-        const float tot = ((pv.x + pv.y) + (pv.z + pv.w)) * inv_c;
+        const float tot = ((sm_red[0] + sm_red[1]) + (sm_red[2] + sm_red[3])
+                         + (sm_red[4] + sm_red[5]) + (sm_red[6] + sm_red[7])) * inv_c;
         if (row < R) {
             lo_out[(int64_t)m * R + row] = ck_q4g_f32_to_bf16(ck_q4g_silu(tot));
         } else if (inj_out != 0) {
@@ -1423,8 +1409,7 @@ QWEN4_DECODE_GLUE_KERNELS = (
     "ck_qwen4_qsa_indexer_update_step_bf16",
     "ck_qwen4_hc_norm_down_inject_smem",
     "ck_qwen4_hc_grouped_rmsnorm_v8",
-    "ck_qwen4_hc_down_inject_splitk4_bf16",
-    "ck_qwen4_hc_splitk4_reduce_silu",
+    "ck_qwen4_hc_down_inject_1row_bf16",
     "ck_qwen4_hc_up_gate_mix_v4",
     "ck_qwen4_hc_grouped_rmsnorm_gen",
     "ck_qwen4_hc_down_inject_gen",
@@ -1447,7 +1432,7 @@ _DTYPE_TO_MODE = {
 def _get_qwen4_decode_glue_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.qwen4_decode_glue.v3",
+        "comfy_kitchen.nvrtc.qwen4_decode_glue.v4",
         QWEN4_DECODE_GLUE_SRC,
         QWEN4_DECODE_GLUE_KERNELS,
         "qwen4_decode_glue_kernels.cu",
@@ -1844,10 +1829,9 @@ def qwen4_hc_pre_mix_bf16_cuda(
         rt = _get_qwen4_decode_glue_runtime(dev)
 
         if (h % 8) == 0 and r <= 256 and (r % 8) == 0 and (c * h) >= 2048 and ((c * h) % 32) == 0 and m <= 16:
-            # High-occupancy Split-K=4 path: eliminates redundant RMSNorm across CTAs,
-            # fills high-SM GPUs with 4 * N_out CTAs, reduces partials once in 1 CTA,
-            # and issues 4x upfront W_up loads reading 512 B lo_buf straight from L1.
-            partials_buf = torch.empty((m, n_out, 4), dtype=torch.float32, device=dev)
+            # High-occupancy 3-launch path: 1) vectorized GroupedRMSNorm (4 CTAs),
+            # 2) 1-row/CTA down+inject+SiLU (260 CTAs x 256 threads, 4x upfront uint4 loads),
+            # 3) 4x upfront W_up + sigmoid mix reading 512 B lo_buf straight from L1.
             lo_buf = torch.empty((m, r), dtype=torch.bfloat16, device=dev)
             rt.launch(
                 "ck_qwen4_hc_grouped_rmsnorm_v8",
@@ -1867,30 +1851,17 @@ def qwen4_hc_pre_mix_bf16_cuda(
                 stream_ptr=eff_stream,
             )
             rt.launch(
-                "ck_qwen4_hc_down_inject_splitk4_bf16",
-                (n_out, 4, m),
-                (128, 1, 1),
+                "ck_qwen4_hc_down_inject_1row_bf16",
+                (n_out, m, 1),
+                (256, 1, 1),
                 [
                     ctypes.c_uint64(xn_buf.data_ptr()),
                     ctypes.c_uint64(wd_c.data_ptr()),
                     ctypes.c_uint64(wi_c.data_ptr() if wi_c is not None else 0),
-                    ctypes.c_uint64(partials_buf.data_ptr()),
-                    ctypes.c_int32(c),
-                    ctypes.c_int32(h),
-                    ctypes.c_int32(r),
-                    ctypes.c_int32(1 if has_inject else 0),
-                ],
-                stream_ptr=eff_stream,
-            )
-            rt.launch(
-                "ck_qwen4_hc_splitk4_reduce_silu",
-                (1, m, 1),
-                (256, 1, 1),
-                [
-                    ctypes.c_uint64(partials_buf.data_ptr()),
                     ctypes.c_uint64(lo_buf.data_ptr()),
                     ctypes.c_uint64(inj_out.data_ptr() if inj_out is not None else 0),
                     ctypes.c_int32(c),
+                    ctypes.c_int32(h),
                     ctypes.c_int32(r),
                     ctypes.c_int32(1 if has_inject else 0),
                 ],
