@@ -309,11 +309,101 @@ extern "C" __global__ void __launch_bounds__(128, 4) ck_w8a8_g32_dp4a_dense(
         }
     }
 }
+// =========================================================================
+// 2a. Dedicated Low-Register M=1 Group-32 W8A8-DP4A GEMV
+//     1 warp per output row (blockDim.x in {32, 64, 128}), 2x unrolled K loop,
+//     0 B spills, 100% bitwise identical to M > 1 batch path.
+// =========================================================================
+extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1(
+    const int32_t*  __restrict__ X_i8,
+    const float*    __restrict__ x_sc,
+    const int32_t*  __restrict__ W_i8,
+    const uint16_t* __restrict__ w_amax_f16,
+    const float*    __restrict__ bias,
+    void*           __restrict__ Y,
+    int N, int n_groups, int out_mode
+) {
+    const int warps_per_cta = (int)(blockDim.x >> 5);
+    const int wid = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int row = (int)blockIdx.x * warps_per_cta + wid;
+    if (row >= N) return;
+
+    const int pair = lane >> 1;
+    const int half = lane & 1;
+    const int n_u4 = n_groups << 1;
+
+    const uint4* w_row = reinterpret_cast<const uint4*>(W_i8) + (int64_t)row * n_u4;
+    const uint16_t* ws_row = w_amax_f16 + (int64_t)row * n_groups;
+    const uint4* x_row = reinterpret_cast<const uint4*>(X_i8);
+    const float b_val = (bias != 0) ? __ldg(bias + row) : 0.0f;
+
+    float acc = 0.0f;
+    int g0 = 0;
+    #pragma unroll 1
+    for (; g0 + 31 < n_groups; g0 += 32) {
+        const int ga = g0 + pair;
+        const int gb = g0 + 16 + pair;
+        const int ua = (ga << 1) + half;
+        const int ub = (gb << 1) + half;
+
+        const uint4 wva = __ldg(w_row + ua);
+        const uint4 xva = __ldg(x_row + ua);
+        const uint4 wvb = __ldg(w_row + ub);
+        const uint4 xvb = __ldg(x_row + ub);
+
+        int32_t da = ck_g32_dp4a_s32((int32_t)xva.x, (int32_t)wva.x, 0);
+        da = ck_g32_dp4a_s32((int32_t)xva.y, (int32_t)wva.y, da);
+        da = ck_g32_dp4a_s32((int32_t)xva.z, (int32_t)wva.z, da);
+        da = ck_g32_dp4a_s32((int32_t)xva.w, (int32_t)wva.w, da);
+        const int32_t da_full = da + __shfl_xor_sync(0xFFFFFFFFu, da, 1);
+
+        int32_t db = ck_g32_dp4a_s32((int32_t)xvb.x, (int32_t)wvb.x, 0);
+        db = ck_g32_dp4a_s32((int32_t)xvb.y, (int32_t)wvb.y, db);
+        db = ck_g32_dp4a_s32((int32_t)xvb.z, (int32_t)wvb.z, db);
+        db = ck_g32_dp4a_s32((int32_t)xvb.w, (int32_t)wvb.w, db);
+        const int32_t db_full = db + __shfl_xor_sync(0xFFFFFFFFu, db, 1);
+
+        if (half == 0) {
+            const float wsa = ck_g32_f16_to_f32(__ldg(ws_row + ga));
+            const float xsa = __ldg(x_sc + ga);
+            const float wsb = ck_g32_f16_to_f32(__ldg(ws_row + gb));
+            const float xsb = __ldg(x_sc + gb);
+            acc = fmaf((float)da_full, wsa * xsa, acc);
+            acc = fmaf((float)db_full, wsb * xsb, acc);
+        }
+    }
+    #pragma unroll 1
+    for (; g0 < n_groups; g0 += 16) {
+        const int g = g0 + pair;
+        int32_t d = 0;
+        if (g < n_groups) {
+            const int u = (g << 1) + half;
+            const uint4 wv = __ldg(w_row + u);
+            const uint4 xv = __ldg(x_row + u);
+            d = ck_g32_dp4a_s32((int32_t)xv.x, (int32_t)wv.x, 0);
+            d = ck_g32_dp4a_s32((int32_t)xv.y, (int32_t)wv.y, d);
+            d = ck_g32_dp4a_s32((int32_t)xv.z, (int32_t)wv.z, d);
+            d = ck_g32_dp4a_s32((int32_t)xv.w, (int32_t)wv.w, d);
+        }
+        const int32_t d_full = d + __shfl_xor_sync(0xFFFFFFFFu, d, 1);
+        if (half == 0 && g < n_groups) {
+            const float ws = ck_g32_f16_to_f32(__ldg(ws_row + g));
+            const float xs = __ldg(x_sc + g);
+            acc = fmaf((float)d_full, ws * xs, acc);
+        }
+    }
+    const float tot = ck_g32_warp_sum_f32(acc);
+    if (lane == 0) {
+        ck_g32_store_out(Y, (int64_t)row, tot + b_val, out_mode);
+    }
+}
 """
 
 W8A8_G32_DENSE_KERNELS = (
     "ck_quant_act_g32_i8",
     "ck_w8a8_g32_dp4a_dense",
+    "ck_w8a8_g32_dp4a_dense_m1",
 )
 
 _DTYPE_TO_MODE = {
@@ -326,7 +416,7 @@ _DTYPE_TO_MODE = {
 def _get_w8a8_g32_dense_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.w8a8_g32_dense.v1",
+        "comfy_kitchen.nvrtc.w8a8_g32_dense.v2",
         W8A8_G32_DENSE_SRC,
         W8A8_G32_DENSE_KERNELS,
         "w8a8_g32_dense_kernels.cu",
@@ -712,25 +802,50 @@ def w8a8_g32_dp4a_dense_cuda(
                 grid_y = (m + m_chunk - 1) // m_chunk
 
         rt = _get_w8a8_g32_dense_runtime(dev)
-        rt.launch(
-            "ck_w8a8_g32_dp4a_dense",
-            ((n + 3) // 4, grid_y, 1),
-            (128, 1, 1),
-            [
-                ctypes.c_uint64(xi_c.data_ptr()),
-                ctypes.c_uint64(xsc_c.data_ptr()),
-                ctypes.c_uint64(w_i32.data_ptr()),
-                ctypes.c_uint64(ws_c.data_ptr()),
-                ctypes.c_uint64(bias_c.data_ptr() if bias_c is not None else 0),
-                ctypes.c_uint64(out.data_ptr()),
-                ctypes.c_int32(m),
-                ctypes.c_int32(n),
-                ctypes.c_int32(n_groups),
-                ctypes.c_int32(m_chunk),
-                ctypes.c_int32(_DTYPE_TO_MODE[target_dtype]),
-            ],
-            stream_ptr=eff_stream,
-        )
+        if m == 1:
+            if n <= 1024:
+                warps_per_cta = 1
+            elif n <= 4096:
+                warps_per_cta = 2
+            else:
+                warps_per_cta = 4
+            rt.launch(
+                "ck_w8a8_g32_dp4a_dense_m1",
+                ((n + warps_per_cta - 1) // warps_per_cta, 1, 1),
+                (warps_per_cta * 32, 1, 1),
+                [
+                    ctypes.c_uint64(xi_c.data_ptr()),
+                    ctypes.c_uint64(xsc_c.data_ptr()),
+                    ctypes.c_uint64(w_i32.data_ptr()),
+                    ctypes.c_uint64(ws_c.data_ptr()),
+                    ctypes.c_uint64(bias_c.data_ptr() if bias_c is not None else 0),
+                    ctypes.c_uint64(out.data_ptr()),
+                    ctypes.c_int32(n),
+                    ctypes.c_int32(n_groups),
+                    ctypes.c_int32(_DTYPE_TO_MODE[target_dtype]),
+                ],
+                stream_ptr=eff_stream,
+            )
+        else:
+            rt.launch(
+                "ck_w8a8_g32_dp4a_dense",
+                ((n + 3) // 4, grid_y, 1),
+                (128, 1, 1),
+                [
+                    ctypes.c_uint64(xi_c.data_ptr()),
+                    ctypes.c_uint64(xsc_c.data_ptr()),
+                    ctypes.c_uint64(w_i32.data_ptr()),
+                    ctypes.c_uint64(ws_c.data_ptr()),
+                    ctypes.c_uint64(bias_c.data_ptr() if bias_c is not None else 0),
+                    ctypes.c_uint64(out.data_ptr()),
+                    ctypes.c_int32(m),
+                    ctypes.c_int32(n),
+                    ctypes.c_int32(n_groups),
+                    ctypes.c_int32(m_chunk),
+                    ctypes.c_int32(_DTYPE_TO_MODE[target_dtype]),
+                ],
+                stream_ptr=eff_stream,
+            )
     return out
 
 

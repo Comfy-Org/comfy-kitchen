@@ -33,6 +33,7 @@ from .runtime import (
 )
 
 DEVICE_ROUTING_SRC = r"""
+typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef int int32_t;
 typedef long long int64_t;
@@ -330,6 +331,348 @@ extern "C" __global__ void __launch_bounds__(256, 2) ck_route_prefill_scatter_25
         }
     }
 }
+
+// =========================================================================
+// Fused Top-8 + Softmax + Tier Compaction directly from [M, 256] logits
+// Supports FP16 (mode=0), BF16 (mode=1), FP32 (mode=2). 0 B register spills.
+// =========================================================================
+static __device__ __forceinline__ float ck_route_load_logit(const void* ptr, int64_t idx, int mode) {
+    if (mode == 0) {
+        uint16_t h = __ldg(reinterpret_cast<const uint16_t*>(ptr) + idx);
+        float out;
+        asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(h));
+        return out;
+    }
+    if (mode == 1) {
+        uint16_t h = __ldg(reinterpret_cast<const uint16_t*>(ptr) + idx);
+        return __uint_as_float(((uint32_t)h) << 16);
+    }
+    return __ldg(reinterpret_cast<const float*>(ptr) + idx);
+}
+
+static __device__ __forceinline__ bool ck_route_better(
+    float va, int ia, int aa, float vb, int ib, int ab
+) {
+    if (aa != ab) return aa > ab;
+    if (!aa) return false;
+    const bool na = isnan(va);
+    const bool nb = isnan(vb);
+    if (na != nb) return na;
+    if (na) return ia < ib;
+    if (va != vb) return va > vb;
+    return ia < ib;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) ck_device_topk8_256(
+    const void* __restrict__ logits,     // [M, 256] fp16/bf16/fp32
+    float*      __restrict__ topk_vals,  // [M, 8] fp32
+    int32_t*    __restrict__ topk_idx,   // [M, 8] int32
+    int M, int in_mode
+) {
+    const int m = (int)blockIdx.x;
+    if (m >= M) return;
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float sm_wv[8];
+    __shared__ int32_t sm_wi[8];
+    __shared__ int32_t sm_wa[8];
+    __shared__ int32_t sm_pick;
+
+    float my_v = ck_route_load_logit(logits, (int64_t)m * 256LL + tid, in_mode);
+    int my_act = 1;
+
+    #pragma unroll 1
+    for (int k = 0; k < 8; ++k) {
+        float bv = my_v;
+        int bi = tid;
+        int ba = my_act;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            int oa = __shfl_xor_sync(0xFFFFFFFFu, ba, off);
+            if (ck_route_better(ov, oi, oa, bv, bi, ba)) {
+                bv = ov; bi = oi; ba = oa;
+            }
+        }
+        if (lane == 0) {
+            sm_wv[wid] = bv;
+            sm_wi[wid] = bi;
+            sm_wa[wid] = ba;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float wv = (lane < 8) ? sm_wv[lane] : 0.0f;
+            int wi = (lane < 8) ? sm_wi[lane] : 256;
+            int wa = (lane < 8) ? sm_wa[lane] : 0;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+                int oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+                int oa = __shfl_xor_sync(0xFFFFFFFFu, wa, off);
+                if (ck_route_better(ov, oi, oa, wv, wi, wa)) {
+                    wv = ov; wi = oi; wa = oa;
+                }
+            }
+            if (lane == 0) {
+                topk_vals[(int64_t)m * 8LL + k] = wv;
+                topk_idx[(int64_t)m * 8LL + k] = wi;
+                sm_pick = wi;
+            }
+        }
+        __syncthreads();
+        if (tid == sm_pick) {
+            my_act = 0;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1) ck_device_route_topk8_compact_256_m1(
+    const void*    __restrict__ logits,         // [1, 256] fp16/bf16/fp32
+    const int32_t* __restrict__ tier_slot,      // [256] int32
+    float*         __restrict__ topk_weights,   // [1, 8] fp32
+    int32_t*       __restrict__ expert_offsets, // [cap_w4 + cap_st + 1]
+    int32_t*       __restrict__ expert_ids,     // [cap_w4 + cap_st]
+    int32_t*       __restrict__ gather_tok_idx, // [8]
+    int32_t*       __restrict__ tok_row_idx,    // [1, 8]
+    int n_w4, int cap_w4, int cap_st, int in_mode
+) {
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float sm_wv[8];
+    __shared__ int32_t sm_wi[8];
+    __shared__ int32_t sm_wa[8];
+    __shared__ float sm_topv[8];
+    __shared__ int32_t sm_tope[8];
+    __shared__ int32_t sm_sarr[8];
+    __shared__ int32_t sm_used[8];
+    __shared__ int32_t sm_pick;
+
+    float my_v = ck_route_load_logit(logits, (int64_t)tid, in_mode);
+    int my_act = 1;
+
+    #pragma unroll 1
+    for (int k = 0; k < 8; ++k) {
+        float bv = my_v;
+        int bi = tid;
+        int ba = my_act;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            int oa = __shfl_xor_sync(0xFFFFFFFFu, ba, off);
+            if (ck_route_better(ov, oi, oa, bv, bi, ba)) {
+                bv = ov; bi = oi; ba = oa;
+            }
+        }
+        if (lane == 0) {
+            sm_wv[wid] = bv;
+            sm_wi[wid] = bi;
+            sm_wa[wid] = ba;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float wv = (lane < 8) ? sm_wv[lane] : 0.0f;
+            int wi = (lane < 8) ? sm_wi[lane] : 256;
+            int wa = (lane < 8) ? sm_wa[lane] : 0;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+                int oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+                int oa = __shfl_xor_sync(0xFFFFFFFFu, wa, off);
+                if (ck_route_better(ov, oi, oa, wv, wi, wa)) {
+                    wv = ov; wi = oi; wa = oa;
+                }
+            }
+            if (lane == 0) {
+                sm_topv[k] = wv;
+                sm_tope[k] = wi;
+                sm_pick = wi;
+            }
+        }
+        __syncthreads();
+        if (tid == sm_pick) {
+            my_act = 0;
+        }
+    }
+
+    if (wid == 0) {
+        if (lane == 0) {
+            float v[8];
+            float mx = -3.402823466e+38f;
+            int any_nan = 0;
+            int pos_inf_cnt = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float x = sm_topv[k];
+                v[k] = x;
+                if (isnan(x)) {
+                    any_nan = 1;
+                } else {
+                    if (x > mx) mx = x;
+                    if (!isfinite(x) && x > 0.0f) pos_inf_cnt++;
+                }
+            }
+            if (any_nan) {
+                float qnan = __uint_as_float(0x7FC00000u);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) topk_weights[k] = qnan;
+            } else if (pos_inf_cnt > 0) {
+                float w_inf = 1.0f / (float)pos_inf_cnt;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    topk_weights[k] = (!isfinite(v[k]) && v[k] > 0.0f) ? w_inf : 0.0f;
+                }
+            } else if (!isfinite(mx)) {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) topk_weights[k] = 0.125f;
+            } else {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    float e = (v[k] == mx) ? 1.0f : expf(v[k] - mx);
+                    v[k] = e;
+                    sum += e;
+                }
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    topk_weights[k] = (sum > 0.0f) ? (v[k] / sum) : 0.125f;
+                }
+            }
+        }
+        if (lane < 8) {
+            gather_tok_idx[lane] = 0;
+        }
+        int sl = -1;
+        if (lane < 8) {
+            int e = sm_tope[lane];
+            if (e >= 0 && e < 256) {
+                int cand = __ldg(tier_slot + e);
+                if (cand >= 0 && cand < 256) sl = cand;
+            }
+        }
+        // Check if all 8 slots are valid and distinct (always true for permutation tier_slot).
+        int rank = 0;
+        int dup = 0;
+        const int my_valid = (lane < 8 && sl >= 0) ? 1 : 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int sl_j = __shfl_sync(0xFFFFFFFFu, sl, j);
+            if (lane < 8) {
+                if (sl_j < sl) rank++;
+                else if (sl_j == sl && j != lane) dup = 1;
+            }
+        }
+        const uint32_t valid_mask = __ballot_sync(0xFFFFFFFFu, my_valid);
+        const uint32_t dup_mask = __ballot_sync(0xFFFFFFFFu, (lane < 8) && (dup != 0));
+        if ((valid_mask & 0xFFu) == 0xFFu && (dup_mask & 0xFFu) == 0u) {
+            const uint32_t w4_mask = __ballot_sync(0xFFFFFFFFu, (lane < 8) && (sl < n_w4));
+            const int n_w4_act = __popc(w4_mask & 0xFFu);
+            const int n_st_act = 8 - n_w4_act;
+            const int eff_w4 = (n_w4_act < cap_w4) ? n_w4_act : cap_w4;
+            const int eff_st = (n_st_act < cap_st) ? n_st_act : cap_st;
+            const int tot_rows = eff_w4 + eff_st;
+            if (lane < 8) {
+                if (sl < n_w4) {
+                    if (rank < cap_w4) {
+                        expert_offsets[rank] = rank;
+                        expert_ids[rank] = sl;
+                        tok_row_idx[lane] = rank;
+                    } else {
+                        tok_row_idx[lane] = -1;
+                    }
+                } else {
+                    const int st_r = rank - n_w4_act;
+                    if (st_r < cap_st) {
+                        const int r = eff_w4 + st_r;
+                        expert_offsets[cap_w4 + st_r] = r;
+                        expert_ids[cap_w4 + st_r] = sl - n_w4;
+                        tok_row_idx[lane] = r;
+                    } else {
+                        tok_row_idx[lane] = -1;
+                    }
+                }
+            }
+            for (int b = eff_w4 + lane; b < cap_w4; b += 32) {
+                expert_offsets[b] = eff_w4;
+                expert_ids[b] = 0;
+            }
+            for (int b = eff_st + lane; b < cap_st; b += 32) {
+                expert_offsets[cap_w4 + b] = tot_rows;
+                expert_ids[cap_w4 + b] = 0;
+            }
+            if (lane == 0) {
+                expert_offsets[cap_w4 + cap_st] = tot_rows;
+            }
+        } else if (lane == 0) {
+            // General fallback for non-injective / out-of-range tier_slot entries (uses smem -> 0 B local/stack).
+            for (int i = 0; i < 8; ++i) {
+                int e = sm_tope[i];
+                int cand = (e >= 0 && e < 256) ? __ldg(tier_slot + e) : -1;
+                sm_sarr[i] = (cand >= 0 && cand < 256) ? cand : -1;
+                sm_used[i] = 0;
+            }
+            int w4_b = 0, st_b = 0, row_acc = 0;
+            for (int pass = 0; pass < 2; ++pass) {
+                const int lo_s = (pass == 0) ? 0 : n_w4;
+                const int hi_s = (pass == 0) ? n_w4 : 256;
+                while (true) {
+                    int best_s = 256;
+                    for (int i = 0; i < 8; ++i) {
+                        if (!sm_used[i] && sm_sarr[i] >= lo_s && sm_sarr[i] < hi_s && sm_sarr[i] < best_s) {
+                            best_s = sm_sarr[i];
+                        }
+                    }
+                    if (best_s == 256) break;
+                    int cnt = 0;
+                    for (int i = 0; i < 8; ++i) {
+                        if (!sm_used[i] && sm_sarr[i] == best_s) cnt++;
+                    }
+                    int ok = (pass == 0) ? (w4_b < cap_w4) : (st_b < cap_st);
+                    int base_r = row_acc;
+                    if (ok) {
+                        if (pass == 0) {
+                            expert_offsets[w4_b] = row_acc;
+                            expert_ids[w4_b] = best_s;
+                            w4_b++;
+                        } else {
+                            expert_offsets[cap_w4 + st_b] = row_acc;
+                            expert_ids[cap_w4 + st_b] = best_s - n_w4;
+                            st_b++;
+                        }
+                        row_acc += cnt;
+                    }
+                    int cur_r = base_r;
+                    for (int i = 0; i < 8; ++i) {
+                        if (!sm_used[i] && sm_sarr[i] == best_s) {
+                            sm_used[i] = 1;
+                            tok_row_idx[i] = ok ? cur_r++ : -1;
+                        }
+                    }
+                }
+                if (pass == 0) {
+                    for (int b = w4_b; b < cap_w4; ++b) {
+                        expert_offsets[b] = row_acc;
+                        expert_ids[b] = 0;
+                    }
+                } else {
+                    for (int b = st_b; b < cap_st; ++b) {
+                        expert_offsets[cap_w4 + b] = row_acc;
+                        expert_ids[cap_w4 + b] = 0;
+                    }
+                }
+            }
+            for (int i = 0; i < 8; ++i) {
+                if (!sm_used[i]) tok_row_idx[i] = -1;
+            }
+            expert_offsets[cap_w4 + cap_st] = row_acc;
+        }
+    }
+}
 """
 
 DEVICE_ROUTING_KERNELS = (
@@ -337,13 +680,15 @@ DEVICE_ROUTING_KERNELS = (
     "ck_route_prefill_softmax_hist_256",
     "ck_route_prefill_scan_compact_256",
     "ck_route_prefill_scatter_256",
+    "ck_device_topk8_256",
+    "ck_device_route_topk8_compact_256_m1",
 )
 
 
 def _get_device_routing_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.device_routing_256.v1",
+        "comfy_kitchen.nvrtc.device_routing_256.v2",
         DEVICE_ROUTING_SRC,
         DEVICE_ROUTING_KERNELS,
         "device_routing_kernels.cu",
@@ -707,6 +1052,246 @@ def device_route_compact_256_cuda(
     return topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx
 
 
+_LOGIT_DTYPE_TO_MODE = {
+    torch.float16: 0,
+    torch.bfloat16: 1,
+    torch.float32: 2,
+}
+
+
+def _validate_route_topk8_args(
+    router_logits: torch.Tensor,
+    tier_slot: torch.Tensor,
+    n_w4: int,
+    cap_w4: int | None,
+    cap_st: int | None,
+    topk_weights: torch.Tensor | None,
+    expert_offsets: torch.Tensor | None,
+    expert_ids: torch.Tensor | None,
+    gather_tok_idx: torch.Tensor | None,
+    tok_row_idx: torch.Tensor | None,
+) -> tuple[int, int, int, int]:
+    if router_logits.ndim != 2 or int(router_logits.shape[1]) != 256 or router_logits.dtype not in _LOGIT_DTYPE_TO_MODE:
+        raise ValueError(
+            f"Expected fp16/bf16/fp32 router_logits [M, 256], got {tuple(router_logits.shape)} {router_logits.dtype}"
+        )
+    m = int(router_logits.shape[0])
+    if tier_slot.shape != (256,) or tier_slot.dtype != torch.int32:
+        raise ValueError(f"Expected int32 tier_slot (256,), got {tuple(tier_slot.shape)} {tier_slot.dtype}")
+    n_w4_i = int(n_w4)
+    if n_w4_i < 0 or n_w4_i > 256:
+        raise ValueError(f"n_w4 must be in [0, 256], got {n_w4_i}")
+    req_w4 = min(n_w4_i, m * 8)
+    req_st = min(256 - n_w4_i, m * 8)
+    cap_w4_i = req_w4 if cap_w4 is None else int(cap_w4)
+    cap_st_i = req_st if cap_st is None else int(cap_st)
+    if cap_w4_i < req_w4 or cap_w4_i > 256:
+        raise ValueError(
+            f"Insufficient cap_w4={cap_w4_i} for M={m}, n_w4={n_w4_i}; requires cap_w4 in [{req_w4}, 256]"
+        )
+    if cap_st_i < req_st or cap_st_i > 256:
+        raise ValueError(
+            f"Insufficient cap_st={cap_st_i} for M={m}, n_w4={n_w4_i}; requires cap_st in [{req_st}, 256]"
+        )
+    total_cap = cap_w4_i + cap_st_i
+    if topk_weights is not None and (
+        topk_weights.shape != (m, 8) or topk_weights.dtype != torch.float32 or not topk_weights.is_contiguous()
+    ):
+        raise ValueError(f"topk_weights must be contiguous float32 {(m, 8)}")
+    if expert_offsets is not None and (
+        expert_offsets.shape != (total_cap + 1,)
+        or expert_offsets.dtype != torch.int32
+        or not expert_offsets.is_contiguous()
+    ):
+        raise ValueError(f"expert_offsets must be contiguous int32 {(total_cap + 1,)}")
+    if expert_ids is not None and (
+        expert_ids.shape != (total_cap,) or expert_ids.dtype != torch.int32 or not expert_ids.is_contiguous()
+    ):
+        raise ValueError(f"expert_ids must be contiguous int32 {(total_cap,)}")
+    if gather_tok_idx is not None and (
+        gather_tok_idx.shape != (m * 8,) or gather_tok_idx.dtype != torch.int32 or not gather_tok_idx.is_contiguous()
+    ):
+        raise ValueError(f"gather_tok_idx must be contiguous int32 {(m * 8,)}")
+    if tok_row_idx is not None and (
+        tok_row_idx.shape != (m, 8) or tok_row_idx.dtype != torch.int32 or not tok_row_idx.is_contiguous()
+    ):
+        raise ValueError(f"tok_row_idx must be contiguous int32 {(m, 8)}")
+    return m, n_w4_i, cap_w4_i, cap_st_i
+
+
+def device_route_topk8_compact_256_cpu(
+    router_logits: torch.Tensor,
+    tier_slot: torch.Tensor,
+    n_w4: int = 256,
+    cap_w4: int | None = None,
+    cap_st: int | None = None,
+    *,
+    topk_weights: torch.Tensor | None = None,
+    expert_offsets: torch.Tensor | None = None,
+    expert_ids: torch.Tensor | None = None,
+    gather_tok_idx: torch.Tensor | None = None,
+    tok_row_idx: torch.Tensor | None = None,
+    stream_ptr: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """CPU reference for fused 256-expert top-8 extraction, softmax, and compaction."""
+    _ = stream_ptr
+    m, n_w4_i, cap_w4_i, cap_st_i = _validate_route_topk8_args(
+        router_logits,
+        tier_slot,
+        n_w4,
+        cap_w4,
+        cap_st,
+        topk_weights,
+        expert_offsets,
+        expert_ids,
+        gather_tok_idx,
+        tok_row_idx,
+    )
+    if m == 0:
+        tv = torch.empty((0, 8), dtype=torch.float32, device=router_logits.device)
+        ti = torch.empty((0, 8), dtype=torch.int32, device=router_logits.device)
+    else:
+        vals_f = router_logits.float()
+        sorted_v, sorted_i = torch.sort(vals_f, dim=-1, descending=True, stable=True)
+        tv = sorted_v[:, :8]
+        ti = sorted_i[:, :8].to(torch.int32)
+    return device_route_compact_256_cpu(
+        tv.contiguous(),
+        ti.contiguous(),
+        tier_slot,
+        n_w4=n_w4_i,
+        cap_w4=cap_w4_i,
+        cap_st=cap_st_i,
+        topk_weights=topk_weights,
+        expert_offsets=expert_offsets,
+        expert_ids=expert_ids,
+        gather_tok_idx=gather_tok_idx,
+        tok_row_idx=tok_row_idx,
+    )
+
+
+def device_route_topk8_compact_256_cuda(
+    router_logits: torch.Tensor,
+    tier_slot: torch.Tensor,
+    n_w4: int = 256,
+    cap_w4: int | None = None,
+    cap_st: int | None = None,
+    *,
+    topk_weights: torch.Tensor | None = None,
+    expert_offsets: torch.Tensor | None = None,
+    expert_ids: torch.Tensor | None = None,
+    gather_tok_idx: torch.Tensor | None = None,
+    tok_row_idx: torch.Tensor | None = None,
+    stream_ptr: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-launch (M=1) / 2-stage (M>1) fused 256-expert top-8 + softmax + compaction (CUDA-Graph safe)."""
+    dev = assert_same_cuda_device(
+        router_logits,
+        tier_slot,
+        topk_weights,
+        expert_offsets,
+        expert_ids,
+        gather_tok_idx,
+        tok_row_idx,
+    )
+    m, n_w4_i, cap_w4_i, cap_st_i = _validate_route_topk8_args(
+        router_logits,
+        tier_slot,
+        n_w4,
+        cap_w4,
+        cap_st,
+        topk_weights,
+        expert_offsets,
+        expert_ids,
+        gather_tok_idx,
+        tok_row_idx,
+    )
+    total_cap = cap_w4_i + cap_st_i
+    with _cuda_stream_scope(
+        dev,
+        stream_ptr,
+        router_logits,
+        tier_slot,
+        topk_weights,
+        expert_offsets,
+        expert_ids,
+        gather_tok_idx,
+        tok_row_idx,
+    ) as eff_stream:
+        rl_c = router_logits.contiguous()
+        ts_c = tier_slot.contiguous()
+        if topk_weights is None:
+            topk_weights = torch.empty((m, 8), dtype=torch.float32, device=dev)
+        if expert_offsets is None:
+            expert_offsets = torch.empty((total_cap + 1,), dtype=torch.int32, device=dev)
+        if expert_ids is None:
+            expert_ids = torch.empty((total_cap,), dtype=torch.int32, device=dev)
+        if gather_tok_idx is None:
+            gather_tok_idx = torch.empty((m * 8,), dtype=torch.int32, device=dev)
+        if tok_row_idx is None:
+            tok_row_idx = torch.empty((m, 8), dtype=torch.int32, device=dev)
+
+        if m == 0:
+            expert_offsets.zero_()
+            if total_cap > 0:
+                expert_ids.zero_()
+            return topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx
+
+        rt = _get_device_routing_runtime(dev)
+        in_mode = _LOGIT_DTYPE_TO_MODE[rl_c.dtype]
+        if m == 1:
+            rt.launch(
+                "ck_device_route_topk8_compact_256_m1",
+                (1, 1, 1),
+                (256, 1, 1),
+                [
+                    ctypes.c_uint64(rl_c.data_ptr()),
+                    ctypes.c_uint64(ts_c.data_ptr()),
+                    ctypes.c_uint64(topk_weights.data_ptr()),
+                    ctypes.c_uint64(expert_offsets.data_ptr()),
+                    ctypes.c_uint64(expert_ids.data_ptr()),
+                    ctypes.c_uint64(gather_tok_idx.data_ptr()),
+                    ctypes.c_uint64(tok_row_idx.data_ptr()),
+                    ctypes.c_int32(n_w4_i),
+                    ctypes.c_int32(cap_w4_i),
+                    ctypes.c_int32(cap_st_i),
+                    ctypes.c_int32(in_mode),
+                ],
+                stream_ptr=eff_stream,
+            )
+            return topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx
+
+        tv = torch.empty((m, 8), dtype=torch.float32, device=dev)
+        ti = torch.empty((m, 8), dtype=torch.int32, device=dev)
+        rt.launch(
+            "ck_device_topk8_256",
+            (m, 1, 1),
+            (256, 1, 1),
+            [
+                ctypes.c_uint64(rl_c.data_ptr()),
+                ctypes.c_uint64(tv.data_ptr()),
+                ctypes.c_uint64(ti.data_ptr()),
+                ctypes.c_int32(m),
+                ctypes.c_int32(in_mode),
+            ],
+            stream_ptr=eff_stream,
+        )
+        return device_route_compact_256_cuda(
+            tv,
+            ti,
+            ts_c,
+            n_w4=n_w4_i,
+            cap_w4=cap_w4_i,
+            cap_st=cap_st_i,
+            topk_weights=topk_weights,
+            expert_offsets=expert_offsets,
+            expert_ids=expert_ids,
+            gather_tok_idx=gather_tok_idx,
+            tok_row_idx=tok_row_idx,
+            stream_ptr=eff_stream,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Backend Registration (nvrtc_cuda + nvrtc_cpu)
 # ---------------------------------------------------------------------------
@@ -725,10 +1310,25 @@ register_nvrtc_op(
     cpu_constraints=FunctionConstraints(params=_ROUTE_COMPACT_PARAMS, default_devices={"cpu"}),
 )
 
+_ROUTE_TOPK8_PARAMS = {
+    "router_logits": ParamConstraint(dtypes=frozenset({torch.float16, torch.bfloat16, torch.float32}), shape_rules=()),
+    "tier_slot": ParamConstraint(dtypes=frozenset({torch.int32}), shape_rules=()),
+}
+
+register_nvrtc_op(
+    "device_route_topk8_compact_256",
+    cuda_fn=device_route_topk8_compact_256_cuda,
+    cpu_fn=device_route_topk8_compact_256_cpu,
+    cuda_constraints=FunctionConstraints(params=_ROUTE_TOPK8_PARAMS, default_devices={"cuda"}),
+    cpu_constraints=FunctionConstraints(params=_ROUTE_TOPK8_PARAMS, default_devices={"cpu"}),
+)
+
 __all__ = [
     "DEVICE_ROUTING_KERNELS",
     "DEVICE_ROUTING_SRC",
     "_get_device_routing_runtime",
     "device_route_compact_256_cpu",
     "device_route_compact_256_cuda",
+    "device_route_topk8_compact_256_cpu",
+    "device_route_topk8_compact_256_cuda",
 ]

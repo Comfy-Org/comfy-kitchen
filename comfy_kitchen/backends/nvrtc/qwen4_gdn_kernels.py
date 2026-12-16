@@ -206,6 +206,180 @@ extern "C" __global__ void __launch_bounds__(32, 16) ck_qwen4_gdn_decode_f32(
 }
 
 // =========================================================================
+// 1b. Single-Pass Register-Cached FP32 Qwen4 GDN Decode (D_k == 128, D_v % 16 == 0)
+//     Grid = (B * H_v * (D_v / 16), 1, 1), Block = (256, 1, 1) = 16 cols x 16 k-slices.
+//     Each thread holds 8 state rows in explicit registers (0 B spills), reading and
+//     writing the [D_k, D_v] FP32 state matrix ONCE instead of twice.
+// =========================================================================
+extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_gdn_decode_f32_k128(
+    const void*  __restrict__ Q,       // [B, H_k, 128]
+    const void*  __restrict__ K,       // [B, H_k, 128]
+    const void*  __restrict__ V,       // [B, H_v, D_v]
+    const void*  __restrict__ A,       // [B, H_v]
+    const void*  __restrict__ B_in,    // [B, H_v]
+    const void*  __restrict__ A_log,   // [H_v]
+    const void*  __restrict__ dt_bias, // [H_v]
+    float*       __restrict__ state,   // [B, H_v, 128, D_v] FP32 (in-place updated)
+    void*        __restrict__ out,     // [B, H_v, D_v]
+    int B, int H_k, int H_v, int D_v,
+    int qkv_mode, int ab_mode, int param_mode, int out_mode,
+    int reset_state, float eps
+) {
+    const int n_vtiles = D_v >> 4;
+    const int blk = (int)blockIdx.x;
+    const int bh = blk / n_vtiles;
+    const int vtile = blk - bh * n_vtiles;
+    if (bh >= B * H_v) return;
+
+    const int b = bh / H_v;
+    const int vh = bh - b * H_v;
+    const int kh = vh / (H_v / H_k);
+    const int tid = (int)threadIdx.x;
+    const int tx = tid & 15;
+    const int ty = tid >> 4;
+    const int j = (vtile << 4) + tx;
+
+    __shared__ float sm_q[128];
+    __shared__ float sm_k[128];
+    __shared__ float sm_red[16][17];
+    __shared__ float sm_delta[16];
+    __shared__ float sm_gb[2];
+
+    if (tid < 32) {
+        const int lane = tid;
+        const int64_t qk_base = ((int64_t)b * H_k + kh) * 128LL;
+        const float q0 = ck_qgdn_load(Q, qk_base + lane, qkv_mode);
+        const float q1 = ck_qgdn_load(Q, qk_base + lane + 32, qkv_mode);
+        const float q2 = ck_qgdn_load(Q, qk_base + lane + 64, qkv_mode);
+        const float q3 = ck_qgdn_load(Q, qk_base + lane + 96, qkv_mode);
+        const float k0 = ck_qgdn_load(K, qk_base + lane, qkv_mode);
+        const float k1 = ck_qgdn_load(K, qk_base + lane + 32, qkv_mode);
+        const float k2 = ck_qgdn_load(K, qk_base + lane + 64, qkv_mode);
+        const float k3 = ck_qgdn_load(K, qk_base + lane + 96, qkv_mode);
+
+        float q_sq = fmaf(q0, q0, fmaf(q1, q1, fmaf(q2, q2, q3 * q3)));
+        float k_sq = fmaf(k0, k0, fmaf(k1, k1, fmaf(k2, k2, k3 * k3)));
+        q_sq = ck_qgdn_warp_sum(q_sq);
+        k_sq = ck_qgdn_warp_sum(k_sq);
+
+        const float q_scale = (1.0f / sqrtf(q_sq + eps)) * 0.08838834764831845f; // 1/sqrt(128)
+        const float k_scale = 1.0f / sqrtf(k_sq + eps);
+        sm_q[lane]      = q0 * q_scale;
+        sm_q[lane + 32] = q1 * q_scale;
+        sm_q[lane + 64] = q2 * q_scale;
+        sm_q[lane + 96] = q3 * q_scale;
+        sm_k[lane]      = k0 * k_scale;
+        sm_k[lane + 32] = k1 * k_scale;
+        sm_k[lane + 64] = k2 * k_scale;
+        sm_k[lane + 96] = k3 * k_scale;
+
+        if (lane == 0) {
+            const float a_val = ck_qgdn_load(A, (int64_t)b * H_v + vh, ab_mode);
+            const float b_val = ck_qgdn_load(B_in, (int64_t)b * H_v + vh, ab_mode);
+            const float alog_val = ck_qgdn_load(A_log, (int64_t)vh, param_mode);
+            const float dtb_val = ck_qgdn_load(dt_bias, (int64_t)vh, param_mode);
+            const float g_decay = -expf(alog_val);
+            sm_gb[0] = expf(g_decay * ck_qgdn_softplus(a_val + dtb_val));
+            sm_gb[1] = ck_qgdn_sigmoid(b_val);
+        }
+    }
+    __syncthreads();
+
+    const float g_t = sm_gb[0];
+    const float beta_t = sm_gb[1];
+    const int64_t st_stride = (int64_t)D_v;
+    float* st_col = state + ((int64_t)bh * 128LL) * st_stride + j;
+
+    const int i0 = ty;
+    const int i1 = ty + 16;
+    const int i2 = ty + 32;
+    const int i3 = ty + 48;
+    const int i4 = ty + 64;
+    const int i5 = ty + 80;
+    const int i6 = ty + 96;
+    const int i7 = ty + 112;
+
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    float kv_part = 0.0f;
+
+    if (!reset_state) {
+        s0 = st_col[(int64_t)i0 * st_stride] * g_t;
+        s1 = st_col[(int64_t)i1 * st_stride] * g_t;
+        s2 = st_col[(int64_t)i2 * st_stride] * g_t;
+        s3 = st_col[(int64_t)i3 * st_stride] * g_t;
+        s4 = st_col[(int64_t)i4 * st_stride] * g_t;
+        s5 = st_col[(int64_t)i5 * st_stride] * g_t;
+        s6 = st_col[(int64_t)i6 * st_stride] * g_t;
+        s7 = st_col[(int64_t)i7 * st_stride] * g_t;
+        kv_part = fmaf(s0, sm_k[i0], kv_part);
+        kv_part = fmaf(s1, sm_k[i1], kv_part);
+        kv_part = fmaf(s2, sm_k[i2], kv_part);
+        kv_part = fmaf(s3, sm_k[i3], kv_part);
+        kv_part = fmaf(s4, sm_k[i4], kv_part);
+        kv_part = fmaf(s5, sm_k[i5], kv_part);
+        kv_part = fmaf(s6, sm_k[i6], kv_part);
+        kv_part = fmaf(s7, sm_k[i7], kv_part);
+    }
+
+    sm_red[ty][tx] = kv_part;
+    __syncthreads();
+
+    if (tid < 16) {
+        float kv_mem = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            kv_mem += sm_red[r][tx];
+        }
+        const int64_t v_idx = (int64_t)bh * st_stride + j;
+        const float v_j = ck_qgdn_load(V, v_idx, qkv_mode);
+        sm_delta[tx] = (v_j - kv_mem) * beta_t;
+    }
+    __syncthreads();
+
+    const float delta_j = sm_delta[tx];
+    s0 = fmaf(sm_k[i0], delta_j, s0);
+    s1 = fmaf(sm_k[i1], delta_j, s1);
+    s2 = fmaf(sm_k[i2], delta_j, s2);
+    s3 = fmaf(sm_k[i3], delta_j, s3);
+    s4 = fmaf(sm_k[i4], delta_j, s4);
+    s5 = fmaf(sm_k[i5], delta_j, s5);
+    s6 = fmaf(sm_k[i6], delta_j, s6);
+    s7 = fmaf(sm_k[i7], delta_j, s7);
+
+    st_col[(int64_t)i0 * st_stride] = s0;
+    st_col[(int64_t)i1 * st_stride] = s1;
+    st_col[(int64_t)i2 * st_stride] = s2;
+    st_col[(int64_t)i3 * st_stride] = s3;
+    st_col[(int64_t)i4 * st_stride] = s4;
+    st_col[(int64_t)i5 * st_stride] = s5;
+    st_col[(int64_t)i6 * st_stride] = s6;
+    st_col[(int64_t)i7 * st_stride] = s7;
+
+    float out_part = fmaf(s0, sm_q[i0], 0.0f);
+    out_part = fmaf(s1, sm_q[i1], out_part);
+    out_part = fmaf(s2, sm_q[i2], out_part);
+    out_part = fmaf(s3, sm_q[i3], out_part);
+    out_part = fmaf(s4, sm_q[i4], out_part);
+    out_part = fmaf(s5, sm_q[i5], out_part);
+    out_part = fmaf(s6, sm_q[i6], out_part);
+    out_part = fmaf(s7, sm_q[i7], out_part);
+
+    sm_red[ty][tx] = out_part;
+    __syncthreads();
+
+    if (tid < 16) {
+        float out_j = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            out_j += sm_red[r][tx];
+        }
+        const int64_t v_idx = (int64_t)bh * st_stride + j;
+        ck_qgdn_store(out, v_idx, out_j, out_mode);
+    }
+}
+
+// =========================================================================
 // 2. Fused Single-Token Causal Depthwise Conv1d Step + In-Place Shift + SiLU
 //    Grid = ((B * C + 255) / 256, 1, 1), Block = (256, 1, 1).
 //    Supports kernel_size K in [1..8] (hist_len = K - 1 in [0..7]).
@@ -250,6 +424,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_gdn_conv1d_step(
 
 QWEN4_GDN_KERNELS = (
     "ck_qwen4_gdn_decode_f32",
+    "ck_qwen4_gdn_decode_f32_k128",
     "ck_qwen4_gdn_conv1d_step",
 )
 
@@ -263,7 +438,7 @@ _DTYPE_TO_MODE = {
 def _get_qwen4_gdn_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.qwen4_gdn.v1",
+        "comfy_kitchen.nvrtc.qwen4_gdn.v2",
         QWEN4_GDN_NVRTC_SRC,
         QWEN4_GDN_KERNELS,
         "qwen4_gdn_kernels.cu",
@@ -484,37 +659,68 @@ def qwen4_gdn_decode_f32_cuda(
         al_c = a_log.contiguous()
         dt_c = dt_bias.contiguous()
 
-        n_vtiles = (d_v + 31) // 32
-        grid_x = batch * h_v * n_vtiles
         rt = _get_qwen4_gdn_runtime(dev)
-        rt.launch(
-            "ck_qwen4_gdn_decode_f32",
-            (grid_x, 1, 1),
-            (32, 1, 1),
-            [
-                ctypes.c_uint64(q_c.data_ptr()),
-                ctypes.c_uint64(k_c.data_ptr()),
-                ctypes.c_uint64(v_c.data_ptr()),
-                ctypes.c_uint64(a_c.data_ptr()),
-                ctypes.c_uint64(b_c.data_ptr()),
-                ctypes.c_uint64(al_c.data_ptr()),
-                ctypes.c_uint64(dt_c.data_ptr()),
-                ctypes.c_uint64(state.data_ptr()),
-                ctypes.c_uint64(out.data_ptr()),
-                ctypes.c_int32(batch),
-                ctypes.c_int32(h_k),
-                ctypes.c_int32(h_v),
-                ctypes.c_int32(d_k),
-                ctypes.c_int32(d_v),
-                ctypes.c_int32(_DTYPE_TO_MODE[q_c.dtype]),
-                ctypes.c_int32(_DTYPE_TO_MODE[a_c.dtype]),
-                ctypes.c_int32(_DTYPE_TO_MODE[al_c.dtype]),
-                ctypes.c_int32(_DTYPE_TO_MODE[eff_out_dtype]),
-                ctypes.c_int32(1 if reset_state else 0),
-                ctypes.c_float(float(eps)),
-            ],
-            stream_ptr=eff_stream,
-        )
+        if d_k == 128 and (d_v % 16) == 0:
+            n_vtiles = d_v // 16
+            grid_x = batch * h_v * n_vtiles
+            rt.launch(
+                "ck_qwen4_gdn_decode_f32_k128",
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                [
+                    ctypes.c_uint64(q_c.data_ptr()),
+                    ctypes.c_uint64(k_c.data_ptr()),
+                    ctypes.c_uint64(v_c.data_ptr()),
+                    ctypes.c_uint64(a_c.data_ptr()),
+                    ctypes.c_uint64(b_c.data_ptr()),
+                    ctypes.c_uint64(al_c.data_ptr()),
+                    ctypes.c_uint64(dt_c.data_ptr()),
+                    ctypes.c_uint64(state.data_ptr()),
+                    ctypes.c_uint64(out.data_ptr()),
+                    ctypes.c_int32(batch),
+                    ctypes.c_int32(h_k),
+                    ctypes.c_int32(h_v),
+                    ctypes.c_int32(d_v),
+                    ctypes.c_int32(_DTYPE_TO_MODE[q_c.dtype]),
+                    ctypes.c_int32(_DTYPE_TO_MODE[a_c.dtype]),
+                    ctypes.c_int32(_DTYPE_TO_MODE[al_c.dtype]),
+                    ctypes.c_int32(_DTYPE_TO_MODE[eff_out_dtype]),
+                    ctypes.c_int32(1 if reset_state else 0),
+                    ctypes.c_float(float(eps)),
+                ],
+                stream_ptr=eff_stream,
+            )
+        else:
+            n_vtiles = (d_v + 31) // 32
+            grid_x = batch * h_v * n_vtiles
+            rt.launch(
+                "ck_qwen4_gdn_decode_f32",
+                (grid_x, 1, 1),
+                (32, 1, 1),
+                [
+                    ctypes.c_uint64(q_c.data_ptr()),
+                    ctypes.c_uint64(k_c.data_ptr()),
+                    ctypes.c_uint64(v_c.data_ptr()),
+                    ctypes.c_uint64(a_c.data_ptr()),
+                    ctypes.c_uint64(b_c.data_ptr()),
+                    ctypes.c_uint64(al_c.data_ptr()),
+                    ctypes.c_uint64(dt_c.data_ptr()),
+                    ctypes.c_uint64(state.data_ptr()),
+                    ctypes.c_uint64(out.data_ptr()),
+                    ctypes.c_int32(batch),
+                    ctypes.c_int32(h_k),
+                    ctypes.c_int32(h_v),
+                    ctypes.c_int32(d_k),
+                    ctypes.c_int32(d_v),
+                    ctypes.c_int32(_DTYPE_TO_MODE[q_c.dtype]),
+                    ctypes.c_int32(_DTYPE_TO_MODE[a_c.dtype]),
+                    ctypes.c_int32(_DTYPE_TO_MODE[al_c.dtype]),
+                    ctypes.c_int32(_DTYPE_TO_MODE[eff_out_dtype]),
+                    ctypes.c_int32(1 if reset_state else 0),
+                    ctypes.c_float(float(eps)),
+                ],
+                stream_ptr=eff_stream,
+            )
     return out
 
 

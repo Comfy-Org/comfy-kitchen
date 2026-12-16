@@ -552,3 +552,21 @@ def test_all_7_ops_cuda_graph_capture_and_replay():
     assert torch.isfinite(gdn_sc).all()
     assert float(k_cache[0, :, 7].float().abs().max()) > 0.1
     assert float(k_cache[0, :, 8:].float().abs().max()) == 0.0
+
+
+@_SKIP_NO_CUDA
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_sigmoid_mul_quant_g32_i8_parity(dtype: torch.dtype):
+    from comfy_kitchen.backends.nvrtc.qwen4_decode_glue_kernels import (
+        qwen4_sigmoid_mul_quant_g32_i8_cpu,
+        qwen4_sigmoid_mul_quant_g32_i8_cuda,
+    )
+
+    g = torch.Generator().manual_seed(4242)
+    x = torch.randn(2, 4096, generator=g, dtype=dtype)
+    gate = torch.randn(2, 4096, generator=g, dtype=dtype)
+    q_r, sc_r = qwen4_sigmoid_mul_quant_g32_i8_cpu(x, gate)
+    q_c, sc_c = qwen4_sigmoid_mul_quant_g32_i8_cuda(x.cuda(), gate.cuda())
+    torch.testing.assert_close(sc_c.cpu(), sc_r, atol=1e-5, rtol=1e-5)
+    diff = (q_c.cpu().view(torch.int8).int() - q_r.view(torch.int8).int()).abs().max().item()
+    assert diff <= 1, f"max int8 quant diff {diff} > 1"

@@ -270,7 +270,7 @@ def test_live_local_size_bytes_zero_minimal():
                 assert rc == 0, f"cuFuncGetAttribute failed for {mod_name}.{kname}: rc={rc}"
                 assert local_bytes.value == 0, f"{mod_name}.{kname} reported LOCAL_SIZE_BYTES={local_bytes.value}"
                 total_funcs += 1
-    assert total_funcs == 12
+    assert total_funcs == 16
 
 
 # =============================================================================
@@ -708,3 +708,52 @@ def test_minimal_ops_cuda_graph_capture_and_replay():
     assert torch.equal(gdn_replay, gdn_out)
     assert torch.equal(tw_replay, tw)
     assert math.isclose(float(tw.sum().item()), 1.0, abs_tol=1e-5)
+
+
+@_SKIP_NO_CUDA
+@pytest.mark.parametrize("m,n_w4", [(1, 256), (1, 160), (4, 256), (17, 160)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_device_route_topk8_compact_256_parity(m: int, n_w4: int, dtype: torch.dtype):
+    from comfy_kitchen.backends.nvrtc.device_routing_kernels import (
+        device_route_topk8_compact_256_cpu,
+        device_route_topk8_compact_256_cuda,
+    )
+
+    g = torch.Generator().manual_seed(900 + m * 13 + n_w4)
+    logits = torch.randn(m, 256, generator=g, dtype=dtype)
+    if m == 1:
+        # Inject an explicit tie to verify deterministic lowest-index tie-breaking
+        logits[0, 17] = logits[0, 5]
+    perm = torch.randperm(256, generator=g, dtype=torch.int32)
+    cap_w4 = min(n_w4, m * 8)
+    cap_st = min(256 - n_w4, m * 8)
+    w_r, off_r, eid_r, g_r, tr_r = device_route_topk8_compact_256_cpu(logits, perm, n_w4, cap_w4, cap_st)
+    w_c, off_c, eid_c, g_c, tr_c = device_route_topk8_compact_256_cuda(
+        logits.cuda(), perm.cuda(), n_w4, cap_w4, cap_st
+    )
+    torch.testing.assert_close(w_c.cpu(), w_r, atol=1e-5, rtol=1e-5)
+    assert torch.equal(off_c.cpu(), off_r)
+    assert torch.equal(eid_c.cpu(), eid_r)
+    assert torch.equal(g_c.cpu(), g_r)
+    assert torch.equal(tr_c.cpu(), tr_r)
+
+
+@_SKIP_NO_CUDA
+def test_qwen4_gdn_decode_k128_fast_parity():
+    g = torch.Generator().manual_seed(1234)
+    q = torch.randn(1, 1, 16, 128, generator=g, dtype=torch.bfloat16) * 0.2
+    k = torch.randn(1, 1, 16, 128, generator=g, dtype=torch.bfloat16) * 0.2
+    v = torch.randn(1, 1, 32, 128, generator=g, dtype=torch.bfloat16) * 0.2
+    a = torch.randn(1, 1, 32, generator=g, dtype=torch.bfloat16) * 0.3
+    b = torch.randn(1, 1, 32, generator=g, dtype=torch.bfloat16) * 0.3
+    a_log = torch.randn(32, generator=g, dtype=torch.float32) * 0.5
+    dt_bias = torch.randn(32, generator=g, dtype=torch.float32) * 0.2
+    st_cpu = torch.randn(1, 32, 128, 128, generator=g, dtype=torch.float32) * 0.1
+    st_gpu = st_cpu.cuda()
+
+    out_cpu = qwen4_gdn_decode_f32_cpu(q, k, v, a, b, a_log, dt_bias, st_cpu)
+    out_gpu = qwen4_gdn_decode_f32_cuda(
+        q.cuda(), k.cuda(), v.cuda(), a.cuda(), b.cuda(), a_log.cuda(), dt_bias.cuda(), st_gpu
+    )
+    torch.testing.assert_close(out_gpu.cpu().float(), out_cpu.float(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(st_gpu.cpu(), st_cpu, atol=1e-4, rtol=1e-4)
