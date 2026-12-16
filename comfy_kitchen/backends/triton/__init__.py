@@ -419,7 +419,8 @@ def _build_constraints() -> dict:
         default_devices=cuda_devices,
         call_rules=(_qk_layernorm_rope_partial_call_rule,),
     )
-    out.update(adapter_constraints())
+    if _TRITON_AVAILABLE:
+        out.update(adapter_constraints())
     return out
 
 
