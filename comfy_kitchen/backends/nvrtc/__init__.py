@@ -124,3 +124,21 @@ import pkgutil as _pkgutil  # noqa: E402
 for _mod_info in sorted(_pkgutil.iter_modules(__path__), key=lambda m: m.name):
     if _mod_info.name.endswith("_kernels"):
         _importlib.import_module(f".{_mod_info.name}", __name__)
+
+from .screened_lm_head_kernels import (  # noqa: E402
+    ScreenedLMHead,
+    draft_lm_head_argmax,
+    prepare_screened_lm_head,
+    screened_lm_head_argmax,
+    screened_lm_head_pass1,
+    screened_lm_head_refine,
+)
+
+__all__ += [
+    "ScreenedLMHead",
+    "draft_lm_head_argmax",
+    "prepare_screened_lm_head",
+    "screened_lm_head_argmax",
+    "screened_lm_head_pass1",
+    "screened_lm_head_refine",
+]
