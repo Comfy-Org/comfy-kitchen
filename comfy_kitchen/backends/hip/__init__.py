@@ -2324,10 +2324,16 @@ def mesh_bvh(triangles: torch.Tensor) -> MeshBVH:
     finite = centre.isfinite()
     lo = torch.where(finite, centre, float("inf")).amin(0)
     hi = torch.where(finite, centre, float("-inf")).amax(0)
+    # each temporary goes once used: with them all alive to the end, a build peaked at 163 B per triangle, not 116
+    del finite
     cell = ((centre - lo) / (hi - lo).clamp_min(1e-30) * (2**21 - 1)).long().clamp(0, 2**21 - 1)
+    del centre
     codes = _morton_spread21(cell[:, 0]) << 2 | _morton_spread21(cell[:, 1]) << 1 | _morton_spread21(cell[:, 2])
+    del cell
     codes, order = torch.sort(codes)
     tris = triangles[order]
+    index = order.int()
+    del order
     child = torch.empty((max(n - 1, 1), 2), dtype=torch.int32, device=device)
     parent = torch.empty(2 * n - 1, dtype=torch.int32, device=device)
     visits = torch.zeros(max(n - 1, 1), dtype=torch.int32, device=device)
@@ -2335,7 +2341,7 @@ def mesh_bvh(triangles: torch.Tensor) -> MeshBVH:
     w = _dl
     _C.mesh_bvh_build(w(codes), w(tris), n, w(child), w(parent), w(visits), w(box),
                       torch.cuda.current_stream(device).cuda_stream)
-    return MeshBVH(tris, order.int(), child[: n - 1], box)
+    return MeshBVH(tris, index, child[: n - 1], box)
 
 
 def closest_point_on_mesh(
@@ -3279,7 +3285,8 @@ def sol_key_order(
     """A row order for ``sol_attn(order=...)`` whose 64-token blocks hold similar
     keys: int32 ``[B, H, T]``, rows below ``start`` (a multiple of 64) in place,
     the rest grouped per head. q, k: ``(B, T, H, D)`` post-rope, as given to
-    ``sol_attn``. Same planner as the CUDA backend's ``sol_key_order``.
+    ``sol_attn``. The same idea as the CUDA backend's ``sol_key_order`` out of torch
+    operations: the two orders differ.
     """
     if q.dim() != 4 or k.shape != q.shape:
         raise ValueError("sol_key_order: q and k must be (B, T, H, D) tensors of one shape")
