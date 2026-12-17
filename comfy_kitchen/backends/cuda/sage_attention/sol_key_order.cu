@@ -44,9 +44,9 @@ __host__ __device__ __forceinline__ int sample_row(int i, int step) {
 
 // ---- feature basis ----
 // M, the covariance of a sample of the int8 queries, is the metric the keys are compared in, S the second moment of
-// a sample of the int8 keys. W spans the leading subspace of M S and is orthonormal in M^-1, so a^T W W^T b is
-// a^T M b within it. Two steps of subspace iteration on pairs (Z, W = M Z), whose M^-1 products are Z^T W: no
-// factorization of M. Rows enter by their int8 bytes, their scales do not matter here.
+// a sample of the int8 keys with their mean added back. W spans the leading subspace of M S and is orthonormal in
+// M^-1, so a^T W W^T b is a^T M b within it. Two steps of subspace iteration on pairs (Z, W = M Z), whose M^-1
+// products are Z^T W: no factorization of M. Rows enter by their int8 bytes, their scales do not matter here.
 
 constexpr int BASIS_THREADS = 320, BASIS_WARPS = BASIS_THREADS / 32, BASIS_DMAX = 256, BASIS_PARTS = 3;
 constexpr int BASIS_QUERIES = 4096, BASIS_KEYS = 1024;   // rows sampled, up to twice as many
@@ -150,7 +150,7 @@ second_moments(const int8_t* __restrict__ q8, int64_t q_head, int64_t q_row, int
 
 struct BasisSmem {
     float Z[BASIS_DMAX][R], W[BASIS_DMAX][R];
-    float part[8][R][R], B[R][R], rinv[R], diag[BASIS_DMAX];
+    float part[8][R][R], B[R][R], rinv[R], diag[BASIS_DMAX], mean[BASIS_DMAX];
     int col[R];
 };
 
@@ -237,7 +237,8 @@ __device__ __noinline__ void basis_orthonormalize(BasisSmem& S, int d, int tid) 
 }
 
 // One block per head. moments: second_moments' parts, M and S are built in the first one's place. dir8 [BH, 16, D]
-// int8 times dsc [BH, 16] is W^T; doff [BH, 16] is kmean W.
+// int8 times dsc [BH, 16] is W^T; kmean [BH, D] is the mean taken off the int8 keys, in their units, doff [BH, 16]
+// is kmean W.
 __global__ void __launch_bounds__(BASIS_THREADS)
 key_basis(int32_t* __restrict__ moments, int queries, int keys, const float* __restrict__ kmean, int d,
           int8_t* __restrict__ dir8, float* __restrict__ dsc, float* __restrict__ doff) {
@@ -253,14 +254,17 @@ key_basis(int32_t* __restrict__ moments, int queries, int keys, const float* __r
         return v;
     };
     // the covariance in 64 bits: exact however large the mean is
-    if (tid < d) reinterpret_cast<int32_t*>(S.diag)[tid] = total(d * d + tid);
+    if (tid < d) {
+        reinterpret_cast<int32_t*>(S.diag)[tid] = total(d * d + tid);
+        S.mean[perm_d(tid)] = kmean[(size_t)h * d + tid];            // the carriers' channel order
+    }
     __syncthreads();
     const float fq = 1.f / (127.f * 127.f * (float)queries * (float)queries), fk = 1.f / (127.f * 127.f * (float)keys);
     #pragma unroll 4
     for (int e = tid; e < d * d; e += BASIS_THREADS) {
         const int32_t* sum = reinterpret_cast<const int32_t*>(S.diag);
         M[e] = (float)((int64_t)total(e) * queries - (int64_t)sum[e / d] * sum[e % d]) * fq;
-        K[e] = (float)total(side + e) * fk;
+        K[e] = fmaf((float)keys * S.mean[e / d], S.mean[e % d], (float)total(side + e)) * fk;
     }
     __syncthreads();
 
@@ -286,15 +290,13 @@ key_basis(int32_t* __restrict__ moments, int queries, int keys, const float* __r
         basis_orthonormalize(S, d, tid);
     }
 
-    if (tid < d) S.diag[perm_d(tid)] = kmean[(size_t)h * d + tid];   // the carriers' channel order
-    __syncthreads();
     if (tid < R) {
         float top = 0.f, off = 0.f;
         #pragma unroll 16
         for (int r = 0; r < d; ++r) {
             const float w = S.W[r][tid];
             top = fmaxf(top, fabsf(w));
-            off = fmaf(S.diag[r], w, off);
+            off = fmaf(S.mean[r], w, off);
         }
         __syncwarp(0xffffu);
         S.diag[tid] = top > 1e-20f ? 127.f / top : 0.f;

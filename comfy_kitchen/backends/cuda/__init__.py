@@ -3379,17 +3379,15 @@ def sol_key_order(
     # [H, rows, D] views of one batch item: no [BH, T, D] copy of the keys
     head_rows = lambda x, b, rows: x[b, rows].transpose(0, 1)   # noqa: E731
 
-    def sample(x, want, centre):
+    def sample(x, want):
         step = max(1, n // want)   # sol_key_order.cu sample_row
         i = torch.arange(n // step, device=dev)
         rows = start + i * step + (((i * 2654435769) & 0xFFFFFFFF) * step >> 32)
         x = torch.cat([head_rows(x, b, rows) for b in range(batch)]).float()
-        if centre:
-            x -= x.mean(1, keepdim=True)
         x *= 127.0 / x.abs().amax(-1, keepdim=True).clamp_(min=1e-20)
         return x.round_().to(torch.int8)
 
-    dir8, dsc, _ = _key_basis(sample(q, _SOL_GROUP_BASIS_ROWS[0], False), sample(k, _SOL_GROUP_BASIS_ROWS[1], True),
+    dir8, dsc, _ = _key_basis(sample(q, _SOL_GROUP_BASIS_ROWS[0]), sample(k, _SOL_GROUP_BASIS_ROWS[1]),
                               torch.zeros(bh, d, device=dev))
     w = (dir8 * dsc.unsqueeze(-1)).transpose(1, 2).to(k.dtype)
     feat = torch.zeros(bh, n + 1, r, dtype=torch.int8, device=dev)   # row n: what padded node slots read
@@ -3403,8 +3401,8 @@ def sol_key_order(
 
 def _key_basis(q8: torch.Tensor, k8: torch.Tensor, kmean: torch.Tensor) -> tuple[torch.Tensor, ...]:
     """The 16 directions of the grouping features from int8 rows of queries and
-    (centred) keys, ``[BH, rows, D]``: int8 ``[BH, 16, D]``, their scales and the
-    mean key's features, fp32 ``[BH, 16]``."""
+    keys, ``[BH, rows, D]``, and the mean taken off the keys, in their units:
+    int8 ``[BH, 16, D]``, their scales and the mean's features, fp32 ``[BH, 16]``."""
     bh, d, dev, r = q8.shape[0], q8.shape[2], q8.device, _SOL_GROUP_DIMS
     dir8 = torch.empty(bh, r, d, dtype=torch.int8, device=dev)
     dsc, doff = torch.empty(bh, r, device=dev), torch.empty(bh, r, device=dev)
@@ -3452,7 +3450,10 @@ def _key_order_from_carriers(ws, staging, p, kmean, t, h, start):
     # stored layout: row p of a block is logical key perm_key(p), channel c sits at perm_d(c)
     k8 = staging[p["rkiP"]:p["rkiP"] + h * tp * d].view(torch.int8).view(h, tp, d)[:, start:tfull]
     q8 = ws[p["qiP"]:p["qiP"] + t * h * d].view(torch.int8).view(t, h, d)[start:tfull].transpose(0, 1)
-    dir8, dsc, doff = _key_basis(q8, k8, kmean)
+    # the basis is that of the whole keys: centred ones group worse
+    ks = staging[p["rksb"]:p["rksb"] + h * tp * 8].view(torch.float32).view(h, tp, 2)[:, start:tfull, :1].mean(1)
+    dir8, dsc, doff = _key_basis(q8, k8, kmean / ks)
+    doff *= ks
     # the feature table borrows the V^T slot, which nothing reads or writes before sol_attn_reorder
     feat = ws[p["vTi"]:p["vTi"] + h * (n + 1) * r].view(torch.int8).view(h, n + 1, r)
     _C.sol_group_features(_wrap_for_dlpack(staging), _wrap_for_dlpack(dir8), _wrap_for_dlpack(dsc), _wrap_for_dlpack(doff),
