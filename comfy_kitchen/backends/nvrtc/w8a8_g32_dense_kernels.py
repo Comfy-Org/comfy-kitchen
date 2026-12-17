@@ -538,7 +538,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_w8a8_g32_dp4a_dense_m1_m
 }
 
 // =========================================================================
-// 2c. Dedicated Low-Register Small-M (M in 2..5) Group-32 W8A8-DP4A GEMM
+// 2c. Dedicated Low-Register Small-M (M in 2..16) Group-32 W8A8-DP4A GEMM
 //     Templated per M_VAL (2..5) with 2x K-unrolling, hoisted weight-scale
 //     loads, and a branchless n_groups == 16 fast path (0 B spills,
 //     100% bitwise identical to M=1).
@@ -551,7 +551,7 @@ static __device__ __forceinline__ void ck_g32_smallm_row_body(
     const uint16_t* __restrict__ ws_row,
     float b_val,
     void*           __restrict__ Y_sel,
-    int row, int N_sel, int n_groups, int out_mode, int lane
+    int row, int N_sel, int n_groups, int out_mode, int lane, int first
 ) {
     const int pair = lane >> 1;
     const int half = lane & 1;
@@ -580,7 +580,7 @@ static __device__ __forceinline__ void ck_g32_smallm_row_body(
         #pragma unroll
         for (int t = 0; t < M_VAL; ++t) {
             const float tot = ck_g32_warp_sum_f32(acc[t]);
-            if (lane == 0) ck_g32_store_out(Y_sel, (int64_t)t * N_sel + row, tot + b_val, out_mode);
+            if (lane == 0) ck_g32_store_out(Y_sel, ((int64_t)t + first) * N_sel + row, tot + b_val, out_mode);
         }
         return;
     }
@@ -650,11 +650,11 @@ static __device__ __forceinline__ void ck_g32_smallm_row_body(
     #pragma unroll
     for (int t = 0; t < M_VAL; ++t) {
         const float tot = ck_g32_warp_sum_f32(acc[t]);
-        if (lane == 0) ck_g32_store_out(Y_sel, (int64_t)t * N_sel + row, tot + b_val, out_mode);
+        if (lane == 0) ck_g32_store_out(Y_sel, ((int64_t)t + first) * N_sel + row, tot + b_val, out_mode);
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128, 6) ck_w8a8_g32_dp4a_dense_smallm(
+extern "C" __global__ void __launch_bounds__(128, 4) ck_w8a8_g32_dp4a_dense_smallm(
     const int32_t*  __restrict__ X_i8,
     const float*    __restrict__ x_sc,
     const int32_t*  __restrict__ W_i8,
@@ -672,16 +672,22 @@ extern "C" __global__ void __launch_bounds__(128, 6) ck_w8a8_g32_dp4a_dense_smal
     const uint4* w_row = reinterpret_cast<const uint4*>(W_i8) + (int64_t)row * n_u4;
     const uint16_t* ws_row = w_amax_f16 + (int64_t)row * n_groups;
     const float b_val = (bias != 0) ? __ldg(bias + row) : 0.0f;
-    if (M == 2) ck_g32_smallm_row_body<2>(X_i8, x_sc, w_row, ws_row, b_val, Y, row, N, n_groups, out_mode, lane);
-    else if (M == 3) ck_g32_smallm_row_body<3>(X_i8, x_sc, w_row, ws_row, b_val, Y, row, N, n_groups, out_mode, lane);
-    else if (M == 4) ck_g32_smallm_row_body<4>(X_i8, x_sc, w_row, ws_row, b_val, Y, row, N, n_groups, out_mode, lane);
-    else ck_g32_smallm_row_body<5>(X_i8, x_sc, w_row, ws_row, b_val, Y, row, N, n_groups, out_mode, lane);
+    // Balance rows across CTAs so even the last tile reuses each weight.
+    const int first = blockIdx.y * M / gridDim.y;
+    const int end = (blockIdx.y + 1) * M / gridDim.y;
+    X_i8 += first * n_groups * 8;
+    x_sc += first * n_groups;
+    M = end - first;
+    if (M == 2) ck_g32_smallm_row_body<2>(X_i8, x_sc, w_row, ws_row, b_val, Y, row, N, n_groups, out_mode, lane, first);
+    else if (M == 3) ck_g32_smallm_row_body<3>(X_i8, x_sc, w_row, ws_row, b_val, Y, row, N, n_groups, out_mode, lane, first);
+    else if (M == 4) ck_g32_smallm_row_body<4>(X_i8, x_sc, w_row, ws_row, b_val, Y, row, N, n_groups, out_mode, lane, first);
+    else ck_g32_smallm_row_body<5>(X_i8, x_sc, w_row, ws_row, b_val, Y, row, N, n_groups, out_mode, lane, first);
 }
 
 // =========================================================================
-// 2d. Single-Launch Multi-Projection Small-M (M in 2..5) Group-32 GEMM
+// 2d. Single-Launch Multi-Projection Small-M (M in 2..16) Group-32 GEMM
 // =========================================================================
-extern "C" __global__ void __launch_bounds__(128, 6) ck_w8a8_g32_dp4a_dense_smallm_multi3(
+extern "C" __global__ void __launch_bounds__(128, 4) ck_w8a8_g32_dp4a_dense_smallm_multi3(
     const int32_t*  __restrict__ X_i8,
     const float*    __restrict__ x_sc,
     const int32_t*  __restrict__ W0, const uint16_t* __restrict__ WS0, const float* __restrict__ B0, void* __restrict__ Y0, int N0,
@@ -713,10 +719,16 @@ extern "C" __global__ void __launch_bounds__(128, 6) ck_w8a8_g32_dp4a_dense_smal
     const uint4* w_row = reinterpret_cast<const uint4*>(W_sel) + (int64_t)row * n_u4;
     const uint16_t* ws_row = WS_sel + (int64_t)row * n_groups;
     const float b_val = (B_sel != 0) ? __ldg(B_sel + row) : 0.0f;
-    if (M == 2) ck_g32_smallm_row_body<2>(X_i8, x_sc, w_row, ws_row, b_val, Y_sel, row, N_sel, n_groups, out_mode, lane);
-    else if (M == 3) ck_g32_smallm_row_body<3>(X_i8, x_sc, w_row, ws_row, b_val, Y_sel, row, N_sel, n_groups, out_mode, lane);
-    else if (M == 4) ck_g32_smallm_row_body<4>(X_i8, x_sc, w_row, ws_row, b_val, Y_sel, row, N_sel, n_groups, out_mode, lane);
-    else ck_g32_smallm_row_body<5>(X_i8, x_sc, w_row, ws_row, b_val, Y_sel, row, N_sel, n_groups, out_mode, lane);
+    // Balance rows across CTAs so even the last tile reuses each weight.
+    const int first = blockIdx.y * M / gridDim.y;
+    const int end = (blockIdx.y + 1) * M / gridDim.y;
+    X_i8 += first * n_groups * 8;
+    x_sc += first * n_groups;
+    M = end - first;
+    if (M == 2) ck_g32_smallm_row_body<2>(X_i8, x_sc, w_row, ws_row, b_val, Y_sel, row, N_sel, n_groups, out_mode, lane, first);
+    else if (M == 3) ck_g32_smallm_row_body<3>(X_i8, x_sc, w_row, ws_row, b_val, Y_sel, row, N_sel, n_groups, out_mode, lane, first);
+    else if (M == 4) ck_g32_smallm_row_body<4>(X_i8, x_sc, w_row, ws_row, b_val, Y_sel, row, N_sel, n_groups, out_mode, lane, first);
+    else ck_g32_smallm_row_body<5>(X_i8, x_sc, w_row, ws_row, b_val, Y_sel, row, N_sel, n_groups, out_mode, lane, first);
 }
 """
 
@@ -739,7 +751,7 @@ _DTYPE_TO_MODE = {
 def _get_w8a8_g32_dense_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.w8a8_g32_dense.v6",
+        "comfy_kitchen.nvrtc.w8a8_g32_dense.v7",
         W8A8_G32_DENSE_SRC,
         W8A8_G32_DENSE_KERNELS,
         "w8a8_g32_dense_kernels.cu",
@@ -1149,7 +1161,7 @@ def w8a8_g32_dp4a_dense_cuda(
                 ],
                 stream_ptr=eff_stream,
             )
-        elif 2 <= m <= 5:
+        elif 2 <= m <= 16:
             if n <= 1024:
                 warps_per_cta = 1
             elif n <= 4096:
@@ -1158,7 +1170,7 @@ def w8a8_g32_dp4a_dense_cuda(
                 warps_per_cta = 4
             rt.launch(
                 "ck_w8a8_g32_dp4a_dense_smallm",
-                ((n + warps_per_cta - 1) // warps_per_cta, 1, 1),
+                ((n + warps_per_cta - 1) // warps_per_cta, (m + 4) // 5, 1),
                 (warps_per_cta * 32, 1, 1),
                 [
                     ctypes.c_uint64(xi_c.data_ptr()),
@@ -1320,14 +1332,14 @@ def w8a8_g32_dp4a_dense_prequant_multi_cuda(
     *,
     stream_ptr: int | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    """Single-launch M=1 multi-projection (2 or 3 outputs) Group-32 W8A8-DP4A GEMV."""
+    """Single-launch M=1..16 multi-projection (2 or 3 outputs) Group-32 W8A8-DP4A GEMV."""
     n_proj = len(weights)
     if n_proj != len(w_amaxes) or n_proj < 1:
         raise ValueError("weights and w_amaxes must be non-empty tuples of equal length")
     b_tup = biases if biases is not None else (None,) * n_proj
     if len(b_tup) != n_proj:
         raise ValueError("biases must match length of weights")
-    if x_i8x4.ndim != 2 or x_i8x4.dtype != torch.int32 or not (1 <= int(x_i8x4.shape[0]) <= 5) or n_proj not in (2, 3):
+    if x_i8x4.ndim != 2 or x_i8x4.dtype != torch.int32 or not (1 <= int(x_i8x4.shape[0]) <= 16) or n_proj not in (2, 3):
         return tuple(
             w8a8_g32_dp4a_dense_prequant_cuda(
                 x_i8x4, x_sc, w, ws, bias=b, out_dtype=out_dtype, stream_ptr=stream_ptr
@@ -1407,7 +1419,7 @@ def w8a8_g32_dp4a_dense_prequant_multi_cuda(
             else:
                 rt.launch(
                     "ck_w8a8_g32_dp4a_dense_smallm_multi3",
-                    ((total_n + warps_per_cta - 1) // warps_per_cta, 1, 1),
+                    ((total_n + warps_per_cta - 1) // warps_per_cta, (m + 4) // 5, 1),
                     (warps_per_cta * 32, 1, 1),
                     [
                         ctypes.c_uint64(xi_c.data_ptr()),
