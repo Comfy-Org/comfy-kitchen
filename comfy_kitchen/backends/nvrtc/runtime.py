@@ -324,10 +324,13 @@ def nvrtc_compile_to_ptx(
     prog_name: str,
     arch: str,
     nvrtc: ctypes.CDLL | None = None,
+    *,
+    verbose_ptxas: bool = False,
 ) -> tuple[str, str]:
     """Compile header-free CUDA source to PTX with NVRTC (pure host-side; no GPU needed).
 
     ``arch`` is e.g. ``"compute_89"`` or ``"compute_120"``.
+    Use ``verbose_ptxas`` with a real target such as ``sm_89`` for offline spill reports.
     IEEE-exact: never passes ``--use_fast_math``.
     Returns ``(ptx_text, compile_log)``.
     """
@@ -338,8 +341,11 @@ def nvrtc_compile_to_ptx(
     rc = lib.nvrtcCreateProgram(ctypes.byref(prog), src.encode("utf-8"), prog_name.encode("utf-8"), 0, None, None)
     if rc != 0:
         raise RuntimeError(f"nvrtcCreateProgram failed rc={rc}")
-    opts = (ctypes.c_char_p * 1)(f"--gpu-architecture={arch}".encode())
-    rc = lib.nvrtcCompileProgram(prog, 1, opts)
+    options = [f"--gpu-architecture={arch}".encode()]
+    if verbose_ptxas:
+        options.append(b"--ptxas-options=-v")
+    opts = (ctypes.c_char_p * len(options))(*options)
+    rc = lib.nvrtcCompileProgram(prog, len(options), opts)
     log_sz = ctypes.c_size_t(0)
     lib.nvrtcGetProgramLogSize(prog, ctypes.byref(log_sz))
     log_buf = ctypes.create_string_buffer(max(1, log_sz.value))

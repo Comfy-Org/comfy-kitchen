@@ -22,11 +22,13 @@ Header-free NVRTC module (``0 B`` register spills and ``0 B`` stack frame across
    (``qwen4_moe_weighted_scatter_bf16``):
    Single-launch weighted reduction over active expert rows indexed by device
    ``slot_map`` (skipping ``< 0`` slots), optionally fusing
-   ``+ sigmoid(shared_gate) * shared_out``.
+   ``+ sigmoid(shared_gate) * shared_out``. With ``qwen4_moe_shared_hc_postmix``
+   the same reduction also updates the HC streams in registers.
 5. **Fused SwiGLU + Group-32 INT8 Quantizer** (``qwen4_swiglu_quant_g32_i8``):
    Single-launch ``silu(gate) * up`` directly quantized to ``quant_act_g32_i8``
    format (packed ``int32`` + ``amax / 127^2`` FP32 scales) for immediate use
-   with ``w8a8_g32_dp4a_dense_prequant``.
+   with ``w8a8_g32_dp4a_dense_prequant``. The ``qwen4_moe_swiglu_quant_g32``
+   variant returns INT8 views and defaults to ``amax / 127`` for NVFP4.
 6. **Fused GDN Sigmoid-Gated RMSNorm + Group-32 INT8 Quantizer**
    (``qwen4_gdn_norm_gate_quant_g32_i8``):
    Single-launch plain-weight ``RMSNorm(core_out, weight) * sigmoid(z)``
@@ -844,16 +846,51 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_qwen4_moe_weighted_scatt
     Out[(int64_t)m * H + tid] = ck_q4g_f32_to_bf16(acc);
 }
 
+// One thread owns a token/channel across all HC streams. Preserve the BF16
+// rounding points of weighted scatter and post-combine without storing the sum.
+extern "C" __global__ void __launch_bounds__(128, 4) ck_qwen4_moe_shared_hc_postmix(
+    const uint16_t* down, const int32_t* slots, const void* weights,
+    const uint16_t* shared_out, const void* shared_gate,
+    const uint16_t* x, const void* inject, uint16_t* out,
+    int active, int topk, int H, int C, int weight_mode, int gate_mode, int inject_mode
+) {
+    const int m = blockIdx.y;
+    const int h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= H) return;
+    float acc = 0.0f;
+    for (int k = 0; k < topk; ++k) {
+        const int slot = m * topk + k;
+        const int row = __ldg(slots + slot);
+        if (row >= 0 && row < active) {
+            const float v = ck_q4g_bf16_to_f32(__ldg(down + (int64_t)row * H + h));
+            acc = fmaf(v, ck_q4g_load_in(weights, slot, weight_mode), acc);
+        }
+    }
+    const float routed = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(acc));
+    const float gate = ck_q4g_sigmoid(ck_q4g_load_in(shared_gate, m, gate_mode));
+    const float sh = ck_q4g_bf16_to_f32(__ldg(shared_out + (int64_t)m * H + h));
+    const float gated = sh * ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(gate));
+    const float sum = routed + ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(gated));
+    const float block = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(sum));
+    for (int c = 0; c < C; ++c) {
+        const int mc = m * C + c;
+        const int64_t idx = (int64_t)mc * H + h;
+        const float w = 2.0f * ck_q4g_sigmoid(ck_q4g_load_in(inject, mc, inject_mode));
+        const float scale = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(w));
+        out[idx] = ck_q4g_f32_to_bf16(fmaf(block, scale, ck_q4g_bf16_to_f32(x[idx])));
+    }
+}
+
 // =========================================================================
 // 5. Fused SwiGLU + Group-32 Symmetric INT8 Activation Quantizer
-//    1 warp = 1 group of 32 elements. Matches quant_act_g32_i8 scale (amax / 127^2).
+//    One warp per group. The scale includes 1/127 for each INT8 operand.
 // =========================================================================
 extern "C" __global__ void __launch_bounds__(128, 4) ck_qwen4_swiglu_quant_g32_i8(
     const void* __restrict__ Gate,
     const void* __restrict__ Up,
     int32_t*    __restrict__ Out_i8,
     float*      __restrict__ Out_sc,
-    int M, int I_dim, int in_mode, int fused_gate_up
+    int M, int I_dim, int in_mode, int fused_gate_up, float scale_factor
 ) {
     const int wid = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
@@ -896,7 +933,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) ck_qwen4_swiglu_quant_g32_i
         sc = mx;
         kind = 3;
     } else if (mx > 0.0f) {
-        sc = mx * (1.0f / 16129.0f);
+        sc = mx * scale_factor;
         kind = 1;
     }
 
@@ -1945,6 +1982,7 @@ QWEN4_DECODE_GLUE_KERNELS = (
     "ck_qwen4_hc_up_gate_mix",
     "ck_qwen4_hc_post_combine_bf16",
     "ck_qwen4_moe_weighted_scatter_bf16",
+    "ck_qwen4_moe_shared_hc_postmix",
     "ck_qwen4_swiglu_quant_g32_i8",
     "ck_qwen4_gdn_norm_gate_quant_g32_i8",
     "ck_qwen4_qsa_qknorm_rope_kv_bf16",
@@ -1987,7 +2025,7 @@ def _cuda_stream_scope(dev: torch.device, stream_ptr: int | None, *tracked: torc
             yield int(stream_ptr)
 
 
-def _quant_act_g32_i8_ref_tensor(x_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _quant_act_g32_i8_ref_tensor(x_f32: torch.Tensor, scale_factor: float = 1.0 / 16129.0) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact group-32 INT8 quantizer reference matching ``quant_act_g32_i8``."""
     m, k = int(x_f32.shape[0]), int(x_f32.shape[1])
     n_groups = k // 32
@@ -2003,7 +2041,7 @@ def _quant_act_g32_i8_ref_tensor(x_f32: torch.Tensor) -> tuple[torch.Tensor, tor
     pos_fin = (mx > 0.0) & ~has_nan & ~is_inf
 
     sc = torch.zeros((m, n_groups), dtype=torch.float32, device=x_f32.device)
-    sc = torch.where(pos_fin, mx * (1.0 / 16129.0), sc)
+    sc = torch.where(pos_fin, mx * scale_factor, sc)
     sc = torch.where(is_inf, mx, sc)
     sc = torch.where(has_nan, torch.full_like(sc, float("nan")), sc)
 
@@ -2757,8 +2795,8 @@ def qwen4_moe_weighted_scatter_bf16_cpu(
         safe_idx = slot_map.clamp(0, max(0, m_active - 1)).long()
         if m_active > 0:
             gathered = down_out[safe_idx].float()  # [M, topk, H]
-            w = torch.where(valid, topk_weights.float(), torch.zeros_like(topk_weights, dtype=torch.float32))
-            res = (gathered * w.unsqueeze(-1)).sum(dim=1)
+            weighted = gathered * topk_weights.float().unsqueeze(-1)
+            res = torch.where(valid.unsqueeze(-1), weighted, 0.0).sum(dim=1)
         res_bf = res.to(torch.bfloat16)
         if shared_out is not None:
             if shared_gate is not None:
@@ -2826,6 +2864,57 @@ def qwen4_moe_weighted_scatter_bf16_cuda(
     return out
 
 
+def _validate_moe_postmix(down_out, slot_map, topk_weights, shared_out, shared_gate, x, inject, out):
+    m, active, topk, h = _validate_moe_scatter_inputs(
+        down_out, slot_map, topk_weights, shared_out, shared_gate, None
+    )
+    if not 1 <= m <= 16 or shared_out is None or shared_gate is None:
+        raise ValueError("Expected 1..16 tokens with shared expert outputs and gate logits")
+    if x.ndim < 3 or math.prod(x.shape[:-2]) != m or x.shape[-1] != h:
+        raise ValueError("Residual must have shape [..., C, H] matching the routed tokens")
+    _validate_hc_post_combine_inputs(x, shared_out.view(*x.shape[:-2], h), inject, out)
+    return m, active, topk, h, x.shape[-2]
+
+
+def qwen4_moe_shared_hc_postmix_cpu(
+    down_out: torch.Tensor, slot_map: torch.Tensor, topk_weights: torch.Tensor,
+    shared_out: torch.Tensor, shared_gate: torch.Tensor, x: torch.Tensor, inject: torch.Tensor,
+    *, out: torch.Tensor | None = None, stream_ptr: int | None = None,
+) -> torch.Tensor:
+    """Reference for routed reduction, shared gating and HC residual injection."""
+    _validate_moe_postmix(down_out, slot_map, topk_weights, shared_out, shared_gate, x, inject, out)
+    block = qwen4_moe_weighted_scatter_bf16_cpu(
+        down_out, slot_map, topk_weights, shared_out=shared_out, shared_gate=shared_gate
+    )
+    return qwen4_hc_post_combine_bf16_cpu(x, block.view(*x.shape[:-2], x.shape[-1]), inject, out=out)
+
+
+def qwen4_moe_shared_hc_postmix_cuda(
+    down_out: torch.Tensor, slot_map: torch.Tensor, topk_weights: torch.Tensor,
+    shared_out: torch.Tensor, shared_gate: torch.Tensor, x: torch.Tensor, inject: torch.Tensor,
+    *, out: torch.Tensor | None = None, stream_ptr: int | None = None,
+) -> torch.Tensor:
+    """Combine compact expert rows directly into the HC residual, optionally in place."""
+    inputs = (down_out, slot_map, topk_weights, shared_out, shared_gate, x, inject)
+    dev = assert_same_cuda_device(*inputs, out)
+    m, active, topk, h, c = _validate_moe_postmix(*inputs, out)
+    with _cuda_stream_scope(dev, stream_ptr, *inputs, out) as stream:
+        if out is None:
+            out = torch.empty(x.shape, dtype=x.dtype, device=dev)
+        if h == 0 or c == 0:
+            return out
+        buffers = [t.contiguous() for t in inputs] + [out]
+        modes = [_DTYPE_TO_MODE[t.dtype] for t in (topk_weights, shared_gate, inject)]
+        _get_qwen4_decode_glue_runtime(dev).launch(
+            "ck_qwen4_moe_shared_hc_postmix",
+            ((h + 63) // 64, m, 1), (64, 1, 1),
+            [ctypes.c_uint64(t.data_ptr()) for t in buffers]
+            + [ctypes.c_int32(v) for v in (active, topk, h, c, *modes)],
+            stream_ptr=stream,
+        )
+    return out
+
+
 # =============================================================================
 # 5. qwen4_swiglu_quant_g32_i8
 # =============================================================================
@@ -2876,6 +2965,7 @@ def qwen4_swiglu_quant_g32_i8_cpu(
     out_i8x4: torch.Tensor | None = None,
     out_sc: torch.Tensor | None = None,
     stream_ptr: int | None = None,
+    int8_weights: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """CPU reference for fused SwiGLU + group-32 INT8 activation quantization."""
     del stream_ptr
@@ -2888,7 +2978,7 @@ def qwen4_swiglu_quant_g32_i8_cpu(
         g_f = gate.reshape(m, i_dim).float()
         u_f = up.reshape(m, i_dim).float()
     y = torch.nn.functional.silu(g_f) * u_f
-    qi, sc = _quant_act_g32_i8_ref_tensor(y)
+    qi, sc = _quant_act_g32_i8_ref_tensor(y, 1.0 / (16129.0 if int8_weights else 127.0))
     if out_i8x4 is not None:
         out_i8x4.copy_(qi)
         qi = out_i8x4
@@ -2905,6 +2995,7 @@ def qwen4_swiglu_quant_g32_i8_cuda(
     out_i8x4: torch.Tensor | None = None,
     out_sc: torch.Tensor | None = None,
     stream_ptr: int | None = None,
+    int8_weights: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-launch fused SwiGLU + group-32 INT8 quantizer (CUDA NVRTC, ``0 B`` spills)."""
     dev = assert_same_cuda_device(gate, up, out_i8x4, out_sc)
@@ -2934,10 +3025,29 @@ def qwen4_swiglu_quant_g32_i8_cuda(
                 ctypes.c_int32(i_dim),
                 ctypes.c_int32(_DTYPE_TO_MODE[g_c.dtype]),
                 ctypes.c_int32(1 if fused else 0),
+                ctypes.c_float(1.0 / (16129.0 if int8_weights else 127.0)),
             ],
             stream_ptr=eff_stream,
         )
     return out_i8x4, out_sc
+
+
+def qwen4_moe_swiglu_quant_g32_cpu(
+    gate: torch.Tensor, up: torch.Tensor | None = None, *,
+    int8_weights: bool = False, stream_ptr: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return INT8 rows and amax/127 scales. W8 weights need an extra factor of 1/127."""
+    packed, scales = qwen4_swiglu_quant_g32_i8_cpu(gate, up, int8_weights=int8_weights)
+    return packed.view(torch.int8), scales
+
+
+def qwen4_moe_swiglu_quant_g32_cuda(
+    gate: torch.Tensor, up: torch.Tensor | None = None, *,
+    int8_weights: bool = False, stream_ptr: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize concatenated or separate gate/up projections in one launch."""
+    packed, scales = qwen4_swiglu_quant_g32_i8_cuda(gate, up, int8_weights=int8_weights, stream_ptr=stream_ptr)
+    return packed.view(torch.int8), scales
 
 
 # =============================================================================
@@ -3431,6 +3541,28 @@ register_nvrtc_op(
     cpu_constraints=FunctionConstraints(params=_SWIGLU_QUANT_G32_PARAMS, default_devices={"cpu"}),
 )
 
+_MOE_POSTMIX_PARAMS = {
+    **_MOE_SCATTER_PARAMS,
+    "shared_out": ParamConstraint(dtypes=_BF16_ONLY, shape_rules=()),
+    "shared_gate": ParamConstraint(dtypes=_BF16_F32, shape_rules=()),
+    "x": _HC_POST_COMBINE_PARAMS["x"],
+    "inject": _HC_POST_COMBINE_PARAMS["inject"],
+}
+register_nvrtc_op(
+    "qwen4_moe_shared_hc_postmix",
+    cuda_fn=qwen4_moe_shared_hc_postmix_cuda,
+    cpu_fn=qwen4_moe_shared_hc_postmix_cpu,
+    cuda_constraints=FunctionConstraints(params=_MOE_POSTMIX_PARAMS, default_devices={"cuda"}),
+    cpu_constraints=FunctionConstraints(params=_MOE_POSTMIX_PARAMS, default_devices={"cpu"}),
+)
+register_nvrtc_op(
+    "qwen4_moe_swiglu_quant_g32",
+    cuda_fn=qwen4_moe_swiglu_quant_g32_cuda,
+    cpu_fn=qwen4_moe_swiglu_quant_g32_cpu,
+    cuda_constraints=FunctionConstraints(params=_SWIGLU_QUANT_G32_PARAMS, default_devices={"cuda"}),
+    cpu_constraints=FunctionConstraints(params=_SWIGLU_QUANT_G32_PARAMS, default_devices={"cpu"}),
+)
+
 _GDN_NORM_GATE_QUANT_PARAMS = {
     "core_out": ParamConstraint(dtypes=_FLOAT_ALL, shape_rules=()),
     "z": ParamConstraint(dtypes=_FLOAT_ALL, shape_rules=()),
@@ -3719,6 +3851,10 @@ __all__ = [
     "qwen4_hc_post_combine_bf16_cuda",
     "qwen4_hc_pre_mix_bf16_cpu",
     "qwen4_hc_pre_mix_bf16_cuda",
+    "qwen4_moe_shared_hc_postmix_cpu",
+    "qwen4_moe_shared_hc_postmix_cuda",
+    "qwen4_moe_swiglu_quant_g32_cpu",
+    "qwen4_moe_swiglu_quant_g32_cuda",
     "qwen4_moe_weighted_scatter_bf16_cpu",
     "qwen4_moe_weighted_scatter_bf16_cuda",
     "qwen4_qsa_indexer_update_step_bf16_cpu",

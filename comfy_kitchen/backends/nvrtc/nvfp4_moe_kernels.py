@@ -45,7 +45,7 @@ from .runtime import (
 NVFP4_LINEAR_LAYOUT = "nvfp4_linear_lo_first"
 NVFP4_COMFY_LAYOUT = "nvfp4_comfy_hi_first_blocked"
 
-_NVFP4_MOE_MODULE_KEY = "comfy_kitchen.nvrtc.nvfp4_moe_grouped_dp4a_ws.v4"
+_NVFP4_MOE_MODULE_KEY = "comfy_kitchen.nvrtc.nvfp4_moe_grouped_dp4a_ws.v5"
 
 _DTYPE_TO_MODE = {
     torch.float16: 0,
@@ -335,7 +335,7 @@ ck_nvfp4_swiglu_quant_k128_i8(
 template<bool OUT_BF16>
 static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
     const int32_t*  __restrict__ x_i8x4,         // [T_x, K/4]
-    const float*    __restrict__ x_sc,           // [T_x, K/128]
+    const float*    __restrict__ x_sc,           // [T_x, K/32 or K/128]
     const int32_t*  __restrict__ expert_offsets, // [E_active + 1] or nullptr
     const int32_t*  __restrict__ expert_ids,     // [E_active] or nullptr
     const uint32_t* __restrict__ W4_qdata,       // [E_slab, N, K/8]
@@ -348,7 +348,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
     int32_t T_x,
     int32_t T_out,
     int32_t E_slab,
-    int32_t x_broadcast
+    int32_t x_broadcast, int32_t scale_shift
 ) {
     const int n_rt8  = N >> 3;
     const int blk    = (int)blockIdx.x;
@@ -376,7 +376,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
     const int warp   = (int)(threadIdx.x >> 5);
     const int lane   = (int)(threadIdx.x & 31);
     const int k4     = K >> 2;
-    const int n_g128 = K >> 7;
+    const int n_scales = (K >> 5) >> scale_shift;
     const int n_k32  = K >> 5;
     const float gs_half = __ldg(W4_gscale + w4_id) * 0.5f;
 
@@ -399,14 +399,14 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
         int32_t b1 = ck_w4_e2m1_4nib_to_s8x4(p.z >> 16);
         int32_t b2 = ck_w4_e2m1_4nib_to_s8x4(p.w & 0xFFFFu);
         int32_t b3 = ck_w4_e2m1_4nib_to_s8x4(p.w >> 16);
-        const int g128 = g32 >> 2;
+        const int scale_idx = g32 >> scale_shift;
         const int g16_lo = g32 << 1;
 
         for (int t = 0; t < m_e; ++t) {
             float acc = 0.0f;
             if (active) {
                 const int4* xr_i4 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)(x_row0 + t) * (int64_t)k4);
-                float xsc_val = __ldg(x_sc + (int64_t)(x_row0 + t) * (int64_t)n_g128 + g128) * gs_half;
+                float xsc_val = __ldg(x_sc + (int64_t)(x_row0 + t) * (int64_t)n_scales + scale_idx) * gs_half;
                 int4 xv0 = __ldg(xr_i4 + g16_lo);
                 int32_t d0 = ck_w4_dp4a(a0, xv0.x, 0);
                 d0 = ck_w4_dp4a(a1, xv0.y, d0);
@@ -439,14 +439,14 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
 
         if (m_e == 1) {
             const int4* xr0 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)x_row0 * (int64_t)k4);
-            const float* xs0 = x_sc + (int64_t)x_row0 * (int64_t)n_g128;
+            const float* xs0 = x_sc + (int64_t)x_row0 * (int64_t)n_scales;
             float acc0 = 0.0f, acc1 = 0.0f;
             for (int g32 = lane; g32 < n_k32; g32 += 32) {
                 uint4 p0 = __ldg(wr0_u4 + g32);
                 uint4 p1 = __ldg(wr1_u4 + g32);
                 uint32_t sb0 = (uint32_t)__ldg(sr0_u16 + g32);
                 uint32_t sb1 = (uint32_t)__ldg(sr1_u16 + g32);
-                float xsc_val = __ldg(xs0 + (g32 >> 2)) * gs_half;
+                float xsc_val = __ldg(xs0 + (g32 >> scale_shift)) * gs_half;
 
                 int4 xv0 = __ldg(xr0 + (g32 << 1));
                 float wsc0_lo = ck_w4_e4m3_to_f32(sb0 & 0xFFu);
@@ -491,17 +491,17 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
         } else if (m_e == 2) {
             const int4* xr0 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)x_row0 * (int64_t)k4);
             const int4* xr1 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)(x_row0 + 1) * (int64_t)k4);
-            const float* xs0 = x_sc + (int64_t)x_row0 * (int64_t)n_g128;
-            const float* xs1 = x_sc + (int64_t)(x_row0 + 1) * (int64_t)n_g128;
+            const float* xs0 = x_sc + (int64_t)x_row0 * (int64_t)n_scales;
+            const float* xs1 = x_sc + (int64_t)(x_row0 + 1) * (int64_t)n_scales;
             float acc0_0 = 0.0f, acc0_1 = 0.0f, acc1_0 = 0.0f, acc1_1 = 0.0f;
             for (int g32 = lane; g32 < n_k32; g32 += 32) {
                 uint4 p0 = __ldg(wr0_u4 + g32);
                 uint4 p1 = __ldg(wr1_u4 + g32);
                 uint32_t sb0 = (uint32_t)__ldg(sr0_u16 + g32);
                 uint32_t sb1 = (uint32_t)__ldg(sr1_u16 + g32);
-                int g128 = g32 >> 2;
-                float xsc0 = __ldg(xs0 + g128) * gs_half;
-                float xsc1 = __ldg(xs1 + g128) * gs_half;
+                int scale_idx = g32 >> scale_shift;
+                float xsc0 = __ldg(xs0 + scale_idx) * gs_half;
+                float xsc1 = __ldg(xs1 + scale_idx) * gs_half;
 
                 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
@@ -565,7 +565,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
             for (int t = 0; t < m_e; t += 4) {
                 const int rem = (m_e - t < 4) ? (m_e - t) : 4;
                 const int32_t* x_t = x_i8x4 + (int64_t)(x_row0 + t) * (int64_t)k4;
-                const float* xsc_t = x_sc + (int64_t)(x_row0 + t) * (int64_t)n_g128;
+                const float* xsc_t = x_sc + (int64_t)(x_row0 + t) * (int64_t)n_scales;
                 float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
@@ -574,7 +574,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
                     uint4 p1 = __ldg(wr1_u4 + g32);
                     uint32_t sb0 = (uint32_t)__ldg(sr0_u16 + g32);
                     uint32_t sb1 = (uint32_t)__ldg(sr1_u16 + g32);
-                    int g128 = g32 >> 2;
+                    int scale_idx = g32 >> scale_shift;
 
                     #pragma unroll
                     for (int h = 0; h < 2; ++h) {
@@ -598,7 +598,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
                             if (m < rem) {
                                 const int4* xr_i4 = reinterpret_cast<const int4*>(x_t + (int64_t)m * k4);
                                 int4 xv = __ldg(xr_i4 + g16);
-                                float xsc_val = __ldg(xsc_t + (int64_t)m * n_g128 + g128) * gs_half;
+                                float xsc_val = __ldg(xsc_t + (int64_t)m * n_scales + scale_idx) * gs_half;
                                 int32_t d0 = ck_w4_dp4a(a0, xv.x, 0);
                                 d0 = ck_w4_dp4a(a1, xv.y, d0);
                                 d0 = ck_w4_dp4a(a2, xv.z, d0);
@@ -638,10 +638,10 @@ ck_nvfp4_moe_grouped_dp4a_ws_f32(
     const int32_t* xi, const float* xs, const int32_t* eoff, const int32_t* eids,
     const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
     int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
-    int32_t E_slab, int32_t x_broadcast
+    int32_t E_slab, int32_t x_broadcast, int32_t scale_shift
 ) {
     ck_nvfp4_moe_grouped_ws_body<false>(
-        xi, xs, eoff, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+        xi, xs, eoff, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast, scale_shift
     );
 }
 
@@ -650,10 +650,10 @@ ck_nvfp4_moe_grouped_dp4a_ws_bf16(
     const int32_t* xi, const float* xs, const int32_t* eoff, const int32_t* eids,
     const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
     int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
-    int32_t E_slab, int32_t x_broadcast
+    int32_t E_slab, int32_t x_broadcast, int32_t scale_shift
 ) {
     ck_nvfp4_moe_grouped_ws_body<true>(
-        xi, xs, eoff, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+        xi, xs, eoff, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast, scale_shift
     );
 }
 // Dedicated low-register M=1 NVFP4-E2M1 DP4A MoE kernels:
@@ -675,7 +675,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_k512_ws_body(
     int32_t T_x,
     int32_t T_out,
     int32_t E_slab,
-    int32_t x_broadcast
+    int32_t x_broadcast, int32_t scale_shift
 ) {
     const int warps_per_cta = (int)(blockDim.x >> 5);
     const int rows_per_cta  = warps_per_cta << 1;
@@ -695,11 +695,11 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_k512_ws_body(
     if (w4_id < 0 || w4_id >= E_slab) return;
 
     const int k4 = K >> 2;
-    const int n_g128 = K >> 7;
+    const int n_scales = (K >> 5) >> scale_shift;
     const int n_k32 = K >> 5;
     const float gs_half = __ldg(W4_gscale + w4_id) * 0.5f;
     const int4* xr0 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)x_row * (int64_t)k4);
-    const float* xs0 = x_sc + (int64_t)x_row * (int64_t)n_g128;
+    const float* xs0 = x_sc + (int64_t)x_row * (int64_t)n_scales;
 
     const int row_hw = tile * rows_per_cta + warp * 2 + (lane >> 4);
     const int g32 = lane & 15;
@@ -709,7 +709,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_k512_ws_body(
         const uint16_t* sr_hw = reinterpret_cast<const uint16_t*>(W4_bscale) + ((int64_t)w4_id * N + row_hw) * (int64_t)n_k32;
         const uint4 p = __ldg(wr_hw + g32);
         const uint16_t sb = __ldg(sr_hw + g32);
-        const float xsc_val = __ldg(xs0 + (g32 >> 2)) * gs_half;
+        const float xsc_val = __ldg(xs0 + (g32 >> scale_shift)) * gs_half;
         const int g16_lo = g32 << 1;
         const int4 xv0 = __ldg(xr0 + g16_lo);
         const int4 xv1 = __ldg(xr0 + g16_lo + 1);
@@ -752,7 +752,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_ws_body(
     int32_t T_x,
     int32_t T_out,
     int32_t E_slab,
-    int32_t x_broadcast
+    int32_t x_broadcast, int32_t scale_shift
 ) {
     const int warps_per_cta = (int)(blockDim.x >> 5);
     const int n_tiles       = N / warps_per_cta;
@@ -771,11 +771,11 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_ws_body(
     if (w4_id < 0 || w4_id >= E_slab) return;
 
     const int k4 = K >> 2;
-    const int n_g128 = K >> 7;
+    const int n_scales = (K >> 5) >> scale_shift;
     const int n_k32 = K >> 5;
     const float gs_half = __ldg(W4_gscale + w4_id) * 0.5f;
     const int4* xr0 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)x_row * (int64_t)k4);
-    const float* xs0 = x_sc + (int64_t)x_row * (int64_t)n_g128;
+    const float* xs0 = x_sc + (int64_t)x_row * (int64_t)n_scales;
 
     const int row = tile * warps_per_cta + warp;
     const uint4* wr_u4 = reinterpret_cast<const uint4*>(W4_qdata) + ((int64_t)w4_id * N + row) * (int64_t)n_k32;
@@ -790,7 +790,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_ws_body(
         const uint16_t sba = __ldg(sr_u16 + g32);
         const uint16_t sbb = __ldg(sr_u16 + g32 + 32);
 
-        const float xsc_a = __ldg(xs0 + (g32 >> 2)) * gs_half;
+        const float xsc_a = __ldg(xs0 + (g32 >> scale_shift)) * gs_half;
         const int4 xva0 = __ldg(xr0 + (g32 << 1));
         const int4 xva1 = __ldg(xr0 + (g32 << 1) + 1);
         float s0, s1;
@@ -807,7 +807,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_ws_body(
         acc = fmaf((float)e0, s1 * xsc_a, acc);
 
         const int g32b = g32 + 32;
-        const float xsc_b = __ldg(xs0 + (g32b >> 2)) * gs_half;
+        const float xsc_b = __ldg(xs0 + (g32b >> scale_shift)) * gs_half;
         const int4 xvb0 = __ldg(xr0 + (g32b << 1));
         const int4 xvb1 = __ldg(xr0 + (g32b << 1) + 1);
         ck_w4_e4m3x2_to_f32x2(sbb, s0, s1);
@@ -825,7 +825,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_ws_body(
     if (g32 < n_k32) {
         const uint4 p0 = __ldg(wr_u4 + g32);
         const uint16_t sb0 = __ldg(sr_u16 + g32);
-        const float xsc_val = __ldg(xs0 + (g32 >> 2)) * gs_half;
+        const float xsc_val = __ldg(xs0 + (g32 >> scale_shift)) * gs_half;
         const int4 xv0 = __ldg(xr0 + (g32 << 1));
         const int4 xv1 = __ldg(xr0 + (g32 << 1) + 1);
         float s0, s1;
@@ -855,10 +855,10 @@ ck_nvfp4_moe_m1_k512_dp4a_ws_f32(
     const int32_t* xi, const float* xs, const int32_t* eids,
     const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
     int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
-    int32_t E_slab, int32_t x_broadcast
+    int32_t E_slab, int32_t x_broadcast, int32_t scale_shift
 ) {
     ck_nvfp4_moe_m1_k512_ws_body<false>(
-        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast, scale_shift
     );
 }
 
@@ -867,10 +867,10 @@ ck_nvfp4_moe_m1_k512_dp4a_ws_bf16(
     const int32_t* xi, const float* xs, const int32_t* eids,
     const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
     int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
-    int32_t E_slab, int32_t x_broadcast
+    int32_t E_slab, int32_t x_broadcast, int32_t scale_shift
 ) {
     ck_nvfp4_moe_m1_k512_ws_body<true>(
-        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast, scale_shift
     );
 }
 
@@ -879,10 +879,10 @@ ck_nvfp4_moe_m1_dp4a_ws_f32(
     const int32_t* xi, const float* xs, const int32_t* eids,
     const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
     int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
-    int32_t E_slab, int32_t x_broadcast
+    int32_t E_slab, int32_t x_broadcast, int32_t scale_shift
 ) {
     ck_nvfp4_moe_m1_ws_body<false>(
-        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast, scale_shift
     );
 }
 
@@ -891,10 +891,10 @@ ck_nvfp4_moe_m1_dp4a_ws_bf16(
     const int32_t* xi, const float* xs, const int32_t* eids,
     const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
     int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
-    int32_t E_slab, int32_t x_broadcast
+    int32_t E_slab, int32_t x_broadcast, int32_t scale_shift
 ) {
     ck_nvfp4_moe_m1_ws_body<true>(
-        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast, scale_shift
     );
 }
 """
@@ -1382,9 +1382,9 @@ def _validate_nvfp4_moe_args(
     k = k4 * 4
     if k <= 0 or (k % 128) != 0:
         raise ValueError(f"Expected K to be a positive multiple of 128, got K={k}")
-    if x_scale.shape != (t_x, k // 128) or x_scale.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+    if x_scale.shape not in ((t_x, k // 128), (t_x, k // 32)) or x_scale.dtype not in (torch.float32, torch.float16, torch.bfloat16):
         raise ValueError(
-            f"Expected floating x_scale {(t_x, k // 128)}, got {tuple(x_scale.shape)} {x_scale.dtype}"
+            f"Expected floating x_scale {(t_x, k // 128)} or {(t_x, k // 32)}, got {tuple(x_scale.shape)} {x_scale.dtype}"
         )
 
     if w4_qdata.ndim != 3 or w4_qdata.dtype != torch.uint8:
@@ -1493,7 +1493,7 @@ def nvfp4_moe_grouped_dp4a_ws_cpu(
             return out
         return y_f32.to(eff_dtype)
 
-    xq = x_i8x4.contiguous().view(torch.int8).reshape(t_x, k // 128, 128).float()
+    xq = x_i8x4.contiguous().view(torch.int8).reshape(t_x, x_scale.shape[1], -1).float()
     x_deq = (xq * x_scale.float().unsqueeze(-1)).reshape(t_x, k)
     w4_f = _dequant_nvfp4_ref(w4_qdata, w4_block_scale, w4_global_scale)
     ids = expert_ids.tolist() if expert_ids is not None else None
@@ -1541,8 +1541,8 @@ def nvfp4_moe_grouped_dp4a_ws_cuda(
     """Single-tier grouped NVFP4-E2M1 weight-stationary DP4A MoE GEMM/GEMV (CUDA NVRTC).
 
     Tensor contract:
-      - ``x_i8x4``: ``[M, K // 4]`` ``int32`` packed per-k128 symmetric INT8 activations
-      - ``x_scale``: ``[M, K // 128]`` ``float32`` per-k128 activation scales
+      - ``x_i8x4``: ``[M, K // 4]`` ``int32`` packed symmetric INT8 activations
+      - ``x_scale``: ``[M, K // group_size]`` FP32 dequantization scales (group size 32 or 128)
       - ``w4_qdata``: ``[E, N, K // 2]`` ``uint8`` packed NVFP4-E2M1 nibbles (low-nibble-first)
       - ``w4_block_scale``: ``[E, N, K // 16]`` ``float8_e4m3fn`` (or ``uint8`` view)
       - ``w4_global_scale``: ``[E]`` ``float32`` per-expert global scale
@@ -1582,6 +1582,8 @@ def nvfp4_moe_grouped_dp4a_ws_cuda(
         w4_bs_c = _aligned_contiguous(w4_block_scale, 4)
         w4_gs_c = _aligned_contiguous(w4_global_scale, 4, torch.float32)
 
+        # Each DP4A tile covers 32 channels. Four adjacent tiles share a K128 scale.
+        scale_shift = 0 if x_scale.shape[1] == k // 32 else 2
         rt = _get_nvfp4_moe_runtime(dev)
         if eoff_c is None:
             blk_x = 128
@@ -1620,6 +1622,7 @@ def nvfp4_moe_grouped_dp4a_ws_cuda(
                     ctypes.c_int32(_i32(t_out, "T_out")),
                     ctypes.c_int32(_i32(e_slab, "E_slab")),
                     ctypes.c_int32(1 if x_broadcast else 0),
+                    ctypes.c_int32(scale_shift),
                 ],
                 stream_ptr=eff_stream,
             )
@@ -1650,6 +1653,7 @@ def nvfp4_moe_grouped_dp4a_ws_cuda(
                     ctypes.c_int32(_i32(t_out, "T_out")),
                     ctypes.c_int32(_i32(e_slab, "E_slab")),
                     ctypes.c_int32(1 if x_broadcast else 0),
+                    ctypes.c_int32(scale_shift),
                 ],
                 stream_ptr=eff_stream,
             )
