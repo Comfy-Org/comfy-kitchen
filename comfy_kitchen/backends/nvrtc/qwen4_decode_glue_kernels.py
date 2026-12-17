@@ -44,11 +44,13 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import math
+from functools import lru_cache
 
 import torch
 
 from comfy_kitchen.constraints import FunctionConstraints, ParamConstraint
 
+from . import mxfp6_dense_kernels as packed
 from . import register_nvrtc_op
 from .runtime import (
     NvrtcModuleRuntime,
@@ -2274,6 +2276,191 @@ def qwen4_qsa_indexer_update_step_bf16_cuda(
 # =============================================================================
 
 
+_FP8_MIX_SRC = r"""
+extern "C" __global__ void mix_norm(
+    const bf16 *x, const void *weight, bf16 *xn, int D, int type, float eps) {
+    int t = threadIdx.x, row = blockIdx.x*D;
+    __shared__ float sums[8];
+    float ss = 0;
+    for (int j=t; j<D; j+=256) {
+        float v = widen(x[row+j]);
+        ss = fmaf(v,v,ss);
+    }
+    ss = warp_sum(ss);
+    if (!(t&31)) sums[t/32] = ss;
+    __syncthreads();
+    if (t<32) {
+        float total = warp_sum(t<8 ? sums[t] : 0.f);
+        if (!t) sums[0] = __fdiv_rn(1.f, __fsqrt_rn(total/D + eps));
+    }
+    __syncthreads();
+    for (int j=t; j<D; j+=256)
+        xn[row+j] = narrow(widen(x[row+j])*sums[0]*(1.f+load(weight,j,type)));
+}
+
+// Down and injection projections share the normalized input and split grid.
+extern "C" __global__ void mix_down(
+    const bf16 *xn, const byte *down, const void *ds, const byte *inject, const void *is,
+    float *parts, int M, int K, int R, int dt, int it) {
+    int col = blockIdx.x, split = blockIdx.y;
+    bool inj = col >= R;
+    int row = inj ? col-R : col;
+    const byte *w = (inj ? inject : down) + row*K;
+    float sum[ROWS] = {};
+    for (int k=split*512+threadIdx.x*16; k<K; k+=gridDim.y*512) {
+        float s = load(inj ? is : ds, (row*K+k)/32, inj ? it : dt);
+        fp8_dot(sum, xn, w+k, s, M,k,K,1,0,0);
+    }
+    #pragma unroll
+    for (int i=0; i<ROWS; ++i) if (i<M) {
+        float dot = warp_sum(sum[i]);
+        if (!threadIdx.x) parts[(split*M+i)*gridDim.x+col] = dot;
+    }
+}
+
+extern "C" __global__ void mix_silu(
+    const float *parts, bf16 *lo, float *inject, int M, int N, int R, int splits) {
+    int col = blockIdx.x*blockDim.x+threadIdx.x, i = blockIdx.y;
+    if (col>=N) return;
+    float v = 0;
+    for (int s=0; s<splits; ++s) v += parts[(s*M+i)*N+col];
+    v *= 0.25f;
+    if (col<R) lo[i*R+col] = narrow(v/(1.f+expf(-v)));
+    else inject[i*4+col-R] = v;
+}
+
+// Four eight-lane reductions produce the gates for one feature. Their
+// leaders mix the streams without materializing the expanded gate matrix.
+extern "C" __global__ void mix_up(
+    const bf16 *xn, const bf16 *lo, const byte *up, const void *us, bf16 *out,
+    int M, int D, int R, int type) {
+    int lane = threadIdx.x, feature = blockIdx.x;
+    int col = (lane/8)*D+feature;
+    float sum[ROWS] = {};
+    for (int k=(lane%8)*16; k<R; k+=128) {
+        float s = load(us, (col*R+k)/32, type);
+        fp8_dot(sum, lo, up+col*R+k, s, M,k,R,1,0,0);
+    }
+    #pragma unroll
+    for (int i=0; i<ROWS; ++i) if (i<M) {
+        float gate = warp_sum(sum[i],8);
+        if (!(lane&7)) {
+            float v = widen(xn[i*4*D+col])/(1.f+expf(-widen(narrow(gate))));
+            v += __shfl_down_sync(0x01010101,v,16);
+            v += __shfl_down_sync(0x01010101,v,8);
+            if (!lane) out[i*D+feature] = narrow(v*0.25f);
+        }
+    }
+}
+"""
+
+
+@lru_cache
+def _fp8_mix_source(rows):
+    return f"#define ROWS {rows}\n" + packed._PACKED_COMMON + _FP8_MIX_SRC
+
+
+def _validate_fp8_mix(x, norm, dq, ds, uq, us, iq, ins, hc_count):
+    if x.ndim not in (3, 4) or x.dtype != torch.bfloat16 or x.shape[-2] != hc_count or hc_count != 4:
+        raise ValueError("Expected BF16 input [M, 4, D] or [B, T, 4, D]")
+    m, d = math.prod(x.shape[:-2]), x.shape[-1]
+    k = 4 * d
+    if not 1 <= m <= 16 or not k or k % 32 or norm.shape != (d,) or norm.dtype not in _BF16_F32:
+        raise ValueError("Expected 1..16 rows, group-32 width and a shared BF16 or FP32 norm")
+    if dq.ndim != 2 or not dq.shape[0] or dq.shape[0] % 32:
+        raise ValueError("Expected a positive rank divisible by 32")
+    r = dq.shape[0]
+    if (iq is None) != (ins is None):
+        raise ValueError("Provide both injection weights and scales or neither")
+    projections = [(dq, ds, r, k), (uq, us, k, r)]
+    if iq is not None:
+        projections.append((iq, ins, 4, k))
+    for q, s, n, width in projections:
+        if q.shape != (n, width) or q.dtype not in (torch.uint8, torch.float8_e4m3fn):
+            raise ValueError(f"Expected E4M3 bytes of shape ({n}, {width})")
+        if s.shape != (n, width // 32) or s.dtype not in packed._FLOAT:
+            raise ValueError(f"Expected floating point scales of shape ({n}, {width // 32})")
+    return m, d, r
+
+
+def qwen4_hc_pre_mix_fp8_cpu(
+    x: torch.Tensor,
+    hc_norm_w: torch.Tensor,
+    w_down_q: torch.Tensor,
+    w_down_s: torch.Tensor,
+    w_up_q: torch.Tensor,
+    w_up_s: torch.Tensor,
+    w_inject_q: torch.Tensor | None = None,
+    w_inject_s: torch.Tensor | None = None,
+    eps: float = 1e-6,
+    hc_count: int = 4,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Reference pre-mix with group-32 E4M3 weights and BF16 activation rounding."""
+    m, d, _ = _validate_fp8_mix(
+        x, hc_norm_w, w_down_q, w_down_s, w_up_q, w_up_s, w_inject_q, w_inject_s, hc_count
+    )
+
+    def weight(q, s):
+        return packed.dequantize_fp8_hc(q.view(torch.float8_e4m3fn), s).t()
+
+    v = x.reshape(m, 4, d).float()
+    inv = 1.0 / torch.sqrt(v.square().mean(-1, keepdim=True) + eps)
+    xn = (v * inv * (1 + hc_norm_w.float())).bfloat16().float()
+    flat = xn.flatten(1)
+    down = flat @ weight(w_down_q, w_down_s)
+    lo = torch.nn.functional.silu(down / 4).bfloat16().float()
+    gate = (lo @ weight(w_up_q, w_up_s)).bfloat16().float().reshape_as(xn)
+    mixed = (xn * gate.sigmoid()).mean(1).bfloat16()
+    inject = None if w_inject_q is None else (flat @ weight(w_inject_q, w_inject_s)) / 4
+    return mixed, inject
+
+
+def qwen4_hc_pre_mix_fp8(
+    x: torch.Tensor,
+    hc_norm_w: torch.Tensor,
+    w_down_q: torch.Tensor,
+    w_down_s: torch.Tensor,
+    w_up_q: torch.Tensor,
+    w_up_s: torch.Tensor,
+    w_inject_q: torch.Tensor | None = None,
+    w_inject_s: torch.Tensor | None = None,
+    eps: float = 1e-6,
+    hc_count: int = 4,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return BF16 mixed rows [M, D] and optional FP32 injection logits [M, 4]."""
+    args = (x, hc_norm_w, w_down_q, w_down_s, w_up_q, w_up_s, w_inject_q, w_inject_s)
+    if x.device.type == "cpu":
+        return qwen4_hc_pre_mix_fp8_cpu(*args, eps, hc_count)
+    device = assert_same_cuda_device(*args)
+    m, d, r = _validate_fp8_mix(*args, hc_count)
+    rt = get_nvrtc_module(
+        "hc_pre_mix_fp8", _fp8_mix_source(packed._rows(m)),
+        ("mix_norm", "mix_down", "mix_silu", "mix_up"), "hc_pre_mix_fp8.cu", device,
+    )
+    x, norm, dq, ds, uq, us, iq, ins = (packed._aligned(t) if t is not None else None for t in args)
+    n = r + (4 if iq is not None else 0)
+    splits = min((4 * d + 511) // 512, (1024 + n - 1) // n)
+    xn = x.new_empty((m, 4 * d))
+    parts = x.new_empty((splits, m, n), dtype=torch.float32)
+    lo = x.new_empty((m, r))
+    mixed = x.new_empty((m, d))
+    inject = x.new_empty((m, 4), dtype=torch.float32) if iq is not None else None
+
+    def launch(name, grid, threads, buffers, sizes, *extra):
+        params = [*map(packed._ptr, buffers), *map(ctypes.c_int, sizes), *extra]
+        rt.launch(name, grid, (threads, 1, 1), params)
+
+    launch("mix_norm", (4 * m, 1, 1), 256, (x, norm, xn), (d, packed._type(norm)), ctypes.c_float(eps))
+    launch("mix_down", (n, splits, 1), 32, (xn, dq, ds, iq, ins, parts),
+           (m, 4 * d, r, packed._type(ds), packed._type(ins) if ins is not None else 0))
+    launch("mix_silu", ((n + 63) // 64, m, 1), 64, (parts, lo, inject), (m, n, r, splits))
+    launch("mix_up", (d, 1, 1), 32, (xn, lo, uq, us, mixed), (m, d, r, packed._type(us)))
+    return mixed, inject
+
+
+qwen4_hc_pre_mix_fp8_cuda = qwen4_hc_pre_mix_fp8
+
+
 def _validate_hc_pre_mix_inputs(
     x: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -3490,6 +3677,21 @@ register_nvrtc_op(
     cpu_constraints=FunctionConstraints(params=_QSA_INDEXER_PARAMS, default_devices={"cpu"}),
 )
 
+_HC_FP8_PARAMS = {
+    "x": ParamConstraint(dtypes=_BF16_ONLY),
+    "hc_norm_w": ParamConstraint(dtypes=_BF16_F32),
+    **{name: ParamConstraint(dtypes=frozenset({torch.uint8, torch.float8_e4m3fn}))
+       for name in ("w_down_q", "w_up_q")},
+    **{name: ParamConstraint(dtypes=packed._FLOAT) for name in ("w_down_s", "w_up_s")},
+}
+register_nvrtc_op(
+    "qwen4_hc_pre_mix_fp8",
+    cuda_fn=qwen4_hc_pre_mix_fp8_cuda,
+    cpu_fn=qwen4_hc_pre_mix_fp8_cpu,
+    cuda_constraints=FunctionConstraints(params=_HC_FP8_PARAMS, default_devices={"cuda"}),
+    cpu_constraints=FunctionConstraints(params=_HC_FP8_PARAMS, default_devices={"cpu"}),
+)
+
 _HC_PRE_MIX_PARAMS = {
     "x": ParamConstraint(dtypes=_BF16_ONLY, shape_rules=()),
     "norm_weight": ParamConstraint(dtypes=_BF16_F32, shape_rules=()),
@@ -3849,6 +4051,9 @@ __all__ = [
     "qwen4_gdn_norm_gate_quant_g32_i8_cuda",
     "qwen4_hc_post_combine_bf16_cpu",
     "qwen4_hc_post_combine_bf16_cuda",
+    "qwen4_hc_pre_mix_fp8",
+    "qwen4_hc_pre_mix_fp8_cpu",
+    "qwen4_hc_pre_mix_fp8_cuda",
     "qwen4_hc_pre_mix_bf16_cpu",
     "qwen4_hc_pre_mix_bf16_cuda",
     "qwen4_moe_shared_hc_postmix_cpu",

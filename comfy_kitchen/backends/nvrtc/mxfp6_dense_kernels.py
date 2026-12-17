@@ -2,6 +2,7 @@
 """Packed group-32 FP6 and row or group-scaled E4M3 projections."""
 
 import ctypes
+import math
 from functools import lru_cache
 
 import torch
@@ -143,72 +144,154 @@ def hc_epilogue_cpu(x, parts, inject, norm, eps=1e-6):
     return out, y, *quantize_fp8_hc(y)
 
 
-_DENSE_SRC = r"""
+_PACKED_COMMON = r"""
 typedef unsigned char byte;
+typedef unsigned short bf16;
 
-__device__ __forceinline__ float decode(int bits, int m, int bias, int sign) {
-    int e = (bits & (sign-1)) >> m;
-    int frac = bits & ((1 << m) - 1);
-    float factor = __int_as_float(((max(e, 1) - bias - m + 127) << 23));
-    float v = factor * (float)(frac + (e ? (1 << m) : 0));
-    return (bits & sign) ? -v : v;
+__device__ __forceinline__ bf16 narrow(float x) {
+    unsigned u = __float_as_uint(x);
+    return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
 }
 
-__device__ __forceinline__ float warp_sum(float v) {
-    for (int i=16; i; i>>=1) v += __shfl_down_sync(0xffffffff, v, i);
+__device__ __forceinline__ float widen(bf16 x) {
+    return __uint_as_float(unsigned(x) << 16);
+}
+
+__device__ __forceinline__ float load(const void *p, int i, int type) {
+    if (type == 0) return ((const float*)p)[i];
+    bf16 v = ((const bf16*)p)[i];
+    if (type == 1) return widen(v);
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(v));
+    return f;
+}
+
+__device__ __forceinline__ void store(void *p, int i, float v, int type) {
+    if (type == 0) ((float*)p)[i] = v;
+    else ((bf16*)p)[i] = narrow(v);
+}
+
+// Construct a signed power of two and multiply by the integer significand.
+// The smallest normal binade and subnormals share the same exponent.
+template<int M, int Bias, unsigned Sign>
+__device__ __forceinline__ float decode(unsigned bits) {
+    unsigned mag = bits & (Sign-1);
+    unsigned exp = mag >> M;
+    unsigned sig = (mag & ((1u<<M)-1)) | (unsigned(exp != 0) << M);
+    unsigned factor = ((max(exp, 1u) + 127 - Bias - M) << 23) | ((bits & Sign) * (0x80000000u/Sign));
+    if (Sign == 128 && mag == 127) factor = 0x7fffffff;
+    return __uint_as_float(factor) * float(sig);
+}
+
+__device__ __forceinline__ float warp_sum(float v, int width=32) {
+    unsigned mask = blockDim.x == 8 ? 0xffu : 0xffffffffu;
+    for (int i=width/2; i; i>>=1) v += __shfl_down_sync(mask, v, i, width);
     return v;
 }
 
-// A warp owns one output column and reuses each decoded quartet for up to four rows.
-extern "C" __global__ void dense(
-    const float *x, const byte *w, const void *sc, float *out,
-    int M, int N, int K, int stride, const byte *qx, const float *xs) {
-    int col = blockIdx.x * 4 + threadIdx.x / 32;
-    int first = blockIdx.y * 4;
-    int lane = threadIdx.x & 31;
-    if (col >= N) return;
-    float sum[4] = {};
-    PDL_WAIT
-    for (int k=lane*4; k<K; k+=128) {
-        int group = col * stride + (stride == 1 ? 0 : k / 32);
-        float scale;
-        if (E8M0) {
-            int e = ((const byte*)sc)[group];
-            scale = __int_as_float(e == 0 ? (1 << 22) : (e << 23));
-        } else scale = ((const float*)sc)[group];
-        int idx = col * K + k;
-        int word = 0;
-        if (FP6) {
-            int off = idx / 4 * 3;
-            word = w[off] | (w[off+1] << 8) | (w[off+2] << 16);
-        }
+__device__ __forceinline__ float4 unpack_bf16(uint2 v) {
+    return make_float4(widen(v.x), widen(v.x>>16), widen(v.y), widen(v.y>>16));
+}
+
+// Each lane owns one aligned 16-byte fragment. Reuse each quartet across the batch.
+__device__ __forceinline__ void fp8_dot(
+    float (&sum)[ROWS], const void *x, const byte *w, float scale,
+    int m, int k, int K, int type, const byte *qx, const float *xs) {
+    uint4 v = *(const uint4*)w;
+    #pragma unroll 1
+    for (int j=0; j<4; ++j) {
+        unsigned bits = j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w;
+        float a = decode<3,7,128>(bits) * scale;
+        float b = decode<3,7,128>(bits>>8) * scale;
+        float c = decode<3,7,128>(bits>>16) * scale;
+        float d = decode<3,7,128>(bits>>24) * scale;
         #pragma unroll
-        for (int j=0; j<4; ++j) {
-            float val = FP6 ? decode((word >> (6*j)) & 63, MANT, BIAS, 32) : decode(w[idx+j], 3, 7, 128);
-            val *= scale;
+        for (int i=0; i<ROWS; ++i) if (i<m) {
+            int pos = i*K+k+4*j;
+            float4 f;
+            if (qx) {
+                unsigned q = *(const unsigned*)(qx+pos);
+                float s = xs[pos/32];
+                f = make_float4(decode<3,7,128>(q)*s, decode<3,7,128>(q>>8)*s,
+                                decode<3,7,128>(q>>16)*s, decode<3,7,128>(q>>24)*s);
+            } else if (type) f = unpack_bf16(((const uint2*)x)[pos/4]);
+            else f = ((const float4*)x)[pos/4];
+            sum[i] = fmaf(f.w,d,fmaf(f.z,c,fmaf(f.y,b,fmaf(f.x,a,sum[i]))));
+        }
+    }
+}
+"""
+
+_DENSE_SRC = r"""
+extern "C" __global__ void dense(
+    const void *x, const byte *w, const void *sc, void *out,
+    int M, int N, int K, int stride, const byte *qx, const float *xs, int type, int width) {
+    int shift = width == 8 ? 3 : 5;
+    int col = (blockIdx.x * blockDim.x + threadIdx.x) >> shift;
+    int lane = threadIdx.x & (width-1);
+    int split = blockIdx.y;
+    float sum[ROWS] = {};
+    PDL_WAIT
+#if FP6
+    if (col >= N) return;
+    // A warp reads up to 24 consecutive words. Each lane gathers its 24-bit
+    // quartet from two neighboring words, including at a short final tile.
+    for (int base=split*128; base<K; base+=gridDim.y*128) {
+        int words = min(128, K-base)*3/16;
+        int offset = (col*K+base)/16*3;
+        unsigned word = lane < words ? ((const unsigned*)w)[offset+lane] : 0;
+        int src = lane*3/4;
+        unsigned lo = __shfl_sync(0xffffffff, word, src);
+        unsigned hi = __shfl_sync(0xffffffff, word, src+1);
+        unsigned bits = __funnelshift_r(lo, hi, lane*24);
+        int k = base + lane*4;
+        if (k<K) {
+            int group = col*stride+k/32;
+#if E8M0
+            unsigned e = ((const byte*)sc)[group];
+            float scale = __uint_as_float(e ? e<<23 : 1u<<22);
+#else
+            float scale = ((const float*)sc)[group];
+#endif
+            float a = decode<MANT,BIAS,32>(bits)*scale;
+            float b = decode<MANT,BIAS,32>(bits>>6)*scale;
+            float c = decode<MANT,BIAS,32>(bits>>12)*scale;
+            float d = decode<MANT,BIAS,32>(bits>>18)*scale;
             #pragma unroll
-            for (int i=0; i<4; ++i) {
-                int pos = (first+i)*K+k+j;
-                if (first+i < M) {
-                    float a = qx ? decode(qx[pos], 3, 7, 128) * xs[pos/32] : x[pos];
-                    sum[i] = fmaf(a, val, sum[i]);
-                }
+            for (int i=0; i<ROWS; ++i) if (i<M) {
+                int pos = (i*K+k)/4;
+                float4 f = type ? unpack_bf16(((const uint2*)x)[pos]) : ((const float4*)x)[pos];
+                sum[i] = fmaf(f.w,d,fmaf(f.z,c,fmaf(f.y,b,fmaf(f.x,a,sum[i]))));
             }
         }
     }
-    #pragma unroll
-    for (int i=0; i<4; ++i) {
-        float dot = warp_sum(sum[i]);
-        if (!lane && first+i < M) out[(first+i)*N + col] = dot;
+#else
+    if (col<N) {
+        for (int k=(split*width+lane)*16; k<K; k+=gridDim.y*width*16) {
+            int group = col*stride + (stride == 1 ? 0 : k/32);
+            fp8_dot(sum, x, w+col*K+k, ((const float*)sc)[group], M,k,K,type,qx,xs);
+        }
     }
+#endif
+    #pragma unroll
+    for (int i=0; i<ROWS; ++i) if (i<M) {
+        float dot = warp_sum(sum[i], width);
+        if (!lane && col<N) store(out, (split*M+i)*N+col, dot, gridDim.y==1 ? type : 0);
+    }
+}
+
+extern "C" __global__ void reduce_dense(const float *parts, void *out, int size, int splits, int type) {
+    int i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=size) return;
+    float sum = 0;
+    for (int s=0; s<splits; ++s) sum += parts[s*size+i];
+    store(out,i,sum,type);
 }
 """
 
 _HC_SRC = r"""
 __device__ __forceinline__ float rounded(float x, int bf16) {
-    if (!bf16) return x;
-    unsigned u = __float_as_uint(x);
-    return __uint_as_float((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+    return bf16 ? widen(narrow(x)) : x;
 }
 
 __device__ __forceinline__ unsigned char e4m3(float x) {
@@ -220,20 +303,20 @@ __device__ __forceinline__ unsigned char e4m3(float x) {
 }
 
 extern "C" __global__ void hc_epilogue(
-    const float *x, const float *parts, const float *inject, const float *norm,
-    float *out, float *y, byte *q, float *sc,
-    int splits, int M, int C, int D, float eps, int bf16) {
+    const void *x, const void *parts, const void *inject, const void *norm,
+    void *out, void *y, byte *q, float *sc,
+    int splits, int M, int C, int D, float eps, int type, int pt, int it, int nt) {
     int row = blockIdx.x, t = threadIdx.x, lane = t & 31;
     __shared__ float sums[8];
     __shared__ float gain;
-    if (t == 0) gain = rounded(2.0f / (1.0f + expf(-inject[row])), bf16);
+    if (t == 0) gain = rounded(2.0f / (1.0f + expf(-load(inject,row,it))), type);
     __syncthreads();
     float ss = 0.0f;
     for (int j=t; j<D; j+=256) {
         float a = 0.0f;
-        for (int s=0; s<splits; ++s) a += parts[(s*M + row/C)*D+j];
-        float v = rounded(__fadd_rn(x[row*D+j], __fmul_rn(a, gain)), bf16);
-        out[row*D+j] = v;
+        for (int s=0; s<splits; ++s) a += load(parts,(s*M + row/C)*D+j,pt);
+        float v = rounded(__fadd_rn(load(x,row*D+j,type), __fmul_rn(a, gain)), type);
+        store(out,row*D+j,v,type);
         ss = fmaf(v, v, ss);
     }
     ss = warp_sum(ss);
@@ -247,8 +330,8 @@ extern "C" __global__ void hc_epilogue(
     PDL_SIGNAL
     for (int j=t; j<D; j+=256) {
         int pos = row*D+j;
-        float v = rounded(out[pos] * sums[0] * (1.0f + norm[(row%C)*D+j]), bf16);
-        y[pos] = v;
+        float v = rounded(load(out,pos,type) * sums[0] * (1.0f + load(norm,(row%C)*D+j,nt)), type);
+        store(y,pos,v,type);
         float a = fabsf(v);
         for (int i=16; i; i>>=1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, i));
         float scale = a == 0.0f ? 1.0f : a / 448.0f;
@@ -260,20 +343,20 @@ extern "C" __global__ void hc_epilogue(
 
 
 @lru_cache
-def _source(mode, e8m0, allow_pdl):
+def _source(mode, e8m0, allow_pdl, rows=1):
     mant, bias, _ = _FP6.get(mode, (3, 7, 448))
     defines = f"#define FP6 {int(mode != 'e4m3')}\n#define MANT {mant}\n#define BIAS {bias}\n#define E8M0 {int(e8m0)}\n"
     wait = 'asm volatile("griddepcontrol.wait;" ::: "memory");' if allow_pdl else ""
     signal = 'asm volatile("griddepcontrol.launch_dependents;" ::: "memory");' if allow_pdl else ""
-    src = _DENSE_SRC + (_HC_SRC if mode == "e4m3" else "")
+    src = f"#define ROWS {rows}\n" + _PACKED_COMMON + _DENSE_SRC + (_HC_SRC if mode == "e4m3" else "")
     return defines + src.replace("PDL_WAIT", wait).replace("PDL_SIGNAL", signal)
 
 
-def _runtime(device, mode, e8m0, allow_pdl=False):
-    names = ("dense", "hc_epilogue") if mode == "e4m3" else ("dense",)
+def _runtime(device, mode, e8m0, allow_pdl=False, rows=1):
+    names = ("dense", "reduce_dense") + (("hc_epilogue",) if mode == "e4m3" else ())
     return get_nvrtc_module(
         "packed_dense",
-        _source(mode, e8m0, allow_pdl),
+        _source(mode, e8m0, allow_pdl, rows),
         names,
         "packed_dense.cu",
         device,
@@ -285,34 +368,65 @@ def _ptr(t):
     return ctypes.c_void_p(t.data_ptr() if t is not None else 0)
 
 
+def _aligned(t):
+    t = t.contiguous()
+    return t if t.data_ptr() % 16 == 0 else t.clone()
+
+
+def _rows(m):
+    if not 1 <= m <= 16:
+        raise ValueError("Packed CUDA projections require 1..16 rows")
+    return 1 << (m - 1).bit_length()
+
+
+def _type(t):
+    return {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}[t.dtype]
+
+
 def _dense_cuda(x, weight, scale, mode, *, activations=None, runtime=None):
     _check_dense(x, weight, scale, mode)
     device = assert_same_cuda_device(x, weight, scale)
     k, n = x.shape[-1], weight.shape[0]
     m = x.numel() // k
-    if not 1 <= m <= 16:
-        raise ValueError("Packed CUDA projections require 1..16 rows")
-    rt = runtime or _runtime(device, mode, scale.dtype == torch.uint8)
-    w, sc = weight.contiguous(), scale.contiguous()
-    a = x.float().contiguous() if activations is None else None
+    rows = _rows(m)
+    rt = runtime or _runtime(device, mode, scale.dtype == torch.uint8, rows=rows)
+    w, sc = _aligned(weight), scale.contiguous()
+    a = _aligned(x.float() if x.dtype == torch.float16 else x) if activations is None else None
     qx, xs = activations if activations is not None else (None, None)
-    out = torch.empty((*x.shape[:-1], n), device=device, dtype=torch.float32)
+    # Narrow groups keep short projections busy. Split only when the column
+    # grid alone cannot supply enough independent blocks.
+    fp8 = mode == "e4m3"
+    width = 8 if fp8 and (k <= 128 or n <= 8) else 32
+    threads = width if n < 512 else 32 if n < 4096 else 128
+    columns = threads // width
+    blocks = (n + columns - 1) // columns
+    tile = width * (16 if fp8 else 4)
+    splits = min((k + tile - 1) // tile, (1024 + blocks - 1) // blocks)
+    dtype = torch.bfloat16 if x.dtype == torch.bfloat16 else torch.float32
+    out = torch.empty((*x.shape[:-1], n), device=device, dtype=dtype)
+    partial = torch.empty((splits, m, n), device=device, dtype=torch.float32) if splits > 1 else out
     rt.launch(
         "dense",
-        ((n + 3) // 4, (m + 3) // 4, 1),
-        (128, 1, 1),
+        (blocks, splits, 1),
+        (threads, 1, 1),
         [
-            _ptr(a),
-            _ptr(w),
-            _ptr(sc),
-            _ptr(out),
+            *map(_ptr, (a, w, sc, partial)),
             *map(ctypes.c_int, (m, n, k, sc.shape[1])),
             _ptr(qx),
             _ptr(xs),
+            ctypes.c_int(_type(out)),
+            ctypes.c_int(width),
         ],
         pdl_consumer=activations is not None,
     )
-    return out.to(x.dtype)
+    if splits > 1:
+        rt.launch(
+            "reduce_dense",
+            ((m * n + 127) // 128, 1, 1),
+            (128, 1, 1),
+            [_ptr(partial), _ptr(out), *map(ctypes.c_int, (m * n, splits, _type(out)))],
+        )
+    return out.half() if x.dtype == torch.float16 else out
 
 
 def mxfp6_dense_cuda(x, weight, scale, mode="e2m3"):
@@ -330,7 +444,7 @@ def _epilogue(rt, x, parts, inject, norm, eps):
     device = assert_same_cuda_device(x, parts, inject, norm)
     c, d = x.shape[-2:]
     m = x.numel() // (c * d)
-    inputs = [t.float().contiguous() for t in (x, parts, inject, norm)]
+    inputs = [(t if t.dtype in _FLOAT else t.float()).contiguous() for t in (x, parts, inject, norm)]
     out, y = torch.empty_like(inputs[0]), torch.empty_like(inputs[0])
     q = torch.empty_like(y, dtype=_FP8)
     sc = torch.empty((*x.shape[:-1], d // 32), device=device, dtype=torch.float32)
@@ -342,7 +456,7 @@ def _epilogue(rt, x, parts, inject, norm, eps):
             *map(_ptr, (*inputs, out, y, q, sc)),
             *map(ctypes.c_int, (parts.shape[0], m, c, d)),
             ctypes.c_float(eps),
-            ctypes.c_int(x.dtype == torch.bfloat16),
+            *(ctypes.c_int(_type(t)) for t in inputs),
         ],
     )
     return out, y, q, sc
@@ -350,7 +464,7 @@ def _epilogue(rt, x, parts, inject, norm, eps):
 
 def hc_epilogue_cuda(x, parts, inject, norm, eps=1e-6):
     out, y, q, sc = _epilogue(_runtime(x.device, "e4m3", False), x, parts, inject, norm, eps)
-    return out.to(x.dtype), y.to(x.dtype), q, sc
+    return out, y, q, sc
 
 
 def hc_down_cpu(x, parts, inject, norm, weight, scale, eps=1e-6, *, allow_pdl=False):
@@ -364,13 +478,14 @@ def hc_down_cuda(x, parts, inject, norm, weight, scale, eps=1e-6, *, allow_pdl=F
     device = assert_same_cuda_device(x, parts, inject, norm, weight, scale)
     with torch.cuda.device(device):
         # Warm the serialized variant before graph capture, which cannot compile a new module.
-        rt = _runtime(device, "e4m3", False)
+        rows = _rows(math.prod(x.shape[:-2]))
+        rt = _runtime(device, "e4m3", False, rows=rows)
         if allow_pdl and not torch.cuda.is_current_stream_capturing():
-            rt = _runtime(device, "e4m3", False, True)
-        w, s = weight.contiguous(), scale.contiguous()
+            rt = _runtime(device, "e4m3", False, True, rows)
+        w, s = _aligned(weight), scale.contiguous()
         out, y, q, sc = _epilogue(rt, x, parts, inject, norm, eps)
         down = _dense_cuda(y.flatten(-2), w, s, "e4m3", activations=(q, sc), runtime=rt)
-        return out.to(x.dtype), y.to(x.dtype), down.to(x.dtype)
+        return out, y, down
 
 
 for _name, _cpu, _cuda, _args in (

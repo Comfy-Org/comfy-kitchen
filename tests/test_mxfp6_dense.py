@@ -159,3 +159,29 @@ def test_bfloat16_injection_rounding():
     expected = (x.float() + h.float().unsqueeze(-2) * gain.float().unsqueeze(-1)).bfloat16()
     assert torch.equal(out, expected)
     assert torch.equal(y, (functional.rms_norm(out.float(), (128,), eps=1e-6) * (1 + norm)).bfloat16())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("mode", ["e2m3", "e3m2", "e4m3"])
+@pytest.mark.parametrize("n,k", [(4, 8192), (129, 544), (2049, 128)])
+def test_bf16_packed_graph(mode, n, k):
+    gen = torch.Generator().manual_seed(99)
+    x = torch.randn(6, k, generator=gen).bfloat16()
+    w = torch.randn(n, k, generator=gen)
+    if mode == "e4m3":
+        args = (x, *dense.quantize_fp8_hc(w))
+        expected = dense.fp8_hc_dense_cpu(*args)
+        project = dense.fp8_hc_dense_cuda
+    else:
+        args = (x, *dense.quantize_mxfp6(w, mode), mode)
+        expected = dense.mxfp6_dense_cpu(*args)
+        project = dense.mxfp6_dense_cuda
+    inputs = tuple(t.cuda() if isinstance(t, torch.Tensor) else t for t in args)
+    actual = project(*inputs)
+    assert actual.dtype == torch.bfloat16
+    assert (actual.cpu().float() - expected.float()).norm() < 1e-3 * expected.float().norm()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = project(*inputs)
+    graph.replay()
+    assert torch.equal(actual, captured)

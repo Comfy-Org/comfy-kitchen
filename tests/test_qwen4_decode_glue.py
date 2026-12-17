@@ -13,7 +13,9 @@ import pytest
 import torch
 import torch.nn.functional as fn
 
+from comfy_kitchen.backends.nvrtc.mxfp6_dense_kernels import dequantize_fp8_hc, quantize_fp8_hc
 from comfy_kitchen.backends.nvrtc.qwen4_decode_glue_kernels import (
+    _fp8_mix_source,
     QWEN4_DECODE_GLUE_KERNELS,
     QWEN4_DECODE_GLUE_SRC,
     _get_qwen4_decode_glue_runtime,
@@ -23,6 +25,8 @@ from comfy_kitchen.backends.nvrtc.qwen4_decode_glue_kernels import (
     qwen4_hc_post_combine_bf16_cuda,
     qwen4_hc_pre_mix_bf16_cpu,
     qwen4_hc_pre_mix_bf16_cuda,
+    qwen4_hc_pre_mix_fp8,
+    qwen4_hc_pre_mix_fp8_cpu,
     qwen4_moe_weighted_scatter_bf16_cpu,
     qwen4_moe_weighted_scatter_bf16_cuda,
     qwen4_qsa_indexer_update_step_bf16_cpu,
@@ -50,6 +54,7 @@ _SKIP_NO_CUDA = pytest.mark.skipif(not _HAS_CUDA_NVRTC, reason="CUDA + NVRTC req
 _ALL_OPS = (
     "qwen4_qsa_indexer_update_step_bf16",
     "qwen4_hc_pre_mix_bf16",
+    "qwen4_hc_pre_mix_fp8",
     "qwen4_hc_post_combine_bf16",
     "qwen4_moe_weighted_scatter_bf16",
     "qwen4_swiglu_quant_g32_i8",
@@ -597,3 +602,77 @@ def test_sigmoid_mul_quant_g32_i8_parity(dtype: torch.dtype):
     torch.testing.assert_close(sc_c.cpu(), sc_r, atol=1e-5, rtol=1e-5)
     diff = (q_c.cpu().view(torch.int8).int() - q_r.view(torch.int8).int()).abs().max().item()
     assert diff <= 1, f"max int8 quant diff {diff} > 1"
+
+
+def _fp8_mix_case(m, inject):
+    gen = torch.Generator().manual_seed(812)
+    d, r = 256, 128
+    x = torch.randn(m, 4, d, generator=gen).bfloat16()
+    norm = torch.randn(d, generator=gen) * 0.1
+    if inject:
+        x = x.view(1, m, 4, d)
+        norm = norm.bfloat16()
+
+    def matrix(n, k, dtype):
+        q, s = quantize_fp8_hc(torch.randn(n, k, generator=gen) / math.sqrt(k))
+        return q.view(torch.uint8), s.to(dtype)
+
+    down = matrix(r, 4 * d, torch.float16)
+    up = matrix(4 * d, r, torch.bfloat16)
+    inj = matrix(4, 4 * d, torch.float32) if inject else (None, None)
+
+    def linear(a, pair):
+        q, s = pair
+        return fn.linear(a, dequantize_fp8_hc(q.view(torch.float8_e4m3fn), s.float()))
+
+    v = x.reshape(m, 4, d).float()
+    xn = (v / (v.square().mean(-1, keepdim=True) + 1e-6).sqrt() * (1 + norm.float())).bfloat16().float()
+    flat = xn.flatten(1)
+    lo = fn.silu(linear(flat, down) * 0.25).bfloat16().float()
+    gates = linear(lo, up).view_as(xn).bfloat16().float().sigmoid()
+    expected = (xn * gates).mean(1).bfloat16(), linear(flat, inj) * 0.25 if inject else None
+    return (x, norm, *down, *up, *inj), expected
+
+
+def _check_fp8_mix(result, expected):
+    for actual, ref in zip(result, expected, strict=True):
+        if ref is None:
+            assert actual is None
+            continue
+        assert actual.shape == ref.shape and actual.dtype == ref.dtype
+        assert (actual.cpu().float() - ref.float()).norm() < 1e-3 * ref.float().norm()
+
+
+@pytest.mark.parametrize("m", [1, 2, 4, 6, 8, 16])
+@pytest.mark.parametrize("inject", [False, True])
+def test_fp8_mix_cpu(m, inject):
+    args, expected = _fp8_mix_case(m, inject)
+    _check_fp8_mix(qwen4_hc_pre_mix_fp8_cpu(*args), expected)
+    _check_fp8_mix(qwen4_hc_pre_mix_fp8(*args), expected)
+
+
+def test_fp8_mix_validation():
+    args, _ = _fp8_mix_case(1, True)
+    with pytest.raises(ValueError, match="both injection"):
+        qwen4_hc_pre_mix_fp8_cpu(*args[:-1])
+    with pytest.raises(ValueError, match="scales"):
+        qwen4_hc_pre_mix_fp8_cpu(*args[:3], args[3][:, :1], *args[4:])
+
+
+@_SKIP_NO_CUDA
+@pytest.mark.parametrize("m", [1, 2, 4, 6, 8, 16])
+@pytest.mark.parametrize("inject", [False, True])
+def test_fp8_mix_graph(m, inject):
+    args, expected = _fp8_mix_case(m, inject)
+    inputs = tuple(t.cuda() if t is not None else None for t in args)
+    _check_fp8_mix(qwen4_hc_pre_mix_fp8(*inputs), expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = qwen4_hc_pre_mix_fp8(*inputs)
+    graph.replay()
+    _check_fp8_mix(result, expected)
+
+
+def test_fp8_mix_source():
+    for rows in (1, 2, 4, 8, 16):
+        assert static_audit_nvrtc_source(_fp8_mix_source(rows))["clean"]
