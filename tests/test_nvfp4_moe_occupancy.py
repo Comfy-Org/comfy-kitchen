@@ -158,3 +158,20 @@ def test_full_range_scales():
     mixed = moe.nvfp4_moe_grouped_dp4a_ws_cpu(*args, expert_offsets=offsets, mma_min_rows=4)
     torch.testing.assert_close(mixed, dp4a, rtol=0, atol=0)
     torch.testing.assert_close(mixed, _reference(args, counts), rtol=1e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_group32_scales_with_mixed_expert_occupancy(interleaved):
+    counts = [1, 0, 4, 2, 1]
+    xi, _, q, bs, gs, ids = _inputs(sum(counts), 256)
+    scales = torch.arange(1, 9).expand(8, -1).float() / 16
+    x = xi.view(torch.int8).float() * scales.repeat_interleave(32, dim=1)
+    w = moe._dequant_nvfp4_ref(q, bs, gs)
+    expected = torch.cat([rows @ w[idx].T for rows, idx in zip(x.split(counts), ids, strict=True)])
+    if interleaved:
+        moe.interleave_nvfp4_64b_(q)
+    actual = moe.nvfp4_moe_grouped_dp4a_ws_cpu(
+        xi, scales, q, bs, gs, ids, expert_offsets=_offsets(counts),
+        mma_min_rows=4, interleaved=interleaved, out_dtype=torch.float32,
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

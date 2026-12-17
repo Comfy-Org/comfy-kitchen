@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from comfy_kitchen import kv_int8_dequantize, kv_int8_quantize
 from comfy_kitchen.backends.nvrtc import qsa_sparse_kernels as sparse
 from comfy_kitchen.backends.nvrtc import qwen4_decode_glue_kernels as glue
 from comfy_kitchen.backends.nvrtc import w8a8_g32_dense_kernels as dense
@@ -252,3 +253,15 @@ def test_wide_cuda_projections_and_mix(m):
     actual = glue.qwen4_moe_gather_k128_cuda(codes.cuda(), scales.cuda(), routes.cuda())
     for y, ref in zip(actual, quant_act_k128_i8_cpu(x.cpu()[routes]), strict=True):
         assert torch.equal(y.cpu(), ref)
+
+
+def test_group64_kv_roundtrip():
+    rows = torch.zeros(2, 3, 128)
+    rows[:, 1, 0:4] = torch.tensor([float("inf"), float("-inf"), float("nan"), 65504])
+    rows[:, 1, 64:] = torch.arange(64) * 0.25
+    q, scales = kv_int8_quantize(rows)
+    assert scales.shape == (2, 3, 2) and scales.dtype == torch.float16
+    assert q.dtype == torch.int8 and q[0, 1, :4].tolist() == [127, -127, 0, 127]
+    out = kv_int8_dequantize(q, scales, out_dtype=torch.float16)
+    assert out.isfinite().all() and out[:, 0].count_nonzero() == 0
+    torch.testing.assert_close(out[:, 1, 64:].float(), rows[:, 1, 64:], atol=0.07, rtol=0)
