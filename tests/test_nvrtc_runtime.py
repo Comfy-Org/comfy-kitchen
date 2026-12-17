@@ -616,6 +616,30 @@ def test_selective_launch(monkeypatch, major, extended, capture):
         cu.cuLaunchKernel.assert_called_once()
 
 
+def test_empty_driver_jit_log_falls_back_to_verbose_ptxas(monkeypatch):
+    cu = mock.Mock()
+    cu.cuCtxGetCurrent.side_effect = lambda ctx: setattr(ctx._obj, "value", 42) or 0
+    cu.cuModuleGetFunction.return_value = 0
+    cu.cuModuleUnload.return_value = 0
+    monkeypatch.setattr(nvrtc_rt, "_load_cuda_driver_lib", lambda: cu)
+    monkeypatch.setattr(nvrtc_rt, "_load_nvrtc_lib", object)
+    monkeypatch.setattr(torch.cuda, "device", mock.MagicMock())
+    monkeypatch.setattr(torch.cuda, "mem_get_info", mock.Mock())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (12, 0))
+    compile_calls = []
+
+    def compile_ptx(src, name, arch, nvrtc=None, verbose_ptxas=False):
+        compile_calls.append((arch, verbose_ptxas))
+        return src, (_CLEAN if verbose_ptxas else "")
+
+    monkeypatch.setattr(nvrtc_rt, "nvrtc_compile_to_ptx", compile_ptx)
+    monkeypatch.setattr(NvrtcModuleRuntime, "_load_ptx_with_jit_log", lambda *args: ("", ctypes.c_void_p(1)))
+    rt = NvrtcModuleRuntime(0, ".entry k() { ret; }", ("k",), strict_zero_spill=True)
+    assert rt.spill_audit_verified is True
+    assert rt.max_spill_bytes == 0
+    assert compile_calls == [("compute_120", False), ("sm_120", True)]
+
+
 def test_module_cache_partitions_policy_and_toolchain(monkeypatch):
     monkeypatch.setattr(nvrtc_rt, "_MODULE_CACHE", {})
     monkeypatch.setattr(nvrtc_rt, "_MODULE_ERROR_CACHE", {})

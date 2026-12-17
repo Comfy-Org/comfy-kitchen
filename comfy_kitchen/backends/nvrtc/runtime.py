@@ -461,6 +461,12 @@ class NvrtcModuleRuntime:
                         nonce_ptx = f"{self.ptx_text}\n// spill_audit={uuid.uuid4().hex}\n".encode() + b"\x00"
                         self.jit_info_log, self.module = self._load_ptx_with_jit_log(nonce_ptx)
                         self._bind_functions()
+                    if strict_zero_spill and not self.jit_info_log.strip():
+                        # Some Windows WDDM CUDA 13.4+ drivers leave CU_JIT_INFO_LOG_BUFFER empty even on
+                        # cache misses; fall back to NVRTC real-arch ptxas -v output for the spill audit.
+                        _, self.jit_info_log = nvrtc_compile_to_ptx(
+                            src, self.prog_name, self.arch, nvrtc=self.nvrtc, verbose_ptxas=True
+                        )
                     self.spill_audit_verified = verify_spill_log(
                         self.jit_info_log, self.kernel_names, strict_zero_spill=strict_zero_spill
                     )
