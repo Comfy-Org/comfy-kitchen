@@ -5,29 +5,10 @@
 //
 // Where this stands against the memory system, so nobody re-derives it.
 //
-// Measured streaming ceilings on gfx1035 (16 B per lane per request,
-// footprints past the 2 MiB L2, so DRAM not cache): read only 88.2 GB/s, copy
-// (read+write) 70.1 GB/s, write only 69.9 GB/s, triad 69.0 GB/s. An earlier note
-// in this project recorded "89.7 GB/s" as *the* ceiling -- that is the read
-// number, and it was wrong the moment it was used as the denominator for a kernel
-// that also writes. The rowwise quantiser has a 2:1 read:write ratio, so its
-// ceiling is the copy number.
-//
-// Its own traffic is exact and small: read M*K*esize, write M*K int8 plus 4*M of
-// scales, so 3*M*K + 4*M bytes for fp16 in. Measured:
-//
-//   12288 x 8192   302.0 MB   3.957 ms   76.3 GB/s   109% of copy
-//    4096 x 4096    50.3 MB   0.659 ms   76.4 GB/s   109%
-//   12288 x 2048    75.5 MB   1.023 ms   73.8 GB/s   105%
-//    3072 x 1280    11.8 MB   0.192 ms   61.6 GB/s    88%
-//
-// It reads above the copy ceiling because its writes are dense int8 and its
-// read:write ratio is 2:1 rather than 1:1, which leaves more of the read
-// headroom. There is no headroom left here; the vectorised 16-byte path below is
-// what put it there (it was 0.56x of triton's before, and 68.9 GB/s instead of
-// 148). The only remaining overhead is the two torch.empty calls in the public
-// wrapper, 1.01-1.17x on top, which is allocator cost and not worth an aliasing
-// buffer to avoid.
+// The rowwise quantiser has a 2:1 read:write ratio, so its ceiling is the copy
+// rate rather than the read rate. The vectorised 16-byte path below reaches that
+// ceiling; the only remaining overhead is the two torch.empty calls in the public
+// wrapper, which is allocator cost and not worth an aliasing buffer to avoid.
 #include <stdexcept>
 
 #include "../hadamard.h"
@@ -43,8 +24,8 @@ inline bool use_convrot_transposed_bf16(int in_code, int M, int K, int group_siz
         return false;
     }
 
-    // ROCm 10.1 model-shape sweep favors transposed from 1024 rows, including
-    // the 1088/1115-row image workloads. Keep one row cut, not a width table.
+    // The transposed schedule favors 1024 rows and up on gfx12. Keep one row
+    // cut, not a width table.
     return use_nonduplicated_wmma_schedule() && convrot_512x2_supported(K);
 }
 
@@ -52,21 +33,12 @@ inline bool use_convrot_transposed_bf16(int in_code, int M, int K, int group_siz
 // K=12288 up.
 //
 // The transposed schedule runs one 512-thread block per row and keeps the
-// butterfly in registers, so its block holds the row and little else. The
-// fork's own fused schedule runs a 64- or 256-thread block, which is the
-// better choice while the row is short (the block then costs little LDS and
-// many of them stay resident) and the worse one once the row dominates the
-// block. The crossover on the gfx1103 iGPU, one process, order-rotated, output
-// bit-identical in every case:
-//
-//   K= 5120   1.06x .. 1.22x slower with the transposed schedule
-//   K= 8192   1.09x .. 1.15x slower
-//   K=10240   0.94x .. 1.06x, a tie
-//   K=12288   0.83x .. 0.94x faster   (gelu_tanh 0.83x, none 0.89x, swiglu 0.93x)
-//   K=16384   0.84x .. 0.99x faster
-//
-// K=12288 is where the fork's own wide-row boundary already sits, and it is
-// where the transposed schedule's row-dominant block starts to pay.
+// butterfly in registers, so its block holds the row and little else. The fork's
+// own fused schedule runs a 64- or 256-thread block, which is the better choice
+// while the row is short (the block then costs little LDS and many of them stay
+// resident) and the worse one once the row dominates the block. The crossover
+// sits at K=12288, where the fork's own wide-row boundary already is and the
+// transposed schedule's row-dominant block starts to pay.
 inline bool use_convrot_transposed_small_igpu(int in_code, int M, int K, int group_size) {
     if (in_code != 2 || group_size != 256 || M < 1024 || K < 12288 || K > 16384) {
         return false;
@@ -149,7 +121,7 @@ __forceinline__ __device__ void quant_store_vec_rt(const float* vals, int8_t* q,
 }
 
 // One block per row: block-reduce the row absmax, then quantize the row.
-// gfx1103 iGPU path (selected in launch_quantize_int8_rowwise_kernel): reads x
+// Small-iGPU path (selected in launch_quantize_int8_rowwise_kernel): reads x
 // once when the row fits the per-thread register budget (K <= 12288),
 // which on a bandwidth-limited iGPU saves a full second global read of x; the
 // two-pass fallback covers arbitrarily long rows. Loads are 16-byte chunks
@@ -307,30 +279,25 @@ __global__ __launch_bounds__(256) void quantize_int8_rowwise_kernel_staged(
     }
 }
 
-// Upstream implementation, kept for every architecture other than the gfx1103
-// dGPU and every other non-iGPU: the scalar two-pass original -- block-reduce
-// the row absmax through LDS, then quantize with one strided pass.
+// Upstream implementation, kept for every architecture other than the small
+// iGPU: the scalar two-pass original -- block-reduce the row absmax through
+// LDS, then quantize with one strided pass.
 //
 // The loads are the whole story on this path, and they are vectorised. The
-// original walked the row with `load_in(x, base + j, in_code)`, one element per
-// thread per step, so a warp asked for 32 consecutive halves = 64 bytes, and
-// because the element count and the dtype are both runtime values the compiler
-// could not widen it. Measured on gfx1035 at 4096x8192, walking that
-// row with 16-byte loads instead is 1.75x faster end to end (2.182 -> 1.245 ms),
-// which is more than the 1.5x the traffic ratio alone would predict because the
-// scalar version also loses on coalescing.
+// original walked the row one element per thread per step, so a warp asked for
+// 32 consecutive halves = 64 bytes, and because the element count and the dtype
+// are both runtime values the compiler could not widen it.
 //
-// The single-read "staged" idea above is deliberately NOT used here. It was
-// measured on the same part and came out 2.46x SLOWER: float vals[48] per thread
-// is far too many live registers to keep more than one block resident per CU, and
-// with so few CUs there is no other work to hide the lost parallelism behind. A
-// bounded window of 4 vectors per thread matched the two-read version but did not
-// beat it, so the extra register pressure and the extra code buy nothing.
+// The single-read "staged" idea above is deliberately NOT used here. float
+// vals[48] per thread is far too many live registers to keep more than one block
+// resident per CU, and with so few CUs there is no other work to hide the lost
+// parallelism behind. A bounded window of 4 vectors per thread matched the
+// two-read version but did not beat it, so the extra register pressure and the
+// extra code buy nothing.
 //
-// A warp-shuffle reduction instead of the LDS halving was also measured, in
-// isolation: 0.97x, i.e. nothing. The eight __syncthreads() it removes are not on
-// the critical path when the kernel is bandwidth-bound. Kept the simpler LDS
-// reduction.
+// A warp-shuffle reduction instead of the LDS halving comes out even: the eight
+// __syncthreads() it removes are not on the critical path when the kernel is
+// bandwidth-bound. Kept the simpler LDS reduction.
 //
 // Output is bit-identical to the scalar version for all three input dtypes.
 template <bool TILED_QOUT>
@@ -601,7 +568,7 @@ extern "C" void launch_quantize_int8_rowwise_kernel(
     if (M == 0) {
         return;  // a zero-block launch is hipErrorInvalidConfiguration
     }
-    // Architecture dispatch: the staged kernel is the gfx1103 iGPU tuning; every
+    // Architecture dispatch: the staged kernel is the small-iGPU tuning; every
     // other GPU runs the shared kernel above.
     if (comfy_small_igpu() && !tiled_output) {
         quantize_int8_rowwise_kernel_staged<<<M, 256, 0, stream>>>(

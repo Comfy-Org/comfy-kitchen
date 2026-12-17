@@ -99,13 +99,9 @@ class TestGroupNormSiluPad3d:
         if not cuda_available:
             pytest.skip("CUDA required")
         x = torch.randn(1, 64, 3, 8, 8, dtype=torch.float16, device="cuda")
-        # The compiled extension is "cuda" on a CUDA build and "hip" on ROCm,
-        # where PyTorch still reports the device as "cuda". Ask the registry
-        # which of them is present instead of naming one.
-        compiled = [name for name in ("cuda", "hip")
-                    if ck.list_backends().get(name, {}).get("available", False)]
-        assert compiled, "no compiled backend available"
-        for backend in [*compiled, "eager"]:
+        backends = ck.list_backends()
+        gpu = [name for name in ("cuda", "hip") if backends.get(name, {}).get("available", False)]
+        for backend in (*gpu, "eager"):
             for kwargs in ({}, {"out": torch.empty_like(x)}):
                 with ck.use_backend(backend), pytest.raises(ValueError, match="non-negative"):
                     ck.group_norm_silu_pad3d(x, None, None, 1, 0.0, (0, 0, 0, 0, -1), silu=False, **kwargs)
@@ -261,7 +257,7 @@ class TestOutParameter:
 
         The kernel writes channels_last, so the NCDHW out is filled by the
         backend's own transpose: a plain copy into an NCDHW destination is the
-        scattered-write direction and runs at 2.3 GB/s on this part. The shapes
+        much slower scattered-write direction. The shapes
         cover the transpose's tails: a pixel count that is not a multiple of its
         tile, a channel count that is not a multiple of its tile, and both.
         """

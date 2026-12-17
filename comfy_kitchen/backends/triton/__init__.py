@@ -249,7 +249,7 @@ def _build_constraints() -> dict:
             # dropped the gate to open the AMD path, which does have the portable
             # conversion, but that also removed NVIDIA's only guard. Restore it
             # where it means something: on ROCm the capability number is a gfx
-            # shape (gfx1103 reports 11.0), so a (10, 0) floor gates nothing.
+            # shape, so a (10, 0) floor gates nothing.
             min_compute_capability=(
                 None if getattr(torch.version, "hip", None) else (10, 0)
             ),

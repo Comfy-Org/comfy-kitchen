@@ -26,9 +26,9 @@ def _nvfp4_fused_gemm_available() -> bool:
     (:func:`nvfp4_mm_has_fast_path` in tensor/nvfp4.py), so "no" there means
     there is no fused path to assert on and the caller has already fallen back.
     It is also the only one that can see the AMD cases: on ROCm
-    ``get_cuda_capability`` reports a gfx-shaped number (gfx1103 answers
-    (11, 0)), so ``supports_fast_matmul`` compares a gfx11xx capability against
-    NVFP4's (10, 0) and answers True on an arch outside the HIP manifest
+    ``get_cuda_capability`` reports a gfx-shaped number, so
+    ``supports_fast_matmul`` compares a gfx11xx capability against NVFP4's
+    (10, 0) and answers True on an arch outside the HIP manifest
     (gfx1010), and on a gfx11 box whose HIP extension is not built. Neither has
     a fused NVFP4 GEMM, so a test gated on the capability alone runs and fails.
 
@@ -40,7 +40,7 @@ def _nvfp4_fused_gemm_available() -> bool:
     than wrong (every gfx1x part passes it), so it costs nothing there.
     """
     return (
-        nvfp4_mm_has_fast_path("cuda")
+        nvfp4_mm_has_fast_path(torch.device("cuda"))
         and TensorCoreNVFP4Layout.supports_fast_matmul()
     )
 
@@ -977,11 +977,11 @@ class TestNVFP4LinearOperations:
     """Tests for NVFP4 linear and matmul operations."""
 
     @pytest.mark.skipif(
-        torch.version.hip is None or nvfp4_mm_has_fast_path("cuda"),
+        torch.version.hip is None or nvfp4_mm_has_fast_path(torch.device("cuda")),
         reason="ROCm fallback only on parts without a fused NVFP4 GEMM",
     )
     def test_rocm_uses_dequantized_matmul(self, monkeypatch):
-        assert not nvfp4_mm_has_fast_path("cuda")
+        assert not nvfp4_mm_has_fast_path(torch.device("cuda"))
         x = torch.randn(19, 64, device="cuda", dtype=torch.bfloat16)
         w = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
         bias = torch.randn(32, device="cuda", dtype=x.dtype)
@@ -1150,7 +1150,7 @@ class TestNVFP4LinearOperations:
 
     def test_nvfp4_addmm_with_transposed_b(self):
         """Test NVFP4 addmm with transposed b, the shape a linear weight arrives in."""
-        if not nvfp4_mm_has_fast_path("cuda"):
+        if not nvfp4_mm_has_fast_path(torch.device("cuda")):
             pytest.skip("no fused NVFP4 GEMM on this hardware")
 
         m, k, n = 32, 64, 128
@@ -1177,7 +1177,7 @@ class TestNVFP4LinearOperations:
         biased nn.Linear in the model takes. Reaching the fallback here would leave
         the fast path reachable only from a call nothing makes.
         """
-        if not nvfp4_mm_has_fast_path("cuda"):
+        if not nvfp4_mm_has_fast_path(torch.device("cuda")):
             pytest.skip("no fused NVFP4 GEMM on this hardware")
 
         m, k, n = 1, 64, 128
@@ -1397,8 +1397,8 @@ class TestNVFP4LinearOperations:
         from comfy_kitchen.backends import hip as hip_backend
 
         # A logical-width bias reaches the fused kernel everywhere except HIP
-        # outside gfx1103: that kernel indexes the physical padded width and the
-        # handler falls back to dequantization for any other bias length.
+        # outside the small iGPU: that kernel indexes the physical padded width and
+        # the handler falls back to dequantization for any other bias length.
         fused_takes_logical_bias = not (
             getattr(torch.version, "hip", None) is not None
             and not hip_backend._is_small_igpu()
@@ -1490,16 +1490,16 @@ class TestNVFP4LinearOperations:
         """
         from comfy_kitchen.backends import hip as hip_backend
 
-        assert nvfp4_mm_has_fast_path("cpu") is False
-        assert isinstance(nvfp4_mm_has_fast_path("cuda"), bool)
+        assert nvfp4_mm_has_fast_path(torch.device("cpu")) is False
+        assert isinstance(nvfp4_mm_has_fast_path(torch.device("cuda")), bool)
 
         if not hip_backend.has_valu_gemm():
-            assert nvfp4_mm_has_fast_path("cuda") == quantized_mm_has_fast_path("cuda")
+            assert nvfp4_mm_has_fast_path(torch.device("cuda")) == quantized_mm_has_fast_path(torch.device("cuda"))
         else:
             # gfx103x: a fused NVFP4 kernel exists and torch._scaled_mm does not, so
             # True against False is the intended answer rather than a leak.
-            assert nvfp4_mm_has_fast_path("cuda") is True
-            assert quantized_mm_has_fast_path("cuda") is False
+            assert nvfp4_mm_has_fast_path(torch.device("cuda")) is True
+            assert quantized_mm_has_fast_path(torch.device("cuda")) is False
 
     def test_nvfp4_addmm_and_linear_respect_the_fast_path_gate(self, monkeypatch):
         """F.linear with a bias decomposes to addmm, so addmm needs the gate too.
@@ -1511,7 +1511,7 @@ class TestNVFP4LinearOperations:
         """
         from comfy_kitchen.tensor import nvfp4 as nvfp4_module
 
-        monkeypatch.setattr(nvfp4_module, "nvfp4_mm_has_fast_path", lambda device_type: False)
+        monkeypatch.setattr(nvfp4_module, "nvfp4_mm_has_fast_path", lambda device: False)
 
         x = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16) * 0.5
         w = torch.randn(32, 128, device="cuda", dtype=torch.bfloat16) * 0.5
@@ -1678,6 +1678,28 @@ class TestTensorCoreMXFP8Layout:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 class TestMXFP8LinearOperations:
+
+    @pytest.mark.skipif(torch.version.hip is None, reason="ROCm MXFP8 fallback")
+    def test_rocm_uses_dequantized_matmul(self, monkeypatch):
+        assert not TensorCoreMXFP8Layout.supports_fast_matmul()
+        x = torch.randn(19, 64, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(32, device="cuda", dtype=x.dtype)
+        with comfy_kitchen.use_backend("eager"):
+            xq = QuantizedTensor.from_float(x, "TensorCoreMXFP8Layout")
+            wq = QuantizedTensor.from_float(w, "TensorCoreMXFP8Layout")
+        xd, wd = xq.dequantize(), wq.dequantize()
+
+        def unexpected_scaled_mm(*args, **kwargs):
+            pytest.fail("ROCm attempted a cuBLAS-swizzled MXFP8 matmul")
+
+        monkeypatch.setattr(comfy_kitchen, "scaled_mm_mxfp8", unexpected_scaled_mm)
+        assert torch.equal(torch.mm(xq, wq.t()), torch.mm(xd, wd.t()))
+        assert torch.equal(torch.addmm(bias, xq, wq.t()), torch.addmm(bias, xd, wd.t()))
+        expected = torch.nn.functional.linear(xd, wd, bias)
+        assert torch.equal(torch.nn.functional.linear(xq, wq, bias), expected)
+        compiled = torch.compile(torch.nn.functional.linear, fullgraph=True)
+        torch.testing.assert_close(compiled(xq, wq, bias), expected)
 
     def test_mxfp8_linear_both_quantized(self):
         if not TensorCoreMXFP8Layout.supports_fast_matmul():

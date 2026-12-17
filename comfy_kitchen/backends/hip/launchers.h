@@ -13,11 +13,35 @@
 #include <cstdint>
 #include <cstring>
 
-// True on the small RDNA3 iGPU (gfx1103) that the kernel-tuning
-// changes in this tree were measured on. dGPUs keep the upstream defaults:
-// several block-size and dispatch choices tuned against a few-WGP part are a
-// regression on 60-96 CU parts. Host-safe (no device intrinsics), so both the
-// .hip kernels and the dlpack bindings can consult it.
+// True when the device is an APU rather than a discrete board. Part of the
+// small-iGPU gate so that a discrete board of the same architecture stays on
+// the upstream schedules.
+inline bool comfy_is_integrated(int device) {
+    constexpr int kMaxDevices = 16;
+    static std::atomic<int> cache[kMaxDevices] = {};
+    if (device < 0 || device >= kMaxDevices) return false;
+    int v = cache[device].load(std::memory_order_relaxed);
+    if (v == 0) {
+        hipDeviceProp_t prop{};
+        v = (hipGetDeviceProperties(&prop, device) == hipSuccess && prop.integrated != 0)
+                ? 1
+                : 2;
+        cache[device].store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+inline bool comfy_is_integrated() {
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    return comfy_is_integrated(dev);
+}
+
+// True on the small RDNA3 integrated GPU (gfx1103) that carries the small-iGPU
+// kernel tuning. dGPUs keep the upstream defaults: several block-size and
+// dispatch choices tuned for a small integrated GPU are a regression on larger
+// discrete parts. Host-safe (no device intrinsics), so both the .hip kernels
+// and the dlpack bindings can consult it.
 //
 // Resolved for the given device ordinal and cached per ordinal, not once per
 // process against device 0 and not against the *current* device: a box with
@@ -34,7 +58,10 @@ inline bool comfy_small_igpu(int device) {
     int v = cache[device].load(std::memory_order_relaxed);
     if (v == 0) {
         hipDeviceProp_t prop{};
+        // gfx1103 ships only as an APU, but the integrated test keeps a
+        // hypothetical discrete gfx1103 board on the upstream schedules.
         v = (hipGetDeviceProperties(&prop, device) == hipSuccess &&
+             prop.integrated != 0 &&
              std::strstr(prop.gcnArchName, "gfx1103") != nullptr)
                 ? 1
                 : 2;
@@ -59,15 +86,12 @@ inline bool comfy_small_igpu() {
 // __gfx1100__ and friends exist only inside a device pass and a host launcher
 // cannot see them. A gate written as `#if defined(COMFY_MMA_GFX11)` around host
 // code therefore evaluates FALSE in the host pass on every architecture -- the
-// branch is dead and the #else is what ships. That is not a theoretical hazard:
-// nvfp4.hip's dispatch family was gated exactly that way and the gfx11 arm never
-// reached a single object file, verified by the absence of any reference to the
-// symbol only that arm calls.
+// branch is dead and the #else is what ships.
 //
-// The family rather than gfx1103 because what a tile table reads off the
-// architecture is the WGP shape (4 SIMDs, 512 VGPRs each, 64 KB of LDS), which is
-// a property of RDNA3 and not of one SKU. Resolved for the launching device,
-// because a box can hold an iGPU and a dGPU at once.
+// The family rather than one SKU because what a tile table reads off the
+// architecture is the WGP resource shape (SIMDs, VGPRs, LDS), which is a property
+// of RDNA3. Resolved for the launching device, because a box can hold an iGPU
+// and a dGPU at once.
 inline bool comfy_gfx11(int device) {
     constexpr int kMaxDevices = 16;
     static std::atomic<int> cache[kMaxDevices] = {};
@@ -75,8 +99,9 @@ inline bool comfy_gfx11(int device) {
     int v = cache[device].load(std::memory_order_relaxed);
     if (v == 0) {
         hipDeviceProp_t prop{};
-        // "gfx11" matches gfx1100/1101/1102/1103/1151 and nothing else: gfx12 is
-        // spelled gfx12, and RDNA2 is gfx10, so neither contains the substring.
+        // "gfx11" matches gfx1100 through gfx1103 and gfx1150 through gfx1153,
+        // and nothing else: gfx12 is spelled gfx12, and RDNA2 is gfx10, so
+        // neither contains the substring.
         v = (hipGetDeviceProperties(&prop, device) == hipSuccess &&
              std::strstr(prop.gcnArchName, "gfx11") != nullptr)
                 ? 1
@@ -93,10 +118,11 @@ inline bool comfy_gfx11() {
     return comfy_gfx11(dev);
 }
 
-// True on RDNA2 (gfx103x), which has no matrix cores. The GEMM kernels use
-// VALU v_dot4_i32_i8 and v_dot2_f32_f16 instead of WMMA on these devices.
+// True on RDNA2 (gfx103x), which has no matrix cores. The int8 and int4 GEMMs
+// use VALU v_dot4_i32_i8 / v_dot8_i32_i4 instead of WMMA on these devices; fp16
+// and bf16 have no VALU dot on RDNA2 and fall back to torch.
 // Runtime check: CMAKE_HIP_ARCHITECTURES compiles for all targets, so the
-// host code never sees __gfx1035__; we must query the device at runtime.
+// host code never sees __GFX10__; we must query the device at runtime.
 inline bool comfy_is_gfx10(int device) {
     constexpr int kMaxDevices = 16;
     static std::atomic<int> cache[kMaxDevices] = {};

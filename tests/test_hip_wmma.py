@@ -886,12 +886,14 @@ def _rel_err(got, ref) -> float:
 def _fp16_shape_served(hip, m, n, k) -> bool:
     """Mirror fp16_shape_served() in backends/hip/ops/gemm_fp16.hip.
 
-    The envelope is architecture-dependent: only the gfx1103 iGPU keeps the
-    shallow-K and huge-M shapes on WMMA (the vendor GEMM loses there, measured
-    4.5-6 TF vs 7-10 TF). Every other GPU keeps upstream's
-    envelope and hands those shapes to the vendor GEMM.
+    The envelope is architecture-dependent: only the small iGPU keeps the
+    shallow-K and huge-M shapes on WMMA (the vendor GEMM loses there). RDNA2 has
+    no WMMA tile at all, so it declines everything. Every other GPU keeps
+    upstream's envelope and hands those shapes to the vendor GEMM.
     """
     if k % 8 != 0 or n % 8 != 0:
+        return False
+    if (hip._gfx_arch() or "").startswith("gfx103"):
         return False
     if hip._is_small_igpu():
         return True
@@ -1044,9 +1046,9 @@ def test_fp16_conv3d_matches_fp32_reference(hip, c, k, d, h, w, ksize, stride, w
 
 # The zero border reads a border of zeros on the spatial dims instead of asking
 # the caller to pad: a VAE decoder's convolution wants that, and padding it
-# means copying the whole activation into a padded buffer, which on this part
-# is the scattered direction. The border is (R-1)/2 and (S-1)/2 at stride one,
-# so the output is the input's spatial size; the depth stays the caller's.
+# means copying the whole activation into a padded buffer, which is a much
+# slower scattered write. The border is (R-1)/2 and (S-1)/2 at stride one, so
+# the output is the input's spatial size; the depth stays the caller's.
 @needs_wmma
 @pytest.mark.parametrize(
     ("c", "k", "d", "h", "w", "ksize"),
@@ -1082,15 +1084,15 @@ def test_fp16_conv3d_zero_border_default_off(hip):
 
 
 @needs_wmma
-def test_fp16_conv3d_declines_like_cuda(hip):
+def test_fp16_conv3d_falls_back_when_envelope_declines(hip):
     torch.manual_seed(0)
     # a token launch, and a deep (C*T*R*S > 16384) launch large enough to fill the device
     for shape in [(64, 64, 3, 6, 6), (640, 640, 5, 66, 66)]:
         x, weight, bias, residual = _conv_inputs(*shape, (3, 3, 3), with_residual=True)
-        # The small iGPU serves both: MIOpen has no optimized gfx1103 kernel for
-        # the grouped case, so the framework's conv it would fall back to runs
-        # at 0.7-1.3 TOPS against the fused kernel's 1.1-8, and the VAE's own
-        # convolutions are the small launches the envelope drops.
+        # The small iGPU serves both: MIOpen has no optimized kernel for the
+        # grouped case, so the framework's conv it would fall back to is much
+        # slower, and the VAE's own convolutions are the small launches the
+        # envelope drops.
         if not hip._is_small_igpu():
             assert hip._wmma_fp16_conv3d(x, weight, bias, residual, [1, 1, 1]) is None
         got = hip.fp16_conv3d(x, weight, bias, residual, [1, 1, 1])
@@ -1857,16 +1859,13 @@ def _assert_requant_close(out, ref, w, group_size):
 
     eager's ConvRot is a second such source, but it is the *reference* that is the
     less accurate side there, so it gets its own bound rather than being folded into
-    this one -- see ``_assert_requant_close_up_to_eager_convrot``. The caller passes
-    ``srel_rtol`` to say which contract it is asserting.
+    this one -- see ``_assert_requant_close_up_to_eager_convrot``.
     """
     torch.testing.assert_close(out[2], ref[2], rtol=1e-5, atol=0)
     _assert_requant_codes_and_decode(out, ref, w, group_size)
 
 
-# kernel-vs-eager s_channel envelope, measured over 36 combinations on gfx1103:
-# max relative 1.050e-04 on up to 3.13% of elements, against 1.126e-07 for the same
-# kernel measured against an exactly accumulated rotation. See the docstring below.
+# kernel-vs-eager s_channel bounds for the ConvRot comparison below.
 _EAGER_CONVROT_MAX_REL = 2e-4
 _EAGER_CONVROT_MAX_FRACTION = 0.05
 
@@ -1883,12 +1882,11 @@ def _assert_requant_close_up_to_eager_convrot(out, ref, w, group_size, dtype):
     rtol=1e-5 above.
 
     Which side is right is not a matter of opinion, and this asserts it rather than
-    assuming it: measured over 36 (dtype, group_size, shape) combinations on the
-    gfx1103 iGPU, the kernel's s_channel sits within **1.126e-07** of an exactly
-    accumulated rotation -- 89x inside rtol=1e-5 -- while against eager's own
-    rotation it differs by up to **1.050e-04** on up to **3.13%** of elements. Those
-    three numbers are the envelope below; the exact-rotation figure is the reason the
-    envelope exists at all, since it is what makes eager the side carrying the error.
+    assuming it: across dtype, group_size and shape combinations the kernel's
+    s_channel sits far inside rtol=1e-5 of an exactly accumulated rotation, while
+    against eager's own rotation it differs by up to the bound below. The
+    exact-rotation result is the reason the bound exists at all, since it is what
+    makes eager the side carrying the error.
 
     Both bounds are asserted rather than one replacing the other. The envelope alone
     would tolerate a kernel that had quietly got worse by the same order, so
@@ -1896,15 +1894,13 @@ def _assert_requant_close_up_to_eager_convrot(out, ref, w, group_size, dtype):
     against an exactly rotated reference under the original rtol=1e-5. That is what
     keeps this from being a loosened bound in disguise: the strict contract is
     enforced in the same test, against the reference that is actually correct.
-
-    Reproduce with benchmark_attn/w6a8_eager_envelope.py.
     """
     delta = (out[2].float() - ref[2].float()).abs()
     differing = int((delta > 0).sum())
     if differing:
         rel = (delta / ref[2].float().abs().clamp(min=1e-30)).max().item()
-        # The measured envelope, with a little room for the shapes not swept. Rounded
-        # up so the assertion reads as "this is the known bound" rather than as a
+        # The known bound, with a little room for shapes not covered. Rounded up
+        # so the assertion reads as "this is the known bound" rather than as a
         # tolerance fitted to the worst case observed.
         assert rel <= _EAGER_CONVROT_MAX_REL, (
             f"group_size={group_size} {dtype}: s_channel differs from eager's by "

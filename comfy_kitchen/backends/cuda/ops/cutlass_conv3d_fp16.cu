@@ -26,6 +26,7 @@ struct Conv3dDims {
 #ifdef COMFY_HAVE_CUTLASS
 
 #include "cutlass/cutlass.h"
+#include "cutlass_gemm_common.cuh"
 #include "cutlass/functional.h"
 #include "cutlass/conv/kernel/default_conv3d_fprop_with_broadcast.h"
 #include "cutlass/conv/device/implicit_gemm_convolution.h"
@@ -45,15 +46,15 @@ using EpilogueOpT = cutlass::epilogue::thread::LinearCombinationResidualBlock<
 // Acc = half_t is the fp16-accumulate kernel; Acc = float serves reductions
 // deeper than kMaxFp16Depth, where one fp16 accumulator per output costs
 // ~6 dB on the encoder's round trip.
-template <int TBM, int TBN, int WM, int WN, int Stages, typename Acc>
+template <int TBM, int TBN, int WM, int WN, int Stages, typename Acc, typename Arch = cutlass::arch::Sm80>
 struct Conv3dFp16 {
     static constexpr int kM = TBM, kN = TBN;
     using EpilogueOp = EpilogueOpT<Acc>;
     using Kernel = typename cutlass::conv::kernel::DefaultConv3dFpropWithBroadcast<
         half_t, Layout, half_t, Layout, half_t, Layout, Acc,
-        cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
+        cutlass::arch::OpClassTensorOp, Arch,
         cutlass::gemm::GemmShape<TBM, TBN, 32>, cutlass::gemm::GemmShape<WM, WN, 32>,
-        cutlass::gemm::GemmShape<16, 8, 16>, EpilogueOp,
+        cutlass::gemm::GemmShape<16, 8, Arch::kMinComputeCapability == 75 ? 8 : 16>, EpilogueOp,
         cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, Stages,
         cutlass::arch::OpMultiplyAdd, cutlass::conv::IteratorAlgorithm::kOptimized>::Kernel;
     using Op = cutlass::conv::device::ImplicitGemmConvolution<Kernel>;
@@ -140,6 +141,8 @@ extern "C" bool launch_cutlass_fp16_conv3d(
     const Conv3dStrides st{xs_w, xs_h, xs_d, xs_n, os_w, os_h, os_d, os_n};
     if (d.C % 8 != 0 || d.K % 8 != 0 || config >= kConvConfigCount) return false;
     const int64_t m = static_cast<int64_t>(d.N) * d.Z * d.P * d.Q;
+    const bool turing = comfy_cutlass::device_is_turing();
+    if (config < 0 && turing) config = static_cast<int64_t>(d.C) * d.T * d.R * d.S > kMaxFp16Depth ? 2 : 0;
     if (config < 0) config = select_conv_config(m, d.K, static_cast<int64_t>(d.C) * d.T * d.R * d.S);
     if (config < 0) return false;
     const auto xp = static_cast<const half_t*>(x);
@@ -147,6 +150,12 @@ extern "C" bool launch_cutlass_fp16_conv3d(
     const auto bp = static_cast<const half_t*>(bias);
     const auto rp = static_cast<const half_t*>(resid);
     const auto op = static_cast<half_t*>(out);
+    if (turing) {
+        using Narrow = Conv3dFp16<64, 64, 32, 32, 2, half_t, cutlass::arch::Sm75>;
+        using Deep = Conv3dFp16<64, 64, 32, 32, 2, float, cutlass::arch::Sm75>;
+        return config == 2 ? Deep::run(xp, wp, bp, rp, resid_full, op, d, st, stream)
+                           : Narrow::run(xp, wp, bp, rp, resid_full, op, d, st, stream);
+    }
     switch (config) {
         case 0: return Conv0::run(xp, wp, bp, rp, resid_full, op, d, st, stream);
         case 1: return Conv1::run(xp, wp, bp, rp, resid_full, op, d, st, stream);

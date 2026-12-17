@@ -57,6 +57,23 @@ assert status["unavailable_reason"] == "PyTorch ROCm/HIP runtime not available"
     )
 
 
+def test_rocm_runtime_does_not_register_cuda_backend(monkeypatch):
+    """ROCm reports its arch through the CUDA capability, so a registered CUDA backend passes SM gates."""
+    from comfy_kitchen.backends import cuda as cuda_backend
+    from comfy_kitchen.registry import BackendRegistry
+
+    fresh = BackendRegistry()
+    monkeypatch.setattr(cuda_backend, "registry", fresh)
+    monkeypatch.setattr(cuda_backend, "_EXT_AVAILABLE", True)
+    monkeypatch.setattr(torch.version, "hip", "7.0", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    cuda_backend._register()
+
+    assert "cuda" not in fresh._backends
+    assert fresh._unavailable["cuda"] == "PyTorch ROCm/HIP build"
+
+
 def test_scaled_mm_does_not_probe_hip_on_non_rocm_runtime(monkeypatch):
     """Keep the HIP routing check off NVIDIA's latency-sensitive FP8 path."""
     if getattr(torch.version, "hip", None):
@@ -219,8 +236,9 @@ def test_hip_drops_gemms_without_matrix_cores():
                "dequantize_int8_simple_dtype",
                "dequantize_int8_convrot_weight_dtype"):
         assert op in without
-    # int8_linear and fp16_linear have VALU (v_dot4_i32_i8 / v_dot2_f32_f16)
-    # paths behind __GFX10__, so RDNA2 keeps them.
+    # int8_linear and fp16_linear stay registered: int8_linear has a VALU
+    # v_dot4_i32_i8 path behind __GFX10__, while fp16_linear declines every
+    # shape on RDNA2 and torch serves it.
     for op in ("int8_linear", "fp16_linear"):
         assert op in without
     # w4a8_int8_linear's GEMM is launch_int8_gemm_kernel, not one of the WMMA
@@ -240,8 +258,8 @@ def test_hip_drops_gemms_without_matrix_cores():
     # int8_linear_tiled_weight is the exception: its tiled-B kernels are gfx12
     # only, so RDNA2 has nothing to reach.
     # ...and nothing may be added to the set without a GEMM that traps on RDNA2.
-    # The only gfx10 fallbacks in the kernel tree are in gemm_int8.hip and
-    # gemm_fp16.hip; if one of these names gains a path there, remove it here.
+    # scaled_mm_nvfp4 is the one entry _VALU_GEMM_OPS re-admits on gfx103x; any
+    # other remaining name that gains a gfx10 VALU path must move out of here.
     # Kept in the `literal == actual` order that ruff's SIM300 asks for. The
     # inline form reads worse and reports no better, and a per-line noqa for it
     # would be silenced by a future refactor anyway, so the suggestion is taken
@@ -257,14 +275,16 @@ def test_hip_drops_gemms_without_matrix_cores():
     assert "quantize_w4a8_int8_weight" in without
 
 
-def test_hip_nvfp4_gemm_is_withheld_from_rDNA2_but_the_codec_is_not():
-    """The NVFP4 split: two codecs that work anywhere, one GEMM that needs WMMA.
+def test_hip_nvfp4_gemm_is_withheld_without_a_gemm_path_but_the_codec_is_not():
+    """The NVFP4 split: two codecs that work anywhere, one GEMM that needs a GEMM path.
 
     ops/nvfp4.hip compiles in every device pass -- the translation unit has to build
     wherever the backend is built, and gfx11 and gfx12 both supply an MmaF16 -- so
     nothing about the file itself stops an RDNA2 device from launching the tile. What
-    stops it is this gate, and the consequence of getting it wrong is a fault rather
-    than a wrong number: mma.h's no-matrix-core MmaF16::mma is __builtin_trap().
+    stops it is this gate when has_valu_gemm is false, and the consequence of getting
+    it wrong is a fault rather than a wrong number: mma.h's no-matrix-core MmaF16::mma
+    is __builtin_trap(). The gfx103x VALU GEMM is readmitted separately through
+    has_valu_gemm and _VALU_GEMM_OPS.
 
     So the gate has to draw the line exactly here. Withholding all three would make
     the packed representation unusable on RDNA2, which is the one part where having it
@@ -318,9 +338,8 @@ def test_quantized_mm_gate_asks_the_wmma_gemms_first(
     native_scaled_mm_usable decides the question by running a 1x1 torch._scaled_mm,
     which is the entry point that routes to hipBLASLt. On a matrix-core part the
     fork's kernel already answers the gate, so the probe is both redundant and a
-    fall-through the kernel suite forbids:
-    test_no_hipblaslt_on_the_quantized_paths failed on gfx1103 while the 1x1 result
-    it produced was discarded a line later.
+    fall-through the kernel suite forbids: test_no_hipblaslt_on_the_quantized_paths
+    failed while the 1x1 result it produced was discarded a line later.
 
     The capture rows cover the other half: the probe cannot allocate during a
     capture, so the gate has to answer from what it already knows. It answered
@@ -334,8 +353,8 @@ def test_quantized_mm_gate_asks_the_wmma_gemms_first(
 
     probed = []
 
-    def probe(device_type):
-        probed.append(device_type)
+    def probe(device):
+        probed.append(device)
         return probe_answers
 
     monkeypatch.setattr(hip_backend, "has_wmma", lambda: wmma)
@@ -344,8 +363,9 @@ def test_quantized_mm_gate_asks_the_wmma_gemms_first(
         torch.cuda, "is_current_stream_capturing", lambda: capturing
     )
 
-    assert tensor_base.quantized_mm_has_fast_path("cuda") is expected
-    assert probed == ([] if wmma or capturing else ["cuda"])
+    assert tensor_base.quantized_mm_has_fast_path(torch.device("cuda")) is expected
+    resolved = torch.device("cuda", torch.cuda.current_device())
+    assert probed == ([] if wmma or capturing else [resolved])
 
 
 def _setup_namespace() -> dict:
@@ -370,6 +390,7 @@ def test_setup_keeps_cuda_build_cuda_only_by_default():
     namespace = _setup_namespace()
     cuda_extension = object()
 
+    namespace["get_torch_gpu_runtime"] = lambda: "cuda"
     namespace["setup_cuda_extension"] = lambda: cuda_extension
     namespace["setup_hip_extension"] = lambda: pytest.fail(
         "an incidental ROCm compiler must not add HIP to a CUDA source build"
@@ -384,6 +405,7 @@ def test_setup_builds_both_backends_only_when_hip_is_requested():
     hip_extension = object()
 
     namespace["BUILD_HIP"] = True
+    namespace["get_torch_gpu_runtime"] = lambda: "cuda"
     namespace["setup_cuda_extension"] = lambda: cuda_extension
     namespace["setup_hip_extension"] = lambda: hip_extension
 

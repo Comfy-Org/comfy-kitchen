@@ -15,13 +15,13 @@
 //          nvfp4_scale_offset below.
 //
 // Decoding a nibble is a table read rather than arithmetic, and that is a
-// performance decision, not a stylistic one. Measured on gfx1103 this
-// tree targets: ~21 VALU instructions per byte of weight are available at the
-// measured 72 GB/s streaming rate (24 SIMDs at ~2.0 GHz), and a weight byte is
-// two elements. Assembling the float from the code's bits -- sign shift, exponent
-// shift-or, a select for the subnormal case -- is ~11 instructions per element,
-// which exceeds the whole budget before any multiply happens. A 16-entry table in
-// LDS is one load per element and leaves the arithmetic for the dot product.
+// performance decision, not a stylistic one. On a bandwidth-bound decode there
+// are only a few VALU instructions available per weight byte, and a weight byte
+// is two elements. Assembling the float from the code's bits -- sign shift,
+// exponent shift-or, a select for the subnormal case -- is ~11 instructions per
+// element, which exceeds the whole budget before any multiply happens. A 16-entry
+// table in LDS is one load per element and leaves the arithmetic for the dot
+// product.
 //
 // The conversion itself is bit assembly, because e2m1 is a float format: 1-2-1,
 // bias 1, so exponent field 0 is subnormal (m * 2^-1) and fields 1..3 are 2^0..2^2
@@ -157,7 +157,7 @@ __forceinline__ __device__ int nvfp4_scale_offset(int row, int col, int col_leng
 //
 // The table is 1 KB, filled from the format the same way the narrow one was, so it
 // cannot disagree with the definition. 256 entries is 2 per thread at 128 threads
-// and 1 at 256; a 64 KB LDS per WGP absorbs it without moving a block.
+// and 1 at 256, and the 1 KB table fits the LDS budget without moving a block.
 constexpr int kE2m1ByteLutSize = 256;
 
 // Fill the byte-indexed table. THREADS threads cooperate; the caller barriers.
@@ -227,8 +227,8 @@ __forceinline__ __device__ void e2m1x16_to_half_scaled(const uint4 packed,
             // Shift and mask, not v_bfe. The inline-asm spelling of a bit-field
             // extract does emit the v_bfe, but the offset constraint does not
             // reach the assembler as an immediate: LLVM materializes the shift
-            // amounts in scalar registers instead, and the inner loop measured 532
-            // instructions against 432 for this. Byte 0 already folds to a single
+            // amounts in scalar registers instead, and the inner loop is
+            // substantially longer for it. Byte 0 already folds to a single
             // and, so the pair is one instruction for one of every four bytes and
             // two for the rest, and that is the cheaper spelling.
             const uint32_t byte = (words[w] >> (8 * b)) & 0xFFu;
@@ -251,16 +251,14 @@ __forceinline__ __device__ void e2m1x16_to_half_scaled(const uint4 packed,
 // end: v_dot4_i32_i8 accumulates the products exactly, and a 16-element block sums
 // to at most 16 * 144 = 2304, nowhere near the int32 the accumulator holds.
 //
-// The alternative on this part is widening to fp16 and using v_dot2_f32_f16, which
-// folds the e4m3 block scale into the staged operand instead of applying it to the
+// The alternative is widening to fp16 and using v_dot2_f32_f16, which folds the
+// e4m3 block scale into the staged operand instead of applying it to the
 // accumulator (see e2m1x16_to_half_scaled above). That is the better *shape* -- no
 // per-block rescale -- and it is what gfx11 does, because WMMA has no integer
-// counterpart to trade against. It loses here on the instruction count, and that is
-// not close: gfx10 retires v_dot2_f32_f16 at a quarter of v_dot4_i32_i8's rate and
-// does two MACs per instruction against four, so one MAC through the fp16 form
-// costs 8x the dot instructions of one through the integer form. That is the same
-// ratio the measured int8 and fp16 VALU tiles show end to end (5.97 against 1.96
-// TOPS on this RDNA2 part, gemm_gfx10.h).
+// counterpart to trade against. It loses on gfx10 on the instruction count, and not
+// by a little: v_dot2_f32_f16 moves two MACs per instruction against four for
+// v_dot4_i32_i8 and issues slower, so one MAC through the fp16 form costs far more
+// dot instructions than one through the integer form.
 //
 // The scale is what the integer form gives up, and it gives it up exactly once per
 // 16-element block: the 4-element products v_dot4_i32_i8 forms never straddle a
@@ -326,8 +324,7 @@ __forceinline__ __device__ void e2m1x16_to_i8x8(const uint4 packed, const uint16
 // for nothing.
 //
 // Three instructions per accumulator per block -- cvt, mul, fma -- against four
-// v_dot4 for the same 16 MACs, which is where the 1.75x instruction count over a
-// plain int8 GEMM comes from. There is no cheaper spelling: the sum has to leave
+// v_dot4 for the same 16 MACs. There is no cheaper spelling: the sum has to leave
 // int32 before either scale can touch it, and there are two different scales.
 constexpr float kNvfp4Double = 0.25f;
 

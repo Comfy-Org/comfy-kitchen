@@ -81,13 +81,10 @@ static void launch_int8(const int8_t* A, const int8_t* B, OutT* C, int M, int N,
     if (comfy_is_gfx10()) {
         // RDNA2: no matrix cores, use VALU v_dot4_i32_i8.
         //
-        // One block per tile, never a persistent walk. The persistent variant
-        // this replaces was 1.14x-1.80x slower on every shape measured on the
-        // gfx1035 (256^3 .. 4096x4096x8192), because a fixed grid of
+        // One block per tile, never a persistent walk: a fixed grid of
         // min(tiles, wgps * blocks_per_cu) gives the hardware's own block
-        // scheduler no tiles to overlap: consecutive tiles run back to back on
-        // one CU with a barrier between them. Letting the scheduler stream the
-        // grid is both simpler and faster. See the standalone benchmark notes B5.
+        // scheduler no tiles to overlap, so consecutive tiles run back to back on
+        // one CU with a barrier between them.
         // Shared with gemm_int8_valu_kernel so the grid cannot drift from the
         // tile the kernel assumes. See kInt8BM in gemm_gfx10.h.
         constexpr int BM = kInt8BM;
@@ -155,10 +152,6 @@ extern "C" void launch_int8_gemm_kernel(
 // INT4 on VALU, the int4 counterpart of the above. a and b are signed int4
 // packed two per byte (low nibble = even k), so a row is K / 2 bytes wide and a
 // 16-byte LDS read covers 32 k-values -- hence K must be a multiple of 32.
-//
-// The launcher lives here rather than in gemm_gfx10.h because that header is
-// included by ops/gemm_fp16.hip as well, and a plain extern "C" definition would
-// be emitted into both objects and collide at link time.
 extern "C" void launch_int4_gemm_kernel(
     const void* a, const void* b, void* c,
     const void* scale_a, const void* scale_b, int scale_b_stride,
@@ -408,13 +401,13 @@ __global__ __launch_bounds__(256) void gemv_int8_b_tiled_kernel(
 // gfx12 large-M kernel: one 32-wave block per WGP, 256x256x64 block tile, 32x64
 // wave tiles. Same tiled-A input and bf16 NoBias epilogue as the dual-M kernel.
 //
-// Why it is faster than the dual-M kernel on gfx12 (R9700 sweep, H3 qkv shape):
+// Why it is faster than the dual-M kernel on gfx12:
 // a wave's four B fragments serve two A fragments (0.75 LDS fragment loads per
 // WMMA instead of 1), the whole WGP shares one 256x256 output tile so each K
 // byte is staged once per 256 rows, and the tile stores are issued against an
-// explicit s_wait_loadcnt so the next K-block's global loads really stay in
-// flight behind the LDS store of the current one (the compiler otherwise drains
-// loadcnt at the store). 1590 ops/CU/clk vs 1433 (peak 2048), bit-exact.
+// explicit s_wait_loadcnt so the next K-block's global loads stay in flight
+// behind the LDS store of the current one (the compiler otherwise drains
+// loadcnt at the store). Output is bit-exact.
 //
 // Pipeline. K-block t computes from LDS buffer t & 1 in four 16-byte k-steps of
 // 8 WMMAs each; the fragments of step kk + 3 are loaded at step kk, so the ones
@@ -436,12 +429,10 @@ __global__ __launch_bounds__(256) void gemv_int8_b_tiled_kernel(
 template <int V>
 using IC = std::integral_constant<int, V>;
 
-// R9700, ROCm 10.1 M/N/K sweep against the dual-M kernel: ahead by 7-10% on the
-// model rows (M 1024-41713, N >= 5376), the gain growing with M and N and
-// shrinking with K. One block of 32 waves fills a WGP, so a grid under a few
-// rounds of the device pays its tail in full: grids of 40-80 blocks lost 2-6%
-// and 16 blocks 18%, while 160+ blocks never lost. Below 1024 rows the single-M
-// kernel's 128-row tiles waste less of the last tile.
+// The thresholds are tuned for gfx12 against the dual-M kernel. One block of
+// 32 waves fills a WGP, so a grid under a few rounds of the device pays its tail
+// in full. Below 1024 rows the single-M kernel's 128-row tiles waste less of
+// the last tile.
 constexpr int kBigTiledMinM = 1024;
 constexpr int kBigTiledMinRounds = 5;
 
@@ -609,6 +600,10 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
             if (t + 1 < nk) kblock(t + 1, IC<1>{}, livec);
         }
     };
+    // The live/dead split below lets the compiler copy ra and rb into new registers,
+    // which would read them before the K-block 1 loads land. Drain those first.
+    asm volatile("s_wait_loadcnt 0x0" ::"v"(ra.x), "v"(ra.y), "v"(ra.z), "v"(ra.w),
+                 "v"(rb.x), "v"(rb.y), "v"(rb.z), "v"(rb.w) : "memory");
     if (live) kloop(std::true_type{}); else kloop(std::false_type{});
     // The stale tail refills are still in flight and the compiler believes their
     // registers are free: drain them while they are pinned as asm inputs.
@@ -741,8 +736,8 @@ static void launch_int8_tiled_a(
         }
     }
     if constexpr (std::is_same_v<OutT, __bf16>) {
-        // ROCm 10.1 gfx12 sweep: sharing B wins the model-sized rows; retain
-        // single-M below this one cut to avoid underfilled dual-M blocks.
+        // Sharing B wins the model-sized rows on gfx12; keep single-M below this
+        // cut to avoid underfilled dual-M blocks.
         if (use_nonduplicated_wmma_schedule() && M >= 1024) {
             dim3 grid((N + BN - 1) / BN, (M + 2 * BM - 1) / (2 * BM));
             gemm_int8_dual_m_tiled_kernel<<<grid, 512, 0, stream>>>(

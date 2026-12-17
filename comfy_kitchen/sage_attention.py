@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass
 
 import torch
@@ -59,12 +58,23 @@ def _pad_to_cta_k(length: int, cta_k: int = CTA_K) -> int:
 
 
 def _select_cta_k(
+    q: torch.Tensor,
     k: torch.Tensor,
     *,
     has_mask: bool,
 ) -> int:
     kv_length, kernel_head_dim = k.shape[-2:]
     if not has_mask and kernel_head_dim >= 128 and kv_length > 1024:
+        if kernel_head_dim == 256 and 4096 <= kv_length <= 32768:
+            # A short query with few heads leaves most SM80 multiprocessors idle.
+            # Pack K in the 64-key scale groups consumed by the split kernel.
+            batch_heads = q.shape[0] * q.shape[1]
+            rows = q.shape[2]
+            splits = (kv_length + 1023) // 1024
+            if (64 <= rows <= 256 and batch_heads <= 16
+                    and batch_heads * rows * splits * (256 * 2 + 4) <= 32 * 1024**2
+                    and torch.cuda.get_device_capability(k.device) == (8, 0)):
+                return CTA_K
         # A 128-key tile at D=256 needs 96 KiB for Q, K and V.
         if kernel_head_dim == 256 and _cuda_backend._max_dynamic_shared_memory_per_block(k) < 96 * 1024:
             return CTA_K
@@ -112,11 +122,12 @@ def _prepare_attn_mask(
     if _hip_backend is not None and attn_mask.stride(2) != 0 and attn_mask.shape[2] > 1:
         compact_mask = attn_mask[:mask_batch, :mask_heads]
         packed = _hip_backend._sage_dense_mask_buffer(attn_mask)
-        _hip_backend._C.sage_prepare_dense_mask(
-            _hip_backend._dl(compact_mask),
-            _hip_backend._dl(packed),
-            torch.cuda.current_stream(attn_mask.device).cuda_stream,
-        )
+        with _hip_backend._device_pin(attn_mask.device):
+            _hip_backend._C.sage_prepare_dense_mask(
+                _hip_backend._dl(compact_mask),
+                _hip_backend._dl(packed),
+                torch.cuda.current_stream(attn_mask.device).cuda_stream,
+            )
         return packed
     compact_mask = attn_mask[:mask_batch, :mask_heads, :1, :]
     # HIP retains its 64-key schedule and has its own prepared-mask layout.
@@ -131,11 +142,19 @@ def _prepare_attn_mask(
         dtype=torch.float32,
         device=attn_mask.device,
     )
-    backend._C.sage_prepare_key_mask(
-        wrap(compact_mask),
-        wrap(packed),
-        torch.cuda.current_stream(attn_mask.device).cuda_stream,
-    )
+    if _hip_backend is not None:
+        with _hip_backend._device_pin(attn_mask.device):
+            _hip_backend._C.sage_prepare_key_mask(
+                wrap(compact_mask),
+                wrap(packed),
+                torch.cuda.current_stream(attn_mask.device).cuda_stream,
+            )
+    else:
+        backend._C.sage_prepare_key_mask(
+            wrap(compact_mask),
+            wrap(packed),
+            torch.cuda.current_stream(attn_mask.device).cuda_stream,
+        )
     return packed
 
 
@@ -152,7 +171,7 @@ def is_available(device: torch.device | None = None) -> bool:
         # loaded. Ask the HIP backend instead.
         #
         # RDNA2 (gfx103x) has no matrix cores, so the WMMA path declines it.
-        # The ported RDNA2 kernel covers gfx1035 instead; it is gated on the
+        # The ported RDNA2 kernel covers it instead; it is gated on the
         # architecture in hip.rdna2_is_available, so this cannot leak onto
         # a gfx11xx/gfx12xx device.
         if _hip_backend.rdna2_is_available(device):
@@ -234,8 +253,8 @@ def _int8_attention_cuda(
 
     if _hip_backend is not None and _hip_backend.rdna2_is_available(q.device):
         # RDNA2 (gfx103x) has no matrix cores, so the WMMA sage attention below
-        # neither builds nor runs for it. gfx1035 instead takes the ported
-        # SageAttention RDNA2 kernel (INT8 Q·K^T + FP16 P·V on VALU), which is
+        # neither builds nor runs for it. RDNA2 instead takes the ported
+        # SageAttention kernel (INT8 Q·K^T + FP16 P·V on VALU), which is
         # instantiated for head_dim 64 and 128. It reads the same prepared-mask
         # layouts as the WMMA kernels (see hip._RDNA2_MASK_*), so a mask is
         # handled here rather than declined.
@@ -290,6 +309,11 @@ def _int8_attention_cuda(
 
     if not math.isfinite(attention_scale):
         raise ValueError(f"scale must be finite, got {attention_scale}")
+    if attention_scale < 0 and attn_mask is None and _hip_backend is None:
+        # The unmasked CUDA softmax finds a maximum before scaling the logits.
+        # Negate Q so the equivalent scale on the quantized scores is positive.
+        q = -q
+        attention_scale = -attention_scale
 
     attn_mask = _prepare_attn_mask(
         attn_mask,
@@ -311,10 +335,39 @@ def _int8_attention_cuda(
     batch, q_heads, q_length, _ = q.shape
     _, kv_heads, kv_length, _ = k.shape
     cta_k = _select_cta_k(
-        k,
+        q, k,
         has_mask=attn_mask is not None and attn_mask.ndim == 4,
     )
     padded_k_length = _pad_to_cta_k(kv_length, cta_k)
+    # GTX dense and decode epilogues can widen the rounded result on store.
+    expanded = (q.dtype == torch.float32 and getattr(_cuda_backend._C, "sage_sdpa_fp32_output", False)
+                and _cuda_backend._cuda_device_is_nvidia_16_series(q.get_device()))
+    output_dtype = torch.bfloat16 if q.dtype == torch.float32 and not expanded else q.dtype
+    output = torch.empty(
+        batch, q_heads, q_length, kernel_head_dim, dtype=output_dtype, device=q.device
+    )
+
+    if hasattr(_cuda_backend._C, "sage_sdpa_workspace"):
+        # All three INT8 arrays end on head-width boundaries. The remaining
+        # four arrays store 32-bit scales and anchor indices.
+        key_tiles = padded_k_length // cta_k
+        query_scales = batch * q_heads * ((q_length + 127) // 128) * (64 if kernel_head_dim == 256 else 32)
+        key_scales = batch * kv_heads * key_tiles * 4
+        channels = batch * kv_heads * kernel_head_dim
+        nbytes = (q.numel() + k.numel() + channels * padded_k_length
+                  + 4 * (query_scales + key_scales + channels + batch * kv_heads))
+        if expanded:
+            nbytes += 2 * q.numel()  # fallback staging for other masks, strides or memory pressure
+        scratch = torch.empty(nbytes, device=q.device, dtype=torch.uint8)
+        wrap = _cuda_backend._wrap_for_dlpack
+        _cuda_backend._C.sage_sdpa_workspace(
+            wrap(q), wrap(k), wrap(v), wrap(output), wrap(scratch), attention_scale,
+            DTYPE_TO_CODE[q.dtype], DTYPE_TO_CODE[output_dtype], torch.cuda.current_stream(q.device).cuda_stream,
+            wrap(attn_mask) if attn_mask is not None else None, cta_k,
+        )
+        output = output[..., :original_head_dim]
+        return output.float() if q.dtype == torch.float32 else output
+
     q_int8 = torch.empty(q.shape, dtype=torch.int8, device=q.device)
     k_int8 = torch.empty(k.shape, dtype=torch.int8, device=k.device)
     q_scales_per_block = 64 if kernel_head_dim == 256 else 32
@@ -339,11 +392,6 @@ def _int8_attention_cuda(
         device=q.device,
     )
     v_scale = torch.empty(batch * kv_heads * kernel_head_dim, dtype=torch.float32, device=q.device)
-
-    output_dtype = torch.bfloat16 if q.dtype == torch.float32 else q.dtype
-    output = torch.empty(
-        batch, q_heads, q_length, kernel_head_dim, dtype=output_dtype, device=q.device
-    )
 
     anchor_indices = torch.empty(
         batch, kv_heads, dtype=torch.int32, device=q.device
@@ -416,6 +464,11 @@ def prequantize_int8_attention(
     attention_scale = original_head_dim**-0.5 if scale is None else float(scale)
     if not math.isfinite(attention_scale):
         raise ValueError(f"scale must be finite, got {attention_scale}")
+    if attention_scale < 0 and attn_mask is None and _hip_backend is None:
+        # The unmasked CUDA softmax finds a maximum before scaling the logits.
+        # Negate Q so the equivalent scale on the quantized scores is positive.
+        q = -q
+        attention_scale = -attention_scale
 
     if _hip_backend is not None and _hip_backend.rdna2_is_available(q.device):
         if kernel_head_dim == 256:
@@ -440,7 +493,7 @@ def prequantize_int8_attention(
         # buffers is the one that has to come back to attend over them. Taking the
         # CUDA-side constant here would only agree with the HIP choice by accident.
         hip_cta_k = _hip_backend._sage_cta_k(
-            kernel_head_dim, k.shape[2], attn_mask is not None, q.device
+            kernel_head_dim, k.shape[2], attn_mask is not None
         )
         packed = _hip_backend.sage_int8_quantize(q, k, v, cta_k=hip_cta_k)
         return PrequantizedInt8Attention(
@@ -460,7 +513,7 @@ def prequantize_int8_attention(
     batch, q_heads, q_length, _ = q.shape
     _, kv_heads, kv_length, _ = k.shape
     cta_k = _select_cta_k(
-        k,
+        q, k,
         has_mask=attn_mask is not None and attn_mask.ndim == 4,
     )
     padded_k_length = _pad_to_cta_k(kv_length, cta_k)
@@ -714,18 +767,3 @@ def int8_attention(
         attn_mask,
         scale,
     )
-
-
-# Multi-GPU: same device pin as backends/hip, for the launches this module makes
-# itself (mask preparation, the sage path).
-if (os.getenv("COMFY_KITCHEN_XDEV_PIN", "1") != "0"
-        and _hip_backend is not None
-        and hasattr(_hip_backend, "_xdev_pinned")):
-    try:
-        if _hip_backend._device_pin_can_matter():
-            for _n in ("_int8_attention_cuda", "prequantize_int8_attention",
-                       "int8_attention_from_prequantized", "_prepare_attn_mask"):
-                if _n in globals() and not getattr(globals()[_n], "_xdev_pinned", False):
-                    globals()[_n] = _hip_backend._xdev_pinned(globals()[_n])
-    except Exception:
-        pass

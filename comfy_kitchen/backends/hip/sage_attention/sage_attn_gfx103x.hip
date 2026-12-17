@@ -220,7 +220,7 @@ void launch_attn_cf(const AttnLaunchCtx& c, int64_t head_dim, bool inq, bool out
     } while (0)
 
     if (head_dim == 64) {
-        // D64 keeps the wide key tile: 16 halves the V tile and measured slower.
+        // D64 keeps the wide key tile: 16 halves the V tile and is slower.
         CK_GFX103X_LAUNCH(64, 32);
         return;
     }
@@ -412,14 +412,16 @@ __global__ void quant_qk_int8_hnd_kernel(
 
 }
 
-// Quantize Q and K. The block shape is picked from the head dim: the two wider
-// pairs were reachable only through the SAGEATTN_QUANT_BLK sweep knob, which this
-// tree has dropped (it read the environment on every launch, and the fork removed
-// the equivalent COMFY_KITCHEN_WMMA_TILE scaffolding for the same reason), so D64
-// uses 128/64 and D128 falls back to the minimum block.
+// Quantize Q and K. The block shape is picked from the head dim: D64 uses 128/64
+// and D128 falls back to the minimum block.
 namespace sageattn_gfx103x {
 
 void gfx103x_launch_quant_qk(const QuantArgs& a, hipStream_t stream) {
+    // A zero-length batch or query produces a zero-dimension grid, which HIP
+    // reports as an invalid launch configuration rather than as an empty result.
+    if (a.batch == 0 || a.q_len == 0) {
+        return;
+    }
     constexpr int BLK_Q64 = 128;
     constexpr int BLK_K64 = 64;
     int blk_q, blk_k;
@@ -473,6 +475,11 @@ void gfx103x_launch_quant_qk(const QuantArgs& a, hipStream_t stream) {
 }
 
 void gfx103x_launch_attn(const AttnArgs& in, hipStream_t stream) {
+    // A zero-length batch or query produces a zero-dimension grid, which HIP
+    // reports as an invalid launch configuration rather than as an empty result.
+    if (in.batch == 0 || in.qo_len == 0) {
+        return;
+    }
     // In-kernel Q quantization is only instantiated for short KV. Past that the
     // launcher would quietly fall back to the packed-Q kernel, which then reads a
     // null `q` for every valid query row, so refuse the combination instead: the

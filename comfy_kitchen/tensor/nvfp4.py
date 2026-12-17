@@ -43,7 +43,7 @@ class TensorCoreNVFP4Layout(QuantizedLayout):
         the handlers use there; on CUDA the upstream check still decides.
         """
         if getattr(torch.version, "hip", None) is not None:
-            return nvfp4_mm_has_fast_path("cuda")
+            return nvfp4_mm_has_fast_path(torch.device("cuda"))
         return super().supports_fast_matmul()
 
     @dataclass(frozen=True)
@@ -226,7 +226,7 @@ def _handle_nvfp4_mm(qt, args, kwargs):
     # GEMV/tile on gfx103x. Decline here rather than let the try/except below
     # catch it: under torch.compile the custom op is traced into the graph, so the
     # exception would escape instead (see nvfp4_mm_has_fast_path).
-    if not nvfp4_mm_has_fast_path(a._qdata.device.type):
+    if not nvfp4_mm_has_fast_path(a._qdata.device):
         logger.debug("NVFP4 mm: no fused scaled GEMM here, falling back to dequantize")
         return torch.mm(*dequantize_args(args))
 
@@ -279,7 +279,7 @@ def _handle_nvfp4_addmm(qt, args, kwargs):
         # The isinstance check above has to come first: it is what makes _qdata safe
         # to read. F.linear with a bias decomposes to this handler, so without the
         # gate the common linear call would bypass the one in _handle_nvfp4_linear.
-        and nvfp4_mm_has_fast_path(a._qdata.device.type)
+        and nvfp4_mm_has_fast_path(a._qdata.device)
         and not isinstance(bias, QuantizedTensor)
         and a.ndim == b.ndim == 2
         and not a._params.transposed and b._params.transposed
@@ -310,7 +310,6 @@ def _handle_nvfp4_addmm(qt, args, kwargs):
     return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
 
 
-
 @register_layout_op(torch.ops.aten.linear.default, TensorCoreNVFP4Layout)
 def _handle_nvfp4_linear(qt, args, kwargs):
     """NVFP4 linear: output = input @ weight.T + bias
@@ -334,7 +333,7 @@ def _handle_nvfp4_linear(qt, args, kwargs):
     # See _handle_nvfp4_mm: PyTorch's own NVFP4 GEMM is NVIDIA-only, so the gate has
     # to accept this fork's HIP kernel, and it still has to be a Python decision
     # dynamo can trace rather than a caught exception.
-    if not nvfp4_mm_has_fast_path(input_tensor._qdata.device.type):
+    if not nvfp4_mm_has_fast_path(input_tensor._qdata.device):
         logger.debug("NVFP4 linear: no fused scaled GEMM here, falling back to dequantize")
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
 

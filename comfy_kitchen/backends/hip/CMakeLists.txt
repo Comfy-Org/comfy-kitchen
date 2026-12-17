@@ -70,8 +70,8 @@ endfunction()
 _ck_make_arch_condition(COMFY_HIP_GFX11_CONDITION ${COMFY_HIP_WMMA_GFX11_ARCHS})
 _ck_make_arch_condition(COMFY_HIP_GFX12_CONDITION ${COMFY_HIP_WMMA_GFX12_ARCHS})
 # The small iGPU tuning is a gfx1103-only subset of wmma_gfx11, so it
-# gets its own manifest-generated device-pass macro rather than a hardcoded
-# defined(__gfx1103__) scattered in the sources.
+# gets its own manifest-generated device-pass macro rather than hardcoded
+# target checks scattered in the sources.
 _ck_make_arch_condition(COMFY_HIP_GFX1103_CONDITION gfx1103)
 set(_CK_HIP_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${_CK_HIP_GENERATED_INCLUDE_DIR}")
@@ -158,6 +158,7 @@ find_package(hip REQUIRED CONFIG)
 set(HIP_SOURCES
     ops/per_tensor_fp8.hip
     ops/dequantize_nvfp4.hip
+    ops/dequantize_mxfp8.hip
     ops/stochastic_round_fp8.hip
     ops/quantize_int8.hip
     ops/rms_gated_residual.hip
@@ -226,6 +227,10 @@ set_source_files_properties(ops/gemm_int8.hip PROPERTIES
 set_source_files_properties(ops/dequantize_nvfp4.hip PROPERTIES
     COMPILE_OPTIONS "-fno-fast-math;-fgpu-flush-denormals-to-zero")
 
+# Eager keeps signed zero and fp32 subnormal products; match it bit for bit.
+set_source_files_properties(ops/dequantize_mxfp8.hip PROPERTIES
+    COMPILE_OPTIONS "-fno-fast-math")
+
 set(CPP_SOURCES
     dlpack_bindings.cpp
     dlpack_bindings_gfx103x.cpp
@@ -259,15 +264,13 @@ target_link_libraries(comfy_kitchen_hip_kernels PRIVATE hip::host)
 
 # The RDNA2 attention kernel gets its own object library because it is built with a
 # different flag set, not because it needs a different module. The kernels target
-# above adds -mno-wavefrontsize64 and compiles as gnu++20; this kernel was tuned and
-# measured under neither, and per-source options cannot remove a target's options --
-# the first attempt at this merge left both in and every masked int8-attention test
-# failed while the unmasked ones passed. The flag list below is the one the kernel
-# shipped with, reproduced exactly.
+# above adds -mno-wavefrontsize64 and compiles as gnu++20; this kernel requires
+# neither, and per-source options cannot remove a target's options. The flag list
+# below is the one the kernel shipped with, reproduced exactly.
 #
 # Its objects still land in _C through target_sources below, like the WMMA kernels',
-# so a gfx1035 build produces one extension and nothing here can affect what a
-# gfx1103 or gfx1201 build emits.
+# so an RDNA2 build produces one extension and nothing here can affect what another
+# architecture's build emits.
 add_library(comfy_kitchen_hip_kernels_gfx103x OBJECT
     sage_attention/sage_attn_gfx103x.hip
 )

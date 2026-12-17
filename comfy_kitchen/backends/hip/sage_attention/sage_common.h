@@ -54,13 +54,12 @@ constexpr float kMaskedScore = -50000.0f;
 //     contributes nothing to the PV product nor to tile_sum;
 //   * tile validity is then a single compare of the reduced maximum against it.
 //
-// Measured on gfx1103 over a sweep of scores from 1e-3 to 1e30: fmaf(score, 1,
-// kDroppedBias) is exactly kDroppedBias for every score below 1e23 (the sweep's only
-// exceptions were the 1e30 values injected on purpose), and the hardware exp2 returns
-// exactly 0.0f. Real scores are bounded by K * 127 * 127 * sm_scale, about 1e7 at
-// K=4096, so the margin is over fifteen orders of magnitude. 1e30 is also far enough
-// below FLT_MAX (3.4e38) that the fma cannot overflow to -inf, which
-// -ffinite-math-only would then be free to mishandle.
+// fmaf(score, 1, kDroppedBias) is exactly kDroppedBias for every score below
+// 1e23, and the hardware exp2 returns exactly 0.0f. Real
+// scores are bounded by K * 127 * 127 * sm_scale, about 1e7 at K=4096, so the
+// margin is over fifteen orders of magnitude. 1e30 is also far enough below
+// FLT_MAX (3.4e38) that the fma cannot overflow to -inf, which -ffinite-math-only
+// would then be free to mishandle.
 constexpr float kDroppedBias = -1.0e30f;
 
 // Half of the above: the test that asks "did this tile keep anything". A real score is
@@ -132,10 +131,10 @@ __forceinline__ __device__ void store4_i8(int8_t* p, int8_t a, int8_t b, int8_t 
 // selectors are the identity pick inside each half, which reduces it to a plain
 // half swap; verified lane by lane against __shfl_xor.
 //
-// gfx11 only. The attention kernel needs 228 of these there against gfx12's 52,
+// gfx11 only. The attention kernel needs far more of these there than on gfx12,
 // because gfx11 also assembles the P fragment through this exchange on every key
-// tile. On gfx12 the substitution measured as a wash, so that path keeps the
-// portable form rather than carry an unmeasurable change.
+// tile. On gfx12 the substitution is a wash, so that path keeps the portable
+// form rather than carry an unmeasurable change.
 //
 // Callers must be wave-uniform. __shfl_xor carries an exec-mask guard and this
 // does not, so a partner lane that is inactive reads back this lane's own value
@@ -271,9 +270,9 @@ __forceinline__ __device__ void convrot(float* v) {
 // attempt to fold the rint away -- reasoning that v_cvt_u32_f32 already rounds to
 // nearest even, clamps negatives to zero, saturates above UINT_MAX and maps NaN to
 // zero, so the float-domain rint and both clamps would be the same answers
-// recomputed -- measured faster and failed tests/test_int8_attention.py's
-// nonpositive-scale tolerance at NRMSE 0.0317 against a 0.03 bound. It turned out
-// to buy nothing at all, for the reason below.
+// recomputed -- is faster but fails tests/test_int8_attention.py's
+// nonpositive-scale tolerance. It turned out to buy nothing at all, for the
+// reason below.
 //
 // Half of that reasoning is right and half is wrong, and the ISA settles which:
 //   * the two clamps **are** free. The generated loop carries no v_med3_f32 for

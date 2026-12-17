@@ -36,7 +36,7 @@ static void launch_w4a4(const uint8_t* A, const uint8_t* B, OutT* C, int M, int 
                         EpiRowwise epi, hipStream_t stream) {
     const int kbytes = K / 2;
     if (M >= 512 && N >= 128 && K > N) {
-        // The deep-K branch now takes BKB=128 instead of 64, and that is the whole
+        // The deep-K branch takes BKB=128 instead of 64, and that is the whole
         // point. gfx11's MmaInt4 has **kStepBytes = 8** (gfx12's is 16), so BKB=64
         // gives 8 steps per iteration and K=8192 walks 512 K-iterations, each
         // staging only 8 bytes per row. BKB=128 doubles that to 16 steps and
@@ -47,31 +47,13 @@ static void launch_w4a4(const uint8_t* A, const uint8_t* B, OutT* C, int M, int 
         // LDS against 256x128's 24 KB, which is already over a third of this
         // part's 64 KB, so 256x128 runs few blocks per CU.
         //
-        // Measured on the gfx1103 iGPU, interleaved in one process against the old
-        // 256x128, output bit-identical in every case (6-10 samples per point):
-        //
-        //   M=8192  N=2048  K=2048    0.985x  <- shallow: BKB=128's coarser tail
-        //   M=8192  N=2048  K=4096    1.317x     wins, so the old tile stays
-        //   M=8192  N=2048  K=8192    1.349x
-        //   M=8192  N=2048  K=12288   1.087x
-        //   M=8192  K=8192  N=1024    1.340x
-        //   M=8192  K=8192  N=8192    1.230x
-        //   M=2048  K=8192  N=2048    1.342x
-        //   M=16384 K=8192  N=2048    1.369x
-        //
-        // The wider sweep this came from pinned the control arm, added a
-        // positive control at kbytes < 2048 where both arms run the same tile
-        // (1.000x / 1.003x), and covered the two points the int8 heuristic's own
-        // failed retune missed -- K=5120 at 1.116x and M=18432 at 1.343x.
-        // 20 of 20 shapes bit-identical, no shape slower.
-        //
-        // So the switch is on kbytes, and the threshold sits between K=2048 (one
+        // The switch is on kbytes, and the threshold sits between K=2048 (one
         // BKB=128 tile is most of the row) and K=4096 (eight tiles); 2048 is the
-        // midpoint of that gap and the measured crossing is there.
+        // midpoint of that gap and the crossover is there. Output is
+        // bit-identical either way.
         //
-        // **Gated to gfx1103, like the int8 arm beside it in gemm_wmma.h.** Every
-        // number above comes from one gfx1103 part, so every other architecture keeps
-        // upstream's 256x128x64 unchanged.
+        // **Gated to the small iGPU, like the int8 arm beside it in gemm_wmma.h,**
+        // so every other architecture keeps upstream's 256x128x64 unchanged.
         if (comfy_small_igpu() && kbytes >= 2048) {
             constexpr int BM = 64, BN = 64, BKB = 128;
             dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
@@ -124,12 +106,12 @@ extern "C" void launch_convrot_w4a4_gemm_kernel(
 
     // RDNA2 has no matrix cores, so MmaInt4 is a trap there. But it has
     // v_dot8_i32_i4, which is the same product sum: eight signed 4x4-bit products
-    // per instruction against WMMA's sixteen-then-thirty-two-per-MMA, and the
-    // operands are already in the layout it wants (signed int4, two per byte,
-    // low nibble = even k). Branch on the launching device, the way
-    // launch_int8_gemm_kernel branches on comfy_is_gfx10(), so a box holding both
-    // an RDNA2 iGPU and a matrix-core dGPU sends each call to the tile that part
-    // has rather than deciding once for the process.
+    // per lane per instruction, and the operands are already in the layout it
+    // wants (signed int4, two per byte, low nibble = even k). Branch on the
+    // launching device, the way launch_int8_gemm_kernel branches on
+    // comfy_is_gfx10(), so a box holding both an RDNA2 iGPU and a matrix-core dGPU
+    // sends each call to the tile that part has rather than deciding once for the
+    // process.
     if (comfy_is_gfx10()) {
         // The VALU tile takes the same EpiRowwise the WMMA path above builds, so
         // the operands and the epilogue are identical; only the product sum moves.

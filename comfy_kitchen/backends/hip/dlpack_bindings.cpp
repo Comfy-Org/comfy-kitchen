@@ -66,6 +66,10 @@ void launch_quantize_per_tensor_fp8_kernel(const void*, const void*, void*, int6
 void launch_dequantize_per_tensor_fp8_kernel(const void*, const void*, void*, int64_t, int, int,
                                              hipStream_t);
 void launch_stochastic_round_fp8_kernel(void*, const void*, int64_t, int, int, int, hipStream_t);
+void launch_dequantize_nvfp4_kernel(const void*, const void*, const void*, void*, int64_t, int64_t,
+                                    int, bool, hipStream_t);
+void launch_dequantize_mxfp8_kernel(const void*, const void*, void*, int64_t, int64_t, int,
+                                    hipStream_t);
 
 void launch_scaled_mm_fp8_kernel(const void*, const void*, void*, const void*, const void*,
                                  const void*, int, int, int, int, int, hipStream_t);
@@ -444,6 +448,52 @@ void dequantize_nvfp4(nb::ndarray<> input, nb::ndarray<> global_scale, nb::ndarr
     launch_dequantize_nvfp4_kernel(input.data(), global_scale.data(), block_scales.data(),
                                    output.data(), rows, cols, output_dtype_code, hi_first,
                                    reinterpret_cast<hipStream_t>(stream_ptr));
+    check_hip_launch();
+}
+
+void dequantize_mxfp8(nb::ndarray<> input, nb::ndarray<> block_scales, nb::ndarray<> output,
+                      int output_dtype_code, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "dequantize_mxfp8";
+    require_code(output_dtype_code, 0, 2, kFn, "output dtype");
+    if (map_dtype_to_code(output.dtype()) != output_dtype_code) {
+        throw std::runtime_error(std::string(kFn) + ": output dtype does not match its code");
+    }
+    // The e4m3 values and the e8m0 block scales both cross as uint8.
+    require_dtype(input, 3, 3, kFn, "input");
+    require_dtype(block_scales, 3, 3, kFn, "block_scales");
+    for (const auto* operand : {&input, &block_scales, &output}) {
+        if (operand->device_type() != nb::device::rocm::value ||
+            operand->device_id() != input.device_id()) {
+            throw std::runtime_error("dequantize_mxfp8: all operands must be on the same ROCm device");
+        }
+    }
+    if (input.ndim() != 2 || output.ndim() != 2) {
+        throw std::runtime_error(std::string(kFn) + ": input and output must be 2-D");
+    }
+    const int64_t rows = static_cast<int64_t>(input.shape(0));
+    const int64_t cols = static_cast<int64_t>(input.shape(1));
+    if (static_cast<int64_t>(output.shape(0)) != rows ||
+        static_cast<int64_t>(output.shape(1)) != cols) {
+        throw std::runtime_error(std::string(kFn) + ": output shape does not match input");
+    }
+    if (cols % 32 != 0) {
+        throw std::runtime_error(std::string(kFn) + ": columns must be divisible by 32");
+    }
+    // The kernel indexes the 128x4-tiled swizzled scale layout with no bounds of its own.
+    const int64_t scale_len = (rows + 127) / 128 * 128 * (((cols / 32) + 3) / 4 * 4);
+    require_len(block_scales, scale_len, kFn, "block_scales");
+    if (rows && cols) {
+        require_packed_contiguous(input, kFn, "input");
+        require_packed_contiguous(block_scales, kFn, "block_scales");
+        require_packed_contiguous(output, kFn, "output");
+        // The kernel stores eight output values at a time through an aligned vector.
+        if (reinterpret_cast<uintptr_t>(output.data()) % (8 * output.itemsize()) != 0) {
+            throw std::runtime_error("dequantize_mxfp8: output must be aligned to eight elements");
+        }
+    }
+
+    launch_dequantize_mxfp8_kernel(input.data(), block_scales.data(), output.data(), rows, cols,
+                                   output_dtype_code, reinterpret_cast<hipStream_t>(stream_ptr));
     check_hip_launch();
 }
 
@@ -933,6 +983,21 @@ void quantize_int8_rowwise(nb::ndarray<> x, nb::ndarray<> q, nb::ndarray<> scale
     const int64_t q_rows = tiled_output ? (static_cast<int64_t>(M) + 127) / 128 * 128 : M;
     require_len(q, q_rows * K, kFn, "q");
     require_scale_len(scales, static_cast<size_t>(M), kFn, "scales");
+    require_packed_contiguous(x, kFn, "x");
+    require_packed_contiguous(q, kFn, "q");
+    require_packed_contiguous(scales, kFn, "scales");
+    // The vector path reads 16-byte rows and stores 4- or 8-byte chunks; the
+    // scalar path has no alignment requirement beyond the element type.
+    if (K % ((map_dtype_to_code(x.dtype()) == 0) ? 4 : 8) == 0) {
+        if (reinterpret_cast<uintptr_t>(x.data()) % 16 != 0) {
+            throw std::runtime_error(std::string(kFn) + ": x must be 16-byte aligned");
+        }
+        const uintptr_t q_align = (map_dtype_to_code(x.dtype()) == 0) ? 4 : 8;
+        if (reinterpret_cast<uintptr_t>(q.data()) % q_align != 0) {
+            throw std::runtime_error(std::string(kFn) + ": q must be " +
+                                     std::to_string(q_align) + "-byte aligned");
+        }
+    }
 
     launch_quantize_int8_rowwise_kernel(x.data(), map_dtype_to_code(x.dtype()), q.data(),
                                         scales.data(), M, K, tiled_output,
@@ -1603,6 +1668,20 @@ void ndhwc_to_nchw(nb::ndarray<> src, nb::ndarray<> dst, uintptr_t stream_ptr) {
     const int64_t w = src.shape(4);
     if (c % 8 != 0) {
         throw std::runtime_error(std::string(kFn) + ": the channel count must be a multiple of 8");
+    }
+    if (b > 0 && c > 0 && t > 0 && h > 0 && w > 0) {
+        const int order[5] = {1, 4, 3, 2, 0};
+        int64_t expected = 1;
+        for (int axis : order) {
+            if (src.shape(axis) != 1 && src.stride(axis) != expected) {
+                throw std::runtime_error(std::string(kFn) + ": src must be channels_last_3d");
+            }
+            expected *= src.shape(axis);
+        }
+        require_packed_contiguous(dst, kFn, "dst");
+        if (reinterpret_cast<uintptr_t>(src.data()) % 16 != 0) {
+            throw std::runtime_error(std::string(kFn) + ": src must be 16-byte aligned");
+        }
     }
     launch_ndhwc_to_nchw_transpose(src.data(), dst.data(), b * t, h * w, static_cast<int>(c), t,
                                    code, reinterpret_cast<hipStream_t>(stream_ptr));
@@ -2299,7 +2378,7 @@ static void sage_attend(const nb::ndarray<>& q_int8, const nb::ndarray<>& k_int8
     int64_t o_stride_h;
     int64_t o_stride_n;
     if (igpu) {
-        // The kernels index o by explicit stride, so on the gfx1103 iGPU it may also
+        // The kernels index o by explicit stride, so on the small iGPU it may also
         // be an NHD-packed buffer viewed as [B, H_q, Lq, D]: only those strides make
         // ComfyUI's out.transpose(1, 2).reshape(...) a view instead of a copy.
         if (o.ndim() != 4 || static_cast<int>(o.shape(0)) != batch ||
@@ -2335,9 +2414,9 @@ static void sage_attend(const nb::ndarray<>& q_int8, const nb::ndarray<>& k_int8
                    mask_stride_h, mask_stride_q, mask_stride_k, mask_dtype_code, fn);
 
     const int padded_k = sage_padded_k(kv_len, cta_k);
-    // int8 V is the only PV this backend has. The 16-bit-V variant that used to live
-    // here measured 1.48x slower over the 18 attention shapes the benchmark covers
-    // and no public API could reach it, so a non-int8 V is refused rather than misread.
+    // int8 V is the only PV this backend has. The slower 16-bit-V variant that used
+    // to live here had no public API reaching it, so a non-int8 V is refused rather
+    // than misread.
     const int v_dtype_code = map_dtype_to_code(v_int8.dtype());
     if (v_dtype_code != 4) {
         throw std::runtime_error(std::string(fn) +
@@ -2441,8 +2520,8 @@ void sage_sdpa(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> 
         // ones the direct launches depend on: it reinterprets q/k as fp16/bf16 from
         // input_dtype_code, reads 16 adjacent elements and K rows via uint4 (last
         // dim must be contiguous), the transpose writes fp16 over the full V width
-        // (buffer must be the 2x-wide gfx1103 layout), and o is written with 16-byte
-        // stores.
+        // (buffer must be the 2x-wide small-iGPU layout), and o is written with
+        // 16-byte stores.
         // Exact match against input_dtype_code, not "either 16-bit float". The
         // direct launches reinterpret q and k from input_dtype_code, and fp16 and
         // bf16 are both two bytes: a tensor of the wrong one has the right length,
@@ -2475,27 +2554,37 @@ void sage_sdpa(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> 
             throw std::runtime_error(std::string(kFn) +
                                      ": the last dimension of q, k, v and o must be contiguous");
         }
-        // The Q fragment is staged from global memory with two 16-byte loads, so
-        // every address it derives must land on a 16-byte boundary: q's base
-        // pointer and all three leading strides must be multiples of 8 16-bit
-        // elements. k is read from LDS here, so it has no such requirement.
-        {
-            const int64_t q_strides[] = {q.stride(0), q.stride(1), q.stride(2)};
-            for (int64_t s : q_strides) {
-                if (s % 8 != 0) {
-                    throw std::runtime_error(std::string(kFn) +
-                                             ": q's leading strides must be multiples of 8 "
-                                              "elements for the 16-byte Q fragment loads");
+        // Q, K and O are read or written in global memory with 16-byte
+        // accesses, so each base pointer must be 16-byte aligned and every
+        // non-singleton leading stride must be a multiple of 8 16-bit elements.
+        const auto check_direct_operand = [&](const nb::ndarray<>& t,
+                                              const int64_t extents[3], const char* name) {
+            if (reinterpret_cast<uintptr_t>(t.data()) % 16 != 0) {
+                throw std::runtime_error(std::string(kFn) + ": " + name +
+                                         " must be 16-byte aligned");
+            }
+            for (int axis = 0; axis < 3; ++axis) {
+                const int64_t stride = t.stride(axis);
+                if (extents[axis] >= 2 && (stride < 0 || stride % 8 != 0)) {
+                    throw std::runtime_error(
+                        std::string(kFn) + ": " + name +
+                        " must have non-negative leading strides that are multiples of 8 elements");
                 }
             }
-            if (reinterpret_cast<uintptr_t>(q.data()) % 16 != 0) {
-                throw std::runtime_error(std::string(kFn) +
-                                         ": q must be 16-byte aligned for the 16-byte Q fragment "
-                                          "loads");
-            }
-        }
+        };
+        const int64_t q_extents[3] = {batch, q_heads, qo_len};
+        const int64_t k_extents[3] = {batch, kv_heads, kv_len};
+        const int64_t o_extents[3] = {batch, q_heads, qo_len};
+        check_direct_operand(q, q_extents, "q");
+        check_direct_operand(k, k_extents, "k");
+        check_direct_operand(o, o_extents, "o");
         require_len(v_int8, static_cast<int64_t>(batch) * kv_heads * head_dim * padded_k * 2,
                     kFn, "v_int8");
+        require_dtype(v_int8, 4, 4, kFn, "v_int8");
+        require_packed_contiguous(v_int8, kFn, "v_int8");
+        if (reinterpret_cast<uintptr_t>(v_int8.data()) % 16 != 0) {
+            throw std::runtime_error(std::string(kFn) + ": v_int8 must be 16-byte aligned");
+        }
         launch_sage_transpose_v(v.data(), v_int8.data(), batch, kv_heads, kv_len, head_dim,
                                 padded_k, v.stride(0), v.stride(1), v.stride(2), input_dtype_code,
                                 stream);
@@ -4007,6 +4096,7 @@ NB_MODULE(_C, m) {
     m.def("quantize_per_tensor_fp8", &quantize_per_tensor_fp8);
     m.def("dequantize_per_tensor_fp8", &dequantize_per_tensor_fp8);
     m.def("dequantize_nvfp4", &dequantize_nvfp4);
+    m.def("dequantize_mxfp8", &dequantize_mxfp8);
     m.def("stochastic_round_fp8", &stochastic_round_fp8);
     m.def("scaled_mm_fp8", &scaled_mm_fp8);
     m.def("int8_gemm", &int8_gemm);

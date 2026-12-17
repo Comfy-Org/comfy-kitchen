@@ -40,15 +40,23 @@ def _capture_active() -> bool:
     return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
 
 
-_native_scaled_mm_probe: dict[str, bool] = {}
+_native_scaled_mm_probe: dict[torch.device, bool] = {}
 
 
-def native_scaled_mm_usable(device_type: str) -> bool:
+def _resolve_device(device: torch.device | str) -> torch.device:
+    """Resolve an index-less CUDA device to the current device."""
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
+def native_scaled_mm_usable(device: torch.device | str) -> bool:
     """Whether ``torch._scaled_mm`` actually runs on this device's backend.
 
     ``get_cuda_capability`` cannot answer this. On ROCm it reports a gfx-shaped
-    number -- gfx1103 answers (11, 0) -- so every layout's ``MIN_SM_VERSION``
-    check passes on an AMD part, while PyTorch implements ``_scaled_mm`` only
+    number, so every layout's ``MIN_SM_VERSION`` check passes on an AMD part,
+    while PyTorch implements ``_scaled_mm`` only
     for SM89/SM90 and above and for ROCm MI300 or above.
 
     A layout whose only fast path is that op used to cope by catching the
@@ -66,7 +74,7 @@ def native_scaled_mm_usable(device_type: str) -> bool:
     through :func:`quantized_mm_has_fast_path`, which is what turns the answer
     into "yes" on an AMD part.
 
-    Probed once per device type rather than read off the capability number,
+    Probed once per device rather than read off the capability number,
     because what matters is the shape PyTorch actually accepts, which no version
     query reports. The operands are FP8 at a 16-aligned shape, because that is
     the only thing ``_scaled_mm`` takes: a bf16 probe raises on the dtype check,
@@ -87,25 +95,27 @@ def native_scaled_mm_usable(device_type: str) -> bool:
     one -- is returned as it is, so priming is all it takes to keep the fast path
     inside a capture.
     """
-    cached = _native_scaled_mm_probe.get(device_type)
+    device = _resolve_device(device)
+    cached = _native_scaled_mm_probe.get(device)
     if cached is not None:
         return cached
     if _capture_active():
         return False
-    if device_type != "cuda" or not torch.cuda.is_available():
-        _native_scaled_mm_probe[device_type] = False
+    if device.type != "cuda" or not torch.cuda.is_available():
+        _native_scaled_mm_probe[device] = False
         return False
     try:
-        a = torch.zeros((16, 16), device=device_type).to(torch.float8_e4m3fn)
-        b = torch.zeros((16, 16), device=device_type).to(torch.float8_e4m3fn)
-        scale = torch.ones((), device=device_type, dtype=torch.float32)
-        torch._scaled_mm(
-            a, b.t(), scale_a=scale, scale_b=scale, bias=None, out_dtype=torch.bfloat16
-        )
+        with torch.cuda.device(device):
+            a = torch.zeros((16, 16), device=device).to(torch.float8_e4m3fn)
+            b = torch.zeros((16, 16), device=device).to(torch.float8_e4m3fn)
+            scale = torch.ones((), device=device, dtype=torch.float32)
+            torch._scaled_mm(
+                a, b.t(), scale_a=scale, scale_b=scale, bias=None, out_dtype=torch.bfloat16
+            )
     except Exception:
-        _native_scaled_mm_probe[device_type] = False
+        _native_scaled_mm_probe[device] = False
         return False
-    _native_scaled_mm_probe[device_type] = True
+    _native_scaled_mm_probe[device] = True
     return True
 
 
@@ -175,7 +185,7 @@ class BaseLayoutParams:
                 object.__setattr__(self, field.name, src_val)
 
 
-def quantized_mm_has_fast_path(device_type: str) -> bool:
+def quantized_mm_has_fast_path(device: torch.device | str) -> bool:
     """Whether a quantized matmul has anything faster than dequantize-and-matmul.
 
     Two things can serve one: PyTorch's own scaled/IMMA GEMM, and this fork's HIP
@@ -198,9 +208,8 @@ def quantized_mm_has_fast_path(device_type: str) -> bool:
     only answer. That also keeps ``torch._scaled_mm`` off this path on every part
     the WMMA kernels cover. The probe is a 1x1 capability check, not a matmul, but
     it is still the entry point that reaches hipBLASLt, and
-    ``test_no_hipblaslt_on_the_quantized_paths`` fails on it (gfx1103 did, until
-    the two were swapped) while never being able to see that the 1x1 result was
-    discarded right after.
+    ``test_no_hipblaslt_on_the_quantized_paths`` fails on it while never being
+    able to see that the 1x1 result was discarded right after.
 
     Which also makes this the answer during CUDA graph capture, where the probe
     cannot run at all. That matters: capture reaches this on a part with no
@@ -210,7 +219,8 @@ def quantized_mm_has_fast_path(device_type: str) -> bool:
     On every other backend the answer is "yes", preserving upstream's behaviour:
     the handler attempts its own path and falls back on failure.
     """
-    if device_type == "cuda" and getattr(torch.version, "hip", None) is not None:
+    device = _resolve_device(device)
+    if device.type == "cuda" and getattr(torch.version, "hip", None) is not None:
         from ..backends.hip import has_wmma
 
         if has_wmma():
@@ -220,13 +230,13 @@ def quantized_mm_has_fast_path(device_type: str) -> bool:
             # probe cannot run inside a capture either; dequantize-and-matmul is
             # the branch eager would have taken. See native_scaled_mm_usable.
             return False
-        return native_scaled_mm_usable(device_type)
+        return native_scaled_mm_usable(device)
     # Elsewhere upstream's behaviour is preserved: the handler attempts its own
     # path and falls back on failure.
     return True
 
 
-def nvfp4_mm_has_fast_path(device_type: str) -> bool:
+def nvfp4_mm_has_fast_path(device: torch.device | str) -> bool:
     """Whether an NVFP4 matmul can stay fused on this device.
 
     The HIP backend's NVFP4 GEMM is a WMMA tile on the matrix-core parts and a
@@ -250,14 +260,15 @@ def nvfp4_mm_has_fast_path(device_type: str) -> bool:
     one -- and under ``torch.compile`` the resulting exception escapes the graph
     instead of being caught, which is the whole hazard this gate exists to avoid.
     """
-    if device_type != "cuda" or not torch.cuda.is_available():
+    device = _resolve_device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
         return False
     if getattr(torch.version, "hip", None) is not None:
         from ..backends.hip import has_valu_gemm, has_wmma
 
         if has_wmma() or has_valu_gemm():
             return True
-    return quantized_mm_has_fast_path(device_type)
+    return quantized_mm_has_fast_path(device)
 
 
 class QuantizedLayout(ABC):

@@ -24,10 +24,10 @@
 //   - a WMMA K-step is 16 elements, i.e. exactly one NVFP4 block, so no block's
 //     scale ever spans two MMAs and there are no partial sums to reassemble.
 //
-// The decode is the budget, and nvfp4_utils.h explains why it is a table read
-// rather than bit assembly: at the measured 72 GB/s this device affords ~21 VALU
-// instructions per weight byte and there are two elements per byte, while an
-// arithmetic decode costs ~11 per element.
+// The decode is the budget: a bandwidth-bound decode affords only a few VALU
+// instructions per weight byte, and there are two elements per byte, while an
+// arithmetic decode costs ~11 per element. nvfp4_utils.h explains why it uses a
+// table read instead.
 //
 // What is architecture-dependent here, and where it is gated:
 //
@@ -35,19 +35,16 @@
 //   work. They compile and run anywhere, and they are what makes the packed
 //   representation usable when there is no fused GEMM.
 //
-//   The GEMM needs WMMA. mma.h supplies it per architecture, including a
-//   __builtin_trap() stub where there is no matrix core, so on RDNA2 the kernel
-//   is compiled -- the translation unit must build in every device pass -- but
-//   must never be launched, and __init__.py's _WMMA_ONLY_OPS is what keeps
-//   scaled_mm_nvfp4 from being advertised there. quantize_nvfp4 and
-//   dequantize_nvfp4 stay advertised on purpose.
+//   The GEMM needs matrix cores. mma.h supplies them per architecture, including
+//   a __builtin_trap() stub where there is no matrix core, so the WMMA kernels
+//   compile everywhere and must never be launched on RDNA2. __init__.py's
+//   _WMMA_ONLY_OPS is what keeps the WMMA-only ops from being advertised there.
+//   quantize_nvfp4 and dequantize_nvfp4 stay advertised on purpose.
 //
-//   The tile family and the WGP-count arm of the dispatch are gated to gfx11.
-//   Both are read off the machine's shape -- 4 SIMDs a WGP, 512 VGPRs a SIMD,
-//   64 KB of LDS a WGP, and a few WGPs on the part it was swept on -- so they are
-//   measurements of one architecture, and another one is better served by a
-//   conservative tile than by a schedule that was never run there. See
-//   CK_NVFP4_DISPATCH_OUT.
+//   The tile family and the WGP-count arm of the dispatch are gated to gfx11,
+//   whose WGP resource shape they are tuned for. Another architecture is better
+//   served by a conservative tile than by a schedule tuned for a different one.
+//   See CK_NVFP4_DISPATCH_OUT.
 //
 //   gfx103x has no WMMA either, but unlike gfx11 it is not left without a GEMM:
 //   nvfp4_gfx10.h supplies one, VALU-tiled, and CK_NVFP4_DISPATCH_GFX10 is the arm
@@ -80,16 +77,15 @@ namespace comfy::hip_backend {
 constexpr int kThreadsQuant = 256;
 
 // The quotient has to be the IEEE one, and this file is compiled with
-// -ffast-math. Measured on gfx1103 at these flags, `a / b`, __fdiv_rn and
-// __ddiv_rn all return one ULP BELOW the correctly-rounded result -- -ffast-math's
-// -freciprocal-math rewrites them through a single fp32 reciprocal, and the
-// intrinsics are lowered through the same path.
+// -ffast-math. Under these flags, `a / b`, __fdiv_rn and __ddiv_rn all return one
+// ULP BELOW the correctly-rounded result -- -ffast-math's -freciprocal-math
+// rewrites them through a single fp32 reciprocal, and the intrinsics are lowered
+// through the same path.
 //
 // That is not cosmetic here. The quantizer is built so a block's own maximum maps
-// to exactly 6.0, so |x| * 6 / absmax is a dyadic rational that lands EXACTLY on a
-// rounding midpoint (1.75, 3.5, ...) a fair fraction of the time -- 1698 of
-// 1310720 nibbles on a (512, 5120) tensor, every one of them a value the fast form
-// read as one ULP below the midpoint and rounded the wrong way.
+// to exactly 6.0, so |x| * 6 / absmax is a dyadic rational that can land EXACTLY on
+// a rounding midpoint (1.75, 3.5, ...); any value the fast form reads one ULP below
+// the midpoint rounds the wrong way.
 //
 // This is the refined-reciprocal sequence the correctly-rounded division is built
 // from: one correctly-rounded reciprocal, then one Newton correction, with the
@@ -301,13 +297,11 @@ struct Nvfp4Stager {
     static constexpr int kStrideHalves = BKB + kNvfp4LdsPadHalves;
     static_assert(BKB % 32 == 0, "BKB must be a whole number of 32-element chunks");
 
-    // The chunk is staged WIDENED: load() reads and decodes, store() writes. Deferring
-    // the decode to store() instead -- so the global read has a full MMA phase
-    // before its first use -- was measured and is a loss, 600 against 552 ms on
-    // the decode weighted total. It does shrink the staging set to one uint4 plus a
-    // dword of scale, and the kernel does come out at 121 VGPRs instead of 143, but
-    // that buys nothing: LDS already caps the block count at three per WGP, so
-    // registers had no slack to trade and the only effect was to move the decode
+    // The chunk is staged WIDENED: load() reads and decodes, store() writes.
+    // Deferring the decode to store() -- so the global read has a full MMA phase
+    // before its first use -- is slower. It shrinks the staging set and lowers the
+    // VGPR count, but that buys nothing: the LDS footprint already caps occupancy,
+    // so registers had no slack to trade and the only effect was to move the decode
     // behind the barrier. Keep the decode where the load puts it.
     uint4 regs[kPerThread][4];
 
@@ -322,19 +316,19 @@ struct Nvfp4Stager {
     //   M/N out of range: clamp the row to the last real one and read it anyway,
     //     letting the `r >= M` guard at writeback drop the accumulator. It is
     //     correct -- no lane of one row feeds another, so the value cannot reach the
-    //     output -- and it does cut about seventeen instructions a chunk. But at M=16
+    //     output -- and it cuts about seventeen instructions a chunk. But at M=16
     //     with BM=64 it makes three of every four A chunks issue a read they used to
     //     skip, fetching addresses already in cache, and that costs more than the
-    //     branch: 583 against 570 ms on the decode weighted total.
+    //     branch.
     //
     //   The e4m3 scale is likewise not tabled. 256 entries of the fp16 already
     //     doubled, replacing two fp8_to_float conversions per chunk with two LDS
-    //     reads, is 570 against 552 ms. It trades about 57 ALU and scalar issue
-    //     slots for four LDS reads and comes out slower, which puts a number on what
-    //     an LDS instruction costs here: roughly fourteen ALU slots. That is why the
-    //     byte-indexed data table is already at its floor -- one read per byte, the
-    //     minimum a 4-bit-indexed table admits -- and why trimming ALU further is
-    //     not where the remaining time is.
+    //     reads, trades ~57 ALU and scalar issue slots for four LDS reads and comes
+    //     out slower, which puts a number on what an LDS instruction costs here:
+    //     roughly fourteen ALU slots. That is why the byte-indexed data table is
+    //     already at its floor -- one read per byte, the minimum a 4-bit-indexed
+    //     table admits -- and why trimming ALU further is not where the remaining
+    //     time is.
     __forceinline__ __device__ void load(const uint8_t* __restrict__ src,
                                          const uint8_t* __restrict__ scales, int row0,
                                          int rows_total, int kbyte0, int kbytes,
@@ -396,18 +390,15 @@ constexpr int kNvfp4GroupM = 4;
 template <typename OutT, int BM, int BN, int BKB, int WARPS_M, int WARPS_N, int TM, int TN,
           int PIPE = 2>
 // PIPE is the K-step register pipeline depth; see the comment where the fragments
-// are declared for why it is a parameter and not a constant.
-// VGPRs per SIMD, so 4 waves costs 128 VGPRs a lane and 5 costs 102. The natural
-// allocation for these tiles is 142 -- which is 3 waves, because 512/142 rounds
-// down -- so the third wave is the last one the shape gets for free and the
-// fourth has to be asked for.
+// are declared for why it is a parameter and not a constant. The kernel runs with
+// 512 VGPRs per SIMD, so 4 waves costs 128 VGPRs a lane and 5 costs 102. The
+// natural allocation for these tiles is 142 -- which is 3 waves, because 512/142
+// rounds down -- so the third wave is what the shape gets for free and the fourth
+// has to be asked for.
 //
-// __launch_bounds__'s second argument is meant to be that lever (min blocks per
-// SM: 4 for a 128-thread tile, 2 for a 256-thread one), but it is ignored on this
-// target: with it the allocation stayed at 142. So PIPE is the lever instead, and
-// whether it pays is measured rather than argued -- a disassembly of the compiled
-// kernel reports the VGPR count and any spill, and a same-process sweep reports
-// the time.
+// __launch_bounds__'s second argument is meant to be that lever, but it is ignored
+// on this target. So PIPE is the lever instead; whether it pays shows up in the
+// compiled kernel's VGPR count and spills.
 __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void nvfp4_gemm_kernel(
     const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, OutT* __restrict__ C,
     const uint8_t* __restrict__ sa, const uint8_t* __restrict__ sb, int M, int N, int K,
@@ -491,8 +482,7 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void nvfp4_gemm_kernel(
         // 3 waves and 128 costs 4. At depth 2 the fragments alone are
         // 2*(TM+TN) fragments -- 32 VGPRs at TM=TN=2 -- so dropping to depth 1 is
         // what a tile would try to reach the fourth wave. Which way it lands is
-        // measured, not argued: the compiled kernel's VGPR count and spills come
-        // out of its disassembly, and a same-process sweep gives the time.
+        // decided from the compiled kernel's VGPR count and spills.
         typename MmaF16::Frag af[PIPE][TM];
         typename MmaF16::Frag bf[PIPE][TN];
 
@@ -516,16 +506,8 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void nvfp4_gemm_kernel(
         // nowhere to put them, so each step loads its own immediately before its
         // MMAs and gives up the overlap.
         //
-        // `cur` is indexed by step for BOTH depths. Pinning it to 0 -- which is
-        // what `PIPE == 2 ? (kk & 1) : 0` did -- is only correct if every step
-        // reloads, and at depth 1 the reload was gated behind `PIPE == 2`, so the
-        // buffer kept the kbyte=0 fragment the pre-loop load had put there and all
-        // kSteps MMAs ran the same 16-element dot product. Measured at
-        // M=8/N=32/K=128: relative error 2.28, against 0.0025 for depth 2.
-        //
-        // This matters beyond the knob itself: the tile table in this file reports
-        // 64x64x64 PIPE=1 as a 1.02x loser, and that number was timing the wrong
-        // answer. The PIPE=1 rows were re-measured after the fix.
+        // `cur` is indexed by step for BOTH depths: pinning it to 0 is only
+        // correct if every step reloads, and at depth 1 the reload is skipped.
         const int cur = kk & (PIPE - 1);
         if (PIPE == 2) {
             if (kk + 1 < kSteps) {
@@ -595,21 +577,18 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void nvfp4_gemm_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Integer WMMA: measured, and it does not work for NVFP4
+// Integer WMMA: why it does not work for NVFP4
 // ---------------------------------------------------------------------------
 
-// There is no int8 kernel here, and that is a result rather than an omission. It
-// was built, made exact, and measured; the numbers and the argument are kept
-// because the argument is the useful part.
+// There is no int8 kernel here, and that is a design result rather than an
+// omission. The argument is the useful part.
 //
-// **The MMA, the decode, the fragment layout and the K loop were all exact.** With
-// the block scales held constant and the operands random, the result matched a
-// Python reference to 0 across K = 64..512 and M/N up to 512x1024. Two real bugs
-// came out of getting there, both worth knowing if this is ever revisited: the
-// nibble decode indexed its output with stride 4 where two packed bytes need 8,
-// writing 16 values into 11 slots; and the staging register was declared 64 bits
-// for a 128-bit chunk, so the upper half of every chunk's LDS slot was never
-// written and the MMA read it uninitialized.
+// **The MMA, the decode, the fragment layout and the K loop were all exact.** Two
+// real bugs came out of getting there, both worth knowing if this is ever
+// revisited: the nibble decode indexed its output with stride 4 where two packed
+// bytes need 8, writing 16 values into 11 slots; and the staging register was
+// declared 64 bits for a 128-bit chunk, so the upper half of every chunk's LDS
+// slot was never written and the MMA read it uninitialized.
 //
 // **What cannot work is the scale, and it is structural.** e2m1's magnitude grid
 // doubles into {0, 1, 2, 3, 4, 6, 8, 12}, all exact in int8, so an int8 path
@@ -631,19 +610,17 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void nvfp4_gemm_kernel(
 // fit a 4-bit integer, so int4 would drop the doubling and start rounding the
 // 0.5, 1.5 and 3 entries.
 //
-// The timing, in case the shape of the loss is useful: 1378 ms against the fp16
-// tile's 605 on the decode loop's weighted total, 2.28x slower. The ISA explains
-// it -- 128 v_cvt_f32_i32 and 94 v_fmac_f32 of rescale inside a 535-instruction
-// inner loop, plus 211 VGPRs where the fp16 tile needs 143, which is 2 waves per
-// SIMD against 3. Even with a correct scale it could not have won.
+// The cost is structural too: a large rescale block inside the inner loop, plus
+// far more VGPRs than the fp16 tile needs, which halves the waves per SIMD. Even
+// with a correct scale it could not have won.
 
 // K-step register pipeline depth, 1 or 2. Read once per process, so it costs
 // nothing after the first call. 2 hides the LDS latency behind the MMAs; 1 halves
 // the fragment registers, which is the only route these tiles have to a fourth wave
-// per SIMD (see the kernel's template comment). Which one wins is a measurement,
-// and it is the one knob here whose answer is not obvious from the ISA: the
-// register count says 1 should buy the fourth wave, the instruction count says 2
-// should hide more latency. On this part 2 wins, so that is the default.
+// per SIMD (see the kernel's template comment). It is the one knob here whose
+// answer is not obvious from the ISA: the register count says 1 should buy the
+// fourth wave, the instruction count says 2 should hide more latency. The default
+// is 2.
 // Whether the gfx103x dispatch must skip the GEMV and use the register tile at
 // every M is decided by the table below; the GEMV handles M <= 4.
 
@@ -740,12 +717,12 @@ extern "C" void launch_scaled_mm_nvfp4_kernel(
 
     // Tile choice on the WMMA path.
     //
-    // Occupancy decides the tile: on gfx1103 (512 VGPRs and 64 KB of LDS per WGP)
-    // a 128x128x64 tile holds one block per WGP and 64x64x64 three, while the
+    // Occupancy decides the tile: with 512 VGPRs and 64 KB of LDS per WGP, a
+    // 128x128x64 tile holds one block per WGP and 64x64x64 three, while the
     // 64-row tiles that halve BKB starve the stager (a 64-row tile has 64 chunks
-    // for 128 threads). Interleaved same-process measurement picks 64x64x64 for
-    // small shapes and 128x128x64 when the launch is wide enough to fill the
-    // machine; the K-step pipeline depth is a fixed two.
+    // for 128 threads). The dispatch uses 64x64x64 once its grid reaches the WGP
+    // count, and 128x128x64 for grids smaller than that. The K-step pipeline
+    // depth is fixed at two.
     //
     // The split has to be a runtime query, not a preprocessor branch:
     // COMFY_MMA_GFX11 exists only inside a device pass, so a host #if on it is
@@ -761,18 +738,18 @@ extern "C" void launch_scaled_mm_nvfp4_kernel(
 //
 // The split is at M, and it is a split rather than a preference: a BM=128 tile at
 // M = 1 does 128x the MACs it needs and re-reads the whole activation 128 times,
-// while the GEMV at M = 40 cannot hold its accumulators. Text-encoder decode is
-// M = 1 and is 94% of the step, so the GEMV is what carries this workload; prefill
-// is M ~= 40 and is 4%, and is what the tile is for. The MMAX ladder and the
-// crossover table are in CK_NVFP4_DISPATCH_GFX10 below.
+// while the GEMV at M = 40 cannot hold its accumulators. Text-encoder decode at
+// M = 1 carries most of the step, so the GEMV is what carries this workload;
+// prefill at M ~= 40 is what the tile is for. The MMAX ladder and the split are in
+// CK_NVFP4_DISPATCH_GFX10 below.
 //
-// One column count, and it is the narrow one. nvfp4_gfx10.h used to pick between 128
-// and 32 columns by grid size, on the theory that 128 -- which owns a whole 512-byte
-// block-scale window, at 1 byte of scale per 8 of weight instead of per 16 -- was
-// worth its locality wherever the grid was long enough to fill the machine. Measured,
-// that is backwards: 32 columns is ahead of 128 at every N, including N=25600 where
-// 128 gives 200 blocks and fills the machine easily. The grid is worth more than the
-// locality on a part with few CUs. One arm, and the threshold is gone.
+// One column count, and it is the narrow one. nvfp4_gfx10.h used to pick between
+// 128 and 32 columns by grid size, on the theory that 128 -- which owns a whole
+// 512-byte block-scale window, at 1 byte of scale per 8 of weight instead of per
+// 16 -- was worth its locality wherever the grid was long enough to fill the
+// machine. 32 columns is ahead of 128 at every N, even where 128 fills the machine
+// easily. The grid is worth more than the locality on a part with few CUs. One
+// arm, and the threshold is gone.
 #define CK_NVFP4_GEMV_LAUNCH(T, MMAX)                                                          \
     do {                                                                                       \
         dim3 grid((N + kGemvCols - 1) / kGemvCols);                                            \
@@ -784,31 +761,18 @@ extern "C" void launch_scaled_mm_nvfp4_kernel(
 
 // Two tiles, and the choice between them is BM and nothing else.
 //
-// BM=128/TM=16 is the int8 tile's own measured geometry (5.97 TOPS at 16x4/128x128,
+// BM=128/TM=16 is the int8 tile's own geometry (16x4 over 128x128, see
 // gemm_gfx10.h) and is the right one whenever M fills it. The small tile has the SAME
 // TM and TN and half the threads, so it keeps the register tile's arithmetic
-// intensity -- TM x TN MACs per (TM + TN) staged bytes -- and only shortens the block:
-//
-//   BM=128 TM=16 TN=4 256 thr:  64 MACs per 20 bytes = 3.20
-//   BM=64  TM=8  TN=4 256 thr:  32 MACs per 12 bytes = 2.67   <- 17% worse per unit work
-//   BM=64  TM=16 TN=4 128 thr:  64 MACs per 20 bytes = 3.20   <- what is used
-//
-// The 8x4 variant is the obvious way to halve BM and it is measurably worse for it:
-// 7.71 against 6.90 ms at N=25600/K=5120/M=40, which is the intensity ratio and not
-// anything about the row count. 128 threads is 4 waves, which the tile still gets
-// occupancy from -- LDS is halved too, so a WGP holds twice as many blocks.
+// intensity -- TM x TN MACs per (TM + TN) staged bytes -- and only shortens the block.
+// The 8x4 variant halves BM but lowers that intensity ratio; 128 threads is 4 waves,
+// which the tile still gets occupancy from -- LDS is halved too, so a WGP holds twice
+// as many blocks.
 //
 // It exists for one reason: the tile does BM rows of work for however many are real,
-// so at M=40 a BM=128 tile spends 68% of its arithmetic on rows past M. Measured on
-// N=25600, K=5120:
-//
-//   M      BM=128   BM=64
-//    40      10.75      6.90
-//   128      11.31     11.18
-//
-// which is the 128/40 = 3.2x the arithmetic predicts at M=40 and a tie at M=128, as a
-// row-count argument has to be. 64 is the crossover and not 40 because the boundary
-// lands on where M fills a tile rather than on M itself.
+// so at M=40 a BM=128 tile spends most of its arithmetic on rows past M. The 64 is
+// the crossover and not 40 because the boundary lands on where M fills a tile rather
+// than on M itself.
 #define CK_NVFP4_TILED_GFX10_LAUNCH(T)                                                         \
     do {                                                                                       \
         if (M <= 64) {                                                                         \
@@ -825,32 +789,18 @@ extern "C" void launch_scaled_mm_nvfp4_kernel(
         return;                                                                                \
     } while (0)
 
-// The M threshold, the MMAX ladder, and the GEMV/tile split, all from one measurement.
-// (N=25600, K=5120, ms; the crossover is not sensitive to the shape.)
+// The M threshold and the MMAX ladder: the GEMV stays ahead to M=4 because hoisting
+// the activation window out of the column loop leaves one weight load, one decode,
+// one scale load and MMAX * (4 dot4 + 6 float) per column per iteration, which the
+// weight bytes still dominate up to M=4. Without it, M=2 already fell to the tile's
+// rate. The GEMV stops at 4 because acc is kColsPerWarp x MMAX floats and the
+// activation window hoisted out of its column loop is MMAX x 8 dwords: at MMAX=8
+// those are 128 and 64 registers before the weight side, which on a 512-VGPR part
+// costs a wave a SIMD and the GEMV loses to the tile anyway.
 //
-//   M      GEMV      64-row tile
-//    1     1.182          --
-//    2     1.307          --
-//    3     1.939          --
-//    4     1.923          --
-//    8       --         5.606
-//   16       --         5.659
-//   40       --         5.829
-//   64       --         5.880
-//  128       --        11.352
-//
-// The GEMV keeps 43% of the read roofline at M=4 and stops there because acc is
-// kColsPerWarp x MMAX floats and the activation window hoisted out of its column loop
-// is MMAX x 8 dwords: at MMAX=8 those are 128 and 64 registers before the weight side,
-// which on a 512-VGPR part costs a wave a SIMD and the GEMV loses to the tile anyway.
 // The tile's own BM boundary is 64, and it is 64 rather than 40 because it does BM
 // rows of work for however many are real -- the boundary lands on where M fills a
 // tile, not on M itself.
-//
-// The GEMV's reach above M=1 is a direct consequence of hoisting the activation
-// window out of the column loop: that leaves one weight load, one decode, one scale
-// load and MMAX * (4 dot4 + 6 float) per column per iteration, which the weight
-// bytes still dominate up to M=4. Without it, M=2 already fell to the tile's rate.
 #define CK_NVFP4_DISPATCH_GFX10(T)                                                             \
     do {                                                                                       \
         if (M <= 4) {                                                                         \

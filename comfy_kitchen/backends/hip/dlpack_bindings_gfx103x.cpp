@@ -6,7 +6,7 @@
 // The port arrived as its own CMake project with its own .pyd, because it bound
 // through the torch stable ABI while this extension binds through nanobind and has
 // no torch dependency at all. Registering it here instead is what lets the port's
-// kernels sit in HIP_SOURCES with the rest of the backend, and keeps a gfx1035
+// kernels sit in HIP_SOURCES with the rest of the backend, and keeps an RDNA2
 // build to a single extension the way every other architecture already is.
 //
 // The cost of speaking nanobind is that there is no Tensor to hand: every output
@@ -18,7 +18,7 @@
 // The launchers themselves are in ../sage_attention/sage_attn_gfx103x.hip. This
 // file only marshals: shapes and strides in, one args struct out. Anything that is
 // a decision rather than a value -- the mask descriptor, the tile shape, whether Q
-// is quantized in-kernel -- stays next to the kernel, where it was measured.
+// is quantized in-kernel -- stays next to the kernel that makes the choice.
 
 #include "launchers.h"
 #include "sage_attention/sage_attn_gfx103x.h"
@@ -242,7 +242,7 @@ void gfx103x_quant_qk_int8(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray<>
 // query is 4D when it is already packed, and the kernel takes its geometry from
 // there. When it is not, q_fp carries an fp16/bf16 Q source instead: the geometry
 // comes from q_fp, and the kernel quantizes Q in place -- but only for short KV,
-// since that is the condition it was measured under, and the launcher decides it.
+// which is the shape the launcher's dispatch targets.
 void gfx103x_qk_int8_sv_attn(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray<> value,
                              nb::ndarray<> output, nb::ndarray<> q_scale, nb::ndarray<> k_scale,
                              int64_t tensor_layout, int64_t is_causal, double sm_scale,
@@ -355,9 +355,9 @@ void gfx103x_qk_int8_sv_attn(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray
         // and the whole context dies with an illegal memory access, at a
         // synchronize the caller has no reason to connect to this call.
         //
-        // Measured on gfx1035: packed Q with an empty q_scale faults
-        // (hipErrorIllegalAddress) while the same call with a [batch, heads, groups]
-        // scale returns finite values. The rank check above cannot see this, since
+        // Packed Q with an empty q_scale faults (hipErrorIllegalAddress) while the
+        // same call with a [batch, heads, groups] scale returns finite values. The
+        // rank check above cannot see this, since
         // there is no rank to be wrong on an empty buffer, and check_launch cannot
         // either: the launch succeeds and the fault happens later on the device.
         // Both real callers pair the empty form with a q_fp (rdna2_sageattn's

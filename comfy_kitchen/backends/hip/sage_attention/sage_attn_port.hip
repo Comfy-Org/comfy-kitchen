@@ -1,23 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Port of the SageAttention gfx110x **direct** (short-key, no int8 quantization)
+// Port of the SageAttention gfx110x direct (short-key, no int8 quantization)
 // attention kernel -- attn_gfx110x.cu's direct_attn_kernel_impl_t and the wpe
 // wrappers. QK runs on the f16/bf16 matrix core straight from the inputs, V on
 // f16 WMMA from the transposed buffer, skipping the int8 prepass entirely.
 //
 // Adapted to comfy_kitchen: HND layout only, no causal flag, and the output is
-// taken through explicit strides so the iGPU caller can hand back an NHD-packed
-// buffer (upstream's layout forces a transpose and copy).
-//
-// This file used to also carry a port of the *ported int8* schedule
-// (attn_kernel_impl_t and its 32-query twin) for gfx110x. It was removed after
-// measuring it against upstream's int8_attn.hip on the 18 attention shapes the
-// benchmark exercises, interleaved in one process with min-of-rounds
-// sampling and a ~1% null control: it was 1.10x-1.40x SLOWER on every case it
-// served, 0 wins / 11 losses / 7 ties overall. The direct kernel below was kept
-// because it wins 0.64x on the six SDXL cross-attention cases (kv=77, where the
-// int8 prepass dominates) and 1.15x-1.42x on the short-key shapes it targets.
+// taken through explicit strides so the caller can hand back an NHD-packed
+// buffer. The int8 schedule lives in int8_attn.hip.
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -68,7 +59,7 @@ __device__ __forceinline__ unsigned permlanex16_u32(unsigned src) {
 // The wave32 WMMA builtins below are gfx11-only: gfx10 (no WMMA at all) and
 // gfx12 (its WMMA builtins carry a _gfx12 suffix) reject them at compile time,
 // which would break any multi-arch build that includes those targets. The
-// runtime dispatch only ever launches this kernel on gfx1103
+// runtime dispatch only ever launches this kernel on the small iGPU
 // (comfy_small_igpu gates every path here), so the other targets get trap
 // stubs: they compile, they link, and -- reaching them at all -- fault loudly
 // instead of silently accumulating zeros. The host pass compiles the real body
@@ -84,7 +75,7 @@ __device__ __forceinline__ v8f wmma_f32_bf16(v16bf a, v16bf b, v8f c) {
 }
 #else
 __device__ __forceinline__ v8f wmma_f32_f16(v16h, v16h, v8f c) {
-    __builtin_trap();  // unreachable: launch_sage_direct_attn is gfx1103-only
+    __builtin_trap();  // unreachable: launch_sage_direct_attn is small-iGPU-only
     return c;
 }
 __device__ __forceinline__ v8f wmma_f32_bf16(v16bf, v16bf, v8f c) {

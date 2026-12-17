@@ -20,12 +20,10 @@
 // ops/nvfp4.hip stages the e2m1 nibbles as fp16 with each block scale folded into
 // the staged value and runs them through gfx11's fp16 WMMA. None of the three
 // ingredients survives onto RDNA2: there is no matrix core, and there is no
-// v_dot2_f32_f16 fast enough to stand in for one. On this part gfx10 retires
-// v_dot2_f32_f16 at a quarter of v_dot4_i32_i8's rate and moves two MACs per
-// instruction against four, so a MAC through the fp16 form costs 8x the dot
-// instructions of the same MAC through the integer form. The end-to-end ratio the
-// two VALU tiles already measure on this RDNA2 part is 5.97 against 1.96 TOPS
-// (gemm_gfx10.h), which is the same story told in the only units that matter.
+// v_dot2_f32_f16 fast enough to stand in for one. On gfx10 v_dot2_f32_f16 moves
+// two MACs per instruction against four for v_dot4_i32_i8 and issues slower, so a
+// MAC through the fp16 form costs far more dot instructions than the same MAC
+// through the integer form.
 //
 // The integer form gives up the fold-into-the-operand trick, and with it the
 // single tensor-wise epilogue scale, because an e4m3 scale has no integer form. So
@@ -34,13 +32,12 @@
 // Under WMMA a lane's accumulator element spans eight rows (gfx11 acc_row(lane, e)
 // = 2e + lane/16) with eight different row scales, so one output element cannot be
 // rescaled; ops/nvfp4.hip's note on the integer WMMA path is that experiment, and
-// it is why that path measured 2.28x slower rather than merely slower. In a
+// it is why that path loses rather than merely competing. In a
 // register-tiled VALU kernel every accumulator belongs to exactly one (row, col)
 // pair, and v_dot4_i32_i8's four products never straddle a block, so a block's
 // int32 sum is a whole dot product and can be scaled on its own. The cost is three
-// instructions per accumulator per block against four dot instructions, which is
-// 1.75x the instruction count of a plain int8 GEMM and nothing at all compared to
-// what the fp16 form costs.
+// instructions per accumulator per block against four dot instructions, so the loop
+// carries more non-dot work than a plain int8 GEMM but far less than the fp16 form.
 //
 // The decode is exact end to end. E2M1's magnitudes DOUBLE into {0, 1, 2, 3, 4, 6,
 // 8, 12}, every one an exact int8 (nvfp4_utils.h), so the products are integers, a
@@ -58,24 +55,21 @@
 // tiled path, it is the only shape that can reach the read bandwidth, and it is what
 // carries this workload.
 //
-// Where the split falls is measured, not argued, and the MMAX ladder is in
-// ops/nvfp4.hip's CK_NVFP4_DISPATCH_GFX10: M <= 4 to the GEMV, above that the tile.
-// The GEMV stays ahead to M=4 because hoisting the activation window out of the
-// column loop (see the note there) makes the per-column cost one weight load, one
-// decode, one scale load and MMAX * (4 dot4 + 6 float) -- cheap enough that the
-// weight bytes still dominate the time at M=4. It stops there because acc is
-// kColsPerWarp x MMAX floats and registers, not bandwidth, are the wall.
+// The split and the MMAX ladder are empirical (see ops/nvfp4.hip's
+// CK_NVFP4_DISPATCH_GFX10): M <= 4 to the GEMV, above that the tile. The GEMV stays
+// ahead to M=4 because hoisting the activation window out of the column loop (see
+// the note there) makes the per-column cost one weight load, one decode, one scale
+// load and MMAX * (4 dot4 + 6 float) -- cheap enough that the weight bytes still
+// dominate the time at M=4. It stops there because acc is kColsPerWarp x MMAX
+// floats and registers, not bandwidth, are the wall.
 //
-// The budget says how much arithmetic there is to hide behind it. Decode reads
-// 13.7 GB per token. The measured read ceiling on this part is 90 GB/s, not the 78 a
-// generic stream reports, so the floor for a decode step is ~150 ms and the whole
-// design below is about how close to it the seven GEMMs get. At the time of writing
-// the best of them reach 60 GB/s and the worst 11, and the gap is concurrency, not
-// arithmetic: the inner loop retires about 0.31 instructions per weight byte and 24
-// SIMDs at ~2.4 GHz issue 57.6e9 warp-instructions per second, which at 60 GB/s is
-// about one instruction per byte, so the loop spends a third of the issue budget and
-// the dots are half a percent of it. Nothing below is shaped by the dot count; it is
-// shaped by how many blocks the machine has queued and by getting the weight and
+// The budget says how much arithmetic there is to hide behind the weight bytes.
+// The read ceiling on a part this small is low enough that the floor for a decode
+// step is well above what the GEMMs currently reach, and the design below is about
+// how close to it they get. The gap is concurrency, not arithmetic: the inner loop
+// is far from issue bound, so the dot stream is cheap relative to moving the weight
+// and block-scale bytes. Nothing below is shaped by the dot count; it is shaped
+// by how many blocks the machine has queued and by getting the weight and
 // block-scale bytes to come in as sectors.
 //
 // The GEMV's shape is the one the int8 GEMV already uses (ops/gemm_int8.hip): a
@@ -86,10 +80,10 @@
 //
 // COLUMNS PER BLOCK: 32
 // ----------------------
-// See the note on kGemvCols, which has the measurement. The short version is that this
-// file used to size a block at 128 columns so that it would own a whole 512-byte
-// block-scale window, and that is wrong on a six-CU part: the grid is worth more than
-// the scale locality, four times over, at every N in a decode step.
+// See the note on kGemvCols, which has the rationale. The short version is that a
+// 128-column block owns a whole 512-byte block-scale window but is wrong on a part
+// with few CUs: the grid is worth more than the scale locality, four times over, at
+// every N in a decode step.
 //
 // The tiled kernel above the threshold is gemm_int4_valu_kernel's shape with the
 // staging replaced by the decode, and with the scale applied to the accumulator as
@@ -116,32 +110,21 @@ namespace comfy::hip_backend {
 // the same trap CK_NVFP4_DISPATCH_OUT documents for COMFY_MMA_GFX11.
 //
 // The register budget is the performance argument for this kernel, and it took an
-// ISA dump to see it. Left alone the compiler spends 129 VGPRs here -- and gfx10
-// allocates VGPRs in granules of 8 out of 512 per SIMD, so 129 rounds up to 136 and
-// buys THREE waves a SIMD where 128 would have bought FOUR. One register over a
-// line.
+// ISA dump to see it. Left alone the compiler spends just over a wave boundary,
+// which buys one fewer wave per SIMD than the budget aims for. The excess is
+// prefetching: the inner loop keeps many 16-byte weight loads in flight per lane.
+// It is latency hiding bought with occupancy -- and occupancy is the better buy
+// here, because the kernel does not need the registers for anything.
 //
-// The 129 is the compiler prefetching: the inner loop runs s_waitcnt lgkmcnt(14),
-// so fourteen 16-byte weight loads are in flight per lane, and that is 56 of the
-// registers. It is latency hiding bought with occupancy -- and occupancy is the
-// better buy here, because the kernel does not need the registers for anything.
-//
-// Nothing in this kernel is compute bound. The inner loop issues 161 instructions
-// per 512 bytes of weight a wave consumes, which against a measured ceiling of
-// 90 GB/s on 24 SIMDs at ~2.4 GHz is a third of the issue budget, and the dots
-// themselves are half a percent of it. The weight bytes reach 64% of the ceiling on
-// the shapes with enough blocks to fill the machine, and the access pattern is not
-// the problem either: measured, a strided read of the same buffer in this exact
-// blocked order runs at 90.4 GB/s against 88.1 for one contiguous stream. What is
-// left is concurrency.
+// Nothing in this kernel is compute bound. The inner loop is far from issue
+// bound, the weight access pattern runs at essentially streaming rate, and the
+// dots are a small fraction of the work. What is left is concurrency.
 //
 // kGemvThreads is therefore 512, not 256. Doubling the block halves kColsPerWarp,
 // which halves the accumulators (kColsPerWarp x MMAX floats) and lets the compiler
-// halve its prefetch depth. Measured both ways with everything else fixed: 512 threads
-// is ahead on every shape (o_proj -15%, down_proj -9%, gate_proj -3%) and 259 ms a
-// token against 241 for 256. It was tried a second time after the register budget
-// above had already bought the extra wave, in case the earlier result had been an
-// occupancy effect rather than a register effect. It was not.
+// halve its prefetch depth. Keeping occupancy up and re-testing after the
+// register budget already bought the extra wave showed the same result: the gain
+// is occupancy rather than just registers.
 constexpr int kGemvThreads = 512;
 
 // COLUMNS PER BLOCK: 32, AND WHY THE OBVIOUS 128 IS WRONG HERE
@@ -154,37 +137,15 @@ constexpr int kGemvThreads = 512;
 // block owning 32 reads one d4 group: 128 of those 512 bytes, spread across all sixteen
 // sectors of the window, so it pulls the whole 512 and uses a quarter of it.
 //
-// That argument says 128 is better and it is WRONG on this part. Measured, 32 beats
-// 128 at every N in the decode step, and the reason is that the grid is what this
-// kernel is short of. A COLS=128 block is 128 blocks at N=1024 -- eight blocks on six
-// CUs -- and the achieved bandwidth tracks the block count almost perfectly:
+// That argument says 128 is better and it is WRONG on gfx10. 32 beats 128 across
+// the decode shapes, because the grid is what this kernel is short of. A COLS=128
+// block gives too few blocks to fill the part, and the achieved bandwidth tracks
+// block count closely. Trading 1 byte of scale per 8 weight bytes for 1 per 16
+// buys four times the blocks, and on a small part that is worth the extra scale
+// traffic.
 //
-//     blocks   24    40    64   128   200
-//     GB/s    25.2  33.2  44.0  57.9  66.6
-//
-// a saturation curve that has still not reached its asymptote at N=25600, and the only
-// thing that moves it is how many blocks the machine has queued. Trading 1 byte of
-// scale per 8 weight bytes for 1 per 16 -- 12.5% more total traffic -- buys four times
-// the blocks, and on a part this small that is worth far more than 12.5%.
-//
-// What the amplification actually costs, measured: nothing visible. Every shape at
-// COLS=32 is within noise of COLS=64 and ahead of COLS=128:
-//
-//     shape        COLS=128   COLS=64   COLS=32
-//     q_proj         0.493     0.471     0.463
-//     o_proj         0.587     0.504     0.485
-//     gate_proj      1.120     1.113     1.094
-//     down_proj      1.213     1.112     1.108
-//
-// So there is one arm and it is the narrow one. COLS=64 was measured too and buys
-// nothing over 32, which is the expected shape: past about 128 blocks the curve has
-// flattened and more scale locality has nothing left to pay for itself with.
-//
-// The file used to carry a threshold that picked between 128 and 32 by grid size, on
-// the theory that 32 was worth its 12.5% only where 128 could not fill the machine.
-// The table above is the refutation: 32 is ahead of 128 where 128 also fills the
-// machine. The threshold is gone rather than retuned, because a knob that selects
-// between two settings when one of them always loses is a knob that misleads.
+// COLS=32 is within noise of COLS=64 and ahead of COLS=128 across the decode
+// shapes. So there is one arm and it is the narrow one.
 constexpr int kGemvCols = 32;
 
 // NVFP4 blocks one lane owns per column per iteration, and therefore how much of a
@@ -192,14 +153,14 @@ constexpr int kGemvCols = 32;
 //
 // 512 CONTINUOUS BYTES A WAVE A STEP IS THE CEILING, AND IT IS A HARD ONE. Tried 4
 // blocks a lane, which would give 1024 bytes a step and halve the number of DRAM
-// streams a block has open: measured, gate_proj went from 1.105 ms to 1.909 ms, a
-// 73% regression, with no register spill to explain it. The reason is that the
-// coalescer works per INSTRUCTION. The widest load gfx10 has is 16 bytes a lane, so
-// a warp can move 512 contiguous bytes in one instruction and no more; at 4 blocks a
-// lane the four 8-byte loads sit at a 32-byte stride, every one of them touches 32
-// distinct sectors and uses 8 bytes of each, and the over-fetch is 4x. Widening the
-// lane's run does not widen the step, it only spreads it out. So this is 2, and the
-// argument above it is kept because it is the reason not to try again.
+// streams a block has open: it is slower with no register spill to explain it.
+// The reason is that the coalescer works per INSTRUCTION. The widest
+// load gfx10 has is 16 bytes a lane, so a warp can move 512 contiguous bytes in one
+// instruction and no more; at 4 blocks a lane the four 8-byte loads sit at a 32-byte
+// stride, every one of them touches 32 distinct sectors and uses 8 bytes of each, and
+// the over-fetch is 4x. Widening the lane's run does not widen the step, it only
+// spreads it out. So this is 2, and the argument above it is kept because it is the
+// reason not to try again.
 //
 // What the experiment did leave behind is the scale load, which was two
 // global_load_ubyte in the ISA where the source said one 16-bit load: the compiler
@@ -251,14 +212,12 @@ static_assert(kGemvLaneBlocksWide * 8 <= 16 && kGemvLaneBlocksNarrow * 8 <= 16,
 // so the nibble decode is paid once per column-block rather than once per column, and
 // so is the A-side block-scale read.
 //
-// MMAX=1 gets 8192 rather than 4096 because it is the only one that can afford it and
-// it is the only one that matters: decode is M = 1 and K = 5120, which is 320 NVFP4
-// blocks, so a 4096-element chunk is TWO chunks -- two staging passes and two barriers
-// for a weight buffer of 2.6 MB. Every one of those is paid per block, and on the
-// narrow shapes there are only 32 blocks, so the machine spends most of the launch
-// draining one block's barrier into the next block's prologue. 8192 makes K=5120 a
-// single chunk. At MMAX=2 the staged activation doubles to 16 KB and the second chunk
-// comes back, which is the right trade: M=2 is 6% of a step and M=1 is 94%.
+// MMAX=1 gets 8192 rather than 4096 because it is the only one that can afford it
+// and the one that matters: a 5120-wide decode row would otherwise split into two
+// staging chunks, paying two staging passes and two barriers per block while the
+// narrow grid already has too few blocks to hide the barrier. 8192 makes K=5120 a
+// single chunk. At MMAX=2 the staged activation doubles and the second chunk
+// returns, which is the right trade: M=2 is rare next to M=1.
 template <int MMAX, int LANEB>
 constexpr int gemv_kc() {
     constexpr int one = gemv_iter_elems<LANEB>();
@@ -279,11 +238,6 @@ __forceinline__ __device__ int nvfp4_dot4(int a, int b, int c) {
 // zeros are what let the rest of the loop stay unconditional: the staged activation is
 // zero past the same point, so the products are zero and the block's scale can be
 // anything finite.
-// The LANEB 8-byte NVFP4 blocks at `p`, of which only NVALS are real, the rest
-// zero-filled. Only the last iteration of the last chunk ever has NVALS < LANEB, and
-// the zeros are what let the rest of the loop stay unconditional: the staged
-// activation is zero past the same point, so the products are zero and the block's
-// scale can be anything finite.
 //
 // There is no half-block case and there must not be one. A block is 8 packed bytes
 // whole, nvals counts whole blocks, so a block is either there or it is not -- reading
@@ -305,11 +259,6 @@ __forceinline__ __device__ void nvfp4_load_blocks(const uint8_t* p, int nvals, u
 // Layout and the math are the module's: a is (M, K/2) and b is (N, K/2) packed
 // nibbles, high nibble = even column, and sa/sb are the e4m3 block scales in the
 // blocked layout nvfp4_scale_offset indexes.
-// The second __launch_bounds__ argument is here because the register budget above
-// is, and it is the form LLVM actually honours on gfx10: the first argument alone
-// lets the compiler pick, and it picks 129. (An explicit min-blocks-per-SIMD of 2
-// is silently ignored by the AMDGPU backend here -- it left vgpr_count at 129 --
-// so the budget has to be bought in the source rather than requested.)
 template <typename OutT, int MMAX, int COLS, int LANEB>
 __global__ __launch_bounds__(kGemvThreads) void nvfp4_gemv_valu_kernel(
     const uint8_t* __restrict__ A, const uint8_t* __restrict__ B,
@@ -599,9 +548,8 @@ __global__ __launch_bounds__(kGemvThreads) void nvfp4_gemv_valu_kernel(
         // lanes' registers happen to hold rather than the wave's total. All 32 lanes run
         // it, all 32 come out with the same sum, and only the store is guarded.
         //
-        // The reduction is over kWave rather than a literal, because this part is built
-        // -mno-wavefrontize64 and kWave is 32 here but is not 32 everywhere mma.h is
-        // included -- the same reason wave_reduce_sum takes it from there.
+        // The reduction is over kWave rather than a literal 32, matching
+        // wave_reduce_sum and staying correct wherever mma.h is included.
         float sum[MMAX];
         #pragma unroll
         for (int m = 0; m < MMAX; ++m) {
@@ -624,9 +572,8 @@ __global__ __launch_bounds__(kGemvThreads) void nvfp4_gemv_valu_kernel(
 // ===========================================================================
 //
 // BM x BN x BK, TM x TN per thread, THREADS threads, double buffered. The tile
-// geometry and the staging shapes are gemm_int8_valu_kernel's, which is the one
-// measured on this part (5.97 TOPS at 16x4/128x128, and the tile choice there is
-// read off the register file rather than swept). What changes is the staging --
+// geometry and the staging shapes are gemm_int8_valu_kernel's (see the tile
+// selection notes in gemm_gfx10.h). What changes is the staging --
 // packed nibbles in, decoded int8 out -- and the compute loop, which applies each
 // block's scales to its accumulator instead of folding them into the operand.
 //
@@ -681,10 +628,10 @@ __global__ __launch_bounds__(THREADS) void nvfp4_gemm_valu_kernel(
     const int kbytes = K / 2;
 
     e2m1_init_i8_byte_lut(lut, tid, kThreads);
-    // The barrier the table needs and does not get for free. See the note on the same
-    // barrier in nvfp4_gemv_valu_kernel: both kernels decode during staging, both read
-    // lut[] before any barrier, and here it showed up as 1 launch in 30 at M=40/N=8192
-    // rather than as a consistent wrong answer.
+    // The barrier the table needs and does not get for free. See the note on the
+    // same barrier in nvfp4_gemv_valu_kernel: both kernels decode during staging and
+    // read lut[] before any barrier, so without this it shows up as a rare wrong
+    // answer rather than a consistent one.
     __syncthreads();
 
     float acc[TM][TN] = {};

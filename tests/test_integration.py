@@ -19,12 +19,11 @@ def _scaled_mm_available() -> bool:
     one, and the eager path uses the same op, so both sides agree bit for bit.
     Without it both sides fall back to a dequantize + matmul sequence, and
     inductor picks a different reduction order than eager does: the outputs
-    then differ by a few bf16 ULP on ~1-13% of elements. That is inherent to
+    then differ by a few bf16 ULP on a fraction of elements. That is inherent to
     having no scaled GEMM, not a compile bug, and no tolerance separates it
-    from a real accuracy regression (measured on gfx1103, torch 2.13.0+rocm10:
-    baseline 0.8-12.9% of elements out of tolerance, a 2% systematic bias
-    injected on top 0.6-16.6% -- the two ranges overlap, so a bound wide
-    enough to pass is also wide enough to miss the regression).
+    from a real accuracy regression: the baseline and a small injected bias
+    overlap, so a bound wide enough to pass is also wide enough to miss the
+    regression.
 
     Upstream CI is CPU-only, so this never runs there.
     """
@@ -180,7 +179,6 @@ class TestQuantizedCUDAGraph:
         # lands, the tensor still holds the new data afterwards, and the output comes
         # back bit-for-bit identical to the first replay's. So replay on the default
         # stream there. NVIDIA keeps upstream's side-stream replay.
-        # Reproduce with benchmark_attn/verify_cudagraph_fix.py.
         hip = getattr(torch.version, "hip", None) is not None
 
         # Get initial output
@@ -197,6 +195,8 @@ class TestQuantizedCUDAGraph:
         # We use a large enough difference to avoid numerical issues with small changes
         new_data = torch.randn_like(static_input) * 10.0
         static_input.copy_(new_data)
+        # The copy runs on the current stream; the replay must not start before it lands.
+        stream.wait_stream(torch.cuda.current_stream())
 
         if hip:
             graph.replay()

@@ -9,13 +9,12 @@
 // the output is written NZPQK. Accumulation is fp32. x may be an NDHWC-ordered view of a
 // larger tensor, so a tiled convolution reads its tile in place.
 //
-// On the gfx1103 iGPU this is 6x-11x faster than MIOpen's conv3d on the same shapes
-// (9.5 ms against 80.6 ms at C=128 256x256, 6.10 TOPS against 0.72), because
-// MIOpen has no optimized gfx1103 kernel for the grouped case. The gather is
-// instruction-bound: the inner loop issues its WMMA in about one percent of the
-// slots, and the staging path's six integer divisions by launch-time constants
-// are 43% of that path's instructions (RDNA has no integer divider, so each one
-// is a float-reciprocal sequence of about twenty).
+// On the small iGPU this serves grouped conv3d shapes where MIOpen has no
+// optimized kernel. The gather is instruction-bound: the inner loop issues its
+// WMMA in a small fraction of the slots, and the staging path's six integer
+// divisions by launch-time constants are a large share of that path's
+// instructions (RDNA has no integer divider, so each one is a float-reciprocal
+// sequence of about twenty).
 #include "../epilogue.h"
 #include "../gemm_wmma.h"
 
@@ -26,8 +25,8 @@ namespace comfy::hip_backend {
 // zero_border makes the kernel read the border as zeros instead of requiring
 // the caller to pad: a VAE decoder's convolution wants a zero border, and
 // padding it means copying the whole activation into a padded buffer, which
-// is the slow direction on this part (the destination's inner dimension is
-// the source's outer one). The check is per chunk, not per element: a chunk is
+// is the slow direction here (the destination's inner dimension is the source's
+// outer one). The check is per chunk, not per element: a chunk is
 // eight channels of one spatial position, so it is inside or outside as a
 // whole. Templated so the default path compiles without the border test.
 template <bool ZERO_BORDER>
@@ -103,12 +102,10 @@ extern "C" bool launch_fp16_conv3d_kernel(
                             ? small_launch && tiles(64, 64) >= 16
                             : !small_launch;
     // The envelope sends a small launch to the framework's conv, which is the
-    // right call where the framework's conv is good. On this part it is not:
-    // MIOpen has no optimized gfx1103 kernel for the grouped case and falls
-    // back to one that runs at 0.7-1.3 TOPS, while the kernel here runs at
-    // 1.1-8 TOPS on the same shapes. The VAE's own convolutions are the small
-    // ones this drops -- C=128 or 256 at 64x64 is 32 or 64 tiles of 128x128 --
-    // so they ran MIOpen's fallback at four to eleven times the cost.
+    // right call where the framework's conv is good. On the small iGPU MIOpen
+    // has no optimized kernel for the grouped case and falls back to a much
+    // slower one, so those shapes are served here instead. The VAE's own
+    // convolutions are the small ones this would drop.
     //
     // The tile choice is not this launcher's to make: the GEMM's own policy
     // already takes the narrow tile for a launch this small (see the padding
@@ -128,16 +125,7 @@ extern "C" bool launch_fp16_conv3d_kernel(
     // filter extent), not a K -- so the heuristic's K bands, which were calibrated
     // on the plain GEMMs, do not transfer to this caller's units. Declining
     // kstep32 keeps that from silently re-banding a conv by a quantity it was
-    // never measured in. See GemmPolicy in gemm_wmma.h.
-    //
-    // Measured to be a no-op either way, not just precaution: depth is at least
-    // Z*P*Q*R*S, so kbytes is far above both band edges for every conv shape in
-    // tests/test_fp16_conv3d.py, and the kstep32 arm's `else` (deep K) selects the
-    // same 128x128 BKB128 4x4 grid the plain path does. The shapes where a conv
-    // *does* diverge (c=k=320, 32^3, 3x3x3: 25.5 ms) do so through the pre-existing
-    // `padding_waste` -> skinny test, which is evaluated before any tile branch,
-    // so no value of this flag reaches them. Seven conv shapes, interleaved,
-    // identical with kstep32 true and false.
+    // never calibrated in. See GemmPolicy in gemm_wmma.h.
     auto run = [&](auto zero_tag) {
         constexpr bool ZB = decltype(zero_tag)::value;
         const ConvPatchSrc<ZB> src{static_cast<const uint8_t*>(x), Z * P * Q, P * Q, Q, C, xw, xh,

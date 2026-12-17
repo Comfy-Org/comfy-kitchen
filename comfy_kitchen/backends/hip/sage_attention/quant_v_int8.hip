@@ -25,32 +25,24 @@ namespace {
 
 // Channels per thread, selected by architecture and problem size in the
 // launchers below:
-//  32 on the gfx1103 iGPU, and only once the V has kWideTileMinElems elements.
-//    The read strides a whole row (256 bytes at D128) between consecutive keys,
-//    so the per-thread vector width sets the sector efficiency: 8 channels is 16
-//    bytes of a 32-byte sector (half wasted unless a neighbouring d-tile block
-//    catches it in L2), 32 is a full sector run. Pass 1 drops to 1x unrolling to
-//    keep the live temporary count down.
-//   8 everywhere else -- the upstream tile, whose 4x unrolling was the schedule
-//    measured on 60-96 CU parts, and also the right choice on the iGPU for the
-//    short-V shapes where 4x the blocks is what fills the machine.
+//  32 on the small iGPU, and only once the V has kWideTileMinElems elements.
+//    The read strides a whole row between consecutive keys, so the per-thread
+//    vector width sets the sector efficiency: 8 channels is half a 32-byte
+//    sector (wasted unless a neighbouring d-tile block catches it in L2), 32 is
+//    a full sector run. Pass 1 drops to 1x unrolling to keep the live temporary
+//    count down.
+//   8 everywhere else -- the upstream tile, whose 4x unrolling suits large
+//    parts, and also the right choice on the iGPU for the short-V shapes where
+//    4x the blocks is what fills the machine.
 constexpr int kDTileIGpu = 32;
 constexpr int kDTileUpstream = 8;
 
 // The wide tile is not free: it gives B*H*(D/32) blocks instead of B*H*(D/8), so
 // it trades 4x the block count for 4x the work per block. That only pays once
-// there is enough work to keep the device busy. Swept N in [77, 12288] at D64 (B=2,
-// H=10) and D128 (B=2, H=16), interleaved in-process, the 32-channel tile is
-// 0.59x-0.95x (faster) from ~7M V elements up and 0.91x-1.88x (slower) below:
-//
-//     D64   N=4096 -> 5.2M  1.07x     N=6144 -> 7.9M  0.77x
-//     D128  N=1536 -> 6.3M  0.99x     N=2048 -> 8.4M  0.95x
-//     D128  N=128  1.88x (the worst case: only 128 blocks of 1 KB of work)
-//
-// blocks32 * N is proportional to B*H*N*D, so one element count separates both
-// head dims without a hand-fitted per-D constant -- and it scales the right way
-// with batch and head count, since more blocks is exactly what the narrow tile
-// was buying.
+// there is enough work to keep the device busy. blocks32 * N is proportional to
+// B*H*N*D, so one element count separates both head dims without a per-D
+// constant -- and it scales the right way with batch and head count, since more
+// blocks is exactly what the narrow tile was buying.
 constexpr int64_t kWideTileMinElems = 7000000;
 
 inline bool use_wide_tile(int B, int H, int N, int D) {
@@ -204,7 +196,7 @@ void launch_typed(const void* v, void* out, void* scale, int B, int H, int N, in
     }
 }
 
-// Architecture dispatch: the 32-channel tile is the gfx1103 iGPU tuning, and only
+// Architecture dispatch: the 32-channel tile is the small-iGPU tuning, and only
 // above kWideTileMinElems elements; every other shape and GPU gets the upstream
 // 8-channel tile with its 4x unrolling.
 template <typename T>
@@ -289,7 +281,7 @@ extern "C" void launch_sage_transpose_v(const void* v, void* out, int B, int H, 
         throw std::runtime_error(
             "sage int8 attention: V base pointer and B/H/N strides must be 16-byte aligned");
     }
-    // The transpose serves the gfx1103 iGPU's direct-attention path only (the
+    // The transpose serves the small iGPU's direct-attention path only (the
     // binding gates the launch on comfy_small_igpu), so it stages the iGPU tile.
     // That gate admits head_dim 64 and 128, both of which divide dtile: widening
     // it to a dim that does not would turn the check below into a runtime refusal.
@@ -395,7 +387,7 @@ extern "C" void launch_int8_decode_quant_v(
     const void* v, int8_t* out, float* scales, const int64_t* position,
     int B, int H, int capacity, int pages, int page_size, bool initialize, hipStream_t stream) {
     // DTILE stays at the upstream 8-channel tile: the decode pages are fixed at
-    // head_dim 256, and the iGPU wide tile was only measured on the attention path.
+    // head_dim 256, and the wide tile is tuned for the attention path.
     quant_v_int8_kernel<__bf16, kDTileUpstream, 128, true><<<dim3(B * H * 32, initialize ? pages : 2), 128, 0, stream>>>(
         static_cast<const __bf16*>(v), out, scales, page_size, page_size, H, 256,
         static_cast<int64_t>(H) * capacity * 256, static_cast<int64_t>(capacity) * 256, 256,

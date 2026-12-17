@@ -6,6 +6,8 @@
 #   Copyright (c) Meta Platforms, Inc. and affiliates.
 #   Licensed under the BSD 3-Clause License (see NOTICE file for details)
 
+from functools import cache
+
 import torch
 
 from comfy_kitchen.backends._activations import apply_input_act as _apply_input_act
@@ -747,6 +749,14 @@ def _round_up(value: int, alignment: int) -> int:
     return ((value + alignment - 1) // alignment) * alignment
 
 
+@cache
+def _is_gfx103x_index(device_index: int) -> bool:
+    try:
+        return torch.cuda.get_device_properties(device_index).gcnArchName.startswith("gfx103")
+    except Exception:
+        return False
+
+
 def _is_gfx103x(device: torch.device | int | None = None) -> bool:
     """True on RDNA2 (gfx103x), which has no matrix cores and no hipblasLt INT8 path.
 
@@ -761,10 +771,15 @@ def _is_gfx103x(device: torch.device | int | None = None) -> bool:
     """
     if not getattr(torch.version, "hip", None) or not torch.cuda.is_available():
         return False
-    try:
-        return torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx103")
-    except Exception:
-        return False
+    if device is None:
+        index = torch.cuda.current_device()
+    elif isinstance(device, int):
+        index = device
+    else:
+        index = device.index
+        if index is None:
+            index = torch.cuda.current_device()
+    return _is_gfx103x_index(index)
 
 
 def _exact_int8_mm(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
@@ -784,8 +799,8 @@ def _exact_int8_mm(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
     M to at least 32) while saying nothing about K, so the deep-K rows this function
     exists for ran in fp32 and came back with the wrong integers and no error.
 
-    Correct by construction rather than measured: this path has not been run on
-    gfx103x hardware from this tree, and is a reference/fallback, not a hot path.
+    Correct by construction: this path has not been run on RDNA2 hardware from
+    this tree, and is a reference/fallback, not a hot path.
     """
     if 128 * 128 * lhs.shape[-1] <= (1 << 24):
         return (lhs.float() @ rhs.float()).to(torch.int32)
@@ -799,16 +814,13 @@ def _int8_matmul_accumulate(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
             return torch.int8_mm(lhs, rhs)
         # RDNA2 (gfx103x) has no matrix cores, so hipblasLt offers no INT8 GEMM and
         # torch._int_mm raises for shapes a WMMA part accepts. Gated: on every other
-        # architecture this is upstream's torch._int_mm and nothing else. Measured on
-        # gfx1103, _int_mm is exact once the padding below rounds M to >= 32 and N to
-        # _int8_mm_n_alignment, over N in {1,2,3,5,7,9,15,17,23,31,33,47,63,65,100,
-        # 127,129} and M in {1,2,8,16,17,32,33,64,127,128,300,333,512,1024,2048}.
+        # architecture this is upstream's torch._int_mm and nothing else.
+        # torch._int_mm is exact once the padding below rounds M to >= 32 and N to
+        # _int8_mm_n_alignment, so the fallback catches only rejected shapes.
         #
-        # The fork previously branched to `lhs.to(int16) @ rhs.to(int16)` for *all*
-        # ROCm, which broke every eager int8 caller on gfx1103 and friends: torch has
-        # no int16 matmul on ROCm, so it raised NotImplementedError("addmm_cuda not
-        # implemented for 'Short'), and the accumulation would have overflowed int16
-        # past K=2 anyway. _exact_int8_mm replaces it.
+        # An int16 matmul is not a substitute: ROCm has no int16 matmul, and its
+        # accumulation would overflow past K=2. _exact_int8_mm promotes to float
+        # instead.
         if _is_gfx103x(lhs.device):
             try:
                 return torch._int_mm(lhs, rhs)

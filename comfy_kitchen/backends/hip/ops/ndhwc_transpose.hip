@@ -6,32 +6,21 @@
 //
 // The destination's inner dimension is the source's outer one, so a plain copy
 // writes one element at a time into a 32-byte sector it cannot share with a
-// neighbour. Measured on the gfx1103 iGPU, a 268 MB copy in this direction runs
-// at 2.3 GB/s against 58.7 GB/s the other way round: a scattered write cannot
-// be combined, a scattered read can still fill the sector it pulled.
+// neighbour. A copy in this direction runs far below one the other way round: a
+// scattered write cannot be combined, a scattered read can still fill the sector
+// it pulled.
 //
 // The tile below stages the block's values in LDS and writes each channel's run
 // of pixels at once, so both sides of the copy are coalesced. The read is one
 // 16-byte chunk per lane, the write is two bytes per lane, and the tile's
 // padding puts the eight channels of a pixel on eight banks.
 //
-// How much a write pattern costs on this part, measured with a store-only
-// kernel over a 256 MiB footprint (store_patterns.hip in the fork's benchmark
-// folder):
-//
-//     16 bytes per lane, contiguous     54.2 GB/s
-//      4 bytes per lane, contiguous     25.9 GB/s
-//      2 bytes per lane, contiguous     16.8 GB/s
-//      1 byte  per lane, contiguous     16.2 GB/s
-//      1 byte  per lane, 32 B stride    1.7 GB/s
-//      2 bytes per lane, 32 B stride    3.5 GB/s
-//
-// So a store that moves less than 16 bytes per lane leaves bandwidth on the
-// table even when it fills its sector, and one that strides past a sector
-// loses an order of magnitude. The kernels in this backend that write narrow
-// (the attention's V quantizer writes one byte per lane) sit at the 16 GB/s
-// end of that table; the ones that write wide (the ConvRot quantizers, the Q
-// and K quantizers at four bytes per lane) are at 26.
+// A store that moves less than 16 bytes per lane leaves bandwidth on the table
+// even when it fills its sector, and one that strides past a sector loses an
+// order of magnitude. The kernels in this backend that write narrow (the
+// attention's V quantizer writes one byte per lane) sit at the low end; the ones
+// that write wide (the ConvRot quantizers, the Q and K quantizers at four bytes
+// per lane) get more.
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 

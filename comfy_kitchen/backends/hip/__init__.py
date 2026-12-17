@@ -83,7 +83,6 @@ __all__ = [
     "group_norm_silu_pad3d",
     "group_norm_silu_pad3d_out",
     "quantize_nvfp4",
-    "dequantize_nvfp4",
     "scaled_mm_nvfp4",
     "group_norm_stats3d",
     "quantize_svdquant_w4a4",
@@ -100,6 +99,8 @@ __all__ = [
     "dequantize_convrot_w4a4_weight",
     "dequantize_int8_convrot_weight_dtype",
     "dequantize_int8_simple_dtype",
+    "dequantize_mxfp8",
+    "dequantize_nvfp4",
     "dequantize_per_tensor_fp8",
     "dequantize_w4a8_int8_weight",
     "has_valu_gemm",
@@ -154,18 +155,13 @@ _EXT_ERROR = None
 
 # The C entry points behind _dl and _stream, used only on the small iGPU, with
 # the public Python ones as the fallback. Both are per-call costs on a path that
-# makes dozens of them: a ConvRot decode calls int8_linear about 250 times per
-# token, and each call spends 62 us of CPU in the dispatch.
-#
-#   torch._C._to_dlpack             0.4 us   against Tensor.__dlpack__'s 2.6
-#   torch._C._cuda_getCurrentRawStream 0.2 us  against current_stream()'s 3.8
+# makes dozens of them per layer.
 #
 # _to_dlpack is the legacy DLPack producer: where __dlpack__(stream=-1) skips
 # the stream recording, it records the current stream of the tensor's device on
-# the allocator, which is the stream the kernels here launch on. Neither blocks
-# (with thirty matmuls queued both return in twenty microseconds), and the
-# recorded form is the stricter of the two. Every other architecture keeps the
-# public calls so their stream semantics are unchanged.
+# the allocator, which is the stream the kernels here launch on. Neither blocks,
+# and the recorded form is the stricter of the two. Every other architecture keeps
+# the public calls so their stream semantics are unchanged.
 _dlpack = getattr(torch._C, "_to_dlpack", None)
 _current_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
@@ -214,10 +210,11 @@ def _gfx_arch(device: torch.device | int | None = None) -> str | None:
 
 
 def _is_small_igpu(device: torch.device | int | None = None) -> bool:
-    """True on the gfx1103 iGPU, whose tuning this tree carries.
+    """True on the small RDNA3 integrated GPU (gfx1103), whose tuning this tree
+    carries.
 
-    dGPUs keep the upstream schedules: several block-size and dispatch choices
-    measured here are a regression on 60-96 CU parts.
+    Discrete GPUs keep the upstream schedules: several block-size and dispatch
+    choices tuned for a small integrated GPU are a regression on larger parts.
 
     Resolved for ``device`` (defaulting to the current device) and cached per
     device index (matching the C++ comfy_small_igpu), so a mixed iGPU + dGPU box
@@ -244,8 +241,14 @@ def _is_small_igpu(device: torch.device | int | None = None) -> bool:
 
 @functools.cache
 def _is_small_igpu_index(index: int) -> bool:
-    arch = _gfx_arch(index)
-    return arch is not None and arch == "gfx1103"
+    if _gfx_arch(index) != "gfx1103":
+        return False
+    # gfx1103 ships only as an APU, but the integrated test keeps a hypothetical
+    # discrete gfx1103 board on the upstream schedules, matching comfy_small_igpu.
+    try:
+        return bool(torch.cuda.get_device_properties(index).is_integrated)
+    except Exception:
+        return False
 
 
 @functools.lru_cache(maxsize=1)
@@ -254,8 +257,8 @@ def _visible_gfx_arches() -> tuple[str | None, ...]:
 
     Cheap, but not free and not because of anything in here: the visible device set
     is fixed for the life of the process, and torch caches get_device_properties, so
-    the whole call is a current_device(), a device_count() and a tuple build. It was
-    measured at 0.05 us against 2.97 us for a bare _gfx_arch(0), which is the whole
+    the whole call is a current_device(), a device_count() and a tuple build. That
+    is small per call, but the predicates here run on hot paths, which is the whole
     argument for calling it once per predicate rather than once per term -- see
     has_wmma and has_valu_gemm, which both hoist it for exactly this reason.
     """
@@ -276,13 +279,10 @@ def _visible_gfx_arches() -> tuple[str | None, ...]:
 # then runs a v_dot4 tile that traps on the operand's part (or the WMMA tile on the
 # iGPU).
 #
-# Entering torch.cuda.device() is not free, though: measured 1.87 us per call on
-# gfx1103 (1.42 us of it just constructing the context manager, against 0.03 us for
-# a bare `pass`). The quantized GEMMs call this once per layer, so on an SDXL
-# txt2img that is ~700 pin/unpin pairs per step and ~39 ms per image of pure
-# overhead. With a single visible device the pin is provably a no-op -- x.device is
-# that device and current_device() is always it -- so it is only entered when the
-# box can actually disagree.
+# Entering torch.cuda.device() is not free, though, and the quantized GEMMs call
+# this once per layer, so the overhead adds up. With a single visible device the
+# pin is provably a no-op -- x.device is that device and current_device() is always
+# it -- so it is only entered when the box can actually disagree.
 @functools.cache
 def _device_pin_can_matter() -> bool:
     """Whether a caller's tensor can live on a device other than the current one."""
@@ -320,8 +320,9 @@ _ARCH_SUPPORTED = _ARCH_ELEMENTWISE_ONLY | _ARCH_WMMA
 _ARCH_VALU_GEMM = _ARCH_ELEMENTWISE_ONLY
 
 # The GEMMs that need matrix cores and have no RDNA2 fallback. Everything else
-# either has a VALU path behind __GFX10__ (int8_linear, fp16_linear,
-# w4a8_int8_linear, convrot_w4a4_linear) or runs on any supported architecture.
+# either has a VALU path behind __GFX10__ (int8_linear, w4a8_int8_linear,
+# convrot_w4a4_linear) or runs on any supported architecture; fp16_linear stays
+# registered but declines every shape on RDNA2, so torch serves it.
 # This set names the registry-dispatched GEMMs that _build_constraints drops on
 # RDNA2; the fp8 GEMM is not among them because it is reached through
 # scaled_mm_v2's _hip_fp8_gemm, which gates on has_wmma() itself rather than
@@ -334,15 +335,14 @@ _ARCH_VALU_GEMM = _ARCH_ELEMENTWISE_ONLY
 # architecture-independent and templates on BITS, so the whole W4A8 and W6A8
 # stack runs on RDNA2 as it stands -- it was only unreachable, which sent those
 # models to triton and made a dequantize-the-whole-weight-then-Triton-GEMM pass
-# out of a decode the HIP backend does in column chunks. Measured on gfx1035 at
-# the Anima W4A8 shapes: 8.85 -> 6.55 ms per (4096, 2048, 2048) call.
+# out of a decode the HIP backend does in column chunks.
 #
 # convrot_w4a4_linear is here for the same reason of arrival and not of truth:
 # it reached for MmaInt4, and MmaInt4 is a __builtin_trap() without matrix
 # cores. Its launcher now branches on the launching device the way
 # launch_int8_gemm_kernel does, so RDNA2 reaches gemm_int4_valu_kernel -- the
-# same product sum on v_dot8_i32_i4, ~1.9x the int8 tile here -- and everything
-# else reaches MmaInt4 exactly as before. Removing it here only stops the whole
+# same product sum on v_dot8_i32_i4 -- and everything else reaches MmaInt4
+# exactly as before. Removing it here only stops the whole
 # op being withheld from RDNA2; the WMMA path is untouched.
 #
 # scaled_mm_nvfp4 is in this set for a different reason than the rest. The WMMA tile
@@ -380,8 +380,8 @@ _WMMA_ONLY_OPS = frozenset({
     "fp16_conv3d",
     "fp16_conv3d_out",
     # int8_linear_tiled_weight stays in: the tiled-B kernels exist only on
-    # matrix-core parts, unlike int8_linear and fp16_linear, which fall back to
-    # the VALU tile on gfx10.
+    # matrix-core parts, unlike int8_linear, which falls back to the VALU tile on
+    # gfx10.
     "int8_linear_tiled_weight",
     "na3d",
     "window_attention",
@@ -460,9 +460,8 @@ def has_valu_gemm() -> bool:
     One arch snapshot per call, and the snapshot is hoisted for the same reason
     :func:`has_wmma` hoists it: this sits on the per-matmul dispatch path, and
     ``_visible_gfx_arches`` is not free -- it reads the current device and builds a
-    properties object per device. Calling it twice is not a style question either.
-    It is not what made a call cost 170 us on this stack, but it is free to be
-    wrong here and the fix is one line.
+    properties object per device. Calling it twice is not a style question either:
+    a second read could disagree, and hoisting costs nothing here.
     """
     arches = _visible_gfx_arches()
     return (
@@ -490,8 +489,8 @@ def has_wmma() -> bool:
 
 def _stream(t: torch.Tensor) -> int:
     # On the small iGPU the C entry point returns the same pointer as
-    # current_stream() for a fifth of the cost; elsewhere keep upstream's public
-    # call so the stream semantics are unchanged.
+    # current_stream() without the Python wrapper overhead; elsewhere keep
+    # upstream's public call so the stream semantics are unchanged.
     if _current_stream is not None and _is_small_igpu(t.device):
         return _current_stream(t.device.index)
     return torch.cuda.current_stream(t.device).cuda_stream
@@ -547,17 +546,15 @@ def _dl(t: torch.Tensor):
     if t.requires_grad:
         t = t.detach()
     # The C entry point, not the Python method: Tensor.__dlpack__ is a Python
-    # function with four optional arguments, and it costs 2.6 us per tensor
-    # against this one's 0.4 us. A decode of a ConvRot model makes nine of
-    # these per int8_linear call, and the call itself is 62 us of CPU, so the
-    # difference is a third of the dispatch.
+    # function with four optional arguments, and a decode makes several of these
+    # per int8_linear call, so the wrapper overhead is a noticeable share of the
+    # dispatch.
     #
     # The two differ in what they do about the stream: the method with
     # stream=-1 skips the recording (the DLPack spec's "the consumer will
     # synchronize" form) and this one records the current stream of the
     # tensor's device on the allocator, which is the same stream the kernels
-    # here launch on (_stream). Neither blocks: with thirty matmuls queued,
-    # both return in twenty microseconds.
+    # here launch on (_stream). Neither blocks.
     if _dlpack is not None and _is_small_igpu(t.device):
         return _dlpack(t)
     return t.__dlpack__(stream=-1)
@@ -615,6 +612,22 @@ def dequantize_nvfp4(
             _dl(qx), _dl(_scale_operand(per_tensor_scale, qx.device)),
             _dl(block_scales.contiguous().view(torch.uint8)), _dl(out), DTYPE_TO_CODE[output_type],
             hi_first, _stream(qx),
+        )
+    return out
+
+
+def dequantize_mxfp8(
+    qx: torch.Tensor,
+    block_scales: torch.Tensor,
+    output_type: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    qx = qx.contiguous()
+
+    out = torch.empty(qx.shape, dtype=output_type, device=qx.device)
+    with torch.cuda.device(qx.device):
+        _C.dequantize_mxfp8(
+            _dl(qx.view(torch.uint8)), _dl(block_scales.contiguous().view(torch.uint8)), _dl(out),
+            DTYPE_TO_CODE[output_type], _stream(qx),
         )
     return out
 
@@ -703,6 +716,26 @@ def scaled_mm_fp8(
         m, n, k, DTYPE_TO_CODE[out_dtype], _stream(a),
     )
     return out
+
+
+# scaled_mm_v2 reaches the fp8 kernel outside the registry's custom ops; this op
+# keeps that call traceable under torch.compile instead of failing on fake tensors.
+@torch.library.custom_op("comfy_kitchen::hip_scaled_mm_fp8", mutates_args=())
+def _op_scaled_mm_fp8(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    bias: torch.Tensor | None,
+    output_dtype_code: int,
+) -> torch.Tensor:
+    return scaled_mm_fp8(a, b, scale_a, scale_b, bias, DTYPE_CODE_TO_DTYPE[output_dtype_code])
+
+
+@_op_scaled_mm_fp8.register_fake
+def _op_scaled_mm_fp8_fake(a, b, scale_a, scale_b, bias, output_dtype_code):
+    return torch.empty(
+        (a.shape[0], b.shape[1]), dtype=DTYPE_CODE_TO_DTYPE[output_dtype_code], device=a.device)
 
 
 # ---------------------------------------------------------------------------
@@ -831,11 +864,12 @@ def scaled_mm_nvfp4(
         bias = _bias_operand(bias, n, a.device)
 
     out = torch.empty((m, n), dtype=out_dtype, device=a.device)
-    _C.scaled_mm_nvfp4(
-        _dl(a), _dl(b), _dl(out), _dl(sa), _dl(sb), _dl(tsa), _dl(tsb),
-        None if bias is None else _dl(bias),
-        m, n, k, n, DTYPE_TO_CODE[out_dtype], _stream(a),
-    )
+    with _device_pin(a.device):
+        _C.scaled_mm_nvfp4(
+            _dl(a), _dl(b), _dl(out), _dl(sa), _dl(sb), _dl(tsa), _dl(tsb),
+            None if bias is None else _dl(bias),
+            m, n, k, n, DTYPE_TO_CODE[out_dtype], _stream(a),
+        )
     return out
 
 
@@ -856,11 +890,14 @@ def quantize_int8_rowwise(
     if stochastic_rounding:
         return _eager.quantize_int8_rowwise(x, stochastic_rounding=stochastic_rounding)
 
-    x2d = x.reshape(-1, x.shape[-1]).contiguous()
+    x2d = _aligned(x.reshape(-1, x.shape[-1]).contiguous())
     m, k = x2d.shape
     q = torch.empty((m, k), dtype=torch.int8, device=x.device)
     scales = torch.empty((m,), dtype=torch.float32, device=x.device)
-    _C.quantize_int8_rowwise(_dl(x2d), _dl(q), _dl(scales), m, k, _stream(x))
+    with _device_pin(x.device):
+        _C.quantize_int8_rowwise(
+            _dl(x2d), _dl(q), _dl(scales), m, k, _stream(x)
+        )
     return q.reshape(x.shape), scales.reshape(*x.shape[:-1], 1)
 
 
@@ -1198,8 +1235,9 @@ def fp16_linear(
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """FP16/BF16 WMMA GEMM with bias and an optional ``residual + residual_scale * out``
-    fused into the epilogue; torch's linear where the kernel declines the shape."""
+    """FP16 GEMM (BF16 on the small iGPU) with bias and an optional
+    ``residual + residual_scale * out`` fused into the epilogue; torch's linear
+    where the kernel declines the shape."""
     if residual is not None and residual_scale is None:
         raise ValueError("fp16_linear: residual requires residual_scale")
 
@@ -1242,15 +1280,12 @@ def fp16_linear(
     if residual is not None:
         resid_arg = residual.to(device=x.device).reshape(m, n).contiguous()
         rscale_arg = _vector_operand(residual_scale, x.device, torch.float16)
-    # The stream comes from x, but both launchers pick their architecture from the
-    # CURRENT device -- launch_fp16_gemm_kernel branches on comfy_is_gfx10() to reach
-    # the VALU v_dot2_f32_f16 kernel and falls through to launch_gemm_wmma<MmaF16>
-    # otherwise, and fp16_shape_served reads the same device. On a box where those
-    # two devices differ, a gfx11 current device sends a gfx103x stream to a WMMA
-    # launch, and MmaF16 does not exist there. The reverse direction is milder and
-    # asymmetric by dtype: the bf16 launcher declines gfx10 outright (there is no
-    # v_dot2_f32_bf16 below gfx11) while fp16 has a VALU kernel, so a gfx10 current
-    # device with a gfx11 stream declines one and mis-serves the other.
+    # The stream comes from x, but the launchers pick their architecture from the
+    # CURRENT device -- fp16_shape_served and launch_bf16_gemm_kernel branch on
+    # comfy_is_gfx10(), and fp16_gemv_preferred reads comfy_small_igpu() -- while
+    # the stream names x.device. On a box where those two devices differ, a gfx11
+    # current device sends a gfx103x stream to a WMMA launch, which traps on RDNA2,
+    # and the reverse declines shapes that could have been served.
     #
     # This is the same pin int8_linear, _w4a8_int8_linear_chunked and
     # convrot_w4a4_linear already apply for the same reason, and it is free where it
@@ -1355,8 +1390,8 @@ def int8_linear(
         )
 
     # The weight and the scale are already where they belong in the common
-    # case, and each of these round trips is a dispatcher call: the scale's
-    # alone is 1.9 us, and a decode makes one of these per layer per token.
+    # case, and each of these round trips is a dispatcher call on a path that
+    # makes one per layer per token.
     if weight.device != x.device:
         weight = weight.to(device=x.device)
     weight = _aligned(weight.contiguous())
@@ -1364,6 +1399,8 @@ def int8_linear(
         weight_scale = weight_scale.to(device=x.device, dtype=torch.float32)
     if weight_scale.dim() != 1:
         weight_scale = weight_scale.reshape(-1)
+    if not weight_scale.is_contiguous():
+        weight_scale = weight_scale.contiguous()
     if weight_scale.numel() not in (1, weight.shape[0]):
         raise ValueError(
             f"INT8 weight scale must be scalar or per-output-channel, got {tuple(weight_scale.shape)}"
@@ -1401,13 +1438,16 @@ def int8_linear(
             x2d, convrot_groupsize, input_act, act_weight, input_act_eps,
             tiled_output=tiled)
     else:
-        x2d = _apply_input_act(x2d, input_act)
+        x2d = _aligned(_apply_input_act(x2d, input_act))
         q_rows = (m + 127) // 128 * 128 if tiled else m
         # new_empty inherits the device and skips the device parsing that
-        # torch.empty does; the allocations are 2.5 us each.
+        # torch.empty does.
         q = x2d.new_empty((q_rows, k), dtype=torch.int8)
         x_scale = x2d.new_empty((m,), dtype=torch.float32)
-        _C.quantize_int8_rowwise(_dl(x2d), _dl(q), _dl(x_scale), m, k, _stream(x), tiled)
+        with _device_pin(x.device):
+            _C.quantize_int8_rowwise(
+                _dl(x2d), _dl(q), _dl(x_scale), m, k, _stream(x), tiled
+            )
 
     if x_scale.dim() != 1:
         x_scale = x_scale.reshape(-1)
@@ -1536,6 +1576,8 @@ def int8_linear_modulated(
 
     weight = _aligned(weight.to(device=x.device).contiguous())
     weight_scale = weight_scale.to(device=x.device, dtype=torch.float32).reshape(-1)
+    if not weight_scale.is_contiguous():
+        weight_scale = weight_scale.contiguous()
     if weight_scale.numel() not in (1, n):
         raise ValueError(
             f"INT8 weight scale must be scalar or per-output-channel, got "
@@ -1550,12 +1592,13 @@ def int8_linear_modulated(
     )
     out = torch.empty((m, n), dtype=out_dtype, device=x.device)
     gemm = _C.int8_gemm_a_tiled128 if tiled else _C.int8_gemm
-    gemm(
-        _dl(q), _dl(weight), _dl(out), _dl(x_scale), _dl(weight_scale),
-        0 if weight_scale.numel() == 1 else 1,
-        None if bias is None else _dl(bias),
-        m, n, k, DTYPE_TO_CODE[out_dtype], _stream(x),
-    )
+    with _device_pin(x.device):
+        gemm(
+            _dl(q), _dl(weight), _dl(out), _dl(x_scale), _dl(weight_scale),
+            0 if weight_scale.numel() == 1 else 1,
+            None if bias is None else _dl(bias),
+            m, n, k, DTYPE_TO_CODE[out_dtype], _stream(x),
+        )
     return out.reshape(*orig_shape[:-1], n)
 
 
@@ -1612,6 +1655,8 @@ def int8_linear_rms_modulated(
     weight_scale = weight_scale.to(
         device=x.device, dtype=torch.float32
     ).reshape(-1)
+    if not weight_scale.is_contiguous():
+        weight_scale = weight_scale.contiguous()
     if weight_scale.numel() not in (1, n):
         raise ValueError(
             f"INT8 weight scale must be scalar or per-output-channel, got "
@@ -1627,12 +1672,13 @@ def int8_linear_rms_modulated(
     )
     out = torch.empty((m, n), dtype=out_dtype, device=x.device)
     gemm = _C.int8_gemm_a_tiled128 if tiled else _C.int8_gemm
-    gemm(
-        _dl(q), _dl(weight), _dl(out), _dl(x_scale), _dl(weight_scale),
-        0 if weight_scale.numel() == 1 else 1,
-        None if bias is None else _dl(bias),
-        m, n, k, DTYPE_TO_CODE[out_dtype], _stream(x),
-    )
+    with _device_pin(x.device):
+        gemm(
+            _dl(q), _dl(weight), _dl(out), _dl(x_scale), _dl(weight_scale),
+            0 if weight_scale.numel() == 1 else 1,
+            None if bias is None else _dl(bias),
+            m, n, k, DTYPE_TO_CODE[out_dtype], _stream(x),
+        )
     return out.reshape(*orig_shape[:-1], n)
 
 
@@ -2940,6 +2986,9 @@ def _wmma_fp16_conv3d(x, weight, bias, residual, stride, out=None, zero_border=F
         x.dtype == torch.float16 and weight.dtype == torch.float16
         and weight.device == x.device and weight.shape[1] == c
         and (c % 8 == 0 or c < 8) and k % 8 == 0 and d >= t and h >= r and w >= s
+        # zero_border's border is (R-1)/2, which is the kernel's own radius only
+        # for an odd R and S; an even kernel is left to torch.
+        and (not zero_border or (r % 2 == 1 and s % 2 == 1))
         and (bias is None or (bias.dtype == torch.float16 and bias.shape == (k,)))
         and (residual is None or (residual.dtype == torch.float16
                                   and residual.shape == (n, k, z, p, q)))
@@ -3038,11 +3087,10 @@ def _wants_nchw_transpose(out: torch.Tensor) -> bool:
     """Whether filling an NCDHW ``out`` from a channels_last result wants the transpose kernel.
 
     The kernels here write channels_last. A caller who wants an NCDHW ``out``
-    has it copied, and on this part that copy is the slow direction: the
-    destination's inner dimension is the source's outer one, so every element
-    lands in a 32-byte sector it cannot share with a neighbour. Measured on the
-    gfx1103 iGPU, 268 MB: 2.3 GB/s that way round against 58.7 GB/s the other
-    way. The transpose kernel does it in two coalesced passes.
+    has it copied, and that copy is the slow direction: the destination's inner
+    dimension is the source's outer one, so every element lands in a 32-byte
+    sector it cannot share with a neighbour. The transpose kernel does it in two
+    coalesced passes.
     """
     return (out.is_cuda
             and _is_small_igpu(out.device)
@@ -3059,9 +3107,7 @@ def ndhwc_to_nchw(src: torch.Tensor, out: torch.Tensor | None = None) -> torch.T
 
     The destination's inner dimension is the source's outer one, so a plain
     copy writes one element at a time into a 32-byte sector it cannot share
-    with a neighbour. Measured on the gfx1103 iGPU, 268 MB: 2.3 GB/s that way
-    round against 58.7 GB/s the other way. The kernel does it in two coalesced
-    passes, at 49 GB/s.
+    with a neighbour. The kernel does it in two coalesced passes.
 
     The source must be channels_last_3d and 16-bit with a channel count that
     is a multiple of 8; anything else is left to the caller.
@@ -3129,11 +3175,9 @@ def group_norm_silu_pad3d(
            and not any(t is not None and _tensors_overlap(out, t) for t in (x, weight, bias))
            else None)
     # An NCDHW out cannot be written by the kernel (it writes channels_last), and a
-    # plain copy into it is the slow direction on this part: the destination's inner
-    # dimension is the source's outer one, so every element lands in a sector it
-    # cannot share. Measured on the gfx1103 iGPU, a 268 MB copy runs at 2.3 GB/s that
-    # way round against 58.7 GB/s the other way. The kernel's own transpose does it
-    # in two coalesced passes.
+    # plain copy into it is the slow direction: the destination's inner dimension is
+    # the source's outer one, so every element lands in a sector it cannot share.
+    # The kernel's own transpose does it in two coalesced passes.
     ncdhw_out = (out is not None and dst is None and _wants_nchw_transpose(out))
     if dst is None:
         dst = torch.empty(oshape, dtype=x.dtype, device=x.device,
@@ -4220,15 +4264,15 @@ def _build_constraints(has_wmma: bool = True, has_valu_gemm: bool = False) -> di
         return ValidationResult.ok()
 
     def _fp16_linear_call_rule(kwargs):
-        # bf16 for x/weight is the gfx1103 iGPU's own bf16 GEMM path. It cannot be
+        # bf16 for x/weight is the small iGPU's own bf16 GEMM path. It cannot be
         # decided in the envelope below: _build_constraints runs once, at
         # registration, so the device current *then* is not necessarily the device
         # these tensors live on. A process-wide _is_small_igpu() therefore rejects
-        # valid gfx1103 bf16 calls (losing the fast path outright) or admits dGPU bf16
-        # ones (a wasted dispatch, since fp16_linear declines those and falls back to
-        # torch). Decide per call, off x's own device, which is what fp16_linear's own
-        # check already does -- so a call refused here still has somewhere correct to
-        # go rather than being admitted to a fallback.
+        # valid small-iGPU bf16 calls (losing the fast path outright) or admits dGPU
+        # bf16 ones (a wasted dispatch, since fp16_linear declines those and falls
+        # back to torch). Decide per call, off x's own device, which is what
+        # fp16_linear's own check already does -- so a call refused here still has
+        # somewhere correct to go rather than being admitted to a fallback.
         #
         # weight is not tested separately: the kernel path requires
         # weight.dtype == x.dtype, so x alone decides the pair.
@@ -4236,7 +4280,7 @@ def _build_constraints(has_wmma: bool = True, has_valu_gemm: bool = False) -> di
         if (isinstance(x, torch.Tensor) and x.dtype == torch.bfloat16
                 and not _is_small_igpu(x.device)):
             return ValidationResult.fail(
-                "x", f"bf16 needs the gfx1103 iGPU; {x.device} would fall back to torch")
+                "x", f"bf16 needs the small iGPU; {x.device} would fall back to torch")
         return ValidationResult.ok()
 
     bf16_param = ParamConstraint(dtypes=frozenset({torch.bfloat16}))
@@ -4294,9 +4338,7 @@ def _build_constraints(has_wmma: bool = True, has_valu_gemm: bool = False) -> di
         # NVFP4. The three ops together are the whole NVFP4 story on this backend:
         # with scaled_mm_nvfp4 registered, an NVFP4 linear no longer has to
         # dequantize its weight to a float tensor first, which is what the
-        # dequantize-and-matmul fallback costs (measured on the shapes in
-        # qwen3vl_32b_minimax_h3_nvfp4_awq: 12.6 ms against a 0.29 ms roofline for
-        # q_proj at M=1, 38 ms against 0.90 for up_proj at M=512).
+        # dequantize-and-matmul fallback costs.
         #
         # K is not constrained here beyond what the kernels demand, because the
         # shape rules cannot see K for the GEMM (it is packed two values per byte in
@@ -4344,6 +4386,17 @@ def _build_constraints(has_wmma: bool = True, has_valu_gemm: bool = False) -> di
             params={
                 "x": ParamConstraint(dtypes=fp8s),
                 "scale": ParamConstraint(dtypes=frozenset({torch.float32})),
+                "output_type": ParamConstraint(dtypes=out_floats),
+            },
+            default_devices=dev,
+        ),
+        "dequantize_mxfp8": FunctionConstraints(
+            params={
+                "qx": ParamConstraint(
+                    dtypes=frozenset({torch.float8_e4m3fn}),
+                    shape_rules=(ExactDims(2), DivisibleBy(dim=1, factor=32)),
+                ),
+                "block_scales": ParamConstraint(dtypes=frozenset({torch.float8_e8m0fnu})),
                 "output_type": ParamConstraint(dtypes=out_floats),
             },
             default_devices=dev,
@@ -4778,14 +4831,15 @@ _SAGE_KEY_GROUP = 16
 _SAGE_HEAD_DIMS = (64, 128, 256)
 
 
-def _sage_cta_k(head_dim: int, kv_length: int, has_mask: bool,
-                device: torch.device | int | None = None) -> int:
-    """Keys per attention iteration, matching the kernel's key tile.
+def _sage_cta_k(head_dim: int, kv_length: int, has_mask: bool) -> int:
+    """Keys per attention iteration.
 
-    Stays a function because two things depend on it agreeing with the kernel:
-    the V scratch is padded to a multiple of it, and the k-scale buffer is sized
-    ``padded_k // _SAGE_KEY_GROUP``.
+    Always 64. The CUDA backend widens this to 128 for long unmasked keys; the
+    wide tile is implemented here too and measures slower on RDNA, where V is
+    staged transposed and the tile doubles both LDS allocations at once. Kept as
+    a function because the choice belongs with the buffer padding it decides.
     """
+    del head_dim, kv_length, has_mask
     return _SAGE_CTA_K
 
 
@@ -5230,22 +5284,22 @@ def sage_int8_sdpa(
     batch, q_heads, q_length, head_dim = q.shape
     _, _, kv_length, _ = k.shape
     output_dtype = torch.bfloat16 if q.dtype == torch.float32 else q.dtype
-    cta_k = _sage_cta_k(head_dim, kv_length, attn_mask is not None, q.device)
+    cta_k = _sage_cta_k(head_dim, kv_length, attn_mask is not None)
     use_direct = _sage_use_direct(q, k, attn_mask)
 
     # ComfyUI's attention_comfy_kitchen_int8 finishes with
     # out.transpose(1, 2).reshape(b, -1, heads * dim_head). HND-packed storage
     # makes that transpose non-contiguous, so the reshape materialises a copy of
-    # the whole output: 0.65 ms at SDXL cross-attention 4096x77x10x64, more than
-    # the attention itself. NHD-packed storage presented to the kernels as
-    # [B, H, S, D] makes the transpose contiguous and the reshape a free view.
-    # Both the direct kernel (explicit o strides) and sage_attend (which reads
-    # o.stride(0..2) off the tensor) accept the packing.
+    # the whole output, often larger than the attention work itself. NHD-packed
+    # storage presented to the kernels as [B, H, S, D] makes the transpose
+    # contiguous and the reshape a free view. Both the direct kernel (explicit o
+    # strides) and sage_attend (which reads o.stride(0..2) off the tensor) accept
+    # the packing.
     #
-    # gfx1103 only (fork principle 1): the 0.65 ms figure is a gfx1103 measurement, and
-    # the change is not a pure win elsewhere -- it alters the contiguity of the
-    # tensor returned for layout="HND", which dGPU callers may rely on. Upstream's
-    # HND packing is what every other device keeps.
+    # Small iGPU only (fork principle 1): the change is not a pure win
+    # elsewhere -- it alters the contiguity of the tensor returned for
+    # layout="HND", which dGPU callers may rely on. Upstream's HND packing is what
+    # every other device keeps.
     if _is_small_igpu(q.device):
         out_nhd = torch.empty(
             batch, q_length, q_heads, head_dim, dtype=output_dtype, device=q.device
@@ -5286,7 +5340,7 @@ def sage_int8_sdpa(
         None if attn_mask is None else _dl(attn_mask),
         None if raw_dense_mask is None else _dl(raw_dense_mask),
     )
-    # The NHD-packed branch (gfx1103 only) already stores the output so that
+    # The NHD-packed branch (small iGPU only) already stores the output so that
     # ComfyUI's out.transpose(1, 2) lands contiguous; the HND branch is packed
     # [B, H, S, D], whose transpose is the correct non-contiguous view of the same
     # bytes. Either way the caller gets the bytes and decides the view, so the
@@ -5319,7 +5373,7 @@ def sage_int8_quantize(
     """
     _, _, _, head_dim = q.shape
     if cta_k is None:
-        cta_k = _sage_cta_k(head_dim, k.shape[2], False, q.device)
+        cta_k = _sage_cta_k(head_dim, k.shape[2], False)
     buffers, anchor_indices = _sage_buffers(q, k, cta_k)
     _C.sage_sdpa_quantize(
         _dl(q),
@@ -5439,9 +5493,9 @@ def _register():
 # mma_gfx103x.h, entry points on _C as gfx103x_quant_qk_int8 and
 # gfx103x_qk_int8_sv_attn.
 #
-# The gate in rdna2_is_available is deliberately architecture-strict, and it covers
-# the whole RDNA2 family (gfx1030-1036), not just the gfx1035 this path was named
-# after: every gfx103x part lacks matrix cores, so every one of them needs the port.
+# The gate in rdna2_is_available is deliberately architecture-strict and covers the
+# whole RDNA2 family (gfx1030-1036): every gfx103x part lacks matrix cores, so every
+# one of them needs the port.
 # Outside __GFX10__ the tile body compiles to nothing, so the entry points exist on
 # every build and do nothing; this gate is what keeps them off a non-RDNA2 device.
 # Supported head dimensions for the ported kernels.
@@ -5454,11 +5508,9 @@ _rdna2_import_error: Exception | None = None
 def _rdna2_arch(device: torch.device | int | None = None) -> str | None:
     """Return the RDNA2 (gfx103x) architecture name of ``device``, or None.
 
-    Covers the whole RDNA2 family, not just gfx1035: gfx1030-1036 all lack matrix
+    Covers the whole RDNA2 family (gfx1030-1036): every gfx103x device lacks matrix
     cores, so all of them need this port and all of them are accepted by the
-    extension's CMake target. The historical ``gfx1035`` name lives on in the
-    directory, module and build-suffix for compatibility, but the *gate* is
-    architecture-class, not a single part.
+    extension's CMake target.
     """
     arch = _gfx_arch(device)
     return arch if isinstance(arch, str) and arch.startswith("gfx103") else None
@@ -5479,7 +5531,7 @@ def _load_rdna2_module() -> None:
     # caches whatever it decides for the rest of the process: on a box holding both
     # an RDNA2 iGPU and a dGPU, a first call made while the dGPU was current would
     # have cached "no RDNA2 device is visible" and every later call with a real
-    # gfx1035 tensor would report the path unavailable until the process ended.
+    # RDNA2 tensor would report the path unavailable until the process ended.
     # `from . import _C` does not raise when the extension failed to load: the
     # module body above leaves `_C = None`, and the import binds the attribute
     # rather than going looking for a submodule. Without this check a broken build
@@ -5494,7 +5546,7 @@ def _load_rdna2_module() -> None:
 
 
 def rdna2_is_available(device: torch.device | int | None = None) -> bool:
-    """Whether the gfx1035 SageAttention path can run for this device."""
+    """Whether the RDNA2 SageAttention path can run for this device."""
     if not torch.cuda.is_available() or not getattr(torch.version, "hip", None):
         return False
     if _rdna2_arch(device) is None:
@@ -5600,8 +5652,6 @@ def _rdna2_prepare_key_mask(mask: torch.Tensor) -> torch.Tensor:
     compacted first, because slicing a stride-0 view leaves a stride-0 view and
     the producer would size the buffer from the wrong extents.
     """
-    from . import _dl
-
     mask_batch = 1 if mask.stride(0) == 0 else mask.shape[0]
     mask_heads = 1 if mask.stride(1) == 0 else mask.shape[1]
     packed = torch.empty(
@@ -5614,7 +5664,8 @@ def _rdna2_prepare_key_mask(mask: torch.Tensor) -> torch.Tensor:
         # Still a broadcast on the query axis: materialise the row so the
         # producer sees a real address rather than a zero stride it rejects.
         key_only = key_only.contiguous()
-    _C.sage_prepare_key_mask(_dl(key_only), _dl(packed), _stream(mask))
+    with _device_pin(mask.device):
+        _C.sage_prepare_key_mask(_dl(key_only), _dl(packed), _stream(mask))
     return packed
 
 
@@ -5664,6 +5715,12 @@ def _rdna2_prepare_attn_mask(
         raise ValueError(
             f"attn_mask's last extent must be {kv_length} or 1, got {mask.shape[-1]}"
         )
+    # A one-wide key axis is a broadcast over the keys. Widen it to a stride-0
+    # view before anything reads its layout: the kernel indexes keys with the
+    # mask's own strides, so an unexpanded one-element row would be walked off
+    # its allocation, and the packing helper sizes its output from this extent.
+    if mask.shape[-1] == 1 and kv_length > 1:
+        mask = mask.expand(*mask.shape[:-1], kv_length)
 
     # A key-only mask is one whose query axis carries no per-query structure:
     # either a single row, or a stride-0 broadcast. Checked before any broadcast
@@ -5683,8 +5740,6 @@ def _rdna2_prepare_attn_mask(
 
 def rdna2_pack_attn_mask(
     mask: torch.Tensor,
-    q: torch.Tensor,
-    k: torch.Tensor,
     attention_scale: float,
 ) -> torch.Tensor:
     """Pack ``mask`` into the snapshot form a prequantized call stores.
@@ -5695,12 +5750,9 @@ def rdna2_pack_attn_mask(
     reads to decide how.
     """
     from comfy_kitchen.sage_attention import _prepare_attn_mask as _shared_prepare
-    # Named without the rdna2_ prefix on purpose: this is
-    # sage_attention's mask packer, not the wrapper above, which is a different
-    # function that happens to share its name. The prefix on the local one is
-    # what keeps the two apart.
-
-
+    # Named without the rdna2_ prefix on purpose: this is sage_attention's mask
+    # packer, not the wrapper above, which is a different function that happens to
+    # share its name. The prefix on the local one is what keeps the two apart.
     return _shared_prepare(mask, attention_scale)
 
 
@@ -5719,6 +5771,12 @@ def _rdna2_unpack_prepared_mask(
     mask -- the shared preparer declines to pack one that is too narrow to tile.
     """
     if packed.dim() == 4:
+        # Same one-wide-key broadcast as _rdna2_prepare_attn_mask. A snapshot
+        # may still carry it, and the kernel walks keys by the mask's strides.
+        if kv_length is None:
+            kv_length = k.shape[2]
+        if packed.shape[-1] == 1 and kv_length > 1:
+            packed = packed.expand(*packed.shape[:-1], kv_length)
         return _RDNA2_MASK_RAW, _RDNA2_MASK_DTYPE_CODE[packed.dtype], packed
     if packed.dim() == 3:
         # Same axis question as _rdna2_prepare_attn_mask, and it is not only the
@@ -5913,17 +5971,18 @@ def rdna2_sageattn(
                           (kv_len + _RDNA2_QUANT_GROUP_K - 1) // _RDNA2_QUANT_GROUP_K,
                           device=q.device, dtype=torch.float32)
 
-    ops.gfx103x_quant_qk_int8(
-        q, k, k_mean, q_int8, q_scale, k_int8, k_scale,
-        layout_code, float(sm_scale), 0, _stream(q),
-    )
-    ops.gfx103x_qk_int8_sv_attn(
-        q_int8, k_int8, v_for_attn, o,
-        q_scale, k_scale,
-        layout_code, int(is_causal), float(sm_scale),
-        torch.empty(0, device=q.device, dtype=q.dtype),
-        mask_mode, mask_dtype, mask_buffer, _stream(q),
-    )
+    with _device_pin(q.device):
+        ops.gfx103x_quant_qk_int8(
+            q, k, k_mean, q_int8, q_scale, k_int8, k_scale,
+            layout_code, float(sm_scale), 0, _stream(q),
+        )
+        ops.gfx103x_qk_int8_sv_attn(
+            q_int8, k_int8, v_for_attn, o,
+            q_scale, k_scale,
+            layout_code, int(is_causal), float(sm_scale),
+            torch.empty(0, device=q.device, dtype=q.dtype),
+            mask_mode, mask_dtype, mask_buffer, _stream(q),
+        )
 
     if input_dtype == torch.float32:
         o = o.to(torch.float32)
@@ -5934,7 +5993,7 @@ def rdna2_sageattn(
         # call before the pending kernel has run, which made back-to-back masked
         # calls return different answers. Attaching it to the output keeps it
         # alive for exactly as long as the result that depends on it.
-        o._gfx1035_mask = mask_buffer
+        o._rdna2_mask = mask_buffer
     return o
 
 
@@ -5972,7 +6031,7 @@ def rdna2_prequantize(
 
     mask_snapshot: torch.Tensor | None = None
     if attn_mask is not None:
-        mask_snapshot = rdna2_pack_attn_mask(attn_mask, q, k, attention_scale)
+        mask_snapshot = rdna2_pack_attn_mask(attn_mask, attention_scale)
 
     work_q = q if q.dtype != torch.float32 else q.half()
     work_k = k if k.dtype != torch.float32 else k.half()
@@ -6001,10 +6060,11 @@ def rdna2_prequantize(
     k_scale = torch.empty(k_batch, kv_heads,
                           (kv_len + _RDNA2_QUANT_GROUP_K - 1) // _RDNA2_QUANT_GROUP_K,
                           device=q.device, dtype=torch.float32)
-    ops.gfx103x_quant_qk_int8(
-        work_q, work_k, k_mean, q_int8, q_scale, k_int8, k_scale,
-        1, float(attention_scale), 0, _stream(work_q),
-    )
+    with _device_pin(work_q.device):
+        ops.gfx103x_quant_qk_int8(
+            work_q, work_k, k_mean, q_int8, q_scale, k_int8, k_scale,
+            1, float(attention_scale), 0, _stream(work_q),
+        )
     v_fp16 = v if v.dtype == torch.float16 else v.half()
     if not v_fp16.is_contiguous():
         v_fp16 = v_fp16.contiguous()
@@ -6067,103 +6127,15 @@ def rdna2_attend_prequantized(quantized) -> torch.Tensor:
         else quantized.input_dtype
     o = torch.empty(batch, q_heads, q_length, head_dim, dtype=output_dtype, device=q.device)
     # The empty fp16 argument is how the op is told Q is already packed int8.
-    _rdna2_ext().gfx103x_qk_int8_sv_attn(
-        q, k, quantized.v, o,
-        quantized.q_scale, quantized.k_scale,
-        1, 0, float(quantized.attention_scale),
-        torch.empty(0, device=q.device, dtype=torch.float16),
-        mask_mode, mask_dtype, mask_buffer, _stream(q),
-    )
+    with _device_pin(q.device):
+        _rdna2_ext().gfx103x_qk_int8_sv_attn(
+            q, k, quantized.v, o,
+            quantized.q_scale, quantized.k_scale,
+            1, 0, float(quantized.attention_scale),
+            torch.empty(0, device=q.device, dtype=torch.float16),
+            mask_mode, mask_dtype, mask_buffer, _stream(q),
+        )
     o = o[..., : quantized.original_head_dim]
     return o.to(torch.float32) if quantized.input_dtype == torch.float32 else o
 
 _register()
-
-
-# ---------------------------------------------------------------------------
-# Multi-GPU: pin the operand's device around every entry point
-# ---------------------------------------------------------------------------
-# HIP kernels launched here run on the CURRENT device while the stream comes from
-# the operand's device. Only the GEMM launchers above pin the device (_device_pin);
-# every other op (dequantize, quantize, rope, attention, norms) faults the GPU when
-# its tensors live on a non-current device, e.g. a 2-GPU process with the text
-# encoder on cuda:0 and the diffusion model on cuda:1.
-# Wrap every PUBLIC function of this module (every registry op and every entry
-# point the other kitchen modules call; private helpers only run inside them) so it
-# switches to its first CUDA tensor's device when that differs from the current one.
-# Same device: an argument scan and one int compare (~2.6 us per call measured).
-# One visible device: nothing is wrapped. COMFY_KITCHEN_XDEV_PIN=0 disables it.
-# Not covered: int8_decode.py's KV-cache decode classes.
-def _xdev_first_cuda_index(args, kwargs):
-    seen = set()
-
-    def scan(value):
-        if isinstance(value, torch.Tensor):
-            return value.device.index if value.is_cuda else None
-        if isinstance(value, (list, tuple, dict)):
-            if id(value) in seen:
-                return None
-            seen.add(id(value))
-            items = value.values() if isinstance(value, dict) else value
-            for item in items:
-                idx = scan(item)
-                if idx is not None:
-                    return idx
-            return None
-        if hasattr(value, "__dataclass_fields__") and id(value) not in seen:
-            seen.add(id(value))
-            for field in value.__dataclass_fields__:
-                idx = scan(getattr(value, field, None))
-                if idx is not None:
-                    return idx
-        return None
-
-    for a in args:
-        idx = scan(a)
-        if idx is not None:
-            return idx
-    for a in kwargs.values():
-        idx = scan(a)
-        if idx is not None:
-            return idx
-    return None
-
-
-def _xdev_pinned(fn):
-    _get = torch._C._cuda_getDevice
-    _xchg = torch.cuda._exchange_device
-
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        idx = _xdev_first_cuda_index(args, kwargs)
-        if idx is None or idx == _get():
-            return fn(*args, **kwargs)
-        prev = _xchg(idx)
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            _xchg(prev)
-
-    wrapper._xdev_pinned = True
-    return wrapper
-
-
-def _xdev_wrap_module(ns, module_name):
-    import inspect as _inspect
-    n = 0
-    for _name, _obj in list(ns.items()):
-        if (_inspect.isfunction(_obj) and _obj.__module__ == module_name
-                and not getattr(_obj, "_xdev_pinned", False)
-                and not _name.startswith("_")):
-            ns[_name] = _xdev_pinned(_obj)
-            n += 1
-    return n
-
-
-if os.getenv("COMFY_KITCHEN_XDEV_PIN", "1") != "0" and _EXT_AVAILABLE and getattr(torch.version, "hip", None):
-    try:
-        if _device_pin_can_matter():
-            _xdev_count = _xdev_wrap_module(globals(), __name__)
-            logger.info("comfy-kitchen HIP: device pin wrapped %d functions (multi-GPU process)", _xdev_count)
-    except Exception as _e:  # never break import over this
-        logger.warning("comfy-kitchen HIP: device pin not applied: %s", _e)

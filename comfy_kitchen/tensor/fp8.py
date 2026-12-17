@@ -181,7 +181,7 @@ def _handle_fp8_mm(qt, args, kwargs):
     # Decline before dispatching rather than let the try/except below catch it:
     # under torch.compile the op is traced into the graph, so the exception would
     # escape at runtime instead (see quantized_mm_has_fast_path).
-    if not quantized_mm_has_fast_path(a._qdata.device.type):
+    if not quantized_mm_has_fast_path(a._qdata.device):
         logger.debug("FP8 mm: no native scaled GEMM here, falling back to dequantize")
         return torch.mm(*dequantize_args(args))
 
@@ -205,7 +205,7 @@ def _handle_fp8_addmm(qt, args, kwargs):
 
     # See _handle_fp8_mm: the gate has to be a Python decision dynamo can trace,
     # not a caught exception.
-    if not quantized_mm_has_fast_path(input_tensor._qdata.device.type):
+    if not quantized_mm_has_fast_path(input_tensor._qdata.device):
         logger.debug("FP8 addmm: no native scaled GEMM here, falling back to dequantize")
         return torch.addmm(*dequantize_args(args))
 

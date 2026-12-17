@@ -70,9 +70,9 @@ struct LdsPad16 {
     static constexpr bool kHoistEpi = false;
 };
 
-// The 16-byte pad is a schedule trade measured on the gfx1103 iGPU (see
-// load_frag_b128_aligned), so only that device pass takes it; every other gfx11
-// target keeps upstream's 8-byte pad and the four-scalar fragment read.
+// The 16-byte pad is a schedule trade for the small-iGPU device pass (see
+// load_frag_b128_aligned), so only that pass takes it; every other gfx11 target
+// keeps upstream's 8-byte pad and the four-scalar fragment read.
 #if defined(COMFY_MMA_GFX1103)
 constexpr bool kInt8LdsPad16 = true;
 using MmaInt8Pad = LdsPad16;
@@ -84,19 +84,16 @@ using MmaInt8Pad = LdsPad8;
 // 2^x for the softmax paths. Under -ffast-math clang lowers exp2f to a
 // range-reduction sequence (compare, two selects, add, v_exp_f32, ldexp): about
 // five VALU instructions per call, and every attention kernel here calls it once
-// per score element. On gfx11 the hardware instruction computes 2^x directly and
-// is bit-identical to exp2f over [-150, 10], which covers every argument these
-// kernels produce (a score minus a running max, so <= 0, plus the small
-// probability offset). Attention is issue-bound with WMMA and VALU sharing one
-// port, so the substitution is a direct cut of the non-WMMA VALU work: the D64
-// int8 key-tile loop drops 1759 -> 1474 instructions.
+// per score element. On gfx11 the hardware instruction computes 2^x directly.
+// Attention is issue-bound with WMMA and VALU sharing one port, so the
+// substitution is a direct cut of the non-WMMA VALU work.
 //
 // Restricted to the gfx1103 device pass (COMFY_MMA_GFX1103 is generated from the
 // architecture manifest and defined only when the compiler targets gfx1103): the
-// equivalence was verified on gfx1103, which is where it was measured, so every
-// other target -- gfx1100/1102 dGPUs, gfx115x, gfx12 -- keeps upstream's exp2f.
-// This is the same arch gate the host-side comfy_small_igpu() applies, just
-// resolved at compile time because the choice sits in device code.
+// substitution is verified there against the exp2f path, so every other target --
+// gfx1100/1102 dGPUs, gfx115x, gfx12 -- keeps upstream's exp2f. This is the same
+// arch gate the host-side comfy_small_igpu() applies, just resolved at compile
+// time because the choice sits in device code.
 __device__ __forceinline__ float hw_exp2(float x) {
 #if defined(COMFY_MMA_GFX1103)
     return __builtin_amdgcn_exp2f(x);
@@ -391,7 +388,7 @@ struct MmaInt8 : MmaInt8Pad {
     using Acc = v8i;
     using Frag = v4i;  // whole K-step of 16 int8, duplicated across half-waves
     static constexpr int kStepBytes = 16;
-    // The hoisted epilogue is measured on this device pass only.
+    // The hoisted epilogue is enabled on the small-iGPU device pass only.
     static constexpr bool kHoistEpi = kInt8LdsPad16;
     static __forceinline__ __device__ Frag load(const void* lds, int row, int kbyte, int stride,
                                                 int lane) {

@@ -14,17 +14,9 @@ def fp16_conv3d(
     bias: Tensor | None,
     residual: Tensor | None,
     stride: list[int],
-    zero_border: bool = False,
 ) -> Tensor:
     """3D conv with zero padding plus an optional residual add (torch's
-    accumulate mode; the CUDA backend accumulates in fp16).
-
-    zero_border reads a border of zeros around x instead of asking the caller
-    to pad it: the border is (R-1)/2 and (S-1)/2, so the output is x's size.
-    """
-    if zero_border:
-        _, _, _, r, s = weight.shape
-        x = functional.pad(x, ((s - 1) // 2, (s - 1) // 2, (r - 1) // 2, (r - 1) // 2, 0, 0))
+    accumulate mode; the CUDA backend accumulates in fp16)."""
     out = functional.conv3d(x, weight, bias, stride=stride)
     out = out if residual is None else out + residual
     return out.contiguous(memory_format=torch.channels_last_3d)  # like the CUDA backend and the fake
@@ -78,10 +70,15 @@ def _op_fp16_conv3d(
     zero_border: bool = False,
 ) -> torch.Tensor:
     kwargs = {"x": x, "weight": weight, "bias": bias, "residual": residual, "stride": stride}
-    # Only the HIP backend implements zero_border; keep the mainline backends' call
-    # shape unchanged so a default call dispatches to them exactly as before.
+    # Only the HIP backend implements zero_border; other backends get the padded x.
     if zero_border:
-        kwargs["zero_border"] = True
+        if registry.get_capable_backend("fp16_conv3d", kwargs=kwargs) == "hip":
+            kwargs["zero_border"] = True
+        else:
+            _, _, _, r, s = weight.shape
+            kwargs["x"] = functional.pad(
+                x, ((s - 1) // 2, (s - 1) // 2, (r - 1) // 2, (r - 1) // 2, 0, 0)
+            )
     impl = registry.get_implementation("fp16_conv3d", kwargs=kwargs)
     return impl(**kwargs)
 

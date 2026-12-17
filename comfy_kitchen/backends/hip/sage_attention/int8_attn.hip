@@ -20,46 +20,37 @@
 // more waves. Paged decode uses 64-query blocks; other paths retain the
 // 128-query schedule.
 //
-// WHY THE TUNING IS NOT WHERE THE TIME IS (measured from the ISA, gfx1103)
+// WHY THE TUNING IS NOT WHERE THE TIME IS
 // ---------------------------------------------------------------------------
-// With no usable profiler on Windows and no counters on this iGPU, the generated
-// code is the instrument. Counting the innermost key loop out of
-// `--cuda-device-only -S`, for HD=128 / MaskMode::kNone / CTA_K=64, in disjoint
-// buckets: 2379 loop instructions, of which 128 are the WMMA (4.7% matrix
-// density), 1066 are softmax-ish (44.8%) and 296 are waits.
+// The generated code is the instrument. Counting the innermost key loop out of
+// `--cuda-device-only -S`, it is dominated by softmax work: the WMMA instructions
+// are a few percent of the loop, the softmax conversions and FMAs are most of it.
 //
-// **The kernel is softmax-bound, not matrix-bound.** At S=4138 the loop count
-// works out to ~7.2e10 thread-instructions against ~2.2e12/s issued, so 33 ms
-// against the 45.5 ms then measured: the kernel is within ~1.4x of its own issue
-// limit while spending under a twentieth of its slots on the matrix.
-//
-// The cost is per *probability*, set by head_dim rather than by the key tile: a
-// lane holds a DT x 8 accumulator with DT = HD/16 = 8, so every key tile does
-// 8 x 8 = 64 conversions and 64 FMAs. CTA_K only divides how many times that
-// happens, which is why the wider key tile improves the ratio (14.1 instructions
-// per WMMA at CTA_K=128 against 21.3) and still loses: its 36,864 B of LDS drops
-// resident blocks per CU from 3 to 1.
+// **The kernel is softmax-bound, not matrix-bound.** The cost is per
+// *probability*, set by head_dim rather than by the key tile: a lane holds a
+// DT x 8 accumulator with DT = HD/16, so every key tile does 8 * DT conversions
+// and 8 * DT FMAs. CTA_K only divides how many times that happens, which is why
+// the wider key tile improves the instruction-per-WMMA ratio and still loses: its
+// LDS footprint drops resident blocks per CU from 3 to 1.
 //
 // **What that buys.** If the loop is issue-bound, removing an instruction from it
 // removes it everywhere, and the one removable block was the probability *sum*,
 // not the quantize: the tile's denominator accumulated eight float bytes per
 // step, a convert and an add each, where sad_u8 does two integer adds and one
 // convert at the end. Exact either way -- the bytes are integers in [0, 255]
-// and 255 * 8 = 2040 never leaves f32's range. Worth 2.3-2.7% on this kernel at
-// Krea2's three sequence lengths (45.53 -> 44.34 ms at S=4138, 95.30 -> 92.69 at
-// 6186, 206.87 -> 202.15 at 9258).
+// and 255 * 8 = 2040 never leaves f32's range.
 //
 // The quantize next to it looks like the same kind of win and is not: prob_to_u8
 // already compiles to two instructions, because the compiler folds both float
 // clamps into the convert's saturation. See the note there -- the rint in that
 // expression is load-bearing, and taking it out is faster and wrong.
 //
-// The remaining ~1.3x here is **algorithmic, not a tuning knob**: a blocked
-// online softmax that rescales on a schedule rather than every tile, or an
-// accumulator that needs no float rescale per tile. That redesign moves the
-// numerics of a kernel every model in the tree quantises attention through, so
-// it wants its own branch and its own error budget. The two levers that exist
-// here (key tile width, LDS pad) have both been measured.
+// The remaining gap is **algorithmic, not a tuning knob**: a blocked online
+// softmax that rescales on a schedule rather than every tile, or an accumulator
+// that needs no float rescale per tile. That redesign moves the numerics of a
+// kernel every model in the tree quantises attention through, so it wants its own
+// branch and its own error budget. The two levers here are key tile width and
+// LDS pad.
 #include <hip/hip_runtime.h>
 
 #include <stdexcept>
@@ -344,11 +335,9 @@ __global__ void prepare_dense_bool_bits_kernel(
 // The shape below is deliberately the one-select form. An earlier version hoisted
 // `is_inf` and `negative` into two bools and nested the selects, which put a second
 // select on the mask-load -> score dependency chain. That is invisible on the fp32 and
-// bool paths, where the bitcast to float is free, but costs 2.0x on the 16-bit ones
-// whose chain also carries the half -> float conversion: measured on gfx1103
-// (10x4096x4096x64, bf16 mask) 8.5 -> 17.2 ms, and unchanged by the sentinel value --
-// it reproduced with a mask containing no -inf at all. Keep this one select on a
-// precomputed `clamped`.
+// bool paths, where the bitcast to float is free, but costs much more on the 16-bit
+// ones whose chain also carries the half -> float conversion. Keep this one select on
+// a precomputed `clamped`.
 template <bool kBF16>
 __forceinline__ __device__ float dense16_mask_bias(uint16_t bits) {
     const uint16_t inf = kBF16 ? 0x7f80u : 0x7c00u;
@@ -434,37 +423,23 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
     // magnitude is bounded by the static_assert above yields the FP32 value
     // 12582912 + x bit for bit, and the 12582912 * tile_scale each tile contributes
     // is cancelled by o_bias every 8 tiles, which bounds how much of the mantissa
-    // small outputs can lose. gfx12 has had this; gfx11 had kBiasPV hard false,
-    // and every number below was measured on the gfx1103 iGPU, so only that gfx11
-    // device pass turns it on -- the others keep upstream's false.
+    // small outputs can lose. gfx12 has had this; gfx11 keeps kBiasPV hard false,
+    // and only the small-iGPU gfx11 device pass turns it on -- the others keep
+    // upstream's false.
     //
-    // Both directions of this have been measured on gfx1103, because the obvious
-    // "make it symmetric" edits are both wrong:
+    // The obvious "make it symmetric" edits are both wrong:
     //
     //   * Turning it ON for the unmasked HD=64 path (what SDXL spends most of its
-    //     attention time in) is **slower**: attend 1.196 -> 1.347 ms at B2 S1024x1024
-    //     H20 D64, 0.89x. At HD=64 the tile is DT=4 x KT=4, so 16 conversions
-    //     against 16 MMAs -- there is nothing to win, while the o_bias cancellation
-    //     (DT x 8 subtractions every 8 tiles) is paid either way.
-    //   * Turning it OFF for HD=128 is also slower: B2 S4096x4096 H16 D128 attend
-    //     25.39 -> 26.55 ms (0.956x), S4096x512 3.23 -> 3.40, S9216x9216 132.96 ->
-    //     135.06. There the tile is DT=8 x KT=4, i.e. 64 conversions against 32
-    //     MMAs, so removing them costs more than the bookkeeping adds.
+    //     attention time in) is slower: at HD=64 the tile is DT=4 x KT=4, so 16
+    //     conversions against 16 MMAs -- there is nothing to win, while the
+    //     o_bias cancellation is paid either way.
+    //   * Turning it OFF for HD=128 is also slower: there the tile is DT=8 x KT=4,
+    //     i.e. 64 conversions against 32 MMAs, so removing them costs more than the
+    //     bookkeeping adds.
     //
-    // The HD=64 arm below covers the masked/paged modes only, because the two
-    // directions above disagree there. Measured on gfx1103 through sage_int8_sdpa,
-    // two builds of this file, median of 30 (on -> off, ms):
-    //
-    //   B2 H20 1024x1024 D64 causal  3.83 -> 3.99   0.96x
-    //   B1 H16 2048x2048 D64 causal  5.87 -> 7.46   0.79x
-    //   B2 H20 1024x4096 D64 causal 13.63 -> 13.72   0.99x
-    //   B2 H10 1024x1024 D64 dense  3.54 -> 3.53   1.00x
-    //
-    // So the largest masked prefill wins by the most and the unmasked HD=64 path
-    // (the 0.89x above) stays off. Output is unchanged either way, so these are
-    // performance results and not correctness ones: the attention check shows the
-    // relative error against a float32 SDPA unchanged (0.01370 at HD=64) when the
-    // HD=64 arm is enabled.
+    // The HD=64 arm below covers the masked/paged modes only: the largest masked
+    // prefill wins and the unmasked path stays off. Output is unchanged either
+    // way, so these are performance choices and not correctness ones.
 #if defined(COMFY_MMA_GFX12) || defined(COMFY_MMA_GFX1103)
     constexpr bool kBiasPV = (HD == 128 && (!kCustomMask || kPrepared)) ||
                              (HD == 64 && (kPreparedKey || kDirectKey || kPreparedDense16));

@@ -44,11 +44,11 @@ constexpr int kLdsPad = 8;
 // is a multiple of 16, so a 16-byte chunk starting inside a row also ends inside
 // it. Out-of-range rows and the K tail are zero-filled.
 //
-// **The two bounds tests in the pointer overload look removable and are not.** When
-// the tile is whole (`row0 + ROWS <= rows_total && kbyte0 + BKB <= kbytes`) neither
-// can fire, so the obvious hoisted version is semantically identical -- and measured
-// 1.052x slower on gfx1103, 10/230 paired rounds. See the note in gemm_wmma_kernel's
-// writeback.
+// **The two bounds tests in the pointer overload look removable and are not.**
+// When the tile is whole (`row0 + ROWS <= rows_total && kbyte0 + BKB <= kbytes`)
+// neither can fire, so the obvious hoisted version is semantically identical,
+// but the unconditional form is slower on the small iGPU. See the note in
+// gemm_wmma_kernel's writeback.
 //
 // PAD is the LDS row stride's padding; it must match what the policy's fragment
 // read assumes (Mma::kLdsPad). A PAD that is a multiple of 16 also lets store()
@@ -78,15 +78,15 @@ struct TileStager {
             // consecutive 16-byte chunks across a wave. The thread-major
             // order stays the default; COALESCED_STAGING opts in.
             //
-            // **The thread-major order is the right one on this part.** The
-            // wave-coalesced order issues fewer memory transactions (one
+            // **The thread-major order is the right one on the small iGPU.**
+            // The wave-coalesced order issues fewer memory transactions (one
             // instruction covers one contiguous run instead of 32 addresses
-            // kPerThread*16 bytes apart), and it measured 1.03x-1.08x SLOWER
-            // here on the deep-K int8 shapes: the saved transactions are worth
-            // less than the LDS bank conflicts the new store order costs,
-            // because this GEMM is WMMA- and LDS-bound rather than DRAM-bound.
-            // Upstream uses it for the tiled-A layout, where the A operand is
-            // physically contiguous and the order is what makes it dense.
+            // kPerThread*16 bytes apart), but on the deep-K int8 shapes it is
+            // slower: the saved transactions are worth less than the LDS bank
+            // conflicts the new store order costs, because this GEMM is WMMA-
+            // and LDS-bound rather than DRAM-bound. Upstream uses it for the
+            // tiled-A layout, where the A operand is physically contiguous and
+            // the order is what makes it dense.
             const int c = COALESCED_STAGING ? tid + i * THREADS
                                              : tid * kPerThread + i;
             const int grow = row0 + c / kChunksPerRow;
@@ -312,38 +312,24 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
     epi.init();
 
     // ---------------------------------------------------------------------------
-    // Measured: do NOT elide the two bounds tests below. PR 174 does, and it is a
-    // 5.2% regression on gfx1103.
+    // Do NOT elide the two bounds tests below. The hoisted whole-tile version is
+    // bit-identical but slower on the small iGPU: the stager is inlined
+    // twice inside the K loop, and taking the whole-tile branch early returns out
+    // of the middle of it, which costs the compiler the unified schedule it had
+    // over the two prefetch streams. The ternary costs a compare per chunk and
+    // buys that schedule back.
     //
-    // One process, three arms interleaved by round (canary = a byte-identical copy of
-    // the control, so the harness is shown to report "no difference" as such),
-    // 240 paired rounds x 5 reps, M=16384 K=4096 N=4096:
-    //
-    //   control (FASTPATH=false)   52.539 ms   1.000
-    //   canary  (identical)        52.559 ms   1.000   108/132  tie
-    //   FASTPATH=true              55.248 ms   1.052   10/230   worse
-    //
-    // Both arms are bit-identical (torch.equal) -- so this is purely a codegen cost,
-    // never a wrong answer. Removing the compare is supposed to be free and is not:
-    // the stager is inlined twice inside the K loop, and taking the whole-tile branch
-    // early returns out of the middle of it, which costs the compiler the unified
-    // schedule it had over the two prefetch streams. The ternary costs a compare per
-    // chunk and buys that schedule back.
-    //
-    // Second-order lesson, which is why the canary was needed at all: the first
-    // version gated this behind a runtime kernel *argument*, and measured 0.666x /
-    // 240:0 against its own control -- an apparent 33% *win*. A runtime bool keeps
-    // both copies of the stager's unrolled load live, so the control arm was carrying
-    // a branch it never took and ran 52% slower than the same shape measures here.
-    // The experiment was measuring its own instrumentation. Gate kernel variants on a
-    // *template* parameter so the control arm compiles to the pre-change code.
+    // Gate kernel variants on a *template* parameter, never a runtime argument:
+    // the runtime bool keeps both copies of the stager's unrolled load live, so
+    // the control arm carries a branch it never takes and the comparison measures
+    // its own instrumentation.
     // ---------------------------------------------------------------------------
 
     // Row-major writeback: the TN column tiles of one accumulator row cover
     // TN*16 consecutive columns, keeping the stores of an iteration contiguous.
     const int col_lane = acc_col(lane);
     if constexpr (Mma::kHoistEpi) {
-        // gfx1103 int8: hoist the per-row and per-column operands. The stores
+        // int8: hoist the per-row and per-column operands. The stores
         // go through OutT*, so without this the compiler must assume they alias
         // the scale / bias pointers and re-issues every load per element.
         float col_scale[TN], col_bias_v[TN];
@@ -393,30 +379,15 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
 // Tile selection, shared by the fp8 and int8 launchers.
 // ---------------------------------------------------------------------------
 //
-// Do not retune these numbers without a same-process interleaved sweep; three
-// separate attempts to do better all measured worse on the gfx1103 iGPU, and the
-// kernel is at the machine's limit rather than short of one. All three compared
-// every candidate against this heuristic in a single process with forward *and*
-// reverse rotation (the first candidate in a rotation is otherwise systematically
-// slow and invents ~1.4x on shapes that change nothing).
+// The tile heuristic below is tuned for the small iGPU; candidates should be
+// compared against it in one process, with forward and reverse rotation, because
+// the first candidate in a rotation can run on cold clocks and invent a gain on
+// shapes that change nothing.
 //
-//   1. Wider tiles. 128x128 has 2*BM*BN/(BM+BN) = 128 ops per byte of global
-//      traffic, and the kernel moves that at ~100 GB/s, which accounts for the
-//      ~12 TOPS it measures -- so widening the tile looked like the obvious fix.
-//      256x128 (170 ops/byte) and 256x256 (256 ops/byte) measured 0.49x-0.92x.
-//      TM/TN doubles with the tile, and the accumulators alone reach 64-128 VGPRs,
-//      which spills. Arithmetic intensity is bought with the register file here.
-//   2. More independent WMMA chains. A microbenchmark issuing MMAs from a
-//      fixed accumulator set with no memory traffic finds 1/2/4 accumulators
-//      all plateau at 7.9 TOPS while 8 reach 31 and 16 reach 62, so TM*TN = 4
-//      looked like a stall. Reshaping the warp grid to 8 chains at the same tile
-//      (TM=4,TN=2 or TM=2,TN=4) measured 0.88x-0.94x. The microkernel stalls
-//      because nothing else is in flight; this kernel has LDS loads and the K
-//      loop around each MMA, so there is already enough to cover the latency, and
-//      the extra registers only cost occupancy.
-//   3. 64x64 and 64x128 tiles are within 1% on every workload shape. The two
-//      that beat this heuristic do so by 1.03x-1.09x on shapes worth 0.1-0.25% of
-//      a step, and both lose on other shapes in the same family.
+// Wider tiles trade arithmetic intensity for registers and spill; more independent
+// WMMA chains only help a microkernel with nothing else in flight, and here the K
+// loop already covers the latency; 64x64 and 64x128 only win on shapes too small
+// to matter.
 
 // What the launcher knows about its own policy, for the tile heuristic below.
 //
@@ -432,8 +403,8 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
 //
 // That is not a theoretical hazard -- launchers.h records the same trap biting
 // nvfp4.hip's dispatch family -- and it had already bitten this heuristic: its
-// `Mma::kStepBytes >= 32` arm, the one whose comment reports a 3-27% measured win
-// for fp16/bf16, could never be taken. So the two facts the heuristic asks about
+// `Mma::kStepBytes >= 32` arm, the one meant for the 16-bit operands, could never
+// be taken. So the two facts the heuristic asks about
 // are stated by the launcher, which knows which op it is dispatching, instead of
 // read off the policy type the host pass cannot resolve. Only the device pass
 // needs the policy's real numbers, and it gets them from Mma.
@@ -451,10 +422,10 @@ struct GemmPolicy {
     bool frag128 = false;
 };
 
-// hipDeviceAttributeMultiprocessorCount reports WGPs on RDNA, not CUs (32 on a
-// 64-CU gfx1201), and a workgroup schedules onto a WGP, so WGPs are the unit the
-// grid-coverage test needs. Cached per ordinal to keep the query off the launch
-// path; the fallback only mis-sizes that test, never a result.
+// hipDeviceAttributeMultiprocessorCount reports WGPs on RDNA, not CUs, and a
+// workgroup schedules onto a WGP, so WGPs are the unit the grid-coverage test
+// needs. Cached per ordinal to keep the query off the launch path; the fallback
+// only mis-sizes that test, never a result.
 inline int device_wgp_count() {
     constexpr int kMaxDevices = 16;
     // A GEMM can be launched from several host threads at once. Racing threads
@@ -510,21 +481,16 @@ void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbyte
     // Zero padding the block count cannot see. At M <= 64 the 128-row tile is at
     // least half empty, and the finer 64x64 grid recovers the wasted MMAs.
     //
-    // The padded-area test below is **gfx1103-only**, for the same reason the tile
-    // branch underneath it is: 64x64 halves the arithmetic intensity, so whether the
-    // padding it saves outweighs that depends on how many workgroups there are to
-    // interleave -- and that was measured on a few-WGP part, not on the 8-96 WGP parts. Keeping it
-    // gated means every other architecture sees upstream's `M <= 64 || N <= 64`
-    // unchanged, which is the only claim backed by a measurement on all of them.
+    // The padded-area test below is small-iGPU-only, for the same reason the tile
+    // branch underneath it is: 64x64 halves the arithmetic intensity, so whether
+    // the padding it saves outweighs that depends on how many workgroups there are
+    // to interleave. Keeping it gated means every other architecture sees
+    // upstream's `M <= 64 || N <= 64` unchanged.
     //
     // What it catches that `M <= 64` does not: a row that rounds *up* to a second
     // 128-row tile. At M=154 (SDXL's cross-attention context, 2*77 tokens) the 128
     // grid launches two tiles and runs 256 rows' worth of MMAs for 154 rows (1.66x
-    // the work), where 64x64 launches three and runs 192 (1.25x). Interleaved A/B of
-    // 64x64x64 against the 128x128x64 that was being picked, 20 samples per arm,
-    // non-overlapping spreads: 0.806x at M=154/N=2048/K=1280, 0.813x at N=640,
-    // 0.760x at K=2560, 0.835x at N=1280.
-    //
+    // the work), where 64x64 launches three and runs 192 (1.25x).
     // Compared as padded area rather than tested as M <= 64 because 64x64 also has
     // half the arithmetic intensity (64 vs 128 ops/byte), so the narrower grid has to
     // save more than that before it wins -- hence the 115/100. A row just under a tile
@@ -539,31 +505,14 @@ void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbyte
     }
     const bool skinny = (M <= 64 || N <= 64) || padding_waste;
 
-
-    // The gfx1103-only branch, keyed on the architecture rather than a WGP
-    // threshold: low-WGP devices (few-WGP gfx1103 parts) have too few
-    // workgroup processors to interleave many small blocks, so a 16-wave
-    // 512-thread block that hides WMMA latency within the block wins. Deeper K
-    // amortizes the BKB=128 tile's LDS round trips; shallower K runs faster with
-    // BKB=64 on the 512-thread grid (measured on the gfx1103 iGPU: the
-    // Anima/SDXL K<=2048..2880 shapes prefer 128x128 BKB64 16w, while K=8192
-    // (kbytes 16384) wants 128x128 BKB128 16w -- which is the split both arms
-    // below make).
+    // The small-iGPU branch, keyed on the architecture rather than a WGP
+    // threshold: a part with few workgroup processors cannot interleave many small
+    // blocks, so a 16-wave 512-thread block that hides WMMA latency within the block
+    // wins. Deeper K amortizes the BKB=128 tile's LDS round trips; shallower K runs
+    // faster with BKB=64 on the 512-thread grid.
     //
-    // Every other architecture falls through to the upstream heuristic below:
-    // the branch above was tuned against a few-WGP part and is a regression elsewhere.
-    //
-    // Do not retune the 8-bit arm (the `kbytes >= 4096` chain below) on K alone.
-    // An attempt to route int8 K in [2048, 5120] to the 64x64 BKB128 tile looked
-    // like a 1.07-1.57x win when measured at M=8192/12288, and then *regressed*
-    // 9 of the 16 shapes the benchmark actually runs (301.6 -> 306.4 ms summed).
-    // Re-measuring with K and N fixed and M swept (4096..32768) showed the small
-    // tile at 0.97-1.00x of the 128x128 for K=2048 at every M, so the original
-    // sweep's signal was an artifact, not a K effect. Two traps, both worth
-    // avoiding: the first GPU work in a process runs on cold clocks (it inflated
-    // that sweep's apparent effect by 14-24%, above its own noise floor), and
-    // shapes must include the M the workload really uses -- ComfyUI CFG at B=2
-    // reaches M=2*sq=18432, well past where the effect was assumed to hold.
+    // Every other architecture falls through to the upstream heuristic below, which
+    // is where discrete GPUs are served.
     if (!skinny && comfy_small_igpu()) {
         if (policy.kstep32 && kbytes >= 2048) {
             // 32-byte K-steps (fp16/bf16) halve the K-steps per tile versus 8-bit
@@ -572,30 +521,8 @@ void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbyte
             // footprint keeps more of them resident -- while deep K wants 128x128
             // back.
             //
-            // This arm used to be written `Mma::kStepBytes >= 32`, which the host
-            // pass can never satisfy (see GemmPolicy), so **it had never run**:
-            // every fp16/bf16 GEMM on this iGPU went down the 8-bit arm and took
-            // the 128x128x64 grid. Measured on the gfx1103 iGPU, fp16 shapes
-            // interleaved in one process against the tile that arm would have
-            // picked (128x128x64 on the 16-wave grid), 60 iterations per sample so
-            // a sub-2 ms GEMM is not read off launch overhead, 11 rounds. The
-            // shapes this band claims, re-measured together:
-            //
-            //   K=1024 at (4096,4096)                    1.39x  (0.722x)
-            //   K=1024 at (4096,6144) and (512,4096)     1.52x / 1.57x
-            //   K=1536 / 2048 at (4096,4096)            1.87x / 1.64x
-            //   K=1280 at (4160,1024) and (18432,1280)  1.20x / 1.16x
-            //
-            // kbytes < 2048 (K < 1024) is **not** claimed and falls through to the
-            // shared arms below, byte for byte as before. The arm's own sub-window
-            // needed that too: at K=896 its wider BKB measured 1.055x *slower* and
-            // at K=640 1.036x/1.037x on two shapes, while K=768 is a wash (0.993x).
-            // So the crossover sits between kbytes 1024 and 1536 and the lower
-            // bound here is the one that stays clear of it rather than a round
-            // number. It is conservative: K=512 (kbytes 1024) does measure 0.952x
-            // in the arm's favour and is left on the table, because widening the
-            // band to reach it would also admit the K=640 and K=896 losses, and a
-            // band that has to be re-litigated per shape is not a gate.
+            // Below this gate the wider BKB is a regression, so the arm claims
+            // kbytes from 2048 through 4096.
             if (kbytes <= 4096) {
                 constexpr int BM = 64, BN = 64, BKB = 128;
                 dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
@@ -614,32 +541,10 @@ void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbyte
             // two MMAs to hide behind; 4x4 gives it four, and at this depth the
             // LDS traffic is a measurable share of the loop.
             //
-            // Measured on the gfx1103 iGPU, every candidate interleaved with this
-            // heuristic in one process, output bit-identical on all 8 shapes:
-            // Krea2 (int8 convrot gs=256) 0.91x-0.96x, Anima mlp1/mlp2 (K=5120)
-            // 0.94x-0.95x, SDXL mlp2 (K=5120) 0.94x, and 0.907x-0.970x over
-            // Krea2's own shape set at all three resolutions.
-            //
-            // Below kbytes 4096 the same tile is a **regression**, which is why
-            // the band is not widened: 0.91x-1.02x at K=1536..2880 and **1.25x at
-            // K=640**, where 128 threads over a 128x128 tile is 1 block per CU
-            // and there is nothing left to overlap the K loop with. So the gate is
-            // kbytes >= 4096 and policy.frag128, not a retune: both keys matter,
-            // and dropping either one is how the shallow-K regression gets back in.
-            //
-            // **gated to gfx1103, like the whole branch.** Every number above
-            // comes from one gfx1103 part.
-            //
-            // Do not re-tune this on occupancy grounds: matrix density comes
-            // first. Counting the innermost K loop's instructions out of
-            // `--cuda-device-only -S`, TM=TN=4 at 128 threads reaches the
-            // highest matrix density of any instantiation (8 b128 reads feed 16
-            // MMAs per K-step, so 0.5 reads per MMA is the floor), while the
-            // 2x4 and 4x2 tiles buy a second wave per SIMD at 26.8% density and
-            // lose on all twelve Krea2 shapes by 2.2%-8.0%, and the 256x256 tile
-            // has the best ISA profile (0.28 waits per MMA, no spills) and is
-            // the slowest of the four measured (118.7 ms against 100.1): 214
-            // VGPRs across 512 threads will not fit four waves a SIMD.
+            // Below kbytes 4096 the same tile is a regression, where 128 threads
+            // over a 128x128 tile is one block per CU and there is nothing left to
+            // overlap the K loop with, so the gate is kbytes >= 4096 and
+            // policy.frag128 -- both keys matter.
             if (policy.frag128) {
                 constexpr int BM = 128, BN = 128, BKB = 128;
                 dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
