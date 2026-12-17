@@ -1968,10 +1968,19 @@ register_nvrtc_op(
     cpu_constraints=FunctionConstraints(params=_NVFP4_MOE_PARAMS, default_devices={"cpu"}),
 )
 
+
+def _grouped_occupancy(project, x_i8x4, x_scale, w4_qdata, *args, mma_min_rows=None, **kwargs):
+    # Sixteen top-8 tokens give 128 routes. Most non-singleton groups
+    # in a 256-expert bank are pairs. CSR lengths stay on the device.
+    if mma_min_rows is None:
+        mma_min_rows = 2 if x_i8x4.shape[0] == 128 and w4_qdata.shape[0] == 256 else 4
+    return project(x_i8x4, x_scale, w4_qdata, *args, mma_min_rows=mma_min_rows, **kwargs)
+
+
 register_nvrtc_op(
     "nvfp4_moe_grouped_occupancy",
-    cuda_fn=partial(nvfp4_moe_grouped_dp4a_ws_cuda, mma_min_rows=4),
-    cpu_fn=partial(nvfp4_moe_grouped_dp4a_ws_cpu, mma_min_rows=4),
+    cuda_fn=partial(_grouped_occupancy, nvfp4_moe_grouped_dp4a_ws_cuda),
+    cpu_fn=partial(_grouped_occupancy, nvfp4_moe_grouped_dp4a_ws_cpu),
     cuda_constraints=FunctionConstraints(params=_NVFP4_MOE_PARAMS, default_devices={"cuda"}),
     cpu_constraints=FunctionConstraints(params=_NVFP4_MOE_PARAMS, default_devices={"cpu"}),
 )

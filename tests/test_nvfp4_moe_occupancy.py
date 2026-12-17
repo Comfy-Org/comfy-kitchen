@@ -198,3 +198,13 @@ def test_group32_scales_with_mixed_expert_occupancy(interleaved):
         mma_min_rows=4, interleaved=interleaved, out_dtype=torch.float32,
     )
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("routes, override, expected", [(64, None, 4), (128, None, 2), (128, 5, 5)])
+def test_grouped_threshold_for_top8(routes, override, expected):
+    def project(*args, mma_min_rows):
+        return mma_min_rows
+
+    x = torch.empty(routes, 32, dtype=torch.int32)
+    weights = torch.empty(256, 8, 64, dtype=torch.uint8)
+    assert moe._grouped_occupancy(project, x, None, weights, mma_min_rows=override) == expected
