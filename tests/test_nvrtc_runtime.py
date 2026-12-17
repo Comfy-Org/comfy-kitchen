@@ -534,3 +534,106 @@ def test_launch_context_query_and_null_restore_guards() -> None:
     ):
         rt.launch("k", grid=(1, 1, 1), block=(1, 1, 1), args=[], stream_ptr=0)
     assert cu_both_fail.calls == [mod_handle, None]
+
+
+_CLEAN = "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
+
+
+def test_strict_spill_evidence():
+    verify = nvrtc_rt.verify_spill_log
+    assert verify(_CLEAN, ("k",))
+    assert verify(f"Function properties for k\n{_CLEAN}\nFunction properties for j\n{_CLEAN}", ("k", "j"))
+    for log in ("", _CLEAN[:-2], "0 bytes stack frame", _CLEAN + "\n0 bytes spill stores"):
+        with pytest.raises(nvrtc_rt.NvrtcDeterministicError, match="unverified"):
+            verify(log, ("k",))
+        assert not verify(log, ("k",), strict_zero_spill=False)
+    for log in (_CLEAN, f"Function properties for k\n{_CLEAN}\nFunction properties for k\n{_CLEAN}"):
+        with pytest.raises(nvrtc_rt.NvrtcDeterministicError, match="unverified"):
+            verify(log, ("k", "j"))
+    for log in (_CLEAN.replace("0 bytes spill loads", "16 bytes spill loads"), "16 bytes spill stores"):
+        for strict in (False, True):
+            with pytest.raises(nvrtc_rt.NvrtcDeterministicError, match="16 bytes"):
+                verify(log, ("k",), strict_zero_spill=strict)
+
+
+def test_pdl_whitelist():
+    pdl = 'asm volatile("griddepcontrol.wait; griddepcontrol.launch_dependents;");'
+    with pytest.raises(nvrtc_rt.NvrtcDeterministicError, match="static audit"):
+        NvrtcModuleRuntime(0, pdl, ("k",))
+    assert static_audit_nvrtc_source(pdl, allow_pdl=True)["clean"]
+    assert audit_ptx_text(pdl, allow_pdl=True)["ptx_pdl_count"] == 0
+    for op in ("griddepcontrol.other;", "cudaGridDependencySynchronize()", "__threadfence()"):
+        assert not static_audit_nvrtc_source(op, allow_pdl=True)["clean"]
+
+
+@pytest.mark.parametrize("major,extended,capture", [(8, True, False), (9, True, False), (12, False, False),
+                                                       (12, True, False), (12, True, True)])
+def test_selective_launch(monkeypatch, major, extended, capture):
+    cu = mock.Mock()
+    if not extended:
+        del cu.cuLaunchKernelEx
+    cu.cuCtxGetCurrent.side_effect = lambda ctx: setattr(ctx._obj, "value", 42) or 0
+    cu.cuModuleGetFunction.return_value = cu.cuLaunchKernel.return_value = 0
+    monkeypatch.setattr(nvrtc_rt, "_load_cuda_driver_lib", lambda: cu)
+    monkeypatch.setattr(nvrtc_rt, "_load_nvrtc_lib", object)
+    monkeypatch.setattr(torch.cuda, "device", mock.MagicMock())
+    monkeypatch.setattr(torch.cuda, "mem_get_info", mock.Mock())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (major, 0))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capture)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: mock.Mock(cuda_stream=55))
+    targets = []
+
+    def compile_ptx(src, name, arch, nvrtc):
+        targets.append(arch)
+        if arch.endswith("a"):
+            raise nvrtc_rt.NvrtcDeterministicError("unsupported option")
+        return src, ""
+
+    monkeypatch.setattr(nvrtc_rt, "nvrtc_compile_to_ptx", compile_ptx)
+    monkeypatch.setattr(NvrtcModuleRuntime, "_load_ptx_with_jit_log", lambda *args: (_CLEAN, ctypes.c_void_p(1)))
+    rt = NvrtcModuleRuntime(0, ".entry k() { griddepcontrol.wait; }", ("k",), allow_pdl=True, arch_suffix="a")
+    assert rt.allow_pdl == (major >= 9 and extended)
+    assert ("griddepcontrol" in rt.ptx_text) == rt.allow_pdl
+    assert len(targets) == 1 + (major >= 9)
+    assert rt.arch == f"sm_{major}0"
+    if extended:
+        cu.cuLaunchKernelEx.return_value = 0
+    rt.launch("k", (3, 2, 1), (32, 4, 1), [], stream_ptr=55, shared_mem_bytes=256, pdl_consumer=True)
+    if rt.allow_pdl and not capture:
+        cu.cuLaunchKernel.assert_not_called()
+        cfg = cu.cuLaunchKernelEx.call_args.args[0]._obj
+        assert ctypes.sizeof(cfg.attrs[0]) == 72
+        assert type(cfg.attrs[0]).value.offset == 8
+        assert tuple(cfg.grid) == (3, 2, 1) and tuple(cfg.block) == (32, 4, 1)
+        assert (cfg.shared, cfg.stream, cfg.num_attrs) == (256, 55, 1)
+        assert (cfg.attrs[0].id, cfg.attrs[0].value[0]) == (6, 1)
+        rt.launch("k", (1, 1, 1), (32, 1, 1), [], stream_ptr=56, pdl_consumer=True)
+        cu.cuLaunchKernel.assert_called_once()
+        rt._pdl_consumers.clear()
+        with pytest.raises(nvrtc_rt.NvrtcDeterministicError, match="lacks a dependency wait"):
+            rt.launch("k", (1, 1, 1), (32, 1, 1), [], pdl_consumer=True)
+    else:
+        cu.cuLaunchKernel.assert_called_once()
+
+
+def test_module_cache_partitions_policy_and_toolchain(monkeypatch):
+    monkeypatch.setattr(nvrtc_rt, "_MODULE_CACHE", {})
+    monkeypatch.setattr(nvrtc_rt, "_MODULE_ERROR_CACHE", {})
+    monkeypatch.setattr(nvrtc_rt, "_load_cuda_driver_lib", object)
+    monkeypatch.setattr(nvrtc_rt, "_load_nvrtc_lib", object)
+    versions = mock.Mock(return_value=(13000, 13, 0, True))
+    monkeypatch.setattr(nvrtc_rt, "_toolchain_versions", versions)
+    capability = mock.Mock(return_value=(12, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    monkeypatch.setattr(nvrtc_rt, "NvrtcModuleRuntime", lambda *args, **kwargs: object())
+
+    def get(**options):
+        return get_nvrtc_module("test", "src", ("k",), "test.cu", 0, **options)
+
+    plain = get()
+    assert plain is get()
+    assert len({plain, get(allow_pdl=True), get(arch_suffix="a"), get(strict_zero_spill=False)}) == 4
+    versions.return_value = (13010, 13, 0, True)
+    newer = get()
+    capability.return_value = (9, 0)
+    assert newer is not plain and get() is not newer
