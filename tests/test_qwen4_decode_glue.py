@@ -15,10 +15,12 @@ import torch.nn.functional as fn
 
 from comfy_kitchen.backends.nvrtc.mxfp6_dense_kernels import dequantize_fp8_hc, quantize_fp8_hc
 from comfy_kitchen.backends.nvrtc.qwen4_decode_glue_kernels import (
-    _fp8_mix_source,
     QWEN4_DECODE_GLUE_KERNELS,
     QWEN4_DECODE_GLUE_SRC,
+    _W8A8_MIX_KERNELS,
+    _fp8_mix_source,
     _get_qwen4_decode_glue_runtime,
+    _w8a8_mix_source,
     qwen4_gdn_norm_gate_quant_g32_i8_cpu,
     qwen4_gdn_norm_gate_quant_g32_i8_cuda,
     qwen4_hc_post_combine_bf16_cpu,
@@ -27,6 +29,8 @@ from comfy_kitchen.backends.nvrtc.qwen4_decode_glue_kernels import (
     qwen4_hc_pre_mix_bf16_cuda,
     qwen4_hc_pre_mix_fp8,
     qwen4_hc_pre_mix_fp8_cpu,
+    qwen4_hc_pre_mix_w8a8_g32,
+    qwen4_hc_pre_mix_w8a8_g32_cpu,
     qwen4_moe_weighted_scatter_bf16_cpu,
     qwen4_moe_weighted_scatter_bf16_cuda,
     qwen4_qsa_indexer_update_step_bf16_cpu,
@@ -37,10 +41,12 @@ from comfy_kitchen.backends.nvrtc.qwen4_decode_glue_kernels import (
     qwen4_swiglu_quant_g32_i8_cuda,
 )
 from comfy_kitchen.backends.nvrtc.runtime import (
+    _load_nvrtc_lib,
     audit_ptx_text,
     nvrtc_compile_to_ptx,
     probe_nvrtc_available,
     static_audit_nvrtc_source,
+    verify_spill_log,
 )
 from comfy_kitchen.backends.nvrtc.w8a8_g32_dense_kernels import (
     quantize_weights_g32_i8,
@@ -55,6 +61,7 @@ _ALL_OPS = (
     "qwen4_qsa_indexer_update_step_bf16",
     "qwen4_hc_pre_mix_bf16",
     "qwen4_hc_pre_mix_fp8",
+    "qwen4_hc_pre_mix_w8a8_g32",
     "qwen4_hc_post_combine_bf16",
     "qwen4_moe_weighted_scatter_bf16",
     "qwen4_swiglu_quant_g32_i8",
@@ -676,3 +683,155 @@ def test_fp8_mix_graph(m, inject):
 def test_fp8_mix_source():
     for rows in (1, 2, 4, 8, 16):
         assert static_audit_nvrtc_source(_fp8_mix_source(rows))["clean"]
+
+
+def _w8a8_mix_case(m, per_stream, inject, d=256, r=128):
+    gen = torch.Generator().manual_seed(1337)
+    x = torch.randn(m, 4, d, generator=gen).bfloat16()
+    norm = torch.randn((4, d) if per_stream else (d,), generator=gen) * 0.1
+    if inject:
+        x = x.view(1, m, 4, d)
+        norm = norm.bfloat16()
+
+    def matrix(n, k, dtype):
+        q, amax, _ = quantize_weights_g32_i8(torch.randn(n, k, generator=gen) / math.sqrt(k))
+        return q, amax.to(dtype)
+
+    down = matrix(r, 4 * d, torch.float16)
+    up = matrix(4 * d, r, torch.bfloat16)
+    inj = matrix(4, 4 * d, torch.float32) if inject else (None, None)
+    return x, norm, *down, *up, *inj
+
+
+def _w8a8_mix_reference(args, quantized):
+    x, norm, dq, ds, uq, us, iq, ins = args
+    v = x.reshape(-1, 4, x.shape[-1]).float()
+    xn = v * (1 / (v.square().mean(-1, keepdim=True) + 1e-6).sqrt()) * (1 + norm.float())
+    if quantized:
+        xn = xn.bfloat16().float()
+
+    def linear(a, q, amax):
+        if not quantized:
+            w = q.float() * (amax.float() / 127).repeat_interleave(32, dim=1)
+            return fn.linear(a, w)
+        groups = a.unflatten(1, (-1, 32))
+        peak = groups.abs().amax(-1, keepdim=True)
+        codes = (groups / peak.clamp_min(1e-30) * 127).round().int()
+        weights = q.int().unflatten(1, (-1, 32))
+        dots = (codes[:, None] * weights).sum(-1, dtype=torch.int32)
+        scales = (peak.squeeze(-1)[:, None] * (1 / 16129)) * amax.float()
+        return (dots * scales).sum(-1)
+
+    flat = xn.flatten(1)
+    lo = fn.silu(linear(flat, dq, ds) / 4)
+    gates = linear(lo, uq, us).sigmoid().reshape_as(xn)
+    mixed = (xn * gates).mean(1)
+    inject = None if iq is None else linear(flat, iq, ins) / 4
+    return mixed.bfloat16() if quantized else mixed, inject
+
+
+def _check_w8a8_mix(result, expected):
+    for actual, ref in zip(result, expected, strict=True):
+        if ref is None:
+            assert actual is None
+        else:
+            assert actual.shape == ref.shape
+            error = (actual.cpu().float() - ref.float()).norm() / ref.float().norm()
+            assert error < 1e-2, error
+
+
+@pytest.mark.parametrize("m", [1, 2, 4, 6, 8, 16])
+@pytest.mark.parametrize("per_stream", [False, True])
+@pytest.mark.parametrize("inject", [False, True])
+def test_w8a8_mix_cpu(m, per_stream, inject):
+    args = _w8a8_mix_case(m, per_stream, inject)
+    expected = _w8a8_mix_reference(args, quantized=True)
+    actual = qwen4_hc_pre_mix_w8a8_g32_cpu(*args)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(qwen4_hc_pre_mix_w8a8_g32(*args), expected, rtol=0, atol=0)
+    _check_w8a8_mix(actual, _w8a8_mix_reference(args, quantized=False))
+
+
+@pytest.mark.parametrize("per_stream", [False, True])
+def test_w8a8_mix_production_width(per_stream):
+    logits, references = [], []
+    for m in (1, 2, 4, 6, 8, 16):
+        args = _w8a8_mix_case(m, per_stream, True, d=2048)
+        actual = qwen4_hc_pre_mix_w8a8_g32_cpu(*args)
+        torch.testing.assert_close(actual, _w8a8_mix_reference(args, quantized=True), rtol=0, atol=0)
+        mixed, inject = _w8a8_mix_reference(args, quantized=False)
+        _check_w8a8_mix((actual[0],), (mixed,))
+        # Measure injection over the batch suite since a single token has only four logits.
+        logits.append(actual[1])
+        references.append(inject)
+    _check_w8a8_mix((torch.cat(logits),), (torch.cat(references),))
+
+
+def test_w8a8_mix_validation():
+    args = _w8a8_mix_case(1, True, True)
+    x, norm, dq, ds, uq, us, iq, ins = args
+    for i, bad in enumerate((x.float(), norm[:2], dq.byte(), ds[:, :-1], uq.t(), us.int(), iq[:3], ins[:, :1])):
+        with pytest.raises(ValueError):
+            qwen4_hc_pre_mix_w8a8_g32(*args[:i], bad, *args[i + 1:])
+    for i in (6, 7):
+        with pytest.raises(ValueError, match="both injection"):
+            qwen4_hc_pre_mix_w8a8_g32(*args[:i], None, *args[i + 1:])
+    for m in (0, 17):
+        with pytest.raises(ValueError, match=r"1\.\.16"):
+            qwen4_hc_pre_mix_w8a8_g32(x.expand(1, m, -1, -1), *args[1:])
+    with pytest.raises(ValueError, match="rank"):
+        qwen4_hc_pre_mix_w8a8_g32(x, norm, dq[:-1], *args[3:])
+    with pytest.raises(ValueError, match="BF16"):
+        qwen4_hc_pre_mix_w8a8_g32(*args, hc_count=2)
+
+
+@_SKIP_NO_CUDA
+@pytest.mark.parametrize("m", [1, 2, 4, 6, 8, 16])
+@pytest.mark.parametrize("per_stream", [False, True])
+@pytest.mark.parametrize("inject", [False, True])
+def test_w8a8_mix_graph(m, per_stream, inject):
+    args = _w8a8_mix_case(m, per_stream, inject, d=2048)
+    expected = qwen4_hc_pre_mix_w8a8_g32_cpu(*args)
+    inputs = tuple(t.cuda() if t is not None else None for t in args)
+    _check_w8a8_mix(qwen4_hc_pre_mix_w8a8_g32(*inputs), expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = qwen4_hc_pre_mix_w8a8_g32(*inputs)
+    assert result[0].dtype == torch.bfloat16
+    if inject:
+        assert result[1].dtype == torch.float32
+    graph.replay()
+    _check_w8a8_mix(result, expected)
+    inputs[0].zero_()
+    graph.replay()
+    for t in result:
+        if t is not None:
+            assert torch.count_nonzero(t).item() == 0
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_SKIP_NO_CUDA)])
+@pytest.mark.parametrize("per_stream", [False, True])
+def test_w8a8_mix_partial_warps(device, per_stream):
+    args = _w8a8_mix_case(3, per_stream, True, d=136, r=160)
+    args[0][:, :, 0].zero_()
+    expected = _w8a8_mix_reference(args, quantized=True)
+    result = qwen4_hc_pre_mix_w8a8_g32(*(t.to(device) for t in args))
+    _check_w8a8_mix(result, expected)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16])
+@pytest.mark.parametrize("arch", ["sm_75", "sm_86", "sm_89", "sm_120", "sm_120a"])
+def test_w8a8_mix_offline(rows, arch):
+    src = _w8a8_mix_source(rows)
+    audit = static_audit_nvrtc_source(src)
+    assert audit["clean"] and audit["header_free"]
+    try:
+        lib = _load_nvrtc_lib()
+    except (RuntimeError, OSError):
+        pytest.skip("Offline NVRTC library unavailable")
+    ptx, log = nvrtc_compile_to_ptx(src, "hc_pre_mix_w8a8_g32.cu", arch, nvrtc=lib, verbose_ptxas=True)
+    assert verify_spill_log(log, _W8A8_MIX_KERNELS, strict_zero_spill=True)
+    assert not any(audit_ptx_text(ptx).values()) and ".local" not in ptx
+    for name in ("hc_w8a8_down_dp4a", "hc_w8a8_up_dp4a_mix"):
+        body = ptx.split(".entry " + name, 1)[1].split(".entry", 1)[0]
+        assert "dp4a.s32.s32" in body and "ld.global.v4" in body
