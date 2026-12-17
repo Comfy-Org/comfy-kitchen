@@ -8,7 +8,7 @@ Compile-time and load-time invariants enforced for every kernel module:
     ``cuModuleLoadDataEx`` verbose JIT info log)
   - 0 ``F2I.*F16`` / ``F2I.U8`` instructions
   - 0 ``rsqrt.approx`` / ``tanh.approx`` / ``--use_fast_math``
-  - 0 programmatic dependent launch (PDL) or ``__threadfence`` calls
+  - No thread fences. Programmatic dependent launch requires explicit opt-in.
   - Explicit ``with torch.cuda.device(...)`` scoping and ``cuModuleUnload``
     cleanup on any post-load validation failure.
 """
@@ -21,8 +21,11 @@ import glob
 import importlib.util
 import os
 import re
+import subprocess
 import sys
 import threading
+import uuid
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -46,19 +49,26 @@ _STATIC_AUDIT_PATTERNS: dict[str, str] = {
 }
 
 
-def static_audit_nvrtc_source(src: str) -> dict[str, Any]:
+_PDL_OP = re.compile(r"\bgriddepcontrol\.(?:wait|launch_dependents)\s*;")
+
+
+def static_audit_nvrtc_source(src: str, *, allow_pdl: bool = False) -> dict[str, Any]:
     """Audit an NVRTC CUDA source string for forbidden constructs.
 
     Returns per-pattern counts plus ``header_free`` and ``clean`` flags.
     """
     stats: dict[str, Any] = {k: len(re.findall(p, src)) for k, p in _STATIC_AUDIT_PATTERNS.items()}
+    if allow_pdl:
+        stats["pdl_count"] = len(re.findall(_STATIC_AUDIT_PATTERNS["pdl_count"], _PDL_OP.sub("", src)))
     stats["header_free"] = stats["include_count"] == 0
     stats["clean"] = all(v == 0 for k, v in stats.items() if k.endswith("_count"))
     return stats
 
 
-def audit_ptx_text(ptx_text: str) -> dict[str, int]:
+def audit_ptx_text(ptx_text: str, *, allow_pdl: bool = False) -> dict[str, int]:
     """Audit generated PTX text for disallowed approximate or conversion ops."""
+    if allow_pdl:
+        ptx_text = _PDL_OP.sub("", ptx_text)
     return {
         "ptx_pdl_count": len(re.findall(r"griddepcontrol", ptx_text)),
         "ptx_tanh_approx_count": len(re.findall(r"tanh\.approx", ptx_text)),
@@ -69,7 +79,10 @@ def audit_ptx_text(ptx_text: str) -> dict[str, int]:
 
 
 _SPILL_STACK_RE = re.compile(r"(\d+)\s+bytes\s+(?:spill\s+(?:stores|loads)|stack\s+frame)")
-_STACK_FRAME_ENTRY_RE = re.compile(r"(\d+)\s+bytes\s+stack\s+frame")
+_COMPLETE_ENTRY = re.compile(
+    r"\d+\s+bytes stack frame,\s*\d+\s+bytes spill stores,\s*\d+\s+bytes spill loads\b"
+)
+_FUNCTION = re.compile(r"""Function properties for\s+['"]?([^\s'"]+)""")
 
 
 class NvrtcDeterministicError(RuntimeError):
@@ -82,6 +95,41 @@ def parse_max_spill_bytes(jit_log: str) -> int:
     for match in _SPILL_STACK_RE.finditer(jit_log):
         max_spill = max(max_spill, int(match.group(1)))
     return max_spill
+
+
+def verify_spill_log(log: str, names: tuple[str, ...], *, strict_zero_spill: bool = True) -> bool:
+    """Reject positive counts even if the rest of the report is missing."""
+    size = parse_max_spill_bytes(log)
+    if size:
+        raise NvrtcDeterministicError(f"NVRTC spill/stack-frame audit failed: {size} bytes\n{log}")
+    sections = _FUNCTION.split(log)
+    count = len(_COMPLETE_ENTRY.findall(log))
+    verified = count >= len(names) and len(_SPILL_STACK_RE.findall(log)) == 3 * count
+    if len(sections) > 1:
+        verified = verified and set(names).issubset(sections[1::2])
+        verified = verified and all(_COMPLETE_ENTRY.search(body) for body in sections[2::2])
+    if strict_zero_spill and not verified:
+        raise NvrtcDeterministicError(f"NVRTC spill audit unverified for {names}: incomplete JIT log\n{log}")
+    return verified
+
+
+_CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 6
+
+
+class _LaunchAttribute(ctypes.Structure):
+    # The first int of the 64-byte value union is programmaticStreamSerializationAllowed.
+    _fields_ = [("id", ctypes.c_int), ("pad", ctypes.c_int), ("value", ctypes.c_int * 16)]
+
+
+class _LaunchConfig(ctypes.Structure):
+    _fields_ = [
+        ("grid", ctypes.c_uint * 3), ("block", ctypes.c_uint * 3), ("shared", ctypes.c_uint),
+        ("stream", ctypes.c_void_p), ("attrs", ctypes.POINTER(_LaunchAttribute)), ("num_attrs", ctypes.c_uint),
+    ]
+
+
+class _UnsupportedTargetError(RuntimeError):
+    pass
 
 
 _ADDED_DLL_DIRS: dict[str, Any] = {}
@@ -197,6 +245,11 @@ def _configure_cuda_driver_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.cuLaunchKernel.restype = ctypes.c_int
+    if hasattr(lib, "cuLaunchKernelEx"):
+        lib.cuLaunchKernelEx.argtypes = [
+            ctypes.POINTER(_LaunchConfig), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+        ]
+        lib.cuLaunchKernelEx.restype = ctypes.c_int
     return lib
 
 
@@ -273,10 +326,13 @@ def nvrtc_compile_to_ptx(
     prog_name: str,
     arch: str,
     nvrtc: ctypes.CDLL | None = None,
+    *,
+    verbose_ptxas: bool = False,
 ) -> tuple[str, str]:
     """Compile header-free CUDA source to PTX with NVRTC (pure host-side; no GPU needed).
 
     ``arch`` is e.g. ``"compute_89"`` or ``"compute_120"``.
+    Use ``verbose_ptxas`` with a real target such as ``sm_89`` for offline spill reports.
     IEEE-exact: never passes ``--use_fast_math``.
     Returns ``(ptx_text, compile_log)``.
     """
@@ -287,8 +343,11 @@ def nvrtc_compile_to_ptx(
     rc = lib.nvrtcCreateProgram(ctypes.byref(prog), src.encode("utf-8"), prog_name.encode("utf-8"), 0, None, None)
     if rc != 0:
         raise RuntimeError(f"nvrtcCreateProgram failed rc={rc}")
-    opts = (ctypes.c_char_p * 1)(f"--gpu-architecture={arch}".encode())
-    rc = lib.nvrtcCompileProgram(prog, 1, opts)
+    options = [f"--gpu-architecture={arch}".encode()]
+    if verbose_ptxas:
+        options.append(b"--ptxas-options=-v")
+    opts = (ctypes.c_char_p * len(options))(*options)
+    rc = lib.nvrtcCompileProgram(prog, len(options), opts)
     log_sz = ctypes.c_size_t(0)
     lib.nvrtcGetProgramLogSize(prog, ctypes.byref(log_sz))
     log_buf = ctypes.create_string_buffer(max(1, log_sz.value))
@@ -312,7 +371,27 @@ def nvrtc_compile_to_ptx(
     lib.nvrtcDestroyProgram(ctypes.byref(prog))
     if rc != 0:
         raise RuntimeError(f"nvrtcGetPTX failed rc={rc}")
-    return ptx_buf.raw.decode("utf-8", errors="replace").rstrip("\x00"), log
+    ptx_text = ptx_buf.raw.decode("utf-8", errors="replace").rstrip("\x00")
+    if verbose_ptxas and not log.strip() and os.environ.get("CUDA_CACHE_DISABLE") != "1":
+        # CUDA 13 NVRTC caches real-arch cubins in ~/.nv/ComputeCache and omits ptxas -v output on hits.
+        helper = (
+            "import json, sys\n"
+            "from comfy_kitchen.backends.nvrtc.runtime import nvrtc_compile_to_ptx\n"
+            "src, prog, arch = json.loads(sys.stdin.read())\n"
+            "ptx, log = nvrtc_compile_to_ptx(src, prog, arch, verbose_ptxas=True)\n"
+            "sys.stdout.write(json.dumps([ptx, log]))\n"
+        )
+        import json as _json
+
+        env = {**os.environ, "CUDA_CACHE_DISABLE": "1"}
+        out = subprocess.check_output(
+            [sys.executable, "-c", helper],
+            input=_json.dumps([src, prog_name, arch]),
+            env=env,
+            text=True,
+        )
+        ptx_text, log = _json.loads(out)
+    return ptx_text, log
 
 
 class NvrtcModuleRuntime:
@@ -324,11 +403,19 @@ class NvrtcModuleRuntime:
         src: str,
         kernel_names: tuple[str, ...],
         prog_name: str = "comfy_kitchen_nvrtc.cu",
+        *,
+        strict_zero_spill: bool = True,
+        allow_pdl: bool = False,
+        arch_suffix: str = "",
     ) -> None:
         self.src = src
         self.kernel_names = tuple(kernel_names)
         self.prog_name = prog_name
-        self.static_audit = static_audit_nvrtc_source(src)
+        if not isinstance(allow_pdl, bool) or not isinstance(strict_zero_spill, bool):
+            raise TypeError("allow_pdl and strict_zero_spill must be booleans")
+        if arch_suffix not in ("", "a"):
+            raise ValueError("arch_suffix must be empty or 'a'")
+        self.static_audit = static_audit_nvrtc_source(src, allow_pdl=allow_pdl)
         if not self.static_audit["header_free"]:
             raise NvrtcDeterministicError("Header-free NVRTC violation: #include directive present")
         if not self.static_audit["clean"]:
@@ -351,50 +438,77 @@ class NvrtcModuleRuntime:
             self._ctx = ctx
 
             major, minor = torch.cuda.get_device_capability(self.device_index)
-            self.arch = f"sm_{major}{minor}"
-
-            self.ptx_text, self.compile_log = nvrtc_compile_to_ptx(
-                src, prog_name, f"compute_{major}{minor}", nvrtc=self.nvrtc
-            )
-            self.ptx_bytes = self.ptx_text.encode("utf-8") + b"\x00"
-            self.ptx_audit = audit_ptx_text(self.ptx_text)
-            self.f2i_f16_count = self.ptx_audit["f2i_f16_count"]
-            if self.f2i_f16_count != 0:
-                raise NvrtcDeterministicError(f"NVRTC F2I.*F16 audit failed: count={self.f2i_f16_count}")
-            if (
-                self.ptx_audit["ptx_pdl_count"]
-                or self.ptx_audit["ptx_tanh_approx_count"]
-                or self.ptx_audit["ptx_rsqrt_approx_count"]
-                or self.ptx_audit["ptx_f2i_u8_count"]
-            ):
-                raise NvrtcDeterministicError(
-                    f"NVRTC PTX audit failed (PDL/tanh.approx/rsqrt.approx/F2I.U8): {self.ptx_audit}"
-                )
-
+            self.allow_pdl = allow_pdl and major >= 9 and hasattr(self.cu, "cuLaunchKernelEx")
+            if allow_pdl and not self.allow_pdl:
+                src = _PDL_OP.sub("", src)
+            target = f"{major}{minor}"
+            targets = (target + "a", target) if arch_suffix and major >= 9 else (target,)
             with allocation_context():
-                self.jit_info_log, self.module = self._load_ptx_with_jit_log(self.ptx_bytes)
+                for candidate in targets:
+                    try:
+                        self._compile_target(src, candidate)
+                        break
+                    except _UnsupportedTargetError:
+                        if candidate == target:
+                            raise
                 try:
-                    stack_entries = _STACK_FRAME_ENTRY_RE.findall(self.jit_info_log)
-                    self.spill_audit_verified = len(stack_entries) >= len(self.kernel_names)
-                    self.max_spill_bytes = parse_max_spill_bytes(self.jit_info_log)
-                    if self.spill_audit_verified and self.max_spill_bytes != 0:
-                        raise NvrtcDeterministicError(
-                            f"NVRTC spill/stack-frame audit failed: {self.max_spill_bytes} bytes\n"
-                            f"{self.jit_info_log}"
+                    self._bind_functions()
+                    if strict_zero_spill and not self.jit_info_log.strip():
+                        # Driver ComputeCache hits return an empty JIT log without running ptxas.
+                        # Bypass the cache once with a PTX comment so the spill audit inspects real ptxas output.
+                        self.cu.cuModuleUnload(self.module)
+                        self.module = ctypes.c_void_p(0)
+                        nonce_ptx = f"{self.ptx_text}\n// spill_audit={uuid.uuid4().hex}\n".encode() + b"\x00"
+                        self.jit_info_log, self.module = self._load_ptx_with_jit_log(nonce_ptx)
+                        self._bind_functions()
+                    if strict_zero_spill and not self.jit_info_log.strip():
+                        # Some Windows WDDM CUDA 13.4+ drivers leave CU_JIT_INFO_LOG_BUFFER empty even on
+                        # cache misses; fall back to NVRTC real-arch ptxas -v output for the spill audit.
+                        _, self.jit_info_log = nvrtc_compile_to_ptx(
+                            src, self.prog_name, self.arch, nvrtc=self.nvrtc, verbose_ptxas=True
                         )
-                    self.funcs: dict[str, ctypes.c_void_p] = {}
-                    for name in self.kernel_names:
-                        fn = ctypes.c_void_p()
-                        rc_fn = self.cu.cuModuleGetFunction(ctypes.byref(fn), self.module, name.encode("utf-8"))
-                        if rc_fn == 500:  # CUDA_ERROR_NOT_FOUND
-                            raise NvrtcDeterministicError(f"cuModuleGetFunction({name}) not found rc={rc_fn}")
-                        if rc_fn != 0:
-                            raise RuntimeError(f"cuModuleGetFunction({name}) failed rc={rc_fn}")
-                        self.funcs[name] = fn
+                    self.spill_audit_verified = verify_spill_log(
+                        self.jit_info_log, self.kernel_names, strict_zero_spill=strict_zero_spill
+                    )
+                    self.max_spill_bytes = parse_max_spill_bytes(self.jit_info_log)
                 except Exception:
-                    self.cu.cuModuleUnload(self.module)
-                    self.module = ctypes.c_void_p(0)
+                    if self.module.value:
+                        self.cu.cuModuleUnload(self.module)
+                        self.module = ctypes.c_void_p(0)
                     raise
+
+    def _bind_functions(self) -> None:
+        self.funcs: dict[str, ctypes.c_void_p] = {}
+        for name in self.kernel_names:
+            fn = ctypes.c_void_p()
+            rc_fn = self.cu.cuModuleGetFunction(ctypes.byref(fn), self.module, name.encode("utf-8"))
+            if rc_fn == 500:  # CUDA_ERROR_NOT_FOUND
+                raise NvrtcDeterministicError(f"cuModuleGetFunction({name}) not found rc={rc_fn}")
+            if rc_fn != 0:
+                raise RuntimeError(f"cuModuleGetFunction({name}) failed rc={rc_fn}")
+            self.funcs[name] = fn
+
+    def _compile_target(self, src: str, target: str) -> None:
+        self.arch = f"sm_{target}"
+        try:
+            self.ptx_text, self.compile_log = nvrtc_compile_to_ptx(
+                src, self.prog_name, f"compute_{target}", nvrtc=self.nvrtc
+            )
+        except NvrtcDeterministicError as exc:
+            if target.endswith("a"):
+                raise _UnsupportedTargetError(str(exc)) from exc
+            raise
+        self.ptx_bytes = self.ptx_text.encode("utf-8") + b"\x00"
+        self.ptx_audit = audit_ptx_text(self.ptx_text, allow_pdl=self.allow_pdl)
+        self.f2i_f16_count = self.ptx_audit["f2i_f16_count"]
+        if any(self.ptx_audit.values()):
+            raise NvrtcDeterministicError(f"NVRTC PTX audit failed: {self.ptx_audit}")
+        self._pdl_consumers = set()
+        if self.allow_pdl:
+            for entry in re.split(r"\.entry\s+", self.ptx_text)[1:]:
+                if "griddepcontrol.wait" in entry:
+                    self._pdl_consumers.add(entry.split("(", 1)[0].strip())
+        self.jit_info_log, self.module = self._load_ptx_with_jit_log(self.ptx_bytes)
 
     def _load_ptx_with_jit_log(self, ptx: bytes) -> tuple[str, ctypes.c_void_p]:
         # CU_JIT_INFO_LOG_BUFFER=3, CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES=4,
@@ -425,6 +539,8 @@ class NvrtcModuleRuntime:
             msg = f"cuModuleLoadDataEx failed rc={rc}"
             if err_log:
                 msg = f"{msg}:\n{err_log}"
+            if rc in (209, 218, 222):  # no binary, invalid PTX, unsupported PTX version
+                raise _UnsupportedTargetError(msg)
             raise RuntimeError(msg)
         return info_buf.value.decode("utf-8", errors="replace"), mod
 
@@ -436,6 +552,8 @@ class NvrtcModuleRuntime:
         args: list[Any],
         stream_ptr: int | None = None,
         shared_mem_bytes: int = 0,
+        *,
+        pdl_consumer: bool = False,
     ) -> None:
         with torch.cuda.device(self.device_index):
             prev_ctx = ctypes.c_void_p()
@@ -451,22 +569,26 @@ class NvrtcModuleRuntime:
                     switched_ctx = True
             primary_exc: BaseException | None = None
             try:
-                if stream_ptr is None:
-                    stream_ptr = int(torch.cuda.current_stream(self.device_index).cuda_stream)
+                use_pdl = pdl_consumer and self.allow_pdl
+                if stream_ptr is None or use_pdl:
+                    current = int(torch.cuda.current_stream(self.device_index).cuda_stream)
+                    if stream_ptr is None:
+                        stream_ptr = current
+                    # Only the current stream has a known capture state and producer ordering.
+                    use_pdl = use_pdl and stream_ptr == current and not torch.cuda.is_current_stream_capturing()
                 arr = (ctypes.c_void_p * len(args))(*[ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in args])
-                rc = self.cu.cuLaunchKernel(
-                    self.funcs[name],
-                    ctypes.c_uint(grid[0]),
-                    ctypes.c_uint(grid[1]),
-                    ctypes.c_uint(grid[2]),
-                    ctypes.c_uint(block[0]),
-                    ctypes.c_uint(block[1]),
-                    ctypes.c_uint(block[2]),
-                    ctypes.c_uint(shared_mem_bytes),
-                    ctypes.c_void_p(stream_ptr),
-                    arr,
-                    ctypes.c_void_p(0),
-                )
+                if use_pdl:
+                    if name not in self._pdl_consumers:
+                        raise NvrtcDeterministicError(f"PDL consumer {name} lacks a dependency wait")
+                    attr = _LaunchAttribute(_CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION)
+                    attr.value[0] = 1
+                    dims = ctypes.c_uint * 3
+                    config = _LaunchConfig(dims(*grid), dims(*block), shared_mem_bytes, stream_ptr, ctypes.pointer(attr), 1)
+                    rc = self.cu.cuLaunchKernelEx(ctypes.byref(config), self.funcs[name], arr, None)
+                else:
+                    rc = self.cu.cuLaunchKernel(
+                        self.funcs[name], *grid, *block, shared_mem_bytes, ctypes.c_void_p(stream_ptr), arr, None
+                    )
                 if rc != 0:
                     raise RuntimeError(f"cuLaunchKernel({name}) failed rc={rc}")
             except BaseException as exc:
@@ -481,6 +603,7 @@ class NvrtcModuleRuntime:
     def audit_stats(self) -> dict[str, Any]:
         stats: dict[str, Any] = {
             "arch": self.arch,
+            "allow_pdl": self.allow_pdl,
             "prog_name": self.prog_name,
             "header_free": "#include" not in self.src,
             "include_count": self.src.count("#include"),
@@ -494,8 +617,16 @@ class NvrtcModuleRuntime:
         return stats
 
 
-_MODULE_CACHE: dict[tuple[str, int, tuple[str, ...], str], NvrtcModuleRuntime] = {}
-_MODULE_ERROR_CACHE: dict[tuple[str, int, tuple[str, ...], str], str] = {}
+@lru_cache
+def _toolchain_versions(cu, nvrtc) -> tuple[int, int, int, bool]:
+    driver, major, minor = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+    if cu.cuDriverGetVersion(ctypes.byref(driver)) or nvrtc.nvrtcVersion(ctypes.byref(major), ctypes.byref(minor)):
+        raise RuntimeError("Could not determine CUDA driver and NVRTC versions")
+    return driver.value, major.value, minor.value, hasattr(cu, "cuLaunchKernelEx")
+
+
+_MODULE_CACHE: dict[tuple, NvrtcModuleRuntime] = {}
+_MODULE_ERROR_CACHE: dict[tuple, str] = {}
 _MODULE_LOCK = threading.Lock()
 
 
@@ -513,11 +644,17 @@ def get_nvrtc_module(
     kernel_names: tuple[str, ...],
     prog_name: str,
     device: torch.device | int | None = None,
+    *,
+    strict_zero_spill: bool = True,
+    allow_pdl: bool = False,
+    arch_suffix: str = "",
 ) -> NvrtcModuleRuntime:
-    """Return (or lazily compile and cache) an ``NvrtcModuleRuntime`` per (module_key, device, kernel_names, src)."""
+    """Cache successful target probes and deterministic failures by device, toolchain and policy."""
     dev_idx = resolve_cuda_device_index(device)
     kernel_names_key = tuple(kernel_names)
-    cache_key = (module_key, dev_idx, kernel_names_key, src)
+    versions = _toolchain_versions(_load_cuda_driver_lib(), _load_nvrtc_lib())
+    capability = torch.cuda.get_device_capability(dev_idx)
+    cache_key = (module_key, dev_idx, kernel_names_key, src, capability, versions, arch_suffix, allow_pdl, strict_zero_spill)
     rt = _MODULE_CACHE.get(cache_key)
     if rt is not None:
         return rt
@@ -537,6 +674,9 @@ def get_nvrtc_module(
                 src=src,
                 kernel_names=kernel_names,
                 prog_name=prog_name,
+                allow_pdl=allow_pdl,
+                arch_suffix=arch_suffix,
+                strict_zero_spill=strict_zero_spill,
             )
         except NvrtcDeterministicError as exc:
             # Cache only deterministic source/compile/audit/missing-symbol errors;
@@ -585,4 +725,5 @@ __all__ = [
     "resolve_cuda_device_index",
     "safe_int",
     "static_audit_nvrtc_source",
+    "verify_spill_log",
 ]

@@ -193,12 +193,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_kv_append_int8_sin
 ) {
     const int blk = (int)blockIdx.x;
     const int is_v = (blk >= H_kv) ? 1 : 0;
-    const int h = is_v ? (blk - H_kv) : blk;
+    int h = is_v ? (blk - H_kv) : blk;
     if (h >= H_kv) return;
 
+    h += blockIdx.y * H_kv;
     const int64_t pos = kv_pos_is_i64
-        ? reinterpret_cast<const int64_t*>(Kv_pos)[0]
-        : (int64_t)reinterpret_cast<const int32_t*>(Kv_pos)[0];
+        ? reinterpret_cast<const int64_t*>(Kv_pos)[blockIdx.y]
+        : (int64_t)reinterpret_cast<const int32_t*>(Kv_pos)[blockIdx.y];
     if (pos < 0) return;
 
     const int tid = (int)threadIdx.x;
@@ -316,7 +317,7 @@ GQA_SINK_MERGE_KERNELS = (
 def _get_gqa_sink_merge_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.gqa_sink_merge.v1",
+        "comfy_kitchen.nvrtc.gqa_sink_merge.v2",
         GQA_SINK_MERGE_SRC,
         GQA_SINK_MERGE_KERNELS,
         "gqa_sink_merge_kernels.cu",
@@ -554,14 +555,15 @@ def _validate_kv_append_int8_sink5_inputs(
 ) -> tuple[int, int, int, int]:
     if xk.dtype not in (torch.bfloat16, torch.float16) or xv.dtype != xk.dtype:
         raise ValueError(f"xk and xv must be matching bfloat16/float16, got {xk.dtype}, {xv.dtype}")
+    batch = kv_pos.numel()
     if xk.ndim == 4:
-        if int(xk.shape[0]) != 1 or int(xk.shape[2]) != 1:
-            raise ValueError(f"4D xk must have shape [1, H_kv, 1, D], got {tuple(xk.shape)}")
+        if xk.shape[0] != batch or int(xk.shape[2]) != 1:
+            raise ValueError(f"4D xk must have shape [B, H_kv, 1, D], got {tuple(xk.shape)}")
         h_kv, d = int(xk.shape[1]), int(xk.shape[3])
-    elif xk.ndim == 2:
+    elif xk.ndim == 2 and batch == 1:
         h_kv, d = int(xk.shape[0]), int(xk.shape[1])
     else:
-        raise ValueError(f"xk must be [1, H_kv, 1, D] or [H_kv, D], got {tuple(xk.shape)}")
+        raise ValueError(f"xk must be [B, H_kv, 1, D] or [H_kv, D], got {tuple(xk.shape)}")
     if tuple(xv.shape) != tuple(xk.shape):
         raise ValueError(f"xv shape {tuple(xv.shape)} must match xk shape {tuple(xk.shape)}")
     if h_kv <= 0 or d <= 0 or (d % 4) != 0:
@@ -570,9 +572,9 @@ def _validate_kv_append_int8_sink5_inputs(
     def _unpack_sink(t: torch.Tensor, name: str) -> int:
         if t.dtype != xk.dtype or not t.is_contiguous():
             raise ValueError(f"{name} must be contiguous {xk.dtype}, got {t.dtype} contiguous={t.is_contiguous()}")
-        if t.ndim == 4 and int(t.shape[0]) == 1 and int(t.shape[1]) == h_kv and int(t.shape[3]) == d:
+        if t.ndim == 4 and t.shape[0] == batch and int(t.shape[1]) == h_kv and int(t.shape[3]) == d:
             return int(t.shape[2])
-        if t.ndim == 3 and int(t.shape[0]) == h_kv and int(t.shape[2]) == d:
+        if t.ndim == 3 and batch == 1 and int(t.shape[0]) == h_kv and int(t.shape[2]) == d:
             return int(t.shape[1])
         raise ValueError(
             f"{name} must be [{h_kv}, sink_len, {d}] or [1, {h_kv}, sink_len, {d}], got {tuple(t.shape)}"
@@ -585,9 +587,9 @@ def _validate_kv_append_int8_sink5_inputs(
     def _unpack_i8(t: torch.Tensor, name: str) -> int:
         if t.dtype != torch.int32 or not t.is_contiguous():
             raise ValueError(f"{name} must be contiguous int32, got {t.dtype} contiguous={t.is_contiguous()}")
-        if t.ndim == 4 and int(t.shape[0]) == 1 and int(t.shape[1]) == h_kv and int(t.shape[3]) == (d // 4):
+        if t.ndim == 4 and t.shape[0] == batch and int(t.shape[1]) == h_kv and int(t.shape[3]) == (d // 4):
             return int(t.shape[2])
-        if t.ndim == 3 and int(t.shape[0]) == h_kv and int(t.shape[2]) == (d // 4):
+        if t.ndim == 3 and batch == 1 and int(t.shape[0]) == h_kv and int(t.shape[2]) == (d // 4):
             return int(t.shape[1])
         raise ValueError(
             f"{name} must be [{h_kv}, tail_cap, {d // 4}] or [1, {h_kv}, tail_cap, {d // 4}], got {tuple(t.shape)}"
@@ -596,9 +598,9 @@ def _validate_kv_append_int8_sink5_inputs(
     def _unpack_sc(t: torch.Tensor, name: str) -> int:
         if t.dtype != torch.float32 or not t.is_contiguous():
             raise ValueError(f"{name} must be contiguous float32, got {t.dtype} contiguous={t.is_contiguous()}")
-        if t.ndim == 3 and int(t.shape[0]) == 1 and int(t.shape[1]) == h_kv:
+        if t.ndim == 3 and t.shape[0] == batch and int(t.shape[1]) == h_kv:
             return int(t.shape[2])
-        if t.ndim == 2 and int(t.shape[0]) == h_kv:
+        if t.ndim == 2 and batch == 1 and int(t.shape[0]) == h_kv:
             return int(t.shape[1])
         raise ValueError(
             f"{name} must be [{h_kv}, tail_cap] or [1, {h_kv}, tail_cap], got {tuple(t.shape)}"
@@ -612,8 +614,8 @@ def _validate_kv_append_int8_sink5_inputs(
     ):
         raise ValueError(f"k_i8, v_i8, k_sc, v_sc must all share tail_cap={tail_cap}")
 
-    if kv_pos.numel() != 1 or kv_pos.dtype not in (torch.int64, torch.int32):
-        raise ValueError(f"kv_pos must be 1-element int64/int32, got {tuple(kv_pos.shape)} {kv_pos.dtype}")
+    if not 1 <= batch <= 16 or kv_pos.dtype not in (torch.int64, torch.int32):
+        raise ValueError(f"kv_pos must be one position per slot, int64/int32, got {tuple(kv_pos.shape)} {kv_pos.dtype}")
     return h_kv, d, sink_len, tail_cap
 
 
@@ -636,20 +638,11 @@ def qwen4_kv_append_int8_sink5_step_cpu(
     h_kv, d, sink_len, tail_cap = _validate_kv_append_int8_sink5_inputs(
         xk, xv, k_sink, v_sink, k_i8, k_sc, v_i8, v_sc, kv_pos
     )
-    pos = int(kv_pos.reshape(-1)[0].item())
-    if pos < 0:
-        return
-
-    xk_2 = xk.reshape(h_kv, d)
-    xv_2 = xv.reshape(h_kv, d)
-    if pos < sink_len:
-        k_sink.reshape(h_kv, sink_len, d)[:, pos, :] = xk_2
-        v_sink.reshape(h_kv, sink_len, d)[:, pos, :] = xv_2
-        return
-
-    tail_pos = pos - sink_len
-    if tail_pos >= tail_cap:
-        return
+    batch = kv_pos.numel()
+    pos = kv_pos.flatten().long()
+    prefix = torch.arange(batch)[(pos >= 0) & (pos < sink_len)]
+    tail = torch.arange(batch)[(pos >= sink_len) & (pos < sink_len + tail_cap)]
+    tail_pos = pos[tail] - sink_len
 
     def _quant(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         vf = t.float()
@@ -661,12 +654,12 @@ def qwen4_kv_append_int8_sink5_step_cpu(
         q = torch.round((vf * inv.unsqueeze(-1)).clamp(-127.0, 127.0)).to(torch.int8)
         return q.contiguous().view(torch.int32), sc.contiguous()
 
-    kq, ksc_v = _quant(xk_2)
-    vq, vsc_v = _quant(xv_2)
-    k_i8.reshape(h_kv, tail_cap, d // 4)[:, tail_pos, :] = kq
-    k_sc.reshape(h_kv, tail_cap)[:, tail_pos] = ksc_v
-    v_i8.reshape(h_kv, tail_cap, d // 4)[:, tail_pos, :] = vq
-    v_sc.reshape(h_kv, tail_cap)[:, tail_pos] = vsc_v
+    for x, sink, packed, scales in ((xk, k_sink, k_i8, k_sc), (xv, v_sink, v_i8, v_sc)):
+        rows = x.reshape(batch, h_kv, d)
+        sink.view(batch, h_kv, sink_len, d)[prefix, :, pos[prefix]] = rows[prefix]
+        quant, scale = _quant(rows[tail])
+        packed.view(batch, h_kv, tail_cap, d // 4)[tail, :, tail_pos] = quant
+        scales.view(batch, h_kv, tail_cap)[tail, :, tail_pos] = scale
 
 
 def qwen4_kv_append_int8_sink5_step_cuda(
@@ -689,14 +682,14 @@ def qwen4_kv_append_int8_sink5_step_cuda(
         xk, xv, k_sink, v_sink, k_i8, k_sc, v_i8, v_sc, kv_pos
     )
     with _cuda_stream_scope(dev, stream_ptr, xk, xv, k_sink, v_sink, k_i8, k_sc, v_i8, v_sc, kv_pos) as eff_stream:
-        xk_c = xk.reshape(h_kv, d).contiguous()
-        xv_c = xv.reshape(h_kv, d).contiguous()
-        pos_c = kv_pos.reshape(1).contiguous()
+        xk_c = xk.contiguous()
+        xv_c = xv.contiguous()
+        pos_c = kv_pos.contiguous()
         io_mode = 1 if xk_c.dtype == torch.bfloat16 else 0
         rt = _get_gqa_sink_merge_runtime(dev)
         rt.launch(
             "ck_qwen4_kv_append_int8_sink5_step",
-            (2 * h_kv, 1, 1),
+            (2 * h_kv, kv_pos.numel(), 1),
             (256, 1, 1),
             [
                 ctypes.c_uint64(xk_c.data_ptr()),

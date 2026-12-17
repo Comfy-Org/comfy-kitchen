@@ -938,9 +938,62 @@ extern "C" __global__ void __launch_bounds__(256, 1) ck_mt8_gqa_i8_mt8_f16(
     float* po, float* pm, float* pl, int M, int Hq, int Hkv, int ctx, int nsp, int c, float sc,
     int64_t khs, int64_t kshs, int64_t vhs, int64_t vshs, const int32_t* kvp
 ) { ck_mt8_gqa_i8_s1_core<0, 8, 64>(Q, Ki, Ks, Vi, Vs, po, pm, pl, M, Hq, Hkv, ctx, nsp, c, sc, khs, kshs, vhs, vshs, kvp); }
+
+// One block per (query row, head). Eight warps split the visible keys and
+// merge in shared memory so decode and verification use the same reduction.
+extern "C" __global__ void __launch_bounds__(256, 3) ck_mt8_butterfly_gqa_verify_m(
+    const uint4* q, const uint4* k, const uint4* v, uint16_t* out,
+    int heads, int group, int capacity, int prefix, const int* prefix_ptr,
+    int64_t ks, int64_t vs
+) {
+    const int row = blockIdx.y, h = blockIdx.x, kh = h / group;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int end = (prefix_ptr ? *prefix_ptr : prefix) + row + 1;
+    const int limit = end < capacity ? end : capacity;
+    const int idx = row * heads + h;
+    uint4 query = q[idx * 32 + lane];
+    float acc[8] = {};
+    float peak = -__int_as_float(0x7f800000), sum = 0.f;
+    for (int t = warp; t < limit; t += 8) {
+        uint4 key = k[kh * ks + t * 32 + lane];
+        uint4 val = v[kh * vs + t * 32 + lane];
+        float2 a = ck_gqa_unpack_h16x2<1>(key.x), b = ck_gqa_unpack_h16x2<1>(key.y);
+        float2 c = ck_gqa_unpack_h16x2<1>(key.z), d = ck_gqa_unpack_h16x2<1>(key.w);
+        float dot = ck_gqa_dot_u4_h16<1>(query, a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y);
+        float score = ck_gqa_warp_sum(dot) * 0.0625f;
+        float next = fmaxf(peak, score);
+        float scale = expf(peak - next), p = expf(score - next);
+        sum = fmaf(scale, sum, p);
+        peak = next;
+        uint32_t pairs[4] = {val.x, val.y, val.z, val.w};
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 vv = ck_gqa_unpack_h16x2<1>(pairs[i]);
+            acc[i*2] = fmaf(p, vv.x, scale * acc[i*2]);
+            acc[i*2+1] = fmaf(p, vv.y, scale * acc[i*2+1]);
+        }
+    }
+    __shared__ float peaks[8], sums[8], parts[8][256];
+    if (lane == 0) { peaks[warp] = peak; sums[warp] = sum; }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) parts[warp][lane + i*32] = acc[i];
+    __syncthreads();
+    float top = peaks[0];
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) top = fmaxf(top, peaks[i]);
+    float denom = 0.f, num = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float factor = sums[i] > 0.f ? expf(peaks[i] - top) : 0.f;
+        denom = fmaf(factor, sums[i], denom);
+        num = fmaf(factor, parts[i][tid], num);
+    }
+    out[idx*256 + lane*8 + warp] = ck_gqa_f32_to_bf16(denom > 0.f ? num / denom : 0.f);
+}
 """
 
 MT8_BUTTERFLY_GQA_KERNELS = (
+    "ck_mt8_butterfly_gqa_verify_m",
     "ck_mt8_gqa_tk64_mt1_bf16",
     "ck_mt8_gqa_tk64_mt4_bf16",
     "ck_mt8_gqa_tk64_mt8_bf16",
@@ -1001,7 +1054,7 @@ def _ensure_dynamic_smem(rt: NvrtcModuleRuntime, dev_idx: int) -> None:
 def _get_mt8_gqa_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     rt = get_nvrtc_module(
-        "comfy_kitchen.nvrtc.mt8_butterfly_gqa.v4",
+        "comfy_kitchen.nvrtc.mt8_butterfly_gqa.v5",
         MT8_BUTTERFLY_GQA_SRC,
         MT8_BUTTERFLY_GQA_KERNELS,
         "mt8_butterfly_gqa_kernels.cu",
@@ -1942,11 +1995,71 @@ def qsa_gqa_d256_i8_prefill_cuda(
 # Backend Registration (nvrtc_cuda + nvrtc_cpu)
 # ---------------------------------------------------------------------------
 
+def _verify_gqa_shape(q, k, v, kv_len):
+    m, heads, d = q.shape
+    kv_heads, capacity, dk = k.shape
+    if not 1 <= m <= 8 or heads <= 0 or kv_heads <= 0 or heads % kv_heads:
+        raise ValueError("Expected 1..8 rows and an integral number of queries per KV head")
+    if d != dk or v.shape != k.shape or q.dtype != k.dtype or v.dtype != k.dtype:
+        raise ValueError("Expected matching query and cache head dimensions and dtypes")
+    if isinstance(kv_len, torch.Tensor):
+        if kv_len.dtype != torch.int32 or kv_len.numel() != 1:
+            raise ValueError("Expected a scalar int32 prefix length")
+    elif not 0 <= kv_len <= capacity - m:
+        raise ValueError("Window exceeds KV capacity")
+    return m, heads, d, kv_heads, capacity
+
+
+def mt8_butterfly_gqa_verify_m_cpu(q, k, v, kv_len):
+    """Causal [M,H,D] attention over [Hkv,capacity,D] caches with kv_len prior tokens."""
+    m, _, d, _, _ = _verify_gqa_shape(q, k, v, kv_len)
+    end = int(kv_len) + m
+    return _gqa_fp32_reference(q, k[:, :end], v[:, :end], causal=True, scale=d**-0.5).to(q.dtype)
+
+
+def mt8_butterfly_gqa_verify_m_cuda(q, k, v, kv_len):
+    """Single-launch BF16 verify. The prefix may be a graph-resident int32 scalar."""
+    pos = kv_len if isinstance(kv_len, torch.Tensor) else None
+    dev = assert_same_cuda_device(q, k, v, pos)
+    m, heads, d, kv_heads, capacity = _verify_gqa_shape(q, k, v, kv_len)
+    if d != 256 or q.dtype != torch.bfloat16:
+        raise ValueError("Expected BF16 queries with head dimension 256")
+    q = q.contiguous()
+    if q.data_ptr() & 15:
+        q = q.clone()
+    k, ks = _prepare_kv_h16_strided(k)
+    v, vs = _prepare_kv_h16_strided(v)
+    out = torch.empty_like(q)
+    _get_mt8_gqa_runtime(dev).launch(
+        "ck_mt8_butterfly_gqa_verify_m", (heads, m, 1), (256, 1, 1),
+        [ctypes.c_uint64(t.data_ptr()) for t in (q, k, v, out)]
+        + [ctypes.c_int32(i) for i in (heads, heads // kv_heads, capacity, kv_len if pos is None else 0)]
+        + [ctypes.c_uint64(pos.data_ptr() if pos is not None else 0), ctypes.c_int64(ks // 8), ctypes.c_int64(vs // 8)],
+        stream_ptr=torch.cuda.current_stream(dev).cuda_stream,
+    )
+    return out
+
+
 _GQA_FP16_PARAMS = {
     "q": ParamConstraint(dtypes=frozenset({torch.float16, torch.bfloat16}), shape_rules=()),
     "k": ParamConstraint(dtypes=frozenset({torch.float16, torch.bfloat16}), shape_rules=()),
     "v": ParamConstraint(dtypes=frozenset({torch.float16, torch.bfloat16}), shape_rules=()),
 }
+
+register_nvrtc_op(
+    "mt8_butterfly_gqa_verify_m",
+    cuda_fn=mt8_butterfly_gqa_verify_m_cuda,
+    cpu_fn=mt8_butterfly_gqa_verify_m_cpu,
+    cuda_constraints=FunctionConstraints(
+        params={name: ParamConstraint(dtypes=frozenset({torch.bfloat16}), shape_rules=()) for name in ("q", "k", "v")},
+        default_devices={"cuda"},
+    ),
+    cpu_constraints=FunctionConstraints(
+        params={name: ParamConstraint(dtypes=frozenset({torch.float16, torch.bfloat16, torch.float32}), shape_rules=())
+                for name in ("q", "k", "v")},
+        default_devices={"cpu"},
+    ),
+)
 
 register_nvrtc_op(
     "mt8_butterfly_gqa_d256",
@@ -1999,6 +2112,8 @@ register_nvrtc_op(
 )
 
 __all__ = [
+    "mt8_butterfly_gqa_verify_m_cpu",
+    "mt8_butterfly_gqa_verify_m_cuda",
     "MT8_BUTTERFLY_GQA_KERNELS",
     "MT8_BUTTERFLY_GQA_SRC",
     "_get_mt8_gqa_runtime",

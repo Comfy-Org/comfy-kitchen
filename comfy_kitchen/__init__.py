@@ -117,6 +117,8 @@ __all__ = [
     "quantize_int8_rowwise",
     "quantize_int8_tensorwise",
     "dequantize_int8_simple",
+    "kv_int8_quantize",
+    "kv_int8_dequantize",
     # Fused matmul
     "scaled_mm_nvfp4",
     "scaled_mm_mxfp8",
@@ -1111,6 +1113,23 @@ def quantize_int8_rowwise(
 def dequantize_int8_simple(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Dequantize INT8 tensor with scale."""
     return torch.ops.comfy_kitchen.dequantize_int8_simple(q, scale)
+
+
+def kv_int8_quantize(kv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize groups of 64 KV channels with finite FP16 scales."""
+    groups = kv.float().unflatten(-1, (-1, 64)).nan_to_num().clamp_(-65504, 65504)
+    # Rounding 65504 / 127 to FP16 gives 516, which overflows on dequantization.
+    scales = (groups.abs().amax(-1) * (1.0 / 127)).clamp_max_(515.5).half()
+    inv = torch.where(scales > 0, scales.float().reciprocal(), 0)
+    packed = (groups * inv.unsqueeze(-1)).round_().clamp_(-127, 127).to(torch.int8)
+    return packed.flatten(-2), scales
+
+
+def kv_int8_dequantize(
+    q: torch.Tensor, scale: torch.Tensor, *, out_dtype: torch.dtype = torch.float32
+) -> torch.Tensor:
+    """Restore KV rows using their stored FP16 group scales."""
+    return (q.unflatten(-1, (-1, 64)) * scale.float().unsqueeze(-1)).flatten(-2).to(out_dtype)
 
 
 def mm_int8(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

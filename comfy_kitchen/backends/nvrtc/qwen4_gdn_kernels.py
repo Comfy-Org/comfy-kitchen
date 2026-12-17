@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Comfy Org. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Exact FP32 Qwen4 Gated DeltaNet (GDN) single-token decode & fused conv1d step NVRTC kernels.
+"""Exact FP32 Qwen4 Gated DeltaNet (GDN) decode and speculative verification kernels.
 
 Header-free NVRTC module (``0 B`` register spills and ``0 B`` local memory across
 ``sm_75``, ``sm_86``, ``sm_89``, and ``sm_120``, zero ``__expf``, zero PDL,
@@ -17,6 +17,9 @@ zero host syncs, CUDA-Graph capture safe):
    Updates ``conv_state [B, C, K-1]`` in-place and computes the SiLU-activated
    single-token depthwise convolution output in one kernel launch (supporting
    any ``1 <= K <= 8`` and BF16/FP16/FP32 activations).
+3. Read-only causal verification and accepted-prefix commit. Each row retains
+   its projected input for the convolution shift, normalized key, beta-weighted
+   residual and exponential decay. No recurrent matrices are saved.
 """
 from __future__ import annotations
 
@@ -420,9 +423,131 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_gdn_conv1d_step(
     const float y = acc / (1.0f + expf(-acc));
     ck_qgdn_store(out, bc, y, x_mode);
 }
+
+// Each block carries the same 16 columns and 16 row groups as decode.
+// Read each causal convolution window directly from history and projected rows.
+__device__ __forceinline__ float ck_gdn_conv(
+    const uint16_t* x, const uint16_t* hist, const uint16_t* w,
+    int c, int t, int C, int L
+) {
+    float acc = 0.0f;
+    for (int i = 0; i <= L; ++i) {
+        const int p = t + i;
+        const uint16_t val = p < L ? hist[c * L + p] : x[(p - L) * C + c];
+        acc = fmaf(ck_qgdn_bf16_to_f32(val), ck_qgdn_bf16_to_f32(w[c * (L + 1) + i]), acc);
+    }
+    return ck_qgdn_bf16_to_f32(ck_qgdn_f32_to_bf16(acc / (1.0f + expf(-acc))));
+}
+
+__device__ __forceinline__ void ck_gdn_normalize(float* data, float eps, float scale) {
+    const int i = threadIdx.x & 31;
+    float a = data[i], b = data[i+32], c = data[i+64], d = data[i+96];
+    float sq = fmaf(a, a, fmaf(b, b, fmaf(c, c, d*d)));
+    float f = (1.0f / sqrtf(ck_qgdn_warp_sum(sq) + eps)) * scale;
+    data[i] = a*f; data[i+32] = b*f; data[i+64] = c*f; data[i+96] = d*f;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) ck_qwen4_gdn_verify_causal_m(
+    const uint16_t* x, const uint16_t* a, const uint16_t* b,
+    const void* alog, const void* bias, const uint16_t* w,
+    const uint16_t* hist, const float* state, uint16_t* y,
+    float* keys, float* updates, float* decay,
+    int M, int Hk, int Hv, int D, int L, int param_mode, float eps
+) {
+    const int h = blockIdx.y, kh = h / (Hv / Hk);
+    const int tid = threadIdx.x, col = tid & 15, row = tid >> 4;
+    const int j = blockIdx.x * 16 + col, C = 256 * Hk + Hv * D;
+    __shared__ float q[128], k[128], v[16], red[16][17], delta[16], gb[2];
+    float s[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) s[r] = state[(h * 128 + row + 16*r) * D + j];
+
+    for (int t = 0; t < M; ++t) {
+        const int hv = t * Hv + h, vi = hv * D + j;
+        if (tid < 128) {
+            q[tid] = ck_gdn_conv(x, hist, w, kh * 128 + tid, t, C, L);
+        } else {
+            k[tid - 128] = ck_gdn_conv(x, hist, w, (Hk + kh) * 128 + tid - 128, t, C, L);
+        }
+        if (tid < 16) v[col] = ck_gdn_conv(x, hist, w, Hk * 256 + h * D + j, t, C, L);
+        if (tid == 32) {
+            float g = -expf(ck_qgdn_load(alog, h, param_mode));
+            gb[0] = expf(g * ck_qgdn_softplus(ck_qgdn_bf16_to_f32(a[hv]) + ck_qgdn_load(bias, h, param_mode)));
+            gb[1] = ck_qgdn_sigmoid(ck_qgdn_bf16_to_f32(b[hv]));
+            if (blockIdx.x == 0) decay[hv] = gb[0];
+        }
+        __syncthreads();
+        if (tid < 32) ck_gdn_normalize(q, eps, 0.08838834764831845f);
+        if (tid >= 32 && tid < 64) ck_gdn_normalize(k, eps, 1.0f);
+        __syncthreads();
+        if (blockIdx.x == 0 && h % (Hv / Hk) == 0 && tid < 128)
+            keys[(t * Hk + kh) * 128 + tid] = k[tid];
+
+        float kv = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s[r] *= gb[0];
+            kv = fmaf(s[r], k[row + 16*r], kv);
+        }
+        red[row][col] = kv;
+        __syncthreads();
+        if (tid < 16) {
+            float mem = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) mem += red[r][col];
+            delta[col] = (v[col] - mem) * gb[1];
+            updates[vi] = delta[col];
+        }
+        __syncthreads();
+        float out = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s[r] = fmaf(k[row + 16*r], delta[col], s[r]);
+            out = fmaf(s[r], q[row + 16*r], out);
+        }
+        red[row][col] = out;
+        __syncthreads();
+        if (tid < 16) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) sum += red[r][col];
+            y[vi] = ck_qgdn_f32_to_bf16(sum);
+        }
+        __syncthreads();
+    }
+}
+
+// The value residual already includes beta. Reuse it to skip the dot product
+// and all inter-thread reductions during commit.
+extern "C" __global__ void __launch_bounds__(256, 3) ck_qwen4_gdn_commit_prefix(
+    const uint16_t* x, const float* keys, const float* updates, const float* decay,
+    uint16_t* hist, float* state, int n, int Hk, int Hv, int D, int L
+) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const int size = Hv * 128 * D;
+    if (i >= size) {
+        const int c = i - size, C = Hk * 256 + Hv * D;
+        if (c < C) {
+            for (int t = 0; t < L; ++t) {
+                int p = t + n;
+                hist[c * L + t] = p < L ? hist[c * L + p] : x[(p - L) * C + c];
+            }
+        }
+        return;
+    }
+    const int h = i / (128 * D), k = (h / (Hv / Hk)) * 128 + (i / D) % 128;
+    float s = state[i];
+    for (int t = 0; t < n; ++t) {
+        int hv = t * Hv + h;
+        s = fmaf(keys[t * Hk * 128 + k], updates[hv * D + i % D], __fmul_rn(s, decay[hv]));
+    }
+    state[i] = s;
+}
 """
 
 QWEN4_GDN_KERNELS = (
+    "ck_qwen4_gdn_verify_causal_m",
+    "ck_qwen4_gdn_commit_prefix",
     "ck_qwen4_gdn_decode_f32",
     "ck_qwen4_gdn_decode_f32_k128",
     "ck_qwen4_gdn_conv1d_step",
@@ -438,7 +563,7 @@ _DTYPE_TO_MODE = {
 def _get_qwen4_gdn_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.qwen4_gdn.v2",
+        "comfy_kitchen.nvrtc.qwen4_gdn.v3",
         QWEN4_GDN_NVRTC_SRC,
         QWEN4_GDN_KERNELS,
         "qwen4_gdn_kernels.cu",
@@ -862,8 +987,132 @@ def qwen4_gdn_conv1d_step_bf16_cuda(
 
 
 # ---------------------------------------------------------------------------
+# Causal verification and accepted-prefix commit
+# ---------------------------------------------------------------------------
+
+
+def _verify_dims(x, conv_state, state):
+    batch, m, channels = x.shape
+    bs, hv, dk, dv = state.shape
+    if min(hv, dk, dv) <= 0:
+        raise ValueError("Head counts and dimensions must be positive")
+    hk, rem = divmod(channels - hv * dv, 2 * dk)
+    if batch != bs or not 2 <= m <= 8 or hk <= 0 or rem or hv % hk:
+        raise ValueError("Expected 2..8 projected rows with grouped query/key heads matching state")
+    if state.dtype != torch.float32 or conv_state.shape[:2] != (batch, channels) or conv_state.ndim != 3:
+        raise ValueError("Expected FP32 recurrent state and [B, C, history] convolution state")
+    return batch, m, hk, hv, dk, dv, conv_state.shape[-1]
+
+
+def qwen4_gdn_verify_causal_m_cpu(x, a, b, a_log, dt_bias, conv_w, conv_state, state, *, eps=1e-6):
+    """Read-only verification of projected [B, M, C] rows. Return outputs and compact commit inputs."""
+    batch, m, hk, hv, dk, dv, length = _verify_dims(x, conv_state, state)
+    windows = torch.cat((conv_state, x.transpose(1, 2)), -1).float().unfold(-1, length + 1, 1)
+    weights = conv_w.reshape(1, x.shape[-1], 1, length + 1).float()
+    mixed = fn.silu((windows * weights).sum(-1)).to(x.dtype).transpose(1, 2)
+    q, k, v = mixed.float().split((hk * dk, hk * dk, hv * dv), dim=-1)
+    q, k = (t.reshape(batch, m, hk, dk) for t in (q, k))
+    q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + eps) * (dk ** -0.5)
+    k = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + eps)
+    v = v.reshape(batch, m, hv, dv)
+    decay = (-a_log.float().exp() * fn.softplus(a.float() + dt_bias.float())).exp()
+    beta = b.float().sigmoid()
+    outputs, updates = [], []
+    for t in range(m):
+        kt = k[:, t].repeat_interleave(hv // hk, dim=1).unsqueeze(-1)
+        qt = q[:, t].repeat_interleave(hv // hk, dim=1).unsqueeze(-1)
+        state = state * decay[:, t, :, None, None]
+        delta = (v[:, t] - (state * kt).sum(-2)) * beta[:, t, :, None]
+        state = state + kt * delta.unsqueeze(-2)
+        outputs.append((state * qt).sum(-2))
+        updates.append(delta)
+    return torch.stack(outputs, 1).to(x.dtype), (x, k, torch.stack(updates, 1), decay)
+
+
+def qwen4_gdn_commit_prefix_cpu(conv_state, state, inputs, n_accept):
+    x, k, updates, decay = inputs
+    _, m, hk, hv, _, _, length = _verify_dims(x, conv_state, state)
+    if not 1 <= n_accept <= m:
+        raise ValueError("Accepted prefix must be in [1, M]")
+    for t in range(n_accept):
+        kt = k[:, t].repeat_interleave(hv // hk, dim=1).unsqueeze(-1)
+        state.mul_(decay[:, t, :, None, None]).add_(kt * updates[:, t, :, None, :])
+    if length:
+        tail = torch.cat((conv_state[..., n_accept:], x[:, max(0, n_accept - length):n_accept].transpose(1, 2)), -1)
+        conv_state.copy_(tail)
+
+
+def _cuda_verify_dims(x, conv_state, state):
+    batch, m, hk, hv, dk, dv, length = _verify_dims(x, conv_state, state)
+    if batch != 1 or dk != 128 or dv % 16 or length > 7:
+        raise ValueError("Expected batch 1, Dk=128, Dv divisible by 16 and convolution width <= 8")
+    if x.dtype != torch.bfloat16 or conv_state.dtype != x.dtype:
+        raise ValueError("Expected BF16 projections and convolution history")
+    if not state.is_contiguous() or not conv_state.is_contiguous():
+        raise ValueError("Cache tensors must be contiguous")
+    return m, hk, hv, dv, length
+
+
+def qwen4_gdn_verify_causal_m_cuda(x, a, b, a_log, dt_bias, conv_w, conv_state, state, *, eps=1e-6):
+    dev = assert_same_cuda_device(x, a, b, a_log, dt_bias, conv_w, conv_state, state)
+    m, hk, hv, dv, length = _cuda_verify_dims(x, conv_state, state)
+    if a.shape != (1, m, hv) or b.shape != a.shape or a.dtype != x.dtype or b.dtype != x.dtype:
+        raise ValueError("Expected BF16 gates [1, M, Hv]")
+    if conv_w.numel() != x.shape[-1] * (length + 1) or conv_w.dtype != x.dtype:
+        raise ValueError("Expected BF16 depthwise weights matching convolution history")
+    if a_log.numel() != hv or dt_bias.numel() != hv or a_log.dtype != dt_bias.dtype or a_log.dtype not in _DTYPE_TO_MODE:
+        raise ValueError("Expected matching decay parameters per value head")
+    x, a, b, a_log, dt_bias, conv_w = (t.contiguous() for t in (x, a, b, a_log, dt_bias, conv_w))
+    out = x.new_empty((1, m, hv, dv))
+    keys = state.new_empty((1, m, hk, 128))
+    updates = state.new_empty(out.shape)
+    decay = state.new_empty(a.shape)
+    args = (x, a, b, a_log, dt_bias, conv_w, conv_state, state, out, keys, updates, decay)
+    _get_qwen4_gdn_runtime(dev).launch(
+        "ck_qwen4_gdn_verify_causal_m", (dv // 16, hv, 1), (256, 1, 1),
+        [ctypes.c_uint64(t.data_ptr()) for t in args]
+        + [ctypes.c_int32(i) for i in (m, hk, hv, dv, length, _DTYPE_TO_MODE[a_log.dtype])]
+        + [ctypes.c_float(eps)],
+        stream_ptr=torch.cuda.current_stream(dev).cuda_stream,
+    )
+    return out, (x, keys, updates, decay)
+
+
+def qwen4_gdn_commit_prefix_cuda(conv_state, state, inputs, n_accept):
+    """Apply the first n_accept updates in place, including the current target token."""
+    x, keys, updates, decay = inputs
+    dev = assert_same_cuda_device(*inputs, conv_state, state)
+    m, hk, hv, dv, length = _cuda_verify_dims(x, conv_state, state)
+    if not 1 <= n_accept <= m:
+        raise ValueError("Accepted prefix must be in [1, M]")
+    if keys.shape != (1, m, hk, 128) or updates.shape != (1, m, hv, dv) or decay.shape != (1, m, hv):
+        raise ValueError("Commit inputs must match the verified window")
+    if not x.is_contiguous() or any(t.dtype != torch.float32 or not t.is_contiguous() for t in inputs[1:]):
+        raise ValueError("Expected contiguous projections and FP32 updates")
+    count = state.numel() + (x.shape[-1] if length else 0)
+    _get_qwen4_gdn_runtime(dev).launch(
+        "ck_qwen4_gdn_commit_prefix", ((count + 255) // 256, 1, 1), (256, 1, 1),
+        [ctypes.c_uint64(t.data_ptr()) for t in (*inputs, conv_state, state)]
+        + [ctypes.c_int32(i) for i in (n_accept, hk, hv, dv, length)],
+        stream_ptr=torch.cuda.current_stream(dev).cuda_stream,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Backend Registration (nvrtc_cuda + nvrtc_cpu)
 # ---------------------------------------------------------------------------
+
+for _name, _cuda, _cpu in (
+    ("qwen4_gdn_verify_causal_m", qwen4_gdn_verify_causal_m_cuda, qwen4_gdn_verify_causal_m_cpu),
+    ("qwen4_gdn_commit_prefix", qwen4_gdn_commit_prefix_cuda, qwen4_gdn_commit_prefix_cpu),
+):
+    _params = {"state": ParamConstraint(dtypes=frozenset({torch.float32}), shape_rules=())}
+    register_nvrtc_op(
+        _name, cuda_fn=_cuda, cpu_fn=_cpu,
+        cuda_constraints=FunctionConstraints(params=_params, default_devices={"cuda"}),
+        cpu_constraints=FunctionConstraints(params=_params, default_devices={"cpu"}),
+    )
+
 
 _QWEN4_GDN_DECODE_PARAMS = {
     "q": ParamConstraint(dtypes=frozenset({torch.float16, torch.bfloat16, torch.float32}), shape_rules=()),
@@ -895,6 +1144,10 @@ register_nvrtc_op(
 )
 
 __all__ = [
+    "qwen4_gdn_verify_causal_m_cpu",
+    "qwen4_gdn_verify_causal_m_cuda",
+    "qwen4_gdn_commit_prefix_cpu",
+    "qwen4_gdn_commit_prefix_cuda",
     "QWEN4_GDN_KERNELS",
     "QWEN4_GDN_NVRTC_SRC",
     "_get_qwen4_gdn_runtime",

@@ -21,6 +21,9 @@ CUDA-Graph capture safe):
    products, FP8 E4M3FN per-16-element block scales, and FP32 per-expert global
    scales. Supports single-token ``M = 1`` broadcast decode, 1-to-1 per-slot
    execution, and variable-``m_e`` CSR grouped prefill.
+4. **Occupancy-dependent grouped MoE** (``nvfp4_moe_grouped_occupancy``):
+   Reuses the same CSR launch and INT8 activations, selecting integer MMA
+   for populated groups. Supports optional in-place 64-byte interleaving.
 """
 from __future__ import annotations
 
@@ -28,6 +31,7 @@ import contextlib
 import ctypes
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 
@@ -45,7 +49,7 @@ from .runtime import (
 NVFP4_LINEAR_LAYOUT = "nvfp4_linear_lo_first"
 NVFP4_COMFY_LAYOUT = "nvfp4_comfy_hi_first_blocked"
 
-_NVFP4_MOE_MODULE_KEY = "comfy_kitchen.nvrtc.nvfp4_moe_grouped_dp4a_ws.v4"
+_NVFP4_MOE_MODULE_KEY = "comfy_kitchen.nvrtc.nvfp4_moe_grouped_dp4a_ws.v5"
 
 _DTYPE_TO_MODE = {
     torch.float16: 0,
@@ -332,10 +336,113 @@ ck_nvfp4_swiglu_quant_k128_i8(
 //      - CSR grouped prefill/decode when expert_offsets != nullptr
 //      - 1-to-1 per-slot decode when expert_offsets == nullptr && x_broadcast == 0
 //      - Single-token M=1 broadcast decode when expert_offsets == nullptr && x_broadcast != 0
+extern "C" __global__ void ck_nvfp4_interleave_64b(
+    uint16_t* data, int64_t chunks, int inverse
+) {
+    int lane = threadIdx.x & 31;
+    int src = inverse ? (lane % 4) * 8 + lane / 4 : (lane % 8) * 4 + lane / 8;
+    for (int64_t c = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+         c < chunks; c += gridDim.x * blockDim.x / 32) {
+        uint16_t* p = data + c * 32 + lane;
+        uint32_t v = *p;
+        *p = (uint16_t)__shfl_sync(0xffffffffu, v, src);
+    }
+}
+
+// Recover two adjacent blocks for DP4A from the four interleaved lane vectors.
+static __device__ __forceinline__ uint4 ck_w4_load32(const uint4* base, int g, bool interleaved) {
+    if (!interleaved) return __ldg(base + g);
+    const uint32_t* p = (const uint32_t*)(base + (g & ~3)) + (g & 3);
+    uint32_t a = __ldg(p), b = __ldg(p + 4), c = __ldg(p + 8), d = __ldg(p + 12);
+    return make_uint4(__byte_perm(a,b,0x5410), __byte_perm(c,d,0x5410),
+                      __byte_perm(a,b,0x7632), __byte_perm(c,d,0x7632));
+}
+
+#if __CUDA_ARCH__ >= 750
+// Put the two K16 blocks on the diagonal of A. The upper and lower eight
+// output rows then have independent integer dots, each with its own scale.
+static __device__ __forceinline__ void ck_w4_mma_pair(
+    uint32_t packed, int x0, int x1, int& d0, int& d1, int& d2, int& d3
+) {
+    int a = ck_w4_e2m1_4nib_to_s8x4(packed & 0xffffu);
+    int b = ck_w4_e2m1_4nib_to_s8x4(packed >> 16);
+#if __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%8,%8,%5}, {%6,%7}, {%8,%8,%8,%8};"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a), "r"(b), "r"(x0), "r"(x1), "r"(0));
+#else
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};"
+        : "=r"(d0), "=r"(d1) : "r"(a), "r"(x0), "r"(0));
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};"
+        : "=r"(d2), "=r"(d3) : "r"(b), "r"(x1), "r"(0));
+#endif
+}
+
+template<bool OUT_BF16>
+static __device__ __forceinline__ void ck_w4_mma_tile(
+    const int32_t* xi, const float* xs, const uint32_t* wq, const uint8_t* bs,
+    float gs_half, void* y, int first, int count, int col, int N, int groups, int scale_shift, bool interleaved
+) {
+    // Four warps split K for an 8-channel by 8-token output tile.
+    __shared__ float2 partial[4][32];
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int row = lane / 4, part = lane % 4;
+    for (int t = 0; t < count; t += 8) {
+        int token = first + t;
+        int valid = count - t;
+        int64_t xrow = (int64_t)(token + (row < valid ? row : 0)) * groups;
+        float acc0 = 0.f, acc1 = 0.f;
+        for (int g = warp; g < groups; g += 4) {
+            int64_t wg = (int64_t)row * groups + g;
+            const uint16_t* p = (const uint16_t*)(wq + wg * 16);
+            uint4 v;
+            if (interleaved) {
+                v = __ldg((const uint4*)p + part);
+            } else {
+                p += part;
+                v = make_uint4(p[0] | ((uint32_t)p[4] << 16), p[8] | ((uint32_t)p[12] << 16),
+                               p[16] | ((uint32_t)p[20] << 16), p[24] | ((uint32_t)p[28] << 16));
+            }
+            const int32_t* x = xi + (xrow + g) * 32 + part;
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                int64_t scale_idx = ((xrow + g) * 4 + h) >> scale_shift;
+                float scale = __ldg(xs + scale_idx) * gs_half;
+                float s0 = __shfl_sync(0xffffffffu, scale, part * 8);
+                float s1 = __shfl_sync(0xffffffffu, scale, part * 8 + 4);
+                uint32_t packed = h == 0 ? v.x : h == 1 ? v.y : h == 2 ? v.z : v.w;
+                int d0, d1, d2, d3;
+                ck_w4_mma_pair(packed, __ldg(x + h * 8), __ldg(x + h * 8 + 4), d0, d1, d2, d3);
+                float lo, hi;
+                ck_w4_e4m3x2_to_f32x2(__ldg((const uint16_t*)bs + wg * 4 + h), lo, hi);
+                acc0 = fmaf((float)d0, lo * s0, acc0);
+                acc1 = fmaf((float)d1, lo * s1, acc1);
+                acc0 = fmaf((float)d2, hi * s0, acc0);
+                acc1 = fmaf((float)d3, hi * s1, acc1);
+            }
+        }
+        partial[warp][lane] = make_float2(acc0, acc1);
+        __syncthreads();
+        if (warp == 0 && part * 2 < valid) {
+            #pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                acc0 += partial[w][lane].x;
+                acc1 += partial[w][lane].y;
+            }
+            int64_t dst = (int64_t)(token + part * 2) * N + col + row;
+            ck_w4_store_y<OUT_BF16>(y, dst, acc0);
+            if (part * 2 + 1 < valid) ck_w4_store_y<OUT_BF16>(y, dst + N, acc1);
+        }
+        __syncthreads();
+    }
+}
+#endif
+
 template<bool OUT_BF16>
 static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
     const int32_t*  __restrict__ x_i8x4,         // [T_x, K/4]
-    const float*    __restrict__ x_sc,           // [T_x, K/128]
+    const float*    __restrict__ x_sc,           // [T_x, K/32 or K/128]
     const int32_t*  __restrict__ expert_offsets, // [E_active + 1] or nullptr
     const int32_t*  __restrict__ expert_ids,     // [E_active] or nullptr
     const uint32_t* __restrict__ W4_qdata,       // [E_slab, N, K/8]
@@ -348,7 +455,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
     int32_t T_x,
     int32_t T_out,
     int32_t E_slab,
-    int32_t x_broadcast
+    int32_t x_broadcast, int32_t scale_shift, int32_t mma_min_rows, int32_t interleaved
 ) {
     const int n_rt8  = N >> 3;
     const int blk    = (int)blockIdx.x;
@@ -376,9 +483,20 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
     const int warp   = (int)(threadIdx.x >> 5);
     const int lane   = (int)(threadIdx.x & 31);
     const int k4     = K >> 2;
-    const int n_g128 = K >> 7;
+    const int n_scales = (K >> 5) >> scale_shift;
     const int n_k32  = K >> 5;
     const float gs_half = __ldg(W4_gscale + w4_id) * 0.5f;
+
+#if __CUDA_ARCH__ >= 750
+    // Uniform per CTA. Re-evaluate CSR occupancy on every graph replay.
+    if (mma_min_rows >= 2 && m_e >= mma_min_rows) {
+        const int n_g128 = K >> 7;
+        int64_t base = ((int64_t)w4_id * N + rt8 * 8) * n_g128;
+        ck_w4_mma_tile<OUT_BF16>(x_i8x4, x_sc, W4_qdata + base * 16, W4_bscale + base * 8,
+                                 gs_half, y_out, x_row0, m_e, rt8 * 8, N, n_g128, scale_shift, interleaved);
+        return;
+    }
+#endif
 
     if (n_k32 <= 16) {
         // Half-warp 128-bit uint4 path for K <= 512: weights stay in registers across all m_e tokens
@@ -387,7 +505,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
         const uint4* wr_hw = reinterpret_cast<const uint4*>(W4_qdata) + ((int64_t)w4_id * N + row_hw) * (int64_t)n_k32;
         const uint16_t* sr_hw = reinterpret_cast<const uint16_t*>(W4_bscale) + ((int64_t)w4_id * N + row_hw) * (int64_t)n_k32;
         const bool active = (g32 < n_k32);
-        uint4 p = active ? __ldg(wr_hw + g32) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 p = active ? ck_w4_load32(wr_hw, g32, interleaved) : make_uint4(0u, 0u, 0u, 0u);
         uint32_t sb = active ? (uint32_t)__ldg(sr_hw + g32) : 0u;
         float wsc_lo = active ? ck_w4_e4m3_to_f32(sb & 0xFFu) : 0.0f;
         float wsc_hi = active ? ck_w4_e4m3_to_f32(sb >> 8) : 0.0f;
@@ -399,14 +517,14 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
         int32_t b1 = ck_w4_e2m1_4nib_to_s8x4(p.z >> 16);
         int32_t b2 = ck_w4_e2m1_4nib_to_s8x4(p.w & 0xFFFFu);
         int32_t b3 = ck_w4_e2m1_4nib_to_s8x4(p.w >> 16);
-        const int g128 = g32 >> 2;
+        const int scale_idx = g32 >> scale_shift;
         const int g16_lo = g32 << 1;
 
         for (int t = 0; t < m_e; ++t) {
             float acc = 0.0f;
             if (active) {
                 const int4* xr_i4 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)(x_row0 + t) * (int64_t)k4);
-                float xsc_val = __ldg(x_sc + (int64_t)(x_row0 + t) * (int64_t)n_g128 + g128) * gs_half;
+                float xsc_val = __ldg(x_sc + (int64_t)(x_row0 + t) * (int64_t)n_scales + scale_idx) * gs_half;
                 int4 xv0 = __ldg(xr_i4 + g16_lo);
                 int32_t d0 = ck_w4_dp4a(a0, xv0.x, 0);
                 d0 = ck_w4_dp4a(a1, xv0.y, d0);
@@ -439,14 +557,14 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
 
         if (m_e == 1) {
             const int4* xr0 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)x_row0 * (int64_t)k4);
-            const float* xs0 = x_sc + (int64_t)x_row0 * (int64_t)n_g128;
+            const float* xs0 = x_sc + (int64_t)x_row0 * (int64_t)n_scales;
             float acc0 = 0.0f, acc1 = 0.0f;
             for (int g32 = lane; g32 < n_k32; g32 += 32) {
-                uint4 p0 = __ldg(wr0_u4 + g32);
-                uint4 p1 = __ldg(wr1_u4 + g32);
+                uint4 p0 = ck_w4_load32(wr0_u4, g32, interleaved);
+                uint4 p1 = ck_w4_load32(wr1_u4, g32, interleaved);
                 uint32_t sb0 = (uint32_t)__ldg(sr0_u16 + g32);
                 uint32_t sb1 = (uint32_t)__ldg(sr1_u16 + g32);
-                float xsc_val = __ldg(xs0 + (g32 >> 2)) * gs_half;
+                float xsc_val = __ldg(xs0 + (g32 >> scale_shift)) * gs_half;
 
                 int4 xv0 = __ldg(xr0 + (g32 << 1));
                 float wsc0_lo = ck_w4_e4m3_to_f32(sb0 & 0xFFu);
@@ -491,17 +609,17 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
         } else if (m_e == 2) {
             const int4* xr0 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)x_row0 * (int64_t)k4);
             const int4* xr1 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)(x_row0 + 1) * (int64_t)k4);
-            const float* xs0 = x_sc + (int64_t)x_row0 * (int64_t)n_g128;
-            const float* xs1 = x_sc + (int64_t)(x_row0 + 1) * (int64_t)n_g128;
+            const float* xs0 = x_sc + (int64_t)x_row0 * (int64_t)n_scales;
+            const float* xs1 = x_sc + (int64_t)(x_row0 + 1) * (int64_t)n_scales;
             float acc0_0 = 0.0f, acc0_1 = 0.0f, acc1_0 = 0.0f, acc1_1 = 0.0f;
             for (int g32 = lane; g32 < n_k32; g32 += 32) {
-                uint4 p0 = __ldg(wr0_u4 + g32);
-                uint4 p1 = __ldg(wr1_u4 + g32);
+                uint4 p0 = ck_w4_load32(wr0_u4, g32, interleaved);
+                uint4 p1 = ck_w4_load32(wr1_u4, g32, interleaved);
                 uint32_t sb0 = (uint32_t)__ldg(sr0_u16 + g32);
                 uint32_t sb1 = (uint32_t)__ldg(sr1_u16 + g32);
-                int g128 = g32 >> 2;
-                float xsc0 = __ldg(xs0 + g128) * gs_half;
-                float xsc1 = __ldg(xs1 + g128) * gs_half;
+                int scale_idx = g32 >> scale_shift;
+                float xsc0 = __ldg(xs0 + scale_idx) * gs_half;
+                float xsc1 = __ldg(xs1 + scale_idx) * gs_half;
 
                 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
@@ -565,16 +683,16 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
             for (int t = 0; t < m_e; t += 4) {
                 const int rem = (m_e - t < 4) ? (m_e - t) : 4;
                 const int32_t* x_t = x_i8x4 + (int64_t)(x_row0 + t) * (int64_t)k4;
-                const float* xsc_t = x_sc + (int64_t)(x_row0 + t) * (int64_t)n_g128;
+                const float* xsc_t = x_sc + (int64_t)(x_row0 + t) * (int64_t)n_scales;
                 float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
                 for (int g32 = lane; g32 < n_k32; g32 += 32) {
-                    uint4 p0 = __ldg(wr0_u4 + g32);
-                    uint4 p1 = __ldg(wr1_u4 + g32);
+                    uint4 p0 = ck_w4_load32(wr0_u4, g32, interleaved);
+                    uint4 p1 = ck_w4_load32(wr1_u4, g32, interleaved);
                     uint32_t sb0 = (uint32_t)__ldg(sr0_u16 + g32);
                     uint32_t sb1 = (uint32_t)__ldg(sr1_u16 + g32);
-                    int g128 = g32 >> 2;
+                    int scale_idx = g32 >> scale_shift;
 
                     #pragma unroll
                     for (int h = 0; h < 2; ++h) {
@@ -598,7 +716,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_grouped_ws_body(
                             if (m < rem) {
                                 const int4* xr_i4 = reinterpret_cast<const int4*>(x_t + (int64_t)m * k4);
                                 int4 xv = __ldg(xr_i4 + g16);
-                                float xsc_val = __ldg(xsc_t + (int64_t)m * n_g128 + g128) * gs_half;
+                                float xsc_val = __ldg(xsc_t + (int64_t)m * n_scales + scale_idx) * gs_half;
                                 int32_t d0 = ck_w4_dp4a(a0, xv.x, 0);
                                 d0 = ck_w4_dp4a(a1, xv.y, d0);
                                 d0 = ck_w4_dp4a(a2, xv.z, d0);
@@ -638,10 +756,10 @@ ck_nvfp4_moe_grouped_dp4a_ws_f32(
     const int32_t* xi, const float* xs, const int32_t* eoff, const int32_t* eids,
     const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
     int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
-    int32_t E_slab, int32_t x_broadcast
+    int32_t E_slab, int32_t x_broadcast, int32_t scale_shift, int32_t mma_min_rows, int32_t interleaved
 ) {
     ck_nvfp4_moe_grouped_ws_body<false>(
-        xi, xs, eoff, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+        xi, xs, eoff, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast, scale_shift, mma_min_rows, interleaved
     );
 }
 
@@ -650,17 +768,17 @@ ck_nvfp4_moe_grouped_dp4a_ws_bf16(
     const int32_t* xi, const float* xs, const int32_t* eoff, const int32_t* eids,
     const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
     int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
-    int32_t E_slab, int32_t x_broadcast
+    int32_t E_slab, int32_t x_broadcast, int32_t scale_shift, int32_t mma_min_rows, int32_t interleaved
 ) {
     ck_nvfp4_moe_grouped_ws_body<true>(
-        xi, xs, eoff, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+        xi, xs, eoff, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast, scale_shift, mma_min_rows, interleaved
     );
 }
 // Dedicated low-register M=1 NVFP4-E2M1 DP4A MoE kernels:
 //   - ck_nvfp4_moe_m1_k512_ws_body: half-warp per row for K <= 512 (down_proj), ~32 regs.
 //   - ck_nvfp4_moe_m1_ws_body: 1-row-per-warp with 2x K-unrolling for K > 512 (gate_up),
 //     doubling active warps/SM while halving register pressure vs 2-row-per-warp.
-template<bool OUT_BF16>
+template<bool OUT_BF16, int scale_shift>
 static __device__ __forceinline__ void ck_nvfp4_moe_m1_k512_ws_body(
     const int32_t*  __restrict__ x_i8x4,
     const float*    __restrict__ x_sc,
@@ -695,11 +813,11 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_k512_ws_body(
     if (w4_id < 0 || w4_id >= E_slab) return;
 
     const int k4 = K >> 2;
-    const int n_g128 = K >> 7;
+    const int n_scales = (K >> 5) >> scale_shift;
     const int n_k32 = K >> 5;
     const float gs_half = __ldg(W4_gscale + w4_id) * 0.5f;
     const int4* xr0 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)x_row * (int64_t)k4);
-    const float* xs0 = x_sc + (int64_t)x_row * (int64_t)n_g128;
+    const float* xs0 = x_sc + (int64_t)x_row * (int64_t)n_scales;
 
     const int row_hw = tile * rows_per_cta + warp * 2 + (lane >> 4);
     const int g32 = lane & 15;
@@ -709,7 +827,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_k512_ws_body(
         const uint16_t* sr_hw = reinterpret_cast<const uint16_t*>(W4_bscale) + ((int64_t)w4_id * N + row_hw) * (int64_t)n_k32;
         const uint4 p = __ldg(wr_hw + g32);
         const uint16_t sb = __ldg(sr_hw + g32);
-        const float xsc_val = __ldg(xs0 + (g32 >> 2)) * gs_half;
+        const float xsc_val = __ldg(xs0 + (g32 >> scale_shift)) * gs_half;
         const int g16_lo = g32 << 1;
         const int4 xv0 = __ldg(xr0 + g16_lo);
         const int4 xv1 = __ldg(xr0 + g16_lo + 1);
@@ -737,7 +855,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_k512_ws_body(
     }
 }
 
-template<bool OUT_BF16>
+template<bool OUT_BF16, int scale_shift>
 static __device__ __forceinline__ void ck_nvfp4_moe_m1_ws_body(
     const int32_t*  __restrict__ x_i8x4,
     const float*    __restrict__ x_sc,
@@ -771,11 +889,11 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_ws_body(
     if (w4_id < 0 || w4_id >= E_slab) return;
 
     const int k4 = K >> 2;
-    const int n_g128 = K >> 7;
+    const int n_scales = (K >> 5) >> scale_shift;
     const int n_k32 = K >> 5;
     const float gs_half = __ldg(W4_gscale + w4_id) * 0.5f;
     const int4* xr0 = reinterpret_cast<const int4*>(x_i8x4 + (int64_t)x_row * (int64_t)k4);
-    const float* xs0 = x_sc + (int64_t)x_row * (int64_t)n_g128;
+    const float* xs0 = x_sc + (int64_t)x_row * (int64_t)n_scales;
 
     const int row = tile * warps_per_cta + warp;
     const uint4* wr_u4 = reinterpret_cast<const uint4*>(W4_qdata) + ((int64_t)w4_id * N + row) * (int64_t)n_k32;
@@ -790,7 +908,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_ws_body(
         const uint16_t sba = __ldg(sr_u16 + g32);
         const uint16_t sbb = __ldg(sr_u16 + g32 + 32);
 
-        const float xsc_a = __ldg(xs0 + (g32 >> 2)) * gs_half;
+        const float xsc_a = __ldg(xs0 + (g32 >> scale_shift)) * gs_half;
         const int4 xva0 = __ldg(xr0 + (g32 << 1));
         const int4 xva1 = __ldg(xr0 + (g32 << 1) + 1);
         float s0, s1;
@@ -807,7 +925,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_ws_body(
         acc = fmaf((float)e0, s1 * xsc_a, acc);
 
         const int g32b = g32 + 32;
-        const float xsc_b = __ldg(xs0 + (g32b >> 2)) * gs_half;
+        const float xsc_b = __ldg(xs0 + (g32b >> scale_shift)) * gs_half;
         const int4 xvb0 = __ldg(xr0 + (g32b << 1));
         const int4 xvb1 = __ldg(xr0 + (g32b << 1) + 1);
         ck_w4_e4m3x2_to_f32x2(sbb, s0, s1);
@@ -825,7 +943,7 @@ static __device__ __forceinline__ void ck_nvfp4_moe_m1_ws_body(
     if (g32 < n_k32) {
         const uint4 p0 = __ldg(wr_u4 + g32);
         const uint16_t sb0 = __ldg(sr_u16 + g32);
-        const float xsc_val = __ldg(xs0 + (g32 >> 2)) * gs_half;
+        const float xsc_val = __ldg(xs0 + (g32 >> scale_shift)) * gs_half;
         const int4 xv0 = __ldg(xr0 + (g32 << 1));
         const int4 xv1 = __ldg(xr0 + (g32 << 1) + 1);
         float s0, s1;
@@ -857,7 +975,7 @@ ck_nvfp4_moe_m1_k512_dp4a_ws_f32(
     int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
     int32_t E_slab, int32_t x_broadcast
 ) {
-    ck_nvfp4_moe_m1_k512_ws_body<false>(
+    ck_nvfp4_moe_m1_k512_ws_body<false, 2>(
         xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
     );
 }
@@ -869,7 +987,7 @@ ck_nvfp4_moe_m1_k512_dp4a_ws_bf16(
     int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
     int32_t E_slab, int32_t x_broadcast
 ) {
-    ck_nvfp4_moe_m1_k512_ws_body<true>(
+    ck_nvfp4_moe_m1_k512_ws_body<true, 2>(
         xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
     );
 }
@@ -881,7 +999,7 @@ ck_nvfp4_moe_m1_dp4a_ws_f32(
     int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
     int32_t E_slab, int32_t x_broadcast
 ) {
-    ck_nvfp4_moe_m1_ws_body<false>(
+    ck_nvfp4_moe_m1_ws_body<false, 2>(
         xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
     );
 }
@@ -893,13 +1011,61 @@ ck_nvfp4_moe_m1_dp4a_ws_bf16(
     int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
     int32_t E_slab, int32_t x_broadcast
 ) {
-    ck_nvfp4_moe_m1_ws_body<true>(
+    ck_nvfp4_moe_m1_ws_body<true, 2>(
+        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+    );
+}
+extern "C" __global__ void __launch_bounds__(128, 8)
+ck_nvfp4_moe_m1_k512_g32_dp4a_ws_f32(
+    const int32_t* xi, const float* xs, const int32_t* eids,
+    const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
+    int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
+    int32_t E_slab, int32_t x_broadcast
+) {
+    ck_nvfp4_moe_m1_k512_ws_body<false, 0>(
+        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+    );
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8)
+ck_nvfp4_moe_m1_k512_g32_dp4a_ws_bf16(
+    const int32_t* xi, const float* xs, const int32_t* eids,
+    const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
+    int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
+    int32_t E_slab, int32_t x_broadcast
+) {
+    ck_nvfp4_moe_m1_k512_ws_body<true, 0>(
+        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+    );
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8)
+ck_nvfp4_moe_m1_g32_dp4a_ws_f32(
+    const int32_t* xi, const float* xs, const int32_t* eids,
+    const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
+    int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
+    int32_t E_slab, int32_t x_broadcast
+) {
+    ck_nvfp4_moe_m1_ws_body<false, 0>(
+        xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
+    );
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8)
+ck_nvfp4_moe_m1_g32_dp4a_ws_bf16(
+    const int32_t* xi, const float* xs, const int32_t* eids,
+    const uint32_t* wq, const uint8_t* wbs, const float* wgs, void* y,
+    int32_t E_active, int32_t N, int32_t K, int32_t T_x, int32_t T_out,
+    int32_t E_slab, int32_t x_broadcast
+) {
+    ck_nvfp4_moe_m1_ws_body<true, 0>(
         xi, xs, eids, wq, wbs, wgs, y, E_active, N, K, T_x, T_out, E_slab, x_broadcast
     );
 }
 """
 
 NVFP4_MOE_KERNEL_NAMES = (
+    "ck_nvfp4_interleave_64b",
     "ck_nvfp4_quant_act_k128_i8",
     "ck_nvfp4_swiglu_quant_k128_i8",
     "ck_nvfp4_moe_grouped_dp4a_ws_f32",
@@ -908,6 +1074,10 @@ NVFP4_MOE_KERNEL_NAMES = (
     "ck_nvfp4_moe_m1_k512_dp4a_ws_bf16",
     "ck_nvfp4_moe_m1_dp4a_ws_f32",
     "ck_nvfp4_moe_m1_dp4a_ws_bf16",
+    "ck_nvfp4_moe_m1_k512_g32_dp4a_ws_f32",
+    "ck_nvfp4_moe_m1_k512_g32_dp4a_ws_bf16",
+    "ck_nvfp4_moe_m1_g32_dp4a_ws_f32",
+    "ck_nvfp4_moe_m1_g32_dp4a_ws_bf16",
 )
 
 
@@ -1382,9 +1552,9 @@ def _validate_nvfp4_moe_args(
     k = k4 * 4
     if k <= 0 or (k % 128) != 0:
         raise ValueError(f"Expected K to be a positive multiple of 128, got K={k}")
-    if x_scale.shape != (t_x, k // 128) or x_scale.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+    if x_scale.shape not in ((t_x, k // 128), (t_x, k // 32)) or x_scale.dtype not in (torch.float32, torch.float16, torch.bfloat16):
         raise ValueError(
-            f"Expected floating x_scale {(t_x, k // 128)}, got {tuple(x_scale.shape)} {x_scale.dtype}"
+            f"Expected floating x_scale {(t_x, k // 128)} or {(t_x, k // 32)}, got {tuple(x_scale.shape)} {x_scale.dtype}"
         )
 
     if w4_qdata.ndim != 3 or w4_qdata.dtype != torch.uint8:
@@ -1468,6 +1638,78 @@ def _validate_nvfp4_moe_args(
     return e_active, n, k, t_x, t_out, e_slab, x_broadcast, eff_dtype
 
 
+def interleave_nvfp4_64b_(qdata: torch.Tensor, *, inverse: bool = False) -> torch.Tensor:
+    """Opt-in load-time transpose of each 64 B from [8 blocks, 4 lanes] to [4, 8].
+
+    Mutates only packed weights. Keep scales linear and pass interleaved=True to
+    both projections using this layout. Undo before using a linear-only reader.
+    """
+    if (
+        qdata.ndim != 3 or qdata.dtype != torch.uint8 or not qdata.is_contiguous()
+        or qdata.shape[-1] % 64 or qdata.data_ptr() % 16
+    ):
+        raise ValueError("Expected contiguous, 16-byte aligned uint8 [E, N, K/2] with K divisible by 128")
+    if not qdata.numel():
+        return qdata
+    if qdata.is_cuda:
+        chunks = qdata.numel() // 64
+        _get_nvfp4_moe_runtime(qdata.device).launch(
+            "ck_nvfp4_interleave_64b",
+            (min(4096, (chunks + 7) // 8), 1, 1),
+            (256, 1, 1),
+            [ctypes.c_uint64(qdata.data_ptr()), ctypes.c_int64(chunks), ctypes.c_int32(inverse)],
+            stream_ptr=torch.cuda.current_stream(qdata.device).cuda_stream,
+        )
+    else:
+        rows, cols = (4, 8) if inverse else (8, 4)
+        for chunk in qdata.view(-1, rows, cols, 2).split(4096):
+            chunk.copy_(chunk.transpose(1, 2).contiguous().view_as(chunk))
+    return qdata
+
+
+def _check_mma_min_rows(mma_min_rows: int) -> int:
+    if not isinstance(mma_min_rows, int) or mma_min_rows < 2:
+        raise ValueError("mma_min_rows must be an integer >= 2")
+    return _i32(mma_min_rows, "mma_min_rows")
+
+
+def plan_moe_expert_occupancy(
+    expert_offsets: torch.Tensor, mma_min_rows: int = 4
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return fixed-size DP4A and MMA masks for CSR slots, excluding empty slots.
+
+    The CUDA kernel fuses these predicates with its offset loads to avoid an
+    extra launch and temporary masks on each projection.
+    """
+    if expert_offsets.ndim != 1 or expert_offsets.dtype != torch.int32 or expert_offsets.numel() == 0:
+        raise ValueError("Expected a nonempty 1D int32 expert_offsets tensor")
+    rows = expert_offsets[1:] - expert_offsets[:-1]
+    mma = rows >= _check_mma_min_rows(mma_min_rows)
+    return (rows > 0) & ~mma, mma
+
+
+def _grouped_int8_ref(x, xs, q, bs, gs, mma):
+    """Integer dot products per block, with the factor of two from E2M1 decoding."""
+    n = q.shape[0]
+    codes = torch.stack((q & 15, q >> 4), dim=-1).reshape(n, -1, 16)
+    lut = torch.tensor([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=torch.int32)
+    w = lut[codes.long()]
+    a = x.reshape(x.shape[0], -1, 16).int()
+    if mma:
+        # Match the two diagonal K16 fragments in each K32 MMA.
+        pairs = w.reshape(n, -1, 2, 16)
+        diagonal = torch.zeros(n, pairs.shape[1], 2, 32, dtype=torch.int32)
+        diagonal[:, :, 0, :16] = pairs[:, :, 0]
+        diagonal[:, :, 1, 16:] = pairs[:, :, 1]
+        lhs = diagonal.transpose(0, 1).flatten(1, 2)
+        rhs = a.reshape(a.shape[0], -1, 32).permute(1, 2, 0)
+        dots = torch.bmm(lhs, rhs).permute(2, 1, 0).reshape(a.shape[0], n, 2, -1).transpose(2, 3).flatten(2)
+    else:
+        dots = torch.stack([(w * row).view(n, -1, 4, 4).sum(-1).sum(-1) for row in a])
+    scales = xs.float().repeat_interleave(w.size(1) // xs.size(1), dim=1) * (gs.float() * 0.5)
+    return (dots.float() * (bs.view(torch.float8_e4m3fn).float() * scales[:, None])).sum(-1)
+
+
 def nvfp4_moe_grouped_dp4a_ws_cpu(
     x_i8x4: torch.Tensor,
     x_scale: torch.Tensor,
@@ -1478,6 +1720,8 @@ def nvfp4_moe_grouped_dp4a_ws_cpu(
     out: torch.Tensor | None = None,
     *,
     expert_offsets: torch.Tensor | None = None,
+    mma_min_rows: int | None = None,
+    interleaved: bool = False,
     out_dtype: torch.dtype | None = None,
     stream_ptr: int | None = None,
 ) -> torch.Tensor:
@@ -1493,9 +1737,15 @@ def nvfp4_moe_grouped_dp4a_ws_cpu(
             return out
         return y_f32.to(eff_dtype)
 
-    xq = x_i8x4.contiguous().view(torch.int8).reshape(t_x, k // 128, 128).float()
-    x_deq = (xq * x_scale.float().unsqueeze(-1)).reshape(t_x, k)
-    w4_f = _dequant_nvfp4_ref(w4_qdata, w4_block_scale, w4_global_scale)
+    xq = x_i8x4.contiguous().view(torch.int8).reshape(t_x, x_scale.shape[1], -1)
+    if interleaved:
+        w4_qdata = interleave_nvfp4_64b_(w4_qdata.contiguous().clone(), inverse=True)
+    use_mma = None
+    if expert_offsets is not None and mma_min_rows is not None:
+        _, use_mma = plan_moe_expert_occupancy(expert_offsets, mma_min_rows)
+    else:
+        x_deq = (xq * x_scale.float().unsqueeze(-1)).reshape(t_x, k)
+        w4_f = _dequant_nvfp4_ref(w4_qdata, w4_block_scale, w4_global_scale)
     ids = expert_ids.tolist() if expert_ids is not None else None
 
     if expert_offsets is not None:
@@ -1509,7 +1759,13 @@ def nvfp4_moe_grouped_dp4a_ws_cpu(
             wid = int(ids[e]) if ids is not None else e
             if wid < 0 or wid >= e_slab:
                 raise ValueError(f"expert_id={wid} out of range [0, {e_slab})")
-            y_f32[off0:off1] = x_deq[off0:off1] @ w4_f[wid].t()
+            if use_mma is None:
+                y_f32[off0:off1] = x_deq[off0:off1] @ w4_f[wid].t()
+            else:
+                y_f32[off0:off1] = _grouped_int8_ref(
+                    xq[off0:off1], x_scale[off0:off1], w4_qdata[wid], w4_block_scale[wid],
+                    w4_global_scale[wid], use_mma[e],
+                )
     else:
         for e in range(e_active):
             wid = int(ids[e]) if ids is not None else e
@@ -1535,19 +1791,23 @@ def nvfp4_moe_grouped_dp4a_ws_cuda(
     out: torch.Tensor | None = None,
     *,
     expert_offsets: torch.Tensor | None = None,
+    mma_min_rows: int | None = None,
+    interleaved: bool = False,
     out_dtype: torch.dtype | None = None,
     stream_ptr: int | None = None,
 ) -> torch.Tensor:
     """Single-tier grouped NVFP4-E2M1 weight-stationary DP4A MoE GEMM/GEMV (CUDA NVRTC).
 
     Tensor contract:
-      - ``x_i8x4``: ``[M, K // 4]`` ``int32`` packed per-k128 symmetric INT8 activations
-      - ``x_scale``: ``[M, K // 128]`` ``float32`` per-k128 activation scales
+      - ``x_i8x4``: ``[M, K // 4]`` ``int32`` packed symmetric INT8 activations
+      - ``x_scale``: ``[M, K // group_size]`` FP32 dequantization scales (group size 32 or 128)
       - ``w4_qdata``: ``[E, N, K // 2]`` ``uint8`` packed NVFP4-E2M1 nibbles (low-nibble-first)
       - ``w4_block_scale``: ``[E, N, K // 16]`` ``float8_e4m3fn`` (or ``uint8`` view)
       - ``w4_global_scale``: ``[E]`` ``float32`` per-expert global scale
       - ``expert_ids``: ``[E_active]`` ``int32`` active expert indices in ``[0, E)`` (or ``None``)
       - ``out``: optional pre-allocated contiguous ``[M_out, N]`` ``float32`` / ``bfloat16`` buffer
+      - ``mma_min_rows``: minimum CSR occupancy for INT8 MMA (None keeps DP4A)
+      - ``interleaved``: weights were repacked using ``interleave_nvfp4_64b_``
       - ``expert_offsets``: optional ``[E_active + 1]`` ``int32`` CSR offsets for grouped ``M > 1`` prefill
     """
     dev = assert_same_cuda_device(
@@ -1582,8 +1842,10 @@ def nvfp4_moe_grouped_dp4a_ws_cuda(
         w4_bs_c = _aligned_contiguous(w4_block_scale, 4)
         w4_gs_c = _aligned_contiguous(w4_global_scale, 4, torch.float32)
 
+        # Each DP4A tile covers 32 channels. Four adjacent tiles share a K128 scale.
+        scale_shift = 0 if x_scale.shape[1] == k // 32 else 2
         rt = _get_nvfp4_moe_runtime(dev)
-        if eoff_c is None:
+        if eoff_c is None and not interleaved:
             blk_x = 128
             if k <= 512:
                 rows_per_cta = (blk_x // 32) * 2
@@ -1601,6 +1863,8 @@ def nvfp4_moe_grouped_dp4a_ws_cuda(
                     if eff_dtype == torch.bfloat16
                     else "ck_nvfp4_moe_m1_dp4a_ws_f32"
                 )
+            if scale_shift == 0:
+                kname = kname.replace("_dp4a_ws_", "_g32_dp4a_ws_")
             rt.launch(
                 kname,
                 (_i32(grid_x, "grid_x"), 1, 1),
@@ -1624,6 +1888,7 @@ def nvfp4_moe_grouped_dp4a_ws_cuda(
                 stream_ptr=eff_stream,
             )
         else:
+            threshold = 0 if mma_min_rows is None else _check_mma_min_rows(mma_min_rows)
             grid_x = e_active * (n // 8)
             kname = (
                 "ck_nvfp4_moe_grouped_dp4a_ws_bf16"
@@ -1637,7 +1902,7 @@ def nvfp4_moe_grouped_dp4a_ws_cuda(
                 [
                     ctypes.c_uint64(x_i8x4_c.data_ptr()),
                     ctypes.c_uint64(x_sc_c.data_ptr()),
-                    ctypes.c_uint64(eoff_c.data_ptr()),
+                    ctypes.c_uint64(eoff_c.data_ptr() if eoff_c is not None else 0),
                     ctypes.c_uint64(eids_c.data_ptr() if eids_c is not None else 0),
                     ctypes.c_uint64(w4_q_c.data_ptr()),
                     ctypes.c_uint64(w4_bs_c.data_ptr()),
@@ -1650,6 +1915,9 @@ def nvfp4_moe_grouped_dp4a_ws_cuda(
                     ctypes.c_int32(_i32(t_out, "T_out")),
                     ctypes.c_int32(_i32(e_slab, "E_slab")),
                     ctypes.c_int32(1 if x_broadcast else 0),
+                    ctypes.c_int32(scale_shift),
+                    ctypes.c_int32(threshold),
+                    ctypes.c_int32(interleaved),
                 ],
                 stream_ptr=eff_stream,
             )
@@ -1700,6 +1968,23 @@ register_nvrtc_op(
     cpu_constraints=FunctionConstraints(params=_NVFP4_MOE_PARAMS, default_devices={"cpu"}),
 )
 
+
+def _grouped_occupancy(project, x_i8x4, x_scale, w4_qdata, *args, mma_min_rows=None, **kwargs):
+    # Sixteen top-8 tokens give 128 routes. Most non-singleton groups
+    # in a 256-expert bank are pairs. CSR lengths stay on the device.
+    if mma_min_rows is None:
+        mma_min_rows = 2 if x_i8x4.shape[0] == 128 and w4_qdata.shape[0] == 256 else 4
+    return project(x_i8x4, x_scale, w4_qdata, *args, mma_min_rows=mma_min_rows, **kwargs)
+
+
+register_nvrtc_op(
+    "nvfp4_moe_grouped_occupancy",
+    cuda_fn=partial(_grouped_occupancy, nvfp4_moe_grouped_dp4a_ws_cuda),
+    cpu_fn=partial(_grouped_occupancy, nvfp4_moe_grouped_dp4a_ws_cpu),
+    cuda_constraints=FunctionConstraints(params=_NVFP4_MOE_PARAMS, default_devices={"cuda"}),
+    cpu_constraints=FunctionConstraints(params=_NVFP4_MOE_PARAMS, default_devices={"cpu"}),
+)
+
 __all__ = [
     "NVFP4_COMFY_LAYOUT",
     "NVFP4_LINEAR_LAYOUT",
@@ -1711,6 +1996,8 @@ __all__ = [
     "allocate_nvfp4_moe_workspace",
     "convert_comfy_nvfp4_to_linear",
     "convert_linear_to_comfy_nvfp4",
+    "interleave_nvfp4_64b_",
+    "plan_moe_expert_occupancy",
     "nvfp4_moe_grouped_dp4a_ws_cpu",
     "nvfp4_moe_grouped_dp4a_ws_cuda",
     "quant_act_k128_i8_cpu",

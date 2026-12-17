@@ -14,7 +14,8 @@ Header-free NVRTC module (``0 B`` register spills and ``0 B`` stack frame across
    Two-launch fused GroupedRMSNorm + low-rank down/inject projection + SiLU +
    up projection + sigmoid gate + stream mean mix. Supports both concatenated
    ``[W_down; W_inject]`` and separate ``(W_down, W_inject)`` weights with zero
-   concatenation copy.
+   concatenation copy. The group-32 INT8 variant uses four kernels to fuse
+   activation quantization with normalization and SiLU, then mix gates in registers.
 3. **Hyper-Connection Post-Combine** (``qwen4_hc_post_combine_bf16``):
    Single-launch fused ``x + block_out.unsqueeze(-2) * (2 * sigmoid(inject)).unsqueeze(-1)``
    with optional in-place ``out=x``.
@@ -22,11 +23,13 @@ Header-free NVRTC module (``0 B`` register spills and ``0 B`` stack frame across
    (``qwen4_moe_weighted_scatter_bf16``):
    Single-launch weighted reduction over active expert rows indexed by device
    ``slot_map`` (skipping ``< 0`` slots), optionally fusing
-   ``+ sigmoid(shared_gate) * shared_out``.
+   ``+ sigmoid(shared_gate) * shared_out``. With ``qwen4_moe_shared_hc_postmix``
+   the same reduction also updates the HC streams in registers.
 5. **Fused SwiGLU + Group-32 INT8 Quantizer** (``qwen4_swiglu_quant_g32_i8``):
    Single-launch ``silu(gate) * up`` directly quantized to ``quant_act_g32_i8``
    format (packed ``int32`` + ``amax / 127^2`` FP32 scales) for immediate use
-   with ``w8a8_g32_dp4a_dense_prequant``.
+   with ``w8a8_g32_dp4a_dense_prequant``. The ``qwen4_moe_swiglu_quant_g32``
+   variant returns INT8 views and defaults to ``amax / 127`` for NVFP4.
 6. **Fused GDN Sigmoid-Gated RMSNorm + Group-32 INT8 Quantizer**
    (``qwen4_gdn_norm_gate_quant_g32_i8``):
    Single-launch plain-weight ``RMSNorm(core_out, weight) * sigmoid(z)``
@@ -35,18 +38,20 @@ Header-free NVRTC module (``0 B`` register spills and ``0 B`` stack frame across
    (``qwen4_qsa_qknorm_rope_kv_bf16``):
    Single-launch ``q_norm`` + ``k_norm`` + partial split-half RoPE + optional
    interleaved ``[Q | gate]`` split + in-place device-indexed ``k_cache`` /
-   ``v_cache`` write producing ``[1, H_q, 1, D]`` BHSD output.
+   ``v_cache`` write producing ``[B, H_q, M, D]`` BHSD output.
 """
 from __future__ import annotations
 
 import contextlib
 import ctypes
 import math
+from functools import lru_cache
 
 import torch
 
 from comfy_kitchen.constraints import FunctionConstraints, ParamConstraint
 
+from . import mxfp6_dense_kernels as packed
 from . import register_nvrtc_op
 from .runtime import (
     NvrtcModuleRuntime,
@@ -208,10 +213,10 @@ __device__ __forceinline__ uint4 ck_q4g_norm_u4(
 }
 
 // =========================================================================
-// 1. QSA Indexer Single-Step Update (raw key + pos + pooled key w/ M-RoPE)
-//    Grid = (1, 1, 1), Block = (128, 1, 1). Supports D_idx <= 512.
+// 1. QSA Indexer Window Update (raw key + pos + pooled key w/ M-RoPE)
+//    Grid = (1, B, 1), Block = (128, 1, 1). Supports D_idx <= 512.
 // =========================================================================
-extern "C" __global__ void __launch_bounds__(128, 4) ck_qwen4_qsa_indexer_update_step_bf16(
+__device__ __forceinline__ void ck_qwen4_index_row(
     const uint16_t* __restrict__ k_raw_new,
     uint16_t*       __restrict__ k_raw_cache,
     int64_t*        __restrict__ pos_raw_cache,
@@ -223,25 +228,25 @@ extern "C" __global__ void __launch_bounds__(128, 4) ck_qwen4_qsa_indexer_update
     int D_idx, int cap, int pool_cap, int compress_ratio,
     int half_rot, int mrope_0, int mrope_1, int mrope_2,
     int mrope_interleaved, int w_is_f32, int kv_pos_is_i64, int rope_pos_is_i64,
-    float eps
+    float eps, int row
 ) {
     const int tid = (int)threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
 
     const int64_t pos = kv_pos_is_i64
-        ? reinterpret_cast<const int64_t*>(kv_pos_ptr)[0]
-        : (int64_t)reinterpret_cast<const int32_t*>(kv_pos_ptr)[0];
+        ? reinterpret_cast<const int64_t*>(kv_pos_ptr)[row]
+        : (int64_t)reinterpret_cast<const int32_t*>(kv_pos_ptr)[row];
     if (pos < 0 || pos >= (int64_t)cap) return;
 
     // 1. Write new raw key and 3D position at kv_pos.
     for (int d = tid; d < D_idx; d += 128) {
-        k_raw_cache[pos * (int64_t)D_idx + d] = k_raw_new[d];
+        k_raw_cache[pos * (int64_t)D_idx + d] = k_raw_new[row * D_idx + d];
     }
     if (tid < 3) {
         const int64_t rp = rope_pos_is_i64
-            ? reinterpret_cast<const int64_t*>(rope_pos_ptr)[tid]
-            : (int64_t)reinterpret_cast<const int32_t*>(rope_pos_ptr)[tid];
+            ? reinterpret_cast<const int64_t*>(rope_pos_ptr)[3 * row + tid]
+            : (int64_t)reinterpret_cast<const int32_t*>(rope_pos_ptr)[3 * row + tid];
         pos_raw_cache[(int64_t)tid * (int64_t)cap + pos] = rp;
     }
 
@@ -323,6 +328,35 @@ extern "C" __global__ void __launch_bounds__(128, 4) ck_qwen4_qsa_indexer_update
     }
     for (int d = rot_dim + tid; d < D_idx; d += 128) {
         dst[d] = ck_q4g_f32_to_bf16(sm_norm[d]);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) ck_qwen4_qsa_indexer_update_step_bf16(
+    const uint16_t* __restrict__ k_raw_new,
+    uint16_t*       __restrict__ k_raw_cache,
+    int64_t*        __restrict__ pos_raw_cache,
+    uint16_t*       __restrict__ k_pool_cache,
+    const void*     __restrict__ k_ln_weight,
+    const float*    __restrict__ inv_freq,
+    const void*     __restrict__ kv_pos_ptr,
+    const void*     __restrict__ rope_pos_ptr,
+    int D_idx, int cap, int pool_cap, int compress_ratio,
+    int half_rot, int mrope_0, int mrope_1, int mrope_2,
+    int mrope_interleaved, int w_is_f32, int kv_pos_is_i64, int rope_pos_is_i64,
+    float eps, int rows
+) {
+    const int slot = blockIdx.y;
+    k_raw_cache += (int64_t)slot * cap * D_idx;
+    k_pool_cache += (int64_t)slot * pool_cap * D_idx;
+    pos_raw_cache += (int64_t)slot * 3 * cap;
+    // Keep all writes for a window in one CTA. A completed pool can span
+    // both the previous cache and several earlier rows of this window.
+    for (int row = 0; row < rows; ++row) {
+        ck_qwen4_index_row(k_raw_new, k_raw_cache, pos_raw_cache, k_pool_cache, k_ln_weight,
+            inv_freq, kv_pos_ptr, rope_pos_ptr, D_idx, cap, pool_cap, compress_ratio,
+            half_rot, mrope_0, mrope_1, mrope_2, mrope_interleaved, w_is_f32,
+            kv_pos_is_i64, rope_pos_is_i64, eps, slot * rows + row);
+        __syncthreads();
     }
 }
 
@@ -815,16 +849,51 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_qwen4_moe_weighted_scatt
     Out[(int64_t)m * H + tid] = ck_q4g_f32_to_bf16(acc);
 }
 
+// One thread owns a token/channel across all HC streams. Preserve the BF16
+// rounding points of weighted scatter and post-combine without storing the sum.
+extern "C" __global__ void __launch_bounds__(128, 4) ck_qwen4_moe_shared_hc_postmix(
+    const uint16_t* down, const int32_t* slots, const void* weights,
+    const uint16_t* shared_out, const void* shared_gate,
+    const uint16_t* x, const void* inject, uint16_t* out,
+    int active, int topk, int H, int C, int weight_mode, int gate_mode, int inject_mode
+) {
+    const int m = blockIdx.y;
+    const int h = blockIdx.x * blockDim.x + threadIdx.x;
+    if (h >= H) return;
+    float acc = 0.0f;
+    for (int k = 0; k < topk; ++k) {
+        const int slot = m * topk + k;
+        const int row = __ldg(slots + slot);
+        if (row >= 0 && row < active) {
+            const float v = ck_q4g_bf16_to_f32(__ldg(down + (int64_t)row * H + h));
+            acc = fmaf(v, ck_q4g_load_in(weights, slot, weight_mode), acc);
+        }
+    }
+    const float routed = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(acc));
+    const float gate = ck_q4g_sigmoid(ck_q4g_load_in(shared_gate, m, gate_mode));
+    const float sh = ck_q4g_bf16_to_f32(__ldg(shared_out + (int64_t)m * H + h));
+    const float gated = sh * ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(gate));
+    const float sum = routed + ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(gated));
+    const float block = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(sum));
+    for (int c = 0; c < C; ++c) {
+        const int mc = m * C + c;
+        const int64_t idx = (int64_t)mc * H + h;
+        const float w = 2.0f * ck_q4g_sigmoid(ck_q4g_load_in(inject, mc, inject_mode));
+        const float scale = ck_q4g_bf16_to_f32(ck_q4g_f32_to_bf16(w));
+        out[idx] = ck_q4g_f32_to_bf16(fmaf(block, scale, ck_q4g_bf16_to_f32(x[idx])));
+    }
+}
+
 // =========================================================================
 // 5. Fused SwiGLU + Group-32 Symmetric INT8 Activation Quantizer
-//    1 warp = 1 group of 32 elements. Matches quant_act_g32_i8 scale (amax / 127^2).
+//    One warp per group. The scale includes 1/127 for each INT8 operand.
 // =========================================================================
 extern "C" __global__ void __launch_bounds__(128, 4) ck_qwen4_swiglu_quant_g32_i8(
     const void* __restrict__ Gate,
     const void* __restrict__ Up,
     int32_t*    __restrict__ Out_i8,
     float*      __restrict__ Out_sc,
-    int M, int I_dim, int in_mode, int fused_gate_up
+    int M, int I_dim, int in_mode, int fused_gate_up, float scale_factor
 ) {
     const int wid = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
@@ -867,7 +936,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) ck_qwen4_swiglu_quant_g32_i
         sc = mx;
         kind = 3;
     } else if (mx > 0.0f) {
-        sc = mx * (1.0f / 16129.0f);
+        sc = mx * scale_factor;
         kind = 1;
     }
 
@@ -972,7 +1041,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) ck_qwen4_gdn_norm_gate_quan
 
 // =========================================================================
 // 7. Fused QSA QK-Norm + Partial Split-Half RoPE + KV Cache Update
-//    Grid = (H_q + H_kv, 1, 1), Block = (256, 1, 1). Supports D <= 1024, rot <= 512.
+//    Grid = (H_q + H_kv, M, B), Block = (256, 1, 1). Supports D <= 1024, rot <= 512.
 // =========================================================================
 extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_qsa_qknorm_rope_kv_bf16(
     const uint16_t* __restrict__ Q_in,
@@ -992,6 +1061,18 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_qsa_qknorm_rope_kv
     int q_gate_split, int rope_is_table, int qw_is_f32, int kw_is_f32,
     int kv_pos_is_i64, int norm_add_one, float eps
 ) {
+    const int slot = blockIdx.z;
+    const int row = blockIdx.y;
+    const int input_row = slot * gridDim.y + row;
+    Xq_out += slot * gridDim.y * H_q * D;
+    if (Xk_out) Xk_out += slot * gridDim.y * H_kv * D;
+    if (Xv_out) Xv_out += slot * gridDim.y * H_kv * D;
+    if (K_cache) K_cache += (int64_t)slot * H_kv * cap * D;
+    if (V_cache) V_cache += (int64_t)slot * H_kv * cap * D;
+    Q_in += input_row * H_q * D * (q_gate_split ? 2 : 1);
+    K_in += input_row * H_kv * D;
+    V_in += input_row * H_kv * D;
+    if (Gate_out) Gate_out += input_row * H_q * D;
     const int blk = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;
     const int wid = tid >> 5;
@@ -1004,10 +1085,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_qsa_qknorm_rope_kv
     int64_t pos = 0;
     if (Kv_pos_ptr != 0) {
         pos = kv_pos_is_i64
-            ? reinterpret_cast<const int64_t*>(Kv_pos_ptr)[0]
-            : (int64_t)reinterpret_cast<const int32_t*>(Kv_pos_ptr)[0];
+            ? reinterpret_cast<const int64_t*>(Kv_pos_ptr)[input_row]
+            : (int64_t)reinterpret_cast<const int32_t*>(Kv_pos_ptr)[input_row];
     }
-    const float* cs_row = Rope_cs;
+    const float* cs_row = Rope_cs + input_row * rotary_dim;
     if (rope_is_table) {
         const int64_t rpos = (pos < 0) ? 0 : ((pos >= rope_cap) ? (rope_cap - 1) : pos);
         cs_row = Rope_cs + rpos * (int64_t)rotary_dim;
@@ -1052,13 +1133,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_qsa_qknorm_rope_kv
     uint16_t* dst_primary = 0;
     uint16_t* dst_secondary = 0;
     if (is_q) {
-        dst_primary = Xq_out + (int64_t)h * D;
+        dst_primary = Xq_out + ((int64_t)h * gridDim.y + row) * D;
     } else {
         if (K_cache != 0 && pos >= 0 && pos < (int64_t)cap) {
             dst_primary = K_cache + ((int64_t)h * cap + pos) * D;
         }
         if (Xk_out != 0) {
-            dst_secondary = Xk_out + (int64_t)h * D;
+            dst_secondary = Xk_out + ((int64_t)h * gridDim.y + row) * D;
         }
     }
 
@@ -1100,7 +1181,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_qsa_qknorm_rope_kv
         uint16_t* v_dst1 = (V_cache != 0 && pos >= 0 && pos < (int64_t)cap)
             ? (V_cache + ((int64_t)h * cap + pos) * D)
             : 0;
-        uint16_t* v_dst2 = (Xv_out != 0) ? (Xv_out + (int64_t)h * D) : 0;
+        uint16_t* v_dst2 = (Xv_out != 0) ? (Xv_out + ((int64_t)h * gridDim.y + row) * D) : 0;
         for (int d = tid; d < D; d += 256) {
             const uint16_t vv = __ldg(v_src + d);
             if (v_dst1 != 0) v_dst1[d] = vv;
@@ -1392,9 +1473,9 @@ extern "C" __global__ void __launch_bounds__(64, 8) ck_qwen4_hc_up_gate_mix_v4(
 
 // =========================================================================
 // 2c. 2-Launch Split-by-Stream Fused Norm + Down/Inject & Half-Warp Up-Gate-Mix
-//     Specialized for C == 4, H == 2048 (h_u4 == 256), R <= 256, R % 8 == 0, 1 <= M <= 5.
+//     Specialized for C == 4, H == 2048 (h_u4 == 256), R <= 256, R % 8 == 0, 1 <= M <= 16.
 //     Eliminates the separate GroupedRMSNorm launch (520 CTAs across high-SM GPUs)
-//     and guarantees 0 B spills + bitwise M=1 == M=2..5 invariance.
+//     and guarantees 0 B spills + bitwise M=1 == M=2..16 invariance.
 // =========================================================================
 
 extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_hc_norm_down_splitc_2r_m1(
@@ -1531,8 +1612,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_hc_norm_down_split
     const uint4 w1v = (row1 < n_out) ? __ldg(w1_p + tid) : make_uint4(0u, 0u, 0u, 0u);
     const int64_t w_base = norm_per_stream ? ((int64_t)c * (int64_t)H) : 0LL;
 
-    __shared__ float sm_sq[5][8];
-    __shared__ float sm_dot[10][8];
+    __shared__ float sm_sq[16][8];
+    __shared__ float sm_dot[32][8];
 
     #pragma unroll 1
     for (int m = 0; m < M; ++m) {
@@ -1648,8 +1729,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_hc_up_gate_mix_spl
     const uint4 wa = (h < H && hlane < r_u4) ? __ldg(w_row + hlane) : make_uint4(0u, 0u, 0u, 0u);
     const uint4 wb = (h < H && (hlane + 16) < r_u4) ? __ldg(w_row + hlane + 16) : make_uint4(0u, 0u, 0u, 0u);
 
-    __shared__ uint16_t sm_lo[5][256];
-    __shared__ float sm_mix[5][4][4];
+    __shared__ uint16_t sm_lo[16][256];
+    __shared__ float sm_mix[16][4][4];
     #pragma unroll 1
     for (int m = 0; m < M; ++m) {
         if (tid < R) {
@@ -1754,10 +1835,10 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_qwen4_sigmoid_mul_quant_
 }
 
 // =========================================================================
-// 11. Batch-Invariant Small-M BF16 Linear (1 <= M <= 5, K % 8 == 0)
-//     1 warp per output row reading W[row, :] ONCE as uint4 (8 BF16/lane).
+// 11. Batch-Invariant Small-M BF16 Linear (1 <= M <= 16, K % 8 == 0)
+//     1 warp per output row and row tile reading W[row, :] as uint4 (8 BF16/lane).
 //     Explicit scalar accumulators a0..a4 guarantee 0 B spills and exact
-//     bitwise M=1 == M=2..5 invariance (eliminating cuBLAS GEMV vs WMMA drift).
+//     bitwise M=1 == M=2..16 invariance (eliminating cuBLAS GEMV vs WMMA drift).
 // =========================================================================
 extern "C" __global__ void __launch_bounds__(128, 8) ck_qwen4_bf16_linear_smallm(
     const uint16_t* __restrict__ X,   // [M, K] bf16
@@ -1775,6 +1856,11 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_qwen4_bf16_linear_smallm
     const uint4* w_row = reinterpret_cast<const uint4*>(W) + (int64_t)row * k_u4;
     const uint4* xb = reinterpret_cast<const uint4*>(X);
 
+    const int first = blockIdx.y * M / gridDim.y;
+    const int end = (blockIdx.y + 1) * M / gridDim.y;
+    xb += (int64_t)first * k_u4;
+    Y += (int64_t)first * N;
+    M = end - first;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
     #pragma unroll 1
     for (int u = lane; u < k_u4; u += 32) {
@@ -1807,7 +1893,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) ck_qwen4_bf16_linear_smallm
 
 // 1-row-per-CTA high-occupancy variant for small N (N <= 1024, e.g. router gate [256, 2048],
 // in_proj_ba [64, 2048], index_qk_proj [640, 2048]): 256 threads/CTA reads 2048 BF16 elements
-// in a single coalesced uint4 load per thread. 0 B spills, exact bitwise M=1 == M=2..5.
+// in a single coalesced uint4 load per thread. 0 B spills, exact bitwise M=1 == M=2..16.
 extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_bf16_linear_smallm_1row(
     const uint16_t* __restrict__ X,   // [M, K] bf16
     const uint16_t* __restrict__ W,   // [N, K] bf16
@@ -1824,6 +1910,11 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_bf16_linear_smallm
     const uint4* w_row = reinterpret_cast<const uint4*>(W) + (int64_t)row * k_u4;
     const uint4* xb = reinterpret_cast<const uint4*>(X);
 
+    const int first = blockIdx.y * M / gridDim.y;
+    const int end = (blockIdx.y + 1) * M / gridDim.y;
+    xb += (int64_t)first * k_u4;
+    Y += (int64_t)first * N;
+    M = end - first;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
     #pragma unroll 1
     for (int u = tid; u < k_u4; u += 256) {
@@ -1860,9 +1951,26 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_bf16_linear_smallm
         Y[(int64_t)tid * N + row] = ck_q4g_f32_to_bf16(tot);
     }
 }
+
+// Gather the packed group and its scale together after routing.
+extern "C" __global__ void __launch_bounds__(128) ck_qwen4_moe_gather_k128(
+    const int* x, const float* scales, const int* tokens, int* y, float* out_sc,
+    int groups, int rows
+) {
+    const int g = blockIdx.x * 4 + threadIdx.x / 32;
+    const int row = g / groups;
+    const int lane = threadIdx.x & 31;
+    if (row >= rows * 8) return;
+    const int src = tokens[row];
+    const bool valid = (unsigned)src < (unsigned)rows;
+    const int idx = valid ? src * groups + g % groups : 0;
+    y[g * 32 + lane] = valid ? x[idx * 32 + lane] : 0;
+    if (!lane) out_sc[g] = valid ? scales[idx] : 0.0f;
+}
 """
 
 QWEN4_DECODE_GLUE_KERNELS = (
+    "ck_qwen4_moe_gather_k128",
     "ck_qwen4_qsa_indexer_update_step_bf16",
     "ck_qwen4_hc_norm_down_inject_smem",
     "ck_qwen4_hc_grouped_rmsnorm_v8",
@@ -1877,6 +1985,7 @@ QWEN4_DECODE_GLUE_KERNELS = (
     "ck_qwen4_hc_up_gate_mix",
     "ck_qwen4_hc_post_combine_bf16",
     "ck_qwen4_moe_weighted_scatter_bf16",
+    "ck_qwen4_moe_shared_hc_postmix",
     "ck_qwen4_swiglu_quant_g32_i8",
     "ck_qwen4_gdn_norm_gate_quant_g32_i8",
     "ck_qwen4_qsa_qknorm_rope_kv_bf16",
@@ -1895,7 +2004,7 @@ _DTYPE_TO_MODE = {
 def _get_qwen4_decode_glue_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.qwen4_decode_glue.v8",
+        "comfy_kitchen.nvrtc.qwen4_decode_glue.v9",
         QWEN4_DECODE_GLUE_SRC,
         QWEN4_DECODE_GLUE_KERNELS,
         "qwen4_decode_glue_kernels.cu",
@@ -1919,7 +2028,7 @@ def _cuda_stream_scope(dev: torch.device, stream_ptr: int | None, *tracked: torc
             yield int(stream_ptr)
 
 
-def _quant_act_g32_i8_ref_tensor(x_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _quant_act_g32_i8_ref_tensor(x_f32: torch.Tensor, scale_factor: float = 1.0 / 16129.0) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact group-32 INT8 quantizer reference matching ``quant_act_g32_i8``."""
     m, k = int(x_f32.shape[0]), int(x_f32.shape[1])
     n_groups = k // 32
@@ -1935,7 +2044,7 @@ def _quant_act_g32_i8_ref_tensor(x_f32: torch.Tensor) -> tuple[torch.Tensor, tor
     pos_fin = (mx > 0.0) & ~has_nan & ~is_inf
 
     sc = torch.zeros((m, n_groups), dtype=torch.float32, device=x_f32.device)
-    sc = torch.where(pos_fin, mx * (1.0 / 16129.0), sc)
+    sc = torch.where(pos_fin, mx * scale_factor, sc)
     sc = torch.where(is_inf, mx, sc)
     sc = torch.where(has_nan, torch.full_like(sc, float("nan")), sc)
 
@@ -1969,30 +2078,33 @@ def _validate_qsa_indexer_inputs(
     compress_ratio: int,
     mrope_section: tuple[int, int, int],
 ) -> tuple[int, int, int, int]:
+    batch = k_raw_cache.size(0)
+    if not (batch == kv_pos.numel() or (batch == 1 and 1 <= kv_pos.numel() <= 16)):
+        raise ValueError("Expected one position per slot or a single verification window")
     if k_raw_new.dtype != torch.bfloat16:
         raise ValueError(f"k_raw_new must be bfloat16, got {k_raw_new.dtype}")
-    if k_raw_cache.ndim != 3 or int(k_raw_cache.shape[0]) != 1 or k_raw_cache.dtype != torch.bfloat16:
-        raise ValueError(f"k_raw_cache must be [1, cap, D_idx] bfloat16, got {tuple(k_raw_cache.shape)} {k_raw_cache.dtype}")
+    if k_raw_cache.ndim != 3 or k_raw_cache.shape[0] != batch or k_raw_cache.dtype != torch.bfloat16:
+        raise ValueError(f"k_raw_cache must be [B, cap, D_idx] bfloat16, got {tuple(k_raw_cache.shape)} {k_raw_cache.dtype}")
     cap, d_idx = int(k_raw_cache.shape[1]), int(k_raw_cache.shape[2])
     if d_idx <= 0 or d_idx > 512:
         raise ValueError(f"D_idx must be in [1, 512], got {d_idx}")
-    if k_raw_new.numel() != d_idx:
+    if k_raw_new.numel() != kv_pos.numel() * d_idx:
         raise ValueError(f"k_raw_new must have {d_idx} elements, got shape {tuple(k_raw_new.shape)}")
     if not k_raw_cache.is_contiguous():
         raise ValueError("k_raw_cache must be contiguous")
-    if pos_raw_cache.shape != (3, cap) or pos_raw_cache.dtype != torch.int64 or not pos_raw_cache.is_contiguous():
+    if pos_raw_cache.shape not in ((batch, 3, cap), (3 * batch, cap)) or pos_raw_cache.dtype != torch.int64 or not pos_raw_cache.is_contiguous():
         raise ValueError(
             f"pos_raw_cache must be contiguous int64 (3, {cap}), got {tuple(pos_raw_cache.shape)} {pos_raw_cache.dtype}"
         )
     if (
         k_pool_cache.ndim != 3
-        or int(k_pool_cache.shape[0]) != 1
+        or k_pool_cache.shape[0] != batch
         or int(k_pool_cache.shape[2]) != d_idx
         or k_pool_cache.dtype != torch.bfloat16
         or not k_pool_cache.is_contiguous()
     ):
         raise ValueError(
-            f"k_pool_cache must be contiguous bfloat16 [1, pool_cap, {d_idx}], "
+            f"k_pool_cache must be contiguous bfloat16 [B, pool_cap, {d_idx}], "
             f"got {tuple(k_pool_cache.shape)} {k_pool_cache.dtype}"
         )
     pool_cap = int(k_pool_cache.shape[1])
@@ -2005,10 +2117,10 @@ def _validate_qsa_indexer_inputs(
     half_rot = int(inv_freq.shape[0])
     if half_rot < 0 or (half_rot * 2) > d_idx:
         raise ValueError(f"2 * len(inv_freq) ({2 * half_rot}) must be <= D_idx ({d_idx})")
-    if kv_pos.numel() != 1 or kv_pos.dtype not in (torch.int64, torch.int32):
-        raise ValueError(f"kv_pos must be 1-element int64/int32, got {tuple(kv_pos.shape)} {kv_pos.dtype}")
-    if rope_pos.numel() != 3 or rope_pos.dtype not in (torch.int64, torch.int32):
-        raise ValueError(f"rope_pos must be 3-element int64/int32, got {tuple(rope_pos.shape)} {rope_pos.dtype}")
+    if not 1 <= batch <= 16 or kv_pos.dtype not in (torch.int64, torch.int32):
+        raise ValueError(f"kv_pos must be one position per slot, int64/int32, got {tuple(kv_pos.shape)} {kv_pos.dtype}")
+    if rope_pos.numel() != kv_pos.numel() * 3 or rope_pos.dtype not in (torch.int64, torch.int32):
+        raise ValueError(f"rope_pos must be three positions per slot, int64/int32, got {tuple(rope_pos.shape)} {rope_pos.dtype}")
     if compress_ratio <= 0:
         raise ValueError(f"compress_ratio must be positive, got {compress_ratio}")
     if len(mrope_section) != 3 or any(int(s) < 0 for s in mrope_section):
@@ -2038,53 +2150,61 @@ def qwen4_qsa_indexer_update_step_bf16_cpu(
         k_raw_new, k_raw_cache, pos_raw_cache, k_pool_cache, k_ln_weight, inv_freq, kv_pos, rope_pos,
         compress_ratio, mrope_section,
     )
-    pos = int(kv_pos.reshape(-1)[0].item())
-    if pos < 0 or pos >= cap:
+    if k_raw_cache.size(0) == 1 and kv_pos.numel() > 1:
+        for key, pos, rope in zip(
+            k_raw_new.reshape(-1, d_idx), kv_pos.flatten(), rope_pos.reshape(-1, 3), strict=True
+        ):
+            qwen4_qsa_indexer_update_step_bf16_cpu(
+                key, k_raw_cache, pos_raw_cache, k_pool_cache, k_ln_weight, inv_freq, pos, rope,
+                compress_ratio=compress_ratio, mrope_section=mrope_section,
+                mrope_interleaved=mrope_interleaved, eps=eps,
+            )
         return
-    k_raw_cache[0, pos] = k_raw_new.reshape(d_idx)
-    pos_raw_cache[:, pos] = rope_pos.reshape(3).to(torch.int64)
+    batch = kv_pos.numel()
+    pos = kv_pos.flatten().long()
+    valid = (pos >= 0) & (pos < cap)
+    slots = torch.arange(batch)[valid]
+    pos_raw_cache = pos_raw_cache.view(batch, 3, cap)
+    k_raw_cache[slots, pos[valid]] = k_raw_new.reshape(batch, d_idx)[valid]
+    pos_raw_cache[slots, :, pos[valid]] = rope_pos.reshape(batch, 3)[valid].long()
 
-    next_len = pos + 1
-    if (next_len % compress_ratio) != 0:
-        return
-    p_idx = (next_len // compress_ratio) - 1
-    if p_idx < 0 or p_idx >= pool_cap:
-        return
-
+    complete = valid & ((pos + 1) % compress_ratio == 0) & (pos // compress_ratio < pool_cap)
+    slots = torch.arange(batch)[complete]
+    p_idx = pos[complete] // compress_ratio
     base = p_idx * compress_ratio
-    k_mean = k_raw_cache[0, base : base + compress_ratio].float().mean(dim=0).to(torch.bfloat16)
-    x_f = k_mean.float()
-    inv_rms = 1.0 / torch.sqrt((x_f * x_f).mean() + float(eps))
-    w_f = k_ln_weight.float() + 1.0
-    k_normed = (x_f * inv_rms * w_f).to(torch.bfloat16).float()
+    indices = base[:, None] + torch.arange(compress_ratio)
+    raw = k_raw_cache[slots[:, None], indices]
+    x_f = raw.float().mean(dim=1).bfloat16().float()
+    inv_rms = 1.0 / torch.sqrt((x_f * x_f).mean(-1, keepdim=True) + float(eps))
+    k_normed = (x_f * inv_rms * (k_ln_weight.float() + 1.0)).bfloat16().float()
 
-    pool_pos = pos_raw_cache[:, base].float()
-    freqs = inv_freq.float().unsqueeze(0) * pool_pos.unsqueeze(1)  # [3, half_rot]
+    pool_pos = pos_raw_cache[slots, :, base].float()
+    freqs = inv_freq * pool_pos.unsqueeze(-1)
     if mrope_interleaved:
-        theta = freqs[0].clone()
+        theta = freqs[:, 0].clone()
         for axis_idx, offset in ((1, 1), (2, 2)):
             length = int(mrope_section[axis_idx]) * 3
-            theta[offset:length:3] = freqs[axis_idx, offset:length:3]
+            theta[:, offset:length:3] = freqs[:, axis_idx, offset:length:3]
     else:
         m0, m1 = int(mrope_section[0]), int(mrope_section[1])
-        theta = torch.empty(half_rot, dtype=torch.float32, device=inv_freq.device)
+        theta = torch.empty_like(freqs[:, 0])
         for k in range(half_rot):
             if k < m0:
-                theta[k] = freqs[0, k]
+                theta[:, k] = freqs[:, 0, k]
             elif k < m0 + m1:
-                theta[k] = freqs[1, k]
+                theta[:, k] = freqs[:, 1, k]
             else:
-                theta[k] = freqs[2, k]
+                theta[:, k] = freqs[:, 2, k]
 
     cos_v = torch.cos(theta)
     sin_v = torch.sin(theta)
     out = k_normed.clone()
     if half_rot > 0:
-        x0 = k_normed[:half_rot]
-        x1 = k_normed[half_rot : 2 * half_rot]
-        out[:half_rot] = x0 * cos_v - x1 * sin_v
-        out[half_rot : 2 * half_rot] = x0 * sin_v + x1 * cos_v
-    k_pool_cache[0, p_idx] = out.to(torch.bfloat16)
+        x0 = k_normed[:, :half_rot]
+        x1 = k_normed[:, half_rot : 2 * half_rot]
+        out[:, :half_rot] = x0 * cos_v - x1 * sin_v
+        out[:, half_rot : 2 * half_rot] = x0 * sin_v + x1 * cos_v
+    k_pool_cache[slots, p_idx] = out.to(torch.bfloat16)
 
 
 def qwen4_qsa_indexer_update_step_bf16_cuda(
@@ -2103,7 +2223,7 @@ def qwen4_qsa_indexer_update_step_bf16_cuda(
     eps: float = 1e-6,
     stream_ptr: int | None = None,
 ) -> None:
-    """Single-CTA graph-safe QSA indexer update step (CUDA NVRTC, ``0 B`` spills)."""
+    """One CTA per slot for graph-safe QSA indexer update step (CUDA NVRTC, ``0 B`` spills)."""
     dev = assert_same_cuda_device(
         k_raw_new, k_raw_cache, pos_raw_cache, k_pool_cache, k_ln_weight, inv_freq, kv_pos, rope_pos
     )
@@ -2114,15 +2234,15 @@ def qwen4_qsa_indexer_update_step_bf16_cuda(
     with _cuda_stream_scope(
         dev, stream_ptr, k_raw_new, k_raw_cache, pos_raw_cache, k_pool_cache, k_ln_weight, inv_freq, kv_pos, rope_pos
     ) as eff_stream:
-        k_new_c = k_raw_new.reshape(d_idx).contiguous()
+        k_new_c = k_raw_new.contiguous()
         w_c = k_ln_weight.contiguous()
         inv_c = inv_freq.contiguous()
-        pos_c = kv_pos.reshape(1).contiguous()
-        rpos_c = rope_pos.reshape(3).contiguous()
+        pos_c = kv_pos.contiguous()
+        rpos_c = rope_pos.contiguous()
         rt = _get_qwen4_decode_glue_runtime(dev)
         rt.launch(
             "ck_qwen4_qsa_indexer_update_step_bf16",
-            (1, 1, 1),
+            (1, k_raw_cache.size(0), 1),
             (128, 1, 1),
             [
                 ctypes.c_uint64(k_new_c.data_ptr()),
@@ -2146,6 +2266,7 @@ def qwen4_qsa_indexer_update_step_bf16_cuda(
                 ctypes.c_int32(1 if pos_c.dtype == torch.int64 else 0),
                 ctypes.c_int32(1 if rpos_c.dtype == torch.int64 else 0),
                 ctypes.c_float(float(eps)),
+                ctypes.c_int32(kv_pos.numel() // k_raw_cache.size(0)),
             ],
             stream_ptr=eff_stream,
         )
@@ -2154,6 +2275,444 @@ def qwen4_qsa_indexer_update_step_bf16_cuda(
 # =============================================================================
 # 2. qwen4_hc_pre_mix_bf16
 # =============================================================================
+
+
+_FP8_MIX_SRC = r"""
+extern "C" __global__ void mix_norm(
+    const bf16 *x, const void *weight, bf16 *xn, int D, int type, int per_stream, float eps) {
+    int t = threadIdx.x, row = blockIdx.x*D;
+    int w_off = per_stream ? ((blockIdx.x & 3) * D) : 0;
+    __shared__ float sums[8];
+    float ss = 0;
+    for (int j=t; j<D; j+=256) {
+        float v = widen(x[row+j]);
+        ss = fmaf(v,v,ss);
+    }
+    ss = warp_sum(ss);
+    if (!(t&31)) sums[t/32] = ss;
+    __syncthreads();
+    if (t<32) {
+        float total = warp_sum(t<8 ? sums[t] : 0.f);
+        if (!t) sums[0] = __fdiv_rn(1.f, __fsqrt_rn(total/D + eps));
+    }
+    __syncthreads();
+    for (int j=t; j<D; j+=256)
+        xn[row+j] = narrow(widen(x[row+j])*sums[0]*(1.f+load(weight,w_off+j,type)));
+}
+
+// Down and injection projections share the normalized input and split grid.
+extern "C" __global__ void mix_down(
+    const bf16 *xn, const byte *down, const void *ds, const byte *inject, const void *is,
+    float *parts, int M, int K, int R, int dt, int it) {
+    int col = blockIdx.x, split = blockIdx.y;
+    bool inj = col >= R;
+    int row = inj ? col-R : col;
+    const byte *w = (inj ? inject : down) + row*K;
+    float sum[ROWS] = {};
+    for (int k=split*512+threadIdx.x*16; k<K; k+=gridDim.y*512) {
+        float s = load(inj ? is : ds, (row*K+k)/32, inj ? it : dt);
+        fp8_dot(sum, xn, w+k, s, M,k,K,1,0,0);
+    }
+    #pragma unroll
+    for (int i=0; i<ROWS; ++i) if (i<M) {
+        float dot = warp_sum(sum[i]);
+        if (!threadIdx.x) parts[(split*M+i)*gridDim.x+col] = dot;
+    }
+}
+
+extern "C" __global__ void mix_silu(
+    const float *parts, bf16 *lo, float *inject, int M, int N, int R, int splits) {
+    int col = blockIdx.x*blockDim.x+threadIdx.x, i = blockIdx.y;
+    if (col>=N) return;
+    float v = 0;
+    for (int s=0; s<splits; ++s) v += parts[(s*M+i)*N+col];
+    v *= 0.25f;
+    if (col<R) lo[i*R+col] = narrow(v/(1.f+expf(-v)));
+    else inject[i*4+col-R] = v;
+}
+
+// Four eight-lane reductions produce the gates for one feature. Their
+// leaders mix the streams without materializing the expanded gate matrix.
+extern "C" __global__ void mix_up(
+    const bf16 *xn, const bf16 *lo, const byte *up, const void *us, bf16 *out,
+    int M, int D, int R, int type) {
+    int lane = threadIdx.x, feature = blockIdx.x;
+    int col = (lane/8)*D+feature;
+    float sum[ROWS] = {};
+    for (int k=(lane%8)*16; k<R; k+=128) {
+        float s = load(us, (col*R+k)/32, type);
+        fp8_dot(sum, lo, up+col*R+k, s, M,k,R,1,0,0);
+    }
+    #pragma unroll
+    for (int i=0; i<ROWS; ++i) if (i<M) {
+        float gate = warp_sum(sum[i],8);
+        if (!(lane&7)) {
+            float v = widen(xn[i*4*D+col])/(1.f+expf(-widen(narrow(gate))));
+            v += __shfl_down_sync(0x01010101,v,16);
+            v += __shfl_down_sync(0x01010101,v,8);
+            if (!lane) out[i*D+feature] = narrow(v*0.25f);
+        }
+    }
+}
+"""
+
+
+@lru_cache
+def _fp8_mix_source(rows):
+    return f"#define ROWS {rows}\n" + packed._PACKED_COMMON + _FP8_MIX_SRC
+
+
+def _validate_quantized_mix(x, norm, dq, ds, uq, us, iq, ins, hc_count, *, int8=False):
+    if x.ndim not in (3, 4) or x.dtype != torch.bfloat16 or x.shape[-2] != hc_count or hc_count != 4:
+        raise ValueError("Expected BF16 input [M, 4, D] or [B, T, 4, D]")
+    m, d = math.prod(x.shape[:-2]), x.shape[-1]
+    k = 4 * d
+    if not 1 <= m <= 16 or not k or k % 32 or norm.shape not in ((d,), (hc_count, d)) or norm.dtype not in _BF16_F32:
+        raise ValueError("Expected 1..16 rows, group-32 width and a BF16 or FP32 norm of shape (D,) or (4, D)")
+    if dq.ndim != 2 or not dq.shape[0] or dq.shape[0] % 32:
+        raise ValueError("Expected a positive rank divisible by 32")
+    r = dq.shape[0]
+    if (iq is None) != (ins is None):
+        raise ValueError("Provide both injection weights and scales or neither")
+    projections = [(dq, ds, r, k), (uq, us, k, r)]
+    if iq is not None:
+        projections.append((iq, ins, 4, k))
+    dtypes = (torch.int8,) if int8 else (torch.uint8, torch.float8_e4m3fn)
+    encoding = "INT8" if int8 else "E4M3 bytes"
+    for q, s, n, width in projections:
+        if q.shape != (n, width) or q.dtype not in dtypes:
+            raise ValueError(f"Expected {encoding} of shape ({n}, {width})")
+        if s.shape != (n, width // 32) or s.dtype not in packed._FLOAT:
+            raise ValueError(f"Expected floating point scales of shape ({n}, {width // 32})")
+    return m, d, r
+
+
+def qwen4_hc_pre_mix_fp8_cpu(
+    x: torch.Tensor,
+    hc_norm_w: torch.Tensor,
+    w_down_q: torch.Tensor,
+    w_down_s: torch.Tensor,
+    w_up_q: torch.Tensor,
+    w_up_s: torch.Tensor,
+    w_inject_q: torch.Tensor | None = None,
+    w_inject_s: torch.Tensor | None = None,
+    eps: float = 1e-6,
+    hc_count: int = 4,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Reference pre-mix with group-32 E4M3 weights and BF16 activation rounding."""
+    m, d, _ = _validate_quantized_mix(
+        x, hc_norm_w, w_down_q, w_down_s, w_up_q, w_up_s, w_inject_q, w_inject_s, hc_count
+    )
+
+    def weight(q, s):
+        return packed.dequantize_fp8_hc(q.view(torch.float8_e4m3fn), s).t()
+
+    v = x.reshape(m, 4, d).float()
+    inv = 1.0 / torch.sqrt(v.square().mean(-1, keepdim=True) + eps)
+    xn = (v * inv * (1 + hc_norm_w.float())).bfloat16().float()
+    flat = xn.flatten(1)
+    down = flat @ weight(w_down_q, w_down_s)
+    lo = torch.nn.functional.silu(down / 4).bfloat16().float()
+    gate = (lo @ weight(w_up_q, w_up_s)).bfloat16().float().reshape_as(xn)
+    mixed = (xn * gate.sigmoid()).mean(1).bfloat16()
+    inject = None if w_inject_q is None else (flat @ weight(w_inject_q, w_inject_s)) / 4
+    return mixed, inject
+
+
+def qwen4_hc_pre_mix_fp8(
+    x: torch.Tensor,
+    hc_norm_w: torch.Tensor,
+    w_down_q: torch.Tensor,
+    w_down_s: torch.Tensor,
+    w_up_q: torch.Tensor,
+    w_up_s: torch.Tensor,
+    w_inject_q: torch.Tensor | None = None,
+    w_inject_s: torch.Tensor | None = None,
+    eps: float = 1e-6,
+    hc_count: int = 4,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return BF16 mixed rows [M, D] and optional FP32 injection logits [M, 4]."""
+    args = (x, hc_norm_w, w_down_q, w_down_s, w_up_q, w_up_s, w_inject_q, w_inject_s)
+    if x.device.type == "cpu":
+        return qwen4_hc_pre_mix_fp8_cpu(*args, eps, hc_count)
+    device = assert_same_cuda_device(*args)
+    m, d, r = _validate_quantized_mix(*args, hc_count)
+    rt = get_nvrtc_module(
+        "hc_pre_mix_fp8", _fp8_mix_source(packed._rows(m)),
+        ("mix_norm", "mix_down", "mix_silu", "mix_up"), "hc_pre_mix_fp8.cu", device,
+    )
+    x, norm, dq, ds, uq, us, iq, ins = (packed._aligned(t) if t is not None else None for t in args)
+    n = r + (4 if iq is not None else 0)
+    splits = min((4 * d + 511) // 512, (1024 + n - 1) // n)
+    xn = x.new_empty((m, 4 * d))
+    parts = x.new_empty((splits, m, n), dtype=torch.float32)
+    lo = x.new_empty((m, r))
+    mixed = x.new_empty((m, d))
+    inject = x.new_empty((m, 4), dtype=torch.float32) if iq is not None else None
+
+    def launch(name, grid, threads, buffers, sizes, *extra):
+        params = [*map(packed._ptr, buffers), *map(ctypes.c_int, sizes), *extra]
+        rt.launch(name, grid, (threads, 1, 1), params)
+
+    launch(
+        "mix_norm", (4 * m, 1, 1), 256, (x, norm, xn),
+        (d, packed._type(norm), int(norm.ndim == 2)), ctypes.c_float(eps),
+    )
+    launch("mix_down", (n, splits, 1), 32, (xn, dq, ds, iq, ins, parts),
+           (m, 4 * d, r, packed._type(ds), packed._type(ins) if ins is not None else 0))
+    launch("mix_silu", ((n + 63) // 64, m, 1), 64, (parts, lo, inject), (m, n, r, splits))
+    launch("mix_up", (d, 1, 1), 32, (xn, lo, uq, us, mixed), (m, d, r, packed._type(us)))
+    return mixed, inject
+
+
+qwen4_hc_pre_mix_fp8_cuda = qwen4_hc_pre_mix_fp8
+
+
+_W8A8_MIX_KERNELS = (
+    "hc_w8a8_norm_quant",
+    "hc_w8a8_down_dp4a",
+    "hc_w8a8_silu_quant",
+    "hc_w8a8_up_dp4a_mix",
+)
+
+_W8A8_MIX_SRC = r"""
+// The weight buffer holds raw maxima. Fold both divisors into the activation scale.
+__device__ __forceinline__ void quant_group(float v, signed char *q, float *scale, int idx) {
+    float a = fabsf(v);
+    for (int delta=16; delta; delta>>=1)
+        a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, delta));
+    if (!(idx & 31)) scale[idx/32] = a * (1.f/16129.f);
+    q[idx] = a > 0.f ? __float2int_rn((v/a)*127.f) : 0;
+}
+
+template<int FixedD>
+__device__ __forceinline__ void norm_quant(
+    const bf16 *x, const void *weight, bf16 *xn, signed char *q, float *scale,
+    int width, int type, int per_stream, float eps) {
+    const int D = FixedD ? FixedD : width;
+    // Normally one block per stream. If a group straddles streams, normalize
+    // all four in the same block so each warp still owns a complete group.
+    int t = threadIdx.x, warp = t/32;
+    int streams = (D & 31) ? 4 : 1;
+    int base = blockIdx.x * streams * D;
+    int threads = 256 / streams;
+    int stream = t / threads;
+    __shared__ float sums[8], inv[4];
+    float ss = 0.f;
+    // Keep the production width in registers across the block reduction.
+    float cached[FixedD ? FixedD/256 : 1];
+    #pragma unroll
+    for (int i=0, j=t%threads; FixedD ? i<FixedD/256 : j<D; ++i, j+=threads) {
+        float v = widen(x[base+stream*D+j]);
+        if (FixedD) cached[i] = v;
+        ss = fmaf(v,v,ss);
+    }
+    ss = warp_sum(ss);
+    if (!(t&31)) sums[warp] = ss;
+    __syncthreads();
+    if (warp < streams) {
+        int lane = t&31, count = threads/32;
+        float total = warp_sum(lane<count ? sums[warp*count+lane] : 0.f);
+        if (!lane) inv[warp] = __fdiv_rn(1.f, __fsqrt_rn(total/D + eps));
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i=0, j=t; FixedD ? i<FixedD/256 : j<streams*D; ++i, j+=256) {
+        int s = streams == 1 ? 0 : j/D;
+        int w = per_stream ? (streams == 1 ? (blockIdx.x&3)*D+j : j) : j-s*D;
+        float value = FixedD ? cached[i] : widen(x[base+j]);
+        bf16 v = narrow(value*inv[s]*(1.f+load(weight,w,type)));
+        xn[base+j] = v;
+        quant_group(widen(v), q, scale, base+j);
+    }
+}
+
+extern "C" __global__ void hc_w8a8_norm_quant(
+    const bf16 *x, const void *weight, bf16 *xn, signed char *q, float *scale,
+    int D, int type, int per_stream, float eps) {
+    if (D == 2048) norm_quant<2048>(x,weight,xn,q,scale,D,type,per_stream,eps);
+    else norm_quant<0>(x,weight,xn,q,scale,D,type,per_stream,eps);
+}
+
+// Adjacent lanes own the two halves of a group. Combine their integer
+// products before scaling. Each 16-byte weight fragment serves every row.
+__device__ __forceinline__ void group_dot(
+    float (&sum)[ROWS], const int4 *x, const float *scale, int4 w, float amax,
+    int M, int k, int K) {
+    #pragma unroll
+    for (int i=0; i<ROWS; ++i) if (i<M) {
+        int pos = i*K+k;
+        int4 v = x[pos/16];
+        int dot = __dp4a(v.x,w.x,0);
+        dot = __dp4a(v.y,w.y,dot);
+        dot = __dp4a(v.z,w.z,dot);
+        dot = __dp4a(v.w,w.w,dot);
+        dot += __shfl_xor_sync(3u << (threadIdx.x & 30), dot, 1);
+        sum[i] = fmaf(float(dot), scale[pos/32]*amax, sum[i]);
+    }
+}
+
+// Each pair holds the same group sum, so the last shuffle is unnecessary.
+__device__ __forceinline__ float reduce_pairs(float v, int width) {
+    for (int delta=width/2; delta>=2; delta>>=1)
+        v += __shfl_down_sync(0xffffffff, v, delta, width);
+    return v;
+}
+
+extern "C" __global__ void hc_w8a8_down_dp4a(
+    const int4 *x, const float *scale, const int4 *down, const void *ds,
+    const int4 *inject, const void *is, float *parts, int M, int K, int R, int dt, int it) {
+    int col = blockIdx.x, split = blockIdx.y;
+    bool inj = col >= R;
+    int row = inj ? col-R : col;
+    float sum[ROWS] = {};
+    for (int k=split*512+threadIdx.x*16; k<K; k+=gridDim.y*512) {
+        int pos = row*K+k;
+        int4 w = (inj ? inject : down)[pos/16];
+        float a = load(inj ? is : ds, pos/32, inj ? it : dt);
+        group_dot(sum, x, scale, w, a, M, k, K);
+    }
+    #pragma unroll
+    for (int i=0; i<ROWS; ++i) if (i<M) {
+        float dot = reduce_pairs(sum[i],32);
+        if (!threadIdx.x) parts[(split*M+i)*gridDim.x+col] = dot;
+    }
+}
+
+extern "C" __global__ void hc_w8a8_silu_quant(
+    const float *parts, signed char *lo, float *scale, float *inject, int M, int N, int R, int splits) {
+    int col = blockIdx.x*32+threadIdx.x, i = blockIdx.y;
+    if (col>=N) return;
+    float v = 0.f;
+    for (int s=0; s<splits; ++s) v += parts[(s*M+i)*N+col];
+    v *= 0.25f;
+    if (col<R) quant_group(v/(1.f+expf(-v)), lo, scale, i*R+col);
+    else inject[i*4+col-R] = v;
+}
+
+extern "C" __global__ void hc_w8a8_up_dp4a_mix(
+    const bf16 *xn, const int4 *lo, const float *scale, const int4 *up, const void *us,
+    bf16 *out, int M, int D, int R, int type) {
+    int lane = threadIdx.x, feature = blockIdx.x;
+    int col = (lane/8)*D+feature;
+    float sum[ROWS] = {};
+    for (int k=(lane%8)*16; k<R; k+=128) {
+        int pos = col*R+k;
+        group_dot(sum, lo, scale, up[pos/16], load(us,pos/32,type), M, k, R);
+    }
+    #pragma unroll
+    for (int i=0; i<ROWS; ++i) if (i<M) {
+        float gate = reduce_pairs(sum[i],8);
+        if (!(lane&7)) {
+            float v = widen(xn[i*4*D+col])/(1.f+expf(-gate));
+            v += __shfl_down_sync(0x01010101,v,16);
+            v += __shfl_down_sync(0x01010101,v,8);
+            if (!lane) out[i*D+feature] = narrow(v*0.25f);
+        }
+    }
+}
+"""
+
+
+@lru_cache
+def _w8a8_mix_source(rows):
+    return f"#define ROWS {rows}\n" + packed._PACKED_COMMON + _W8A8_MIX_SRC
+
+
+def qwen4_hc_pre_mix_w8a8_g32_cpu(
+    x: torch.Tensor,
+    hc_norm_w: torch.Tensor,
+    w_down_q: torch.Tensor,
+    w_down_amax: torch.Tensor,
+    w_up_q: torch.Tensor,
+    w_up_amax: torch.Tensor,
+    w_inject_q: torch.Tensor | None = None,
+    w_inject_amax: torch.Tensor | None = None,
+    eps: float = 1e-6,
+    hc_count: int = 4,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Reference using exact group integer products and FP32 scales and gates."""
+    args = (x, hc_norm_w, w_down_q, w_down_amax, w_up_q, w_up_amax, w_inject_q, w_inject_amax)
+    m, d, _ = _validate_quantized_mix(*args, hc_count, int8=True)
+
+    def quantize(v):
+        q, scale = _quant_act_g32_i8_ref_tensor(v)
+        return q.view(torch.int8).reshape(m, -1, 32).float(), scale
+
+    def project(activation, q, amax):
+        xq, scale = activation
+        # All 32-term INT8 products and sums are exactly representable in FP32.
+        dots = torch.einsum("mgk,ngk->mng", xq, q.float().reshape(q.shape[0], -1, 32))
+        return (dots.contiguous() * (scale[:, None, :] * amax.float())).sum(-1)
+
+    v = x.reshape(m, 4, d).float()
+    inv = 1.0 / torch.sqrt(v.square().mean(-1, keepdim=True) + eps)
+    xn = (v * inv * (1 + hc_norm_w.float())).bfloat16().float()
+    flat = quantize(xn.flatten(1))
+    down = project(flat, w_down_q, w_down_amax) * 0.25
+    lo = quantize(torch.nn.functional.silu(down))
+    gate = project(lo, w_up_q, w_up_amax).reshape_as(xn)
+    mixed = (xn * gate.sigmoid()).mean(1).bfloat16()
+    inject = None if w_inject_q is None else project(flat, w_inject_q, w_inject_amax) * 0.25
+    return mixed, inject
+
+
+def qwen4_hc_pre_mix_w8a8_g32(
+    x: torch.Tensor,
+    hc_norm_w: torch.Tensor,
+    w_down_q: torch.Tensor,
+    w_down_amax: torch.Tensor,
+    w_up_q: torch.Tensor,
+    w_up_amax: torch.Tensor,
+    w_inject_q: torch.Tensor | None = None,
+    w_inject_amax: torch.Tensor | None = None,
+    eps: float = 1e-6,
+    hc_count: int = 4,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return BF16 mixed rows [M, D] and optional FP32 injection logits [M, 4].
+
+    Each weight group dequantizes as q * (amax / 127). Warm up before graph capture.
+    """
+    args = (x, hc_norm_w, w_down_q, w_down_amax, w_up_q, w_up_amax, w_inject_q, w_inject_amax)
+    if x.device.type == "cpu":
+        return qwen4_hc_pre_mix_w8a8_g32_cpu(*args, eps, hc_count)
+    device = assert_same_cuda_device(*args)
+    m, d, r = _validate_quantized_mix(*args, hc_count, int8=True)
+    rt = get_nvrtc_module(
+        "hc_pre_mix_w8a8_g32", _w8a8_mix_source(packed._rows(m)),
+        _W8A8_MIX_KERNELS, "hc_pre_mix_w8a8_g32.cu", device,
+    )
+    x, norm, dq, ds, uq, us, iq, ins = (packed._aligned(t) if t is not None else None for t in args)
+    k = 4 * d
+    n = r + (4 if iq is not None else 0)
+    splits = min(16, (k + 511) // 512)
+    xn = x.new_empty((m, k))
+    xq = x.new_empty((m, k), dtype=torch.int8)
+    xs = x.new_empty((m, k // 32), dtype=torch.float32)
+    parts = x.new_empty((splits, m, n), dtype=torch.float32)
+    lo = x.new_empty((m, r), dtype=torch.int8)
+    ls = x.new_empty((m, r // 32), dtype=torch.float32)
+    mixed = x.new_empty((m, d))
+    inject = x.new_empty((m, 4), dtype=torch.float32) if iq is not None else None
+
+    def launch(name, grid, threads, buffers, sizes, *extra):
+        params = [*map(packed._ptr, buffers), *map(ctypes.c_int, sizes), *extra]
+        rt.launch(name, grid, (threads, 1, 1), params)
+
+    launch(
+        "hc_w8a8_norm_quant", (m if d % 32 else 4 * m, 1, 1), 256, (x, norm, xn, xq, xs),
+        (d, packed._type(norm), int(norm.ndim == 2)), ctypes.c_float(eps),
+    )
+    launch(
+        "hc_w8a8_down_dp4a", (n, splits, 1), 32, (xq, xs, dq, ds, iq, ins, parts),
+        (m, k, r, packed._type(ds), packed._type(ins) if ins is not None else 0),
+    )
+    launch("hc_w8a8_silu_quant", ((n + 31) // 32, m, 1), 32, (parts, lo, ls, inject), (m, n, r, splits))
+    launch("hc_w8a8_up_dp4a_mix", (d, 1, 1), 32, (xn, lo, ls, uq, us, mixed), (m, d, r, packed._type(us)))
+    return mixed, inject
+
+
+qwen4_hc_pre_mix_w8a8_g32_cuda = qwen4_hc_pre_mix_w8a8_g32
 
 
 def _validate_hc_pre_mix_inputs(
@@ -2296,14 +2855,14 @@ def qwen4_hc_pre_mix_bf16_cuda(
             and h == 2048
             and r <= 256
             and (r % 8) == 0
-            and 1 <= m <= 5
+            and 1 <= m <= 16
             and (x_c.data_ptr() & 15) == 0
             and (nw_c.data_ptr() & 15) == 0
             and (wd_c.data_ptr() & 15) == 0
             and (wu_c.data_ptr() & 15) == 0
             and (wi_c is None or (wi_c.data_ptr() & 15) == 0)
         ):
-            # High-occupancy 2-launch split-by-stream path (C=4, H=2048, M=1..5):
+            # High-occupancy 2-launch split-by-stream path (C=4, H=2048, M=1..16):
             # Launch 1 fuses GroupedRMSNorm + [W_down; W_inject] across (N_out/2, 4) CTAs
             # (520 CTAs, eliminating the standalone GroupedRMSNorm launch and wave tail);
             # Launch 2 fuses partial-sum SiLU + W_up + sigmoid mix across 512 half-warp CTAs.
@@ -2677,8 +3236,8 @@ def qwen4_moe_weighted_scatter_bf16_cpu(
         safe_idx = slot_map.clamp(0, max(0, m_active - 1)).long()
         if m_active > 0:
             gathered = down_out[safe_idx].float()  # [M, topk, H]
-            w = torch.where(valid, topk_weights.float(), torch.zeros_like(topk_weights, dtype=torch.float32))
-            res = (gathered * w.unsqueeze(-1)).sum(dim=1)
+            weighted = gathered * topk_weights.float().unsqueeze(-1)
+            res = torch.where(valid.unsqueeze(-1), weighted, 0.0).sum(dim=1)
         res_bf = res.to(torch.bfloat16)
         if shared_out is not None:
             if shared_gate is not None:
@@ -2746,6 +3305,57 @@ def qwen4_moe_weighted_scatter_bf16_cuda(
     return out
 
 
+def _validate_moe_postmix(down_out, slot_map, topk_weights, shared_out, shared_gate, x, inject, out):
+    m, active, topk, h = _validate_moe_scatter_inputs(
+        down_out, slot_map, topk_weights, shared_out, shared_gate, None
+    )
+    if not 1 <= m <= 16 or shared_out is None or shared_gate is None:
+        raise ValueError("Expected 1..16 tokens with shared expert outputs and gate logits")
+    if x.ndim < 3 or math.prod(x.shape[:-2]) != m or x.shape[-1] != h:
+        raise ValueError("Residual must have shape [..., C, H] matching the routed tokens")
+    _validate_hc_post_combine_inputs(x, shared_out.view(*x.shape[:-2], h), inject, out)
+    return m, active, topk, h, x.shape[-2]
+
+
+def qwen4_moe_shared_hc_postmix_cpu(
+    down_out: torch.Tensor, slot_map: torch.Tensor, topk_weights: torch.Tensor,
+    shared_out: torch.Tensor, shared_gate: torch.Tensor, x: torch.Tensor, inject: torch.Tensor,
+    *, out: torch.Tensor | None = None, stream_ptr: int | None = None,
+) -> torch.Tensor:
+    """Reference for routed reduction, shared gating and HC residual injection."""
+    _validate_moe_postmix(down_out, slot_map, topk_weights, shared_out, shared_gate, x, inject, out)
+    block = qwen4_moe_weighted_scatter_bf16_cpu(
+        down_out, slot_map, topk_weights, shared_out=shared_out, shared_gate=shared_gate
+    )
+    return qwen4_hc_post_combine_bf16_cpu(x, block.view(*x.shape[:-2], x.shape[-1]), inject, out=out)
+
+
+def qwen4_moe_shared_hc_postmix_cuda(
+    down_out: torch.Tensor, slot_map: torch.Tensor, topk_weights: torch.Tensor,
+    shared_out: torch.Tensor, shared_gate: torch.Tensor, x: torch.Tensor, inject: torch.Tensor,
+    *, out: torch.Tensor | None = None, stream_ptr: int | None = None,
+) -> torch.Tensor:
+    """Combine compact expert rows directly into the HC residual, optionally in place."""
+    inputs = (down_out, slot_map, topk_weights, shared_out, shared_gate, x, inject)
+    dev = assert_same_cuda_device(*inputs, out)
+    m, active, topk, h, c = _validate_moe_postmix(*inputs, out)
+    with _cuda_stream_scope(dev, stream_ptr, *inputs, out) as stream:
+        if out is None:
+            out = torch.empty(x.shape, dtype=x.dtype, device=dev)
+        if h == 0 or c == 0:
+            return out
+        buffers = [t.contiguous() for t in inputs] + [out]
+        modes = [_DTYPE_TO_MODE[t.dtype] for t in (topk_weights, shared_gate, inject)]
+        _get_qwen4_decode_glue_runtime(dev).launch(
+            "ck_qwen4_moe_shared_hc_postmix",
+            ((h + 63) // 64, m, 1), (64, 1, 1),
+            [ctypes.c_uint64(t.data_ptr()) for t in buffers]
+            + [ctypes.c_int32(v) for v in (active, topk, h, c, *modes)],
+            stream_ptr=stream,
+        )
+    return out
+
+
 # =============================================================================
 # 5. qwen4_swiglu_quant_g32_i8
 # =============================================================================
@@ -2796,6 +3406,7 @@ def qwen4_swiglu_quant_g32_i8_cpu(
     out_i8x4: torch.Tensor | None = None,
     out_sc: torch.Tensor | None = None,
     stream_ptr: int | None = None,
+    int8_weights: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """CPU reference for fused SwiGLU + group-32 INT8 activation quantization."""
     del stream_ptr
@@ -2808,7 +3419,7 @@ def qwen4_swiglu_quant_g32_i8_cpu(
         g_f = gate.reshape(m, i_dim).float()
         u_f = up.reshape(m, i_dim).float()
     y = torch.nn.functional.silu(g_f) * u_f
-    qi, sc = _quant_act_g32_i8_ref_tensor(y)
+    qi, sc = _quant_act_g32_i8_ref_tensor(y, 1.0 / (16129.0 if int8_weights else 127.0))
     if out_i8x4 is not None:
         out_i8x4.copy_(qi)
         qi = out_i8x4
@@ -2825,6 +3436,7 @@ def qwen4_swiglu_quant_g32_i8_cuda(
     out_i8x4: torch.Tensor | None = None,
     out_sc: torch.Tensor | None = None,
     stream_ptr: int | None = None,
+    int8_weights: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-launch fused SwiGLU + group-32 INT8 quantizer (CUDA NVRTC, ``0 B`` spills)."""
     dev = assert_same_cuda_device(gate, up, out_i8x4, out_sc)
@@ -2854,10 +3466,29 @@ def qwen4_swiglu_quant_g32_i8_cuda(
                 ctypes.c_int32(i_dim),
                 ctypes.c_int32(_DTYPE_TO_MODE[g_c.dtype]),
                 ctypes.c_int32(1 if fused else 0),
+                ctypes.c_float(1.0 / (16129.0 if int8_weights else 127.0)),
             ],
             stream_ptr=eff_stream,
         )
     return out_i8x4, out_sc
+
+
+def qwen4_moe_swiglu_quant_g32_cpu(
+    gate: torch.Tensor, up: torch.Tensor | None = None, *,
+    int8_weights: bool = False, stream_ptr: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return INT8 rows and amax/127 scales. W8 weights need an extra factor of 1/127."""
+    packed, scales = qwen4_swiglu_quant_g32_i8_cpu(gate, up, int8_weights=int8_weights)
+    return packed.view(torch.int8), scales
+
+
+def qwen4_moe_swiglu_quant_g32_cuda(
+    gate: torch.Tensor, up: torch.Tensor | None = None, *,
+    int8_weights: bool = False, stream_ptr: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize concatenated or separate gate/up projections in one launch."""
+    packed, scales = qwen4_swiglu_quant_g32_i8_cuda(gate, up, int8_weights=int8_weights, stream_ptr=stream_ptr)
+    return packed.view(torch.int8), scales
 
 
 # =============================================================================
@@ -3022,17 +3653,20 @@ def _validate_qsa_qknorm_rope_kv_inputs(
     if rotary_dim < 0 or (rotary_dim % 2) != 0 or rotary_dim > d or rotary_dim > 512:
         raise ValueError(f"rotary_dim must be even in [0, min(D, 512)], got {rotary_dim}")
 
+    batch = kv_pos.numel() if kv_pos is not None else 1
+    if not 1 <= batch <= 16:
+        raise ValueError("Expected one position per slot for 1 to 16 slots")
     q_stride = 2 * d if q_gate_split else d
     if (q.numel() % q_stride) != 0:
         raise ValueError(f"q.numel()={q.numel()} not divisible by per-head width {q_stride}")
-    h_q = (q.numel() // q_stride) if num_heads is None else int(num_heads)
-    if q.numel() != h_q * q_stride:
+    h_q = (q.numel() // (batch * q_stride)) if num_heads is None else int(num_heads)
+    if q.numel() != batch * h_q * q_stride:
         raise ValueError(f"q.numel()={q.numel()} != H_q*width ({h_q * q_stride})")
 
     if (k.numel() % d) != 0 or v.numel() != k.numel():
         raise ValueError(f"k/v numel ({k.numel()}/{v.numel()}) must match H_kv * D (D={d})")
-    h_kv = (k.numel() // d) if num_kv_heads is None else int(num_kv_heads)
-    if k.numel() != h_kv * d:
+    h_kv = (k.numel() // (batch * d)) if num_kv_heads is None else int(num_kv_heads)
+    if k.numel() != batch * h_kv * d:
         raise ValueError(f"k.numel()={k.numel()} != H_kv*D ({h_kv * d})")
 
     if (k_cache is None) != (v_cache is None):
@@ -3042,14 +3676,14 @@ def _validate_qsa_qknorm_rope_kv_inputs(
         assert v_cache is not None
         if (
             k_cache.ndim != 4
-            or int(k_cache.shape[0]) != 1
+            or k_cache.shape[0] not in (1, batch)
             or int(k_cache.shape[1]) != h_kv
             or int(k_cache.shape[3]) != d
             or k_cache.dtype != torch.bfloat16
             or not k_cache.is_contiguous()
         ):
             raise ValueError(
-                f"k_cache must be contiguous [1, {h_kv}, cap, {d}] bfloat16, got {tuple(k_cache.shape)} {k_cache.dtype}"
+                f"k_cache must be contiguous [B, {h_kv}, cap, {d}] bfloat16, got {tuple(k_cache.shape)} {k_cache.dtype}"
             )
         if v_cache.shape != k_cache.shape or v_cache.dtype != torch.bfloat16 or not v_cache.is_contiguous():
             raise ValueError(f"v_cache must match k_cache {tuple(k_cache.shape)} bfloat16")
@@ -3058,7 +3692,12 @@ def _validate_qsa_qknorm_rope_kv_inputs(
     half_rot = rotary_dim // 2
     if rope_cos_sin.dtype != torch.float32:
         raise ValueError(f"rope_cos_sin must be float32, got {rope_cos_sin.dtype}")
-    if rope_cos_sin.shape in ((2, half_rot), (rotary_dim,)):
+    if batch > 1:
+        if rope_cos_sin.shape != (batch, 2, half_rot):
+            raise ValueError("Batched decode requires per-slot cos/sin [B, 2, rotary_dim/2]")
+        rope_is_table = False
+        rope_cap = batch
+    elif rope_cos_sin.shape in ((2, half_rot), (rotary_dim,)):
         rope_is_table = False
         rope_cap = 1
     elif (
@@ -3077,8 +3716,8 @@ def _validate_qsa_qknorm_rope_kv_inputs(
 
     if (k_cache is not None or rope_is_table) and kv_pos is None:
         raise ValueError("kv_pos is required when k_cache/v_cache or table-indexed rope_cos_sin is used")
-    if kv_pos is not None and (kv_pos.numel() != 1 or kv_pos.dtype not in (torch.int64, torch.int32)):
-        raise ValueError(f"kv_pos must be 1-element int64/int32, got {tuple(kv_pos.shape)} {kv_pos.dtype}")
+    if kv_pos is not None and (kv_pos.dtype not in (torch.int64, torch.int32)):
+        raise ValueError(f"kv_pos must be int64/int32, got {tuple(kv_pos.shape)} {kv_pos.dtype}")
     return h_q, h_kv, d, cap, rope_cap, rope_is_table
 
 
@@ -3110,15 +3749,13 @@ def qwen4_qsa_qknorm_rope_kv_bf16_cpu(
         num_heads=num_heads, num_kv_heads=num_kv_heads, head_dim=head_dim,
         rotary_dim=rotary_dim, q_gate_split=q_gate_split,
     )
-    pos = int(kv_pos.reshape(-1)[0].item()) if kv_pos is not None else 0
+    batch = kv_pos.numel() if kv_pos is not None else 1
+    pos = kv_pos.flatten().long() if kv_pos is not None else None
     half_rot = rotary_dim // 2
+    cs = rope_cos_sin.reshape(rope_cap, 2, half_rot)
     if rope_is_table:
-        rpos = max(0, min(pos, rope_cap - 1))
-        cs = rope_cos_sin.reshape(rope_cap, rotary_dim)[rpos]
-    else:
-        cs = rope_cos_sin.reshape(rotary_dim)
-    cos_v = cs[:half_rot].float()
-    sin_v = cs[half_rot:].float()
+        cs = cs.index_select(0, pos.clamp(0, rope_cap - 1))
+    cos_v, sin_v = cs[:, :1], cs[:, 1:]
 
     def _norm_rope(x_h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         xf = x_h.float()
@@ -3127,27 +3764,36 @@ def qwen4_qsa_qknorm_rope_kv_bf16_cpu(
         normed = (xf * inv_rms * wf.unsqueeze(0)).to(torch.bfloat16).float()
         out = normed.clone()
         if half_rot > 0:
-            x0 = normed[:, :half_rot]
-            x1 = normed[:, half_rot:rotary_dim]
-            out[:, :half_rot] = x0 * cos_v.unsqueeze(0) - x1 * sin_v.unsqueeze(0)
-            out[:, half_rot:rotary_dim] = x0 * sin_v.unsqueeze(0) + x1 * cos_v.unsqueeze(0)
+            x0 = normed[..., :half_rot]
+            x1 = normed[..., half_rot:rotary_dim]
+            out[..., :half_rot] = x0 * cos_v - x1 * sin_v
+            out[..., half_rot:rotary_dim] = x0 * sin_v + x1 * cos_v
         return out.to(torch.bfloat16)
 
     if q_gate_split:
-        qg = q.reshape(h_q, 2 * d)
-        q_part = qg[:, :d]
-        gate_out = qg[:, d:].reshape(1, 1, h_q * d).contiguous()
+        qg = q.reshape(batch, h_q, 2 * d)
+        q_part = qg[..., :d]
+        gate_out = qg[..., d:].reshape(batch, 1, h_q * d).contiguous()
     else:
-        q_part = q.reshape(h_q, d)
+        q_part = q.reshape(batch, h_q, d)
         gate_out = None
 
-    xq_out = _norm_rope(q_part, q_norm_weight).view(1, h_q, 1, d)
-    xk_out = _norm_rope(k.reshape(h_kv, d), k_norm_weight).view(1, h_kv, 1, d)
-    xv_out = v.reshape(1, h_kv, 1, d).contiguous()
+    xq_out = _norm_rope(q_part, q_norm_weight).view(batch, h_q, 1, d)
+    xk_out = _norm_rope(k.reshape(batch, h_kv, d), k_norm_weight).view(batch, h_kv, 1, d)
+    xv_out = v.reshape(batch, h_kv, 1, d).contiguous()
 
-    if k_cache is not None and v_cache is not None and 0 <= pos < cap:
-        k_cache[0, :, pos, :] = xk_out[0, :, 0, :]
-        v_cache[0, :, pos, :] = xv_out[0, :, 0, :]
+    if k_cache is not None:
+        valid = torch.arange(batch)[(pos >= 0) & (pos < cap)]
+        slots = valid if k_cache.size(0) == batch else torch.zeros_like(valid)
+        k_cache[slots, :, pos[valid]] = xk_out[valid, :, 0]
+        v_cache[slots, :, pos[valid]] = xv_out[valid, :, 0]
+
+    if batch > 1 and (k_cache.size(0) if k_cache is not None else q.size(0)) == 1:
+        xq_out = xq_out.transpose(0, 2).contiguous()
+        xk_out = xk_out.transpose(0, 2).contiguous()
+        xv_out = xv_out.transpose(0, 2).contiguous()
+        if gate_out is not None:
+            gate_out = gate_out.transpose(0, 1)
 
     if q_gate_split and return_kv:
         assert gate_out is not None
@@ -3199,17 +3845,21 @@ def qwen4_qsa_qknorm_rope_kv_bf16_cuda(
         qw_c = q_norm_weight.contiguous()
         kw_c = k_norm_weight.contiguous()
         cs_c = rope_cos_sin.contiguous()
-        pos_c = kv_pos.reshape(1).contiguous() if kv_pos is not None else None
+        pos_c = kv_pos.contiguous() if kv_pos is not None else None
 
-        xq_out = torch.empty((1, h_q, 1, d), dtype=torch.bfloat16, device=dev)
-        gate_out = torch.empty((1, 1, h_q * d), dtype=torch.bfloat16, device=dev) if q_gate_split else None
-        xk_out = torch.empty((1, h_kv, 1, d), dtype=torch.bfloat16, device=dev) if return_kv else None
-        xv_out = torch.empty((1, h_kv, 1, d), dtype=torch.bfloat16, device=dev) if return_kv else None
+        batch = kv_pos.numel() if kv_pos is not None else 1
+        slots = k_cache.size(0) if k_cache is not None else q.size(0)
+        rows = batch if slots == 1 else 1
+        batch //= rows
+        xq_out = torch.empty((batch, h_q, rows, d), dtype=torch.bfloat16, device=dev)
+        gate_out = torch.empty((batch, rows, h_q * d), dtype=torch.bfloat16, device=dev) if q_gate_split else None
+        xk_out = torch.empty((batch, h_kv, rows, d), dtype=torch.bfloat16, device=dev) if return_kv else None
+        xv_out = torch.empty((batch, h_kv, rows, d), dtype=torch.bfloat16, device=dev) if return_kv else None
 
         rt = _get_qwen4_decode_glue_runtime(dev)
         rt.launch(
             "ck_qwen4_qsa_qknorm_rope_kv_bf16",
-            (h_q + h_kv, 1, 1),
+            (h_q + h_kv, rows, batch),
             (256, 1, 1),
             [
                 ctypes.c_uint64(q_c.data_ptr()),
@@ -3281,6 +3931,35 @@ register_nvrtc_op(
     cpu_constraints=FunctionConstraints(params=_QSA_INDEXER_PARAMS, default_devices={"cpu"}),
 )
 
+_HC_W8A8_PARAMS = {
+    "x": ParamConstraint(dtypes=_BF16_ONLY),
+    "hc_norm_w": ParamConstraint(dtypes=_BF16_F32),
+    **{name: ParamConstraint(dtypes=frozenset({torch.int8})) for name in ("w_down_q", "w_up_q")},
+    **{name: ParamConstraint(dtypes=packed._FLOAT) for name in ("w_down_amax", "w_up_amax")},
+}
+register_nvrtc_op(
+    "qwen4_hc_pre_mix_w8a8_g32",
+    cuda_fn=qwen4_hc_pre_mix_w8a8_g32_cuda,
+    cpu_fn=qwen4_hc_pre_mix_w8a8_g32_cpu,
+    cuda_constraints=FunctionConstraints(params=_HC_W8A8_PARAMS, default_devices={"cuda"}),
+    cpu_constraints=FunctionConstraints(params=_HC_W8A8_PARAMS, default_devices={"cpu"}),
+)
+
+_HC_FP8_PARAMS = {
+    "x": ParamConstraint(dtypes=_BF16_ONLY),
+    "hc_norm_w": ParamConstraint(dtypes=_BF16_F32),
+    **{name: ParamConstraint(dtypes=frozenset({torch.uint8, torch.float8_e4m3fn}))
+       for name in ("w_down_q", "w_up_q")},
+    **{name: ParamConstraint(dtypes=packed._FLOAT) for name in ("w_down_s", "w_up_s")},
+}
+register_nvrtc_op(
+    "qwen4_hc_pre_mix_fp8",
+    cuda_fn=qwen4_hc_pre_mix_fp8_cuda,
+    cpu_fn=qwen4_hc_pre_mix_fp8_cpu,
+    cuda_constraints=FunctionConstraints(params=_HC_FP8_PARAMS, default_devices={"cuda"}),
+    cpu_constraints=FunctionConstraints(params=_HC_FP8_PARAMS, default_devices={"cpu"}),
+)
+
 _HC_PRE_MIX_PARAMS = {
     "x": ParamConstraint(dtypes=_BF16_ONLY, shape_rules=()),
     "norm_weight": ParamConstraint(dtypes=_BF16_F32, shape_rules=()),
@@ -3328,6 +4007,28 @@ register_nvrtc_op(
     "qwen4_swiglu_quant_g32_i8",
     cuda_fn=qwen4_swiglu_quant_g32_i8_cuda,
     cpu_fn=qwen4_swiglu_quant_g32_i8_cpu,
+    cuda_constraints=FunctionConstraints(params=_SWIGLU_QUANT_G32_PARAMS, default_devices={"cuda"}),
+    cpu_constraints=FunctionConstraints(params=_SWIGLU_QUANT_G32_PARAMS, default_devices={"cpu"}),
+)
+
+_MOE_POSTMIX_PARAMS = {
+    **_MOE_SCATTER_PARAMS,
+    "shared_out": ParamConstraint(dtypes=_BF16_ONLY, shape_rules=()),
+    "shared_gate": ParamConstraint(dtypes=_BF16_F32, shape_rules=()),
+    "x": _HC_POST_COMBINE_PARAMS["x"],
+    "inject": _HC_POST_COMBINE_PARAMS["inject"],
+}
+register_nvrtc_op(
+    "qwen4_moe_shared_hc_postmix",
+    cuda_fn=qwen4_moe_shared_hc_postmix_cuda,
+    cpu_fn=qwen4_moe_shared_hc_postmix_cpu,
+    cuda_constraints=FunctionConstraints(params=_MOE_POSTMIX_PARAMS, default_devices={"cuda"}),
+    cpu_constraints=FunctionConstraints(params=_MOE_POSTMIX_PARAMS, default_devices={"cpu"}),
+)
+register_nvrtc_op(
+    "qwen4_moe_swiglu_quant_g32",
+    cuda_fn=qwen4_moe_swiglu_quant_g32_cuda,
+    cpu_fn=qwen4_moe_swiglu_quant_g32_cpu,
     cuda_constraints=FunctionConstraints(params=_SWIGLU_QUANT_G32_PARAMS, default_devices={"cuda"}),
     cpu_constraints=FunctionConstraints(params=_SWIGLU_QUANT_G32_PARAMS, default_devices={"cpu"}),
 )
@@ -3494,7 +4195,7 @@ def qwen4_bf16_linear_smallm_cuda(
     out: torch.Tensor | None = None,
     stream_ptr: int | None = None,
 ) -> torch.Tensor:
-    """Batch-invariant small-M (1 <= M <= 5) BF16 linear (CUDA NVRTC, ``0 B`` spills)."""
+    """Batch-invariant small-M (1 <= M <= 16) BF16 linear (CUDA NVRTC, ``0 B`` spills)."""
     dev = assert_same_cuda_device(x, weight, out)
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
         raise ValueError(f"Expected bfloat16 x and weight, got {x.dtype}, {weight.dtype}")
@@ -3508,7 +4209,7 @@ def qwen4_bf16_linear_smallm_cuda(
     m = 1
     for d in orig_prefix:
         m *= int(d)
-    if m < 1 or m > 5:
+    if m < 1 or m > 16:
         y = torch.nn.functional.linear(x, weight)
         if out is not None:
             out.copy_(y)
@@ -3529,7 +4230,7 @@ def qwen4_bf16_linear_smallm_cuda(
         if n <= 1024 and k >= 1024:
             rt.launch(
                 "ck_qwen4_bf16_linear_smallm_1row",
-                (n, 1, 1),
+                (n, (m + 4) // 5, 1),
                 (256, 1, 1),
                 [
                     ctypes.c_uint64(x_c.data_ptr()),
@@ -3545,7 +4246,7 @@ def qwen4_bf16_linear_smallm_cuda(
             warps_per_cta = 1 if n <= 512 else (2 if n <= 2048 else 4)
             rt.launch(
                 "ck_qwen4_bf16_linear_smallm",
-                ((n + warps_per_cta - 1) // warps_per_cta, 1, 1),
+                ((n + warps_per_cta - 1) // warps_per_cta, (m + 4) // 5, 1),
                 (warps_per_cta * 32, 1, 1),
                 [
                     ctypes.c_uint64(x_c.data_ptr()),
@@ -3558,6 +4259,42 @@ def qwen4_bf16_linear_smallm_cuda(
                 stream_ptr=eff_stream,
             )
     return out if out is not None else y_2d.view(*orig_prefix, n)
+
+
+def qwen4_moe_gather_k128_cpu(x, scales, tokens):
+    return x.index_select(0, tokens), scales.index_select(0, tokens)
+
+
+def qwen4_moe_gather_k128_cuda(x, scales, tokens, *, stream_ptr=None):
+    dev = assert_same_cuda_device(x, scales, tokens)
+    m, groups = scales.shape
+    if (x.dtype != torch.int32 or scales.dtype != torch.float32 or tokens.dtype != torch.int32
+            or x.shape != (m, groups * 32) or tokens.shape != (8 * m,) or not m or not groups):
+        raise ValueError("Expected packed K128 rows, FP32 scales and eight INT32 route indices per token")
+    with _cuda_stream_scope(dev, stream_ptr, x, scales, tokens) as stream:
+        x, scales, tokens = x.contiguous(), scales.contiguous(), tokens.contiguous()
+        out = x.new_empty((8 * m, groups * 32))
+        out_sc = scales.new_empty((8 * m, groups))
+        _get_qwen4_decode_glue_runtime(dev).launch(
+            "ck_qwen4_moe_gather_k128", (2 * m * groups, 1, 1), (128, 1, 1),
+            [ctypes.c_uint64(t.data_ptr()) for t in (x, scales, tokens, out, out_sc)]
+            + [ctypes.c_int32(groups), ctypes.c_int32(m)], stream_ptr=stream,
+        )
+        return out, out_sc
+
+
+_GATHER_PARAMS = {
+    "x": ParamConstraint(dtypes=frozenset({torch.int32})),
+    "scales": ParamConstraint(dtypes=frozenset({torch.float32})),
+    "tokens": ParamConstraint(dtypes=frozenset({torch.int32})),
+}
+register_nvrtc_op(
+    "qwen4_moe_gather_k128",
+    cuda_fn=qwen4_moe_gather_k128_cuda,
+    cpu_fn=qwen4_moe_gather_k128_cpu,
+    cuda_constraints=FunctionConstraints(params=_GATHER_PARAMS, default_devices={"cuda"}),
+    cpu_constraints=FunctionConstraints(params=_GATHER_PARAMS, default_devices={"cpu"}),
+)
 
 
 _BF16_LINEAR_SMALLM_PARAMS = {
@@ -3582,8 +4319,18 @@ __all__ = [
     "qwen4_gdn_norm_gate_quant_g32_i8_cuda",
     "qwen4_hc_post_combine_bf16_cpu",
     "qwen4_hc_post_combine_bf16_cuda",
+    "qwen4_hc_pre_mix_fp8",
+    "qwen4_hc_pre_mix_fp8_cpu",
+    "qwen4_hc_pre_mix_w8a8_g32",
+    "qwen4_hc_pre_mix_w8a8_g32_cpu",
+    "qwen4_hc_pre_mix_w8a8_g32_cuda",
+    "qwen4_hc_pre_mix_fp8_cuda",
     "qwen4_hc_pre_mix_bf16_cpu",
     "qwen4_hc_pre_mix_bf16_cuda",
+    "qwen4_moe_shared_hc_postmix_cpu",
+    "qwen4_moe_shared_hc_postmix_cuda",
+    "qwen4_moe_swiglu_quant_g32_cpu",
+    "qwen4_moe_swiglu_quant_g32_cuda",
     "qwen4_moe_weighted_scatter_bf16_cpu",
     "qwen4_moe_weighted_scatter_bf16_cuda",
     "qwen4_qsa_indexer_update_step_bf16_cpu",
