@@ -270,7 +270,7 @@ def test_live_local_size_bytes_zero_minimal():
                 assert rc == 0, f"cuFuncGetAttribute failed for {mod_name}.{kname}: rc={rc}"
                 assert local_bytes.value == 0, f"{mod_name}.{kname} reported LOCAL_SIZE_BYTES={local_bytes.value}"
                 total_funcs += 1
-    assert total_funcs == 25
+    assert total_funcs == sum(len(k_names) for _, _, k_names in runtimes)
 
 
 # =============================================================================

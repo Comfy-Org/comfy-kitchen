@@ -363,7 +363,7 @@ def test_live_cuda_compile_audit_launch_and_unload_on_failure() -> None:
             prog_name="test_transient.cu",
             device=0,
         )
-    assert attempts[0] == 2
+    assert attempts[0] in (2, 3)
     assert rt_retry is not None
 
     # Cache key includes kernel_names: requesting ("a",) then ("b",) and missing then valid both work

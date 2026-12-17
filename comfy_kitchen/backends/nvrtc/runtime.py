@@ -21,8 +21,10 @@ import glob
 import importlib.util
 import os
 import re
+import subprocess
 import sys
 import threading
+import uuid
 from functools import lru_cache
 from typing import Any
 
@@ -369,7 +371,27 @@ def nvrtc_compile_to_ptx(
     lib.nvrtcDestroyProgram(ctypes.byref(prog))
     if rc != 0:
         raise RuntimeError(f"nvrtcGetPTX failed rc={rc}")
-    return ptx_buf.raw.decode("utf-8", errors="replace").rstrip("\x00"), log
+    ptx_text = ptx_buf.raw.decode("utf-8", errors="replace").rstrip("\x00")
+    if verbose_ptxas and not log.strip() and os.environ.get("CUDA_CACHE_DISABLE") != "1":
+        # CUDA 13 NVRTC caches real-arch cubins in ~/.nv/ComputeCache and omits ptxas -v output on hits.
+        helper = (
+            "import json, sys\n"
+            "from comfy_kitchen.backends.nvrtc.runtime import nvrtc_compile_to_ptx\n"
+            "src, prog, arch = json.loads(sys.stdin.read())\n"
+            "ptx, log = nvrtc_compile_to_ptx(src, prog, arch, verbose_ptxas=True)\n"
+            "sys.stdout.write(json.dumps([ptx, log]))\n"
+        )
+        import json as _json
+
+        env = {**os.environ, "CUDA_CACHE_DISABLE": "1"}
+        out = subprocess.check_output(
+            [sys.executable, "-c", helper],
+            input=_json.dumps([src, prog_name, arch]),
+            env=env,
+            text=True,
+        )
+        ptx_text, log = _json.loads(out)
+    return ptx_text, log
 
 
 class NvrtcModuleRuntime:
@@ -430,23 +452,35 @@ class NvrtcModuleRuntime:
                         if candidate == target:
                             raise
                 try:
-                    self.funcs: dict[str, ctypes.c_void_p] = {}
-                    for name in self.kernel_names:
-                        fn = ctypes.c_void_p()
-                        rc_fn = self.cu.cuModuleGetFunction(ctypes.byref(fn), self.module, name.encode("utf-8"))
-                        if rc_fn == 500:  # CUDA_ERROR_NOT_FOUND
-                            raise NvrtcDeterministicError(f"cuModuleGetFunction({name}) not found rc={rc_fn}")
-                        if rc_fn != 0:
-                            raise RuntimeError(f"cuModuleGetFunction({name}) failed rc={rc_fn}")
-                        self.funcs[name] = fn
+                    self._bind_functions()
+                    if strict_zero_spill and not self.jit_info_log.strip():
+                        # Driver ComputeCache hits return an empty JIT log without running ptxas.
+                        # Bypass the cache once with a PTX comment so the spill audit inspects real ptxas output.
+                        self.cu.cuModuleUnload(self.module)
+                        self.module = ctypes.c_void_p(0)
+                        nonce_ptx = f"{self.ptx_text}\n// spill_audit={uuid.uuid4().hex}\n".encode("utf-8") + b"\x00"
+                        self.jit_info_log, self.module = self._load_ptx_with_jit_log(nonce_ptx)
+                        self._bind_functions()
                     self.spill_audit_verified = verify_spill_log(
                         self.jit_info_log, self.kernel_names, strict_zero_spill=strict_zero_spill
                     )
                     self.max_spill_bytes = parse_max_spill_bytes(self.jit_info_log)
                 except Exception:
-                    self.cu.cuModuleUnload(self.module)
-                    self.module = ctypes.c_void_p(0)
+                    if self.module.value:
+                        self.cu.cuModuleUnload(self.module)
+                        self.module = ctypes.c_void_p(0)
                     raise
+
+    def _bind_functions(self) -> None:
+        self.funcs: dict[str, ctypes.c_void_p] = {}
+        for name in self.kernel_names:
+            fn = ctypes.c_void_p()
+            rc_fn = self.cu.cuModuleGetFunction(ctypes.byref(fn), self.module, name.encode("utf-8"))
+            if rc_fn == 500:  # CUDA_ERROR_NOT_FOUND
+                raise NvrtcDeterministicError(f"cuModuleGetFunction({name}) not found rc={rc_fn}")
+            if rc_fn != 0:
+                raise RuntimeError(f"cuModuleGetFunction({name}) failed rc={rc_fn}")
+            self.funcs[name] = fn
 
     def _compile_target(self, src: str, target: str) -> None:
         self.arch = f"sm_{target}"

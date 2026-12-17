@@ -3,7 +3,10 @@
 """NVFP4 expert occupancy, layout and offline machine-code checks."""
 
 import ctypes
+import os
 import re
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -32,6 +35,26 @@ def test_offline_cubin_resources(arch):
         log = ctypes.create_string_buffer(size.value)
         assert lib.nvrtcGetProgramLog(program, log) == 0
         report = log.value.decode()
+        if rc == 0 and not report.strip() and os.environ.get("CUDA_CACHE_DISABLE") != "1":
+            # CUDA 13 NVRTC caches cubins in ~/.nv/ComputeCache and omits ptxas -v output on hits.
+            helper = (
+                "import ctypes\n"
+                "from comfy_kitchen.backends.nvrtc import nvfp4_moe_kernels as moe\n"
+                "from comfy_kitchen.backends.nvrtc.runtime import _load_nvrtc_lib\n"
+                "lib = _load_nvrtc_lib()\n"
+                "p = ctypes.c_void_p()\n"
+                "assert lib.nvrtcCreateProgram(ctypes.byref(p), moe.NVFP4_MOE_NVRTC_SRC.encode(), b'moe.cu', 0, None, None) == 0\n"
+                f"opts = (ctypes.c_char_p * 2)(b'--gpu-architecture={arch}', b'--ptxas-options=-v')\n"
+                "assert lib.nvrtcCompileProgram(p, 2, opts) == 0\n"
+                "sz = ctypes.c_size_t()\n"
+                "assert lib.nvrtcGetProgramLogSize(p, ctypes.byref(sz)) == 0\n"
+                "buf = ctypes.create_string_buffer(sz.value)\n"
+                "assert lib.nvrtcGetProgramLog(p, buf) == 0\n"
+                "print(buf.value.decode(), end='')\n"
+                "lib.nvrtcDestroyProgram(ctypes.byref(p))\n"
+            )
+            env = {**os.environ, "CUDA_CACHE_DISABLE": "1"}
+            report = subprocess.check_output([sys.executable, "-c", helper], env=env, text=True)
         print(report)
         assert rc == 0, report
         assert lib.nvrtcGetCUBINSize(program, ctypes.byref(size)) == 0 and size.value > 0
