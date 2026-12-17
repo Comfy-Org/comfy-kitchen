@@ -458,7 +458,7 @@ class NvrtcModuleRuntime:
                         # Bypass the cache once with a PTX comment so the spill audit inspects real ptxas output.
                         self.cu.cuModuleUnload(self.module)
                         self.module = ctypes.c_void_p(0)
-                        nonce_ptx = f"{self.ptx_text}\n// spill_audit={uuid.uuid4().hex}\n".encode("utf-8") + b"\x00"
+                        nonce_ptx = f"{self.ptx_text}\n// spill_audit={uuid.uuid4().hex}\n".encode() + b"\x00"
                         self.jit_info_log, self.module = self._load_ptx_with_jit_log(nonce_ptx)
                         self._bind_functions()
                     self.spill_audit_verified = verify_spill_log(
