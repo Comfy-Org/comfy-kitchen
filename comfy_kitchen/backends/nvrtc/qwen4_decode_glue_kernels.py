@@ -2278,8 +2278,9 @@ def qwen4_qsa_indexer_update_step_bf16_cuda(
 
 _FP8_MIX_SRC = r"""
 extern "C" __global__ void mix_norm(
-    const bf16 *x, const void *weight, bf16 *xn, int D, int type, float eps) {
+    const bf16 *x, const void *weight, bf16 *xn, int D, int type, int per_stream, float eps) {
     int t = threadIdx.x, row = blockIdx.x*D;
+    int w_off = per_stream ? ((blockIdx.x & 3) * D) : 0;
     __shared__ float sums[8];
     float ss = 0;
     for (int j=t; j<D; j+=256) {
@@ -2295,7 +2296,7 @@ extern "C" __global__ void mix_norm(
     }
     __syncthreads();
     for (int j=t; j<D; j+=256)
-        xn[row+j] = narrow(widen(x[row+j])*sums[0]*(1.f+load(weight,j,type)));
+        xn[row+j] = narrow(widen(x[row+j])*sums[0]*(1.f+load(weight,w_off+j,type)));
 }
 
 // Down and injection projections share the normalized input and split grid.
@@ -2365,8 +2366,8 @@ def _validate_fp8_mix(x, norm, dq, ds, uq, us, iq, ins, hc_count):
         raise ValueError("Expected BF16 input [M, 4, D] or [B, T, 4, D]")
     m, d = math.prod(x.shape[:-2]), x.shape[-1]
     k = 4 * d
-    if not 1 <= m <= 16 or not k or k % 32 or norm.shape != (d,) or norm.dtype not in _BF16_F32:
-        raise ValueError("Expected 1..16 rows, group-32 width and a shared BF16 or FP32 norm")
+    if not 1 <= m <= 16 or not k or k % 32 or norm.shape not in ((d,), (hc_count, d)) or norm.dtype not in _BF16_F32:
+        raise ValueError("Expected 1..16 rows, group-32 width and a BF16 or FP32 norm of shape (D,) or (4, D)")
     if dq.ndim != 2 or not dq.shape[0] or dq.shape[0] % 32:
         raise ValueError("Expected a positive rank divisible by 32")
     r = dq.shape[0]
@@ -2450,7 +2451,10 @@ def qwen4_hc_pre_mix_fp8(
         params = [*map(packed._ptr, buffers), *map(ctypes.c_int, sizes), *extra]
         rt.launch(name, grid, (threads, 1, 1), params)
 
-    launch("mix_norm", (4 * m, 1, 1), 256, (x, norm, xn), (d, packed._type(norm)), ctypes.c_float(eps))
+    launch(
+        "mix_norm", (4 * m, 1, 1), 256, (x, norm, xn),
+        (d, packed._type(norm), int(norm.ndim == 2)), ctypes.c_float(eps),
+    )
     launch("mix_down", (n, splits, 1), 32, (xn, dq, ds, iq, ins, parts),
            (m, 4 * d, r, packed._type(ds), packed._type(ins) if ins is not None else 0))
     launch("mix_silu", ((n + 63) // 64, m, 1), 64, (parts, lo, inject), (m, n, r, splits))
