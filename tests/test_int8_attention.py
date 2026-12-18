@@ -1349,6 +1349,7 @@ def test_fp8pv_prequantized_is_bitwise_identical_to_fused(
         (256, False, None, False),
         (128, True, None, False),
         (128, False, -0.1, False),
+        (128, False, 1e-50, False),
     ],
 )
 def test_fp8pv_split_routing_matches_fused(head_dim, masked, scale, expect_fp8pv, monkeypatch):
@@ -1376,6 +1377,7 @@ def test_fp8pv_split_routing_matches_fused(head_dim, masked, scale, expect_fp8pv
         (256, False, None, None, False),
         (128, True, None, None, False),
         (128, False, -0.1, None, False),
+        (128, False, 1e-50, None, False),
         (128, False, None, "gfx1100", False),
         (128, False, None, "gfx1151", False),
         (128, False, None, "gfx1030", False),
@@ -1420,6 +1422,8 @@ def test_fp8pv_predicate_by_architecture(arch, expected, monkeypatch):
     assert not hip._sage_use_fp8pv(q, torch.empty(1), 0.088)
     assert not hip._sage_use_fp8pv(q, None, -0.088)
     assert not hip._sage_use_fp8pv(q, None, 0.0)
+    assert not hip._sage_use_fp8pv(q, None, 1e-50)
+    assert not hip._sage_use_fp8pv(q, None, 1e40)
     assert not hip._sage_use_fp8pv(torch.empty(1, 1, 4, 64), None, 0.088)
 
 
@@ -1464,14 +1468,14 @@ def test_fp8pv_large_logits_remain_finite():
 
 @requires_int8_attention
 @pytest.mark.skipif(not _fp8pv_selected(), reason="requires a gfx12 HIP device")
-@pytest.mark.parametrize("bad_scale", [-0.1, 0.0, float("nan"), float("inf")])
+@pytest.mark.parametrize("bad_scale", [-0.1, 0.0, 1e-50, 1e40, float("nan"), float("inf")])
 def test_fp8pv_rejects_non_positive_or_non_finite_scale(bad_scale):
     """Both Python sage_int8_attend and C++ launch_sage_fp8pv_attn reject bad scales."""
     hip = sage_attention_module._hip_backend
     q, k, v = _qkv(1, 2, 2, 64, 64, 128, torch.bfloat16)
     bufs = hip.sage_int8_quantize(q, k, v, fp8_v=True)
 
-    with pytest.raises(ValueError, match="positive finite attention_scale"):
+    with pytest.raises(ValueError, match="positive finite float32 attention_scale"):
         hip.sage_int8_attend(
             bufs["q_int8"],
             bufs["k_int8"],

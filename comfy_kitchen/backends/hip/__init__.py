@@ -17,6 +17,7 @@ import functools
 import importlib.util
 import json
 import logging
+import ctypes
 import math
 import os
 import pathlib
@@ -4239,16 +4240,23 @@ def _sage_dense_mask_buffer(attn_mask: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _sage_is_valid_fp8pv_scale(attention_scale: float) -> bool:
+    """Whether attention_scale stays positive and finite once narrowed to float32."""
+    f32 = ctypes.c_float(float(attention_scale)).value
+    return f32 > 0.0 and math.isfinite(f32)
+
+
 def _sage_use_fp8pv(
     q: torch.Tensor, attn_mask: torch.Tensor | None, attention_scale: float
 ) -> bool:
     """gfx12 has FP8 WMMA with an FP32 accumulator, which the INT8 PV product
     lacks. The kernel covers head_dim 128 without a mask; the maximum is taken
-    before scaling, so the softmax scale must be positive."""
+    before scaling, so the effective float32 softmax scale must be positive and
+    finite."""
     return (
         attn_mask is None
         and q.shape[-1] == 128
-        and attention_scale > 0
+        and _sage_is_valid_fp8pv_scale(attention_scale)
         and _gfx_arch(q.device) in _ARCH_WMMA_GFX12
     )
 
@@ -4378,9 +4386,9 @@ def sage_int8_attend(
             )
         if attn_mask is not None:
             raise ValueError("FP8-packed V has no masked attention kernel")
-        if not (attention_scale > 0) or not math.isfinite(attention_scale):
+        if not _sage_is_valid_fp8pv_scale(attention_scale):
             raise ValueError(
-                f"FP8-packed V attention requires a positive finite attention_scale, got {attention_scale}"
+                f"FP8-packed V attention requires a positive finite float32 attention_scale, got {attention_scale}"
             )
         _C.sage_sdpa_prequantized_fp8pv(
             _dl(q_int8),
