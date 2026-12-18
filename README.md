@@ -17,8 +17,8 @@ Fast kernel library for Diffusion inference with multiple compute backends.
 | `scaled_mm_mxfp8`           | ✓     |      |        |     |     |
 | `adaln`                     | ✓     | ✓    | ✓      | ✓   |     |
 | `rms_adaln`                 | ✓     | ✓    | ✓      | ✓   |     |
-| `na3d`                      | ✓     | ✓    | ✓      | ✓   |     |
-| `na2d`                      | ✓     | ✓    | ✓      | ✓   |     |
+| `na3d`                      | ✓     | ✓    | ✓      | ✓   | ✓*  |
+| `na2d`                      | ✓     | ✓    | ✓      | ✓   | ✓*  |
 | `sol_attn`                  | ✓     | ✓    |        | ✓   |     |
 | `int8_attention`            |       | ✓    |        | ✓   |     |
 | `apply_rope`                | ✓     | ✓    | ✓      | ✓   | ✓*  |
@@ -56,6 +56,15 @@ Each of the eight rope entries also has an in-place form (`apply_rope_`,
 
 \* Ascend RoPE support requires a `torch_npu.npu_rotary_mul` schema with
 `rotary_mode`; RMS-RoPE additionally requires `torch_npu.npu_rms_norm`.
+
+Ascend `na3d` and `na2d` use `torch_npu.npu_fusion_attention` on Atlas A2/A3
+for contiguous FP16, BF16 or FP32 inputs in ND format (also NCDHW for a single frame),
+up to 256 heads, and head dimensions divisible by 16 up to 128. Large grids run in
+bounded batches of local windows. Attention runs in the input dtype. As on CUDA
+and Triton, low-precision weights can lose accuracy when values cancel.
+The range check synchronizes once per call before attention. Unsupported layouts,
+zero scale, scale magnitudes outside [2⁻¹⁴, 2¹⁴] and unsafe ranges use eager.
+
 Ascend support for `quantize_and_rotate_rowwise` requires
 `torch_npu.npu_rotate_quant`; `int8_linear` requires
 `torch_npu.npu_dynamic_quant` and `torch_npu.npu_quant_matmul`, while
