@@ -21,6 +21,8 @@
 // costs more than any local simplification gains.
 #include <hip/hip_runtime.h>
 
+#include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -61,6 +63,9 @@ constexpr int kLdsVBase = kLdsBuffers * kLdsKTile;
 
 // P is shifted so its largest value is 2^8.807 = 448, the e4m3 maximum.
 constexpr float kFp8POffset = 8.807f;
+constexpr float kFp8E4m3Max = 448.0f;
+// Four FP8 e4m3fn 1.0 values (0x38 each), used with dot4 to sum packed P.
+constexpr int32_t kFp8Ones4 = 0x38383838;
 // -inf would not survive -ffast-math; this is far below any real score.
 constexpr float kNegBig = -1.0e30f;
 
@@ -283,7 +288,7 @@ __global__ __launch_bounds__(kBlockSize, 2) void fp8pv_attn_kernel(
         __builtin_amdgcn_s_setprio(2);
 
         float corr[kRowGroups], local_sum[kRowGroups];
-        float p_vals[kRowGroups][kScoreVals];
+        int32x2_t p_frags[kRowGroups][kPvSteps];
 #pragma unroll
         for (int rg = 0; rg < kRowGroups; ++rg) {
             const float row_max = local_max[rg] - kFp8POffset;
@@ -291,15 +296,28 @@ __global__ __launch_bounds__(kBlockSize, 2) void fp8pv_attn_kernel(
             corr[rg] = __builtin_amdgcn_exp2f(m_running[rg] - m_new);
             const float neg_m = -m_new;
             m_running[rg] = m_new;
-            float lsum = 0.f;
+            float p_vals[kScoreVals];
 #pragma unroll
             for (int i = 0; i < kScoreVals; ++i) {
                 float p = __builtin_amdgcn_exp2f(fmaf(raw[rg][i], score_scale[rg][i / 8], neg_m));
                 if constexpr (kMaskTail) {
                     if (kv_start + (i / 8) * 16 + klane * 8 + i % 8 >= kv_len) p = 0.f;
                 }
-                p_vals[rg][i] = p;
-                lsum += p;
+                // Clamp before e4m3 conversion so very large logits (where
+                // local_max - kFp8POffset rounds down) cannot exceed 448 and
+                // turn into e4m3 NaN.
+                p_vals[i] = fminf(p, kFp8E4m3Max);
+            }
+            // Accumulate the row sum from the packed e4m3 probabilities that
+            // PV WMMA actually multiplies, keeping numerator and denominator
+            // consistent even when subnormal probabilities flush to zero.
+            float lsum = 0.f;
+#pragma unroll
+            for (int pks = 0; pks < kPvSteps; ++pks) {
+                const int32x2_t pf = pack_fp8_prob(&p_vals[pks * 8]);
+                p_frags[rg][pks] = pf;
+                lsum = __builtin_amdgcn_dot4_f32_fp8_fp8(pf[0], kFp8Ones4, lsum);
+                lsum = __builtin_amdgcn_dot4_f32_fp8_fp8(pf[1], kFp8Ones4, lsum);
             }
             local_sum[rg] = lsum;
         }
@@ -319,13 +337,6 @@ __global__ __launch_bounds__(kBlockSize, 2) void fp8pv_attn_kernel(
         __builtin_amdgcn_s_setprio(1);
         l_running[0] = corr[0] * l_running[0] + (local_sum[0] + peer_sum0);
         l_running[1] = corr[1] * l_running[1] + (local_sum[1] + peer_sum1);
-
-        int32x2_t p_frags[kRowGroups][kPvSteps];
-#pragma unroll
-        for (int rg = 0; rg < kRowGroups; ++rg)
-#pragma unroll
-            for (int pks = 0; pks < kPvSteps; ++pks)
-                p_frags[rg][pks] = pack_fp8_prob(&p_vals[rg][pks * 8]);
 
         int32x2_t v_frag[kDChunks][kPvSteps];
 #pragma unroll
@@ -386,6 +397,22 @@ __global__ __launch_bounds__(kBlockSize, 2) void fp8pv_attn_kernel(
                 *reinterpret_cast<const uint4*>(outv);
         }
     }
+#else
+    (void)Q;
+    (void)K;
+    (void)V;
+    (void)QScale;
+    (void)KScale;
+    (void)VScale;
+    (void)O;
+    (void)q_len;
+    (void)kv_len;
+    (void)padded_q;
+    (void)padded_k;
+    (void)q_heads;
+    (void)kv_heads;
+    (void)sm_scale;
+    __builtin_trap();
 #endif  // COMFY_MMA_GFX12
 }
 
@@ -414,12 +441,24 @@ extern "C" void launch_sage_fp8pv_attn(const void* q, const void* k, const void*
                                        int padded_q, int padded_k, int q_heads, int kv_heads,
                                        float sm_scale, int output_dtype_code,
                                        hipStream_t stream) {
-    // Q, K and V are read 16 bytes at a time and O is stored 8 elements at a time.
+    // Check the IEEE-754 bit pattern directly so -ffast-math cannot fold away
+    // the non-finite / NaN guards.
+    uint32_t scale_bits = 0;
+    std::memcpy(&scale_bits, &sm_scale, sizeof(scale_bits));
+    if (scale_bits == 0u || scale_bits >= 0x7f800000u) {
+        throw std::runtime_error("sage fp8pv attention: sm_scale must be positive and finite");
+    }
+    // Q, K, V and v_scale are read 16 bytes at a time, O is stored 16 bytes at a time,
+    // and k_scale is read 8 bytes (float2) at a time.
     if (reinterpret_cast<uintptr_t>(q) % 16 != 0 || reinterpret_cast<uintptr_t>(k) % 16 != 0 ||
         reinterpret_cast<uintptr_t>(v) % 16 != 0 || reinterpret_cast<uintptr_t>(o) % 16 != 0 ||
-        reinterpret_cast<uintptr_t>(k_scale) % 8 != 0) {
+        reinterpret_cast<uintptr_t>(v_scale) % 16 != 0) {
         throw std::runtime_error(
-            "sage fp8pv attention: q, k, v, o and k_scale base pointers must be 16-byte aligned");
+            "sage fp8pv attention: q, k, v, o and v_scale base pointers must be 16-byte aligned");
+    }
+    if (reinterpret_cast<uintptr_t>(k_scale) % 8 != 0) {
+        throw std::runtime_error(
+            "sage fp8pv attention: k_scale base pointer must be 8-byte aligned");
     }
     if (padded_k % kBlockN != 0 || padded_k < kv_len) {
         throw std::runtime_error("sage fp8pv attention: padded key length must be a multiple of 32");

@@ -33,7 +33,7 @@ class PrequantizedInt8Attention:
     buffer containing key values and tile metadata, or a HIP 5D dense tile
     buffer. Prepared masks replace the original mask. Instances never retain
     the floating-point Q, K, or V inputs. On HIP gfx12, where unmasked head
-    dimensions up to 128 run the FP8 PV kernel, ``v`` is float8_e4m3fn.
+    dimensions 65 to 128 (padded to 128) run the FP8 PV kernel, ``v`` is float8_e4m3fn.
     Create instances with :func:`prequantize_int8_attention` rather than
     constructing them directly.
     """
@@ -625,8 +625,8 @@ def int8_attention(
     softmax-invariant and uses one int32 of temporary storage per batch/KV-head.
     Softmax score, maximum, exponential, denominator, reciprocal, and V-scale
     arithmetic is FP32. This path does not allocate FP8 tensors or execute FP8
-    MMA instructions, except on HIP gfx12 (RDNA4) for unmasked head dimensions up
-    to 128 with a positive scale, where P and V run as FP8 e4m3 on the native FP8
+    MMA instructions, except on HIP gfx12 (RDNA4) for unmasked head dimensions 65
+    to 128 (padded to 128) with a positive scale, where P and V run as FP8 e4m3 on the native FP8
     WMMA into an FP32 accumulator.
     """
     if attn_mask is None:

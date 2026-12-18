@@ -17,6 +17,7 @@ import functools
 import importlib.util
 import json
 import logging
+import math
 import os
 import pathlib
 import sys
@@ -4326,6 +4327,10 @@ def sage_int8_quantize(
 ) -> dict:
     """Quantize q, k and v without allocating the attention output. With fp8_v,
     V is packed as e4m3 for the FP8 PV kernel and returned as float8_e4m3fn."""
+    if fp8_v and _gfx_arch(q.device) not in _ARCH_WMMA_GFX12:
+        raise ValueError(
+            f"fp8_v quantization requires a gfx12 HIP device, got {_gfx_arch(q.device)}"
+        )
     buffers, anchor_indices = _sage_buffers(q, k, cta_k)
     _C.sage_sdpa_quantize(
         _dl(q),
@@ -4367,8 +4372,16 @@ def sage_int8_attend(
         batch, q_heads, q_length, head_dim, dtype=output_dtype, device=q_int8.device
     )
     if v_int8.dtype == torch.float8_e4m3fn:
+        if _gfx_arch(q_int8.device) not in _ARCH_WMMA_GFX12:
+            raise ValueError(
+                f"FP8-packed V attention requires a gfx12 HIP device, got {_gfx_arch(q_int8.device)}"
+            )
         if attn_mask is not None:
             raise ValueError("FP8-packed V has no masked attention kernel")
+        if not (attention_scale > 0) or not math.isfinite(attention_scale):
+            raise ValueError(
+                f"FP8-packed V attention requires a positive finite attention_scale, got {attention_scale}"
+            )
         _C.sage_sdpa_prequantized_fp8pv(
             _dl(q_int8),
             _dl(k_int8),

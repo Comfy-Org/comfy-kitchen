@@ -519,7 +519,7 @@ def test_int8_attention_rescales_across_large_increases_in_logits():
     expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
 
     assert torch.isfinite(actual).all()
-    assert _nrmse(actual, expected) < 0.03
+    assert _nrmse(actual, expected) < _nrmse_limit()
 
 
 @requires_int8_attention
@@ -1421,3 +1421,154 @@ def test_fp8pv_predicate_by_architecture(arch, expected, monkeypatch):
     assert not hip._sage_use_fp8pv(q, None, -0.088)
     assert not hip._sage_use_fp8pv(q, None, 0.0)
     assert not hip._sage_use_fp8pv(torch.empty(1, 1, 4, 64), None, 0.088)
+
+
+@requires_int8_attention
+@pytest.mark.skipif(not _fp8pv_selected(), reason="requires a gfx12 HIP device")
+@pytest.mark.parametrize("delta_nats", [12.0, 13.0, 14.0])
+def test_fp8pv_constant_v_with_attention_sink(delta_nats):
+    """Denominator must sum the e4m3-rounded probabilities that PV multiplies.
+
+    With a constant V and one attention sink whose logit is 12-14 nats above
+    thousands of other keys, the non-sink probabilities sit near the e4m3
+    subnormal boundary (2^-9); summing unrounded FP32 probabilities while PV
+    sees rounded/flushed e4m3 probabilities skews the output away from the
+    constant value.
+    """
+    kv_len = 16384
+    q_len = 64
+    head_dim = 128
+    q = torch.zeros(1, 2, q_len, head_dim, device="cuda", dtype=torch.bfloat16)
+    q[..., 0] = 1.0
+    k = torch.zeros(1, 2, kv_len, head_dim, device="cuda", dtype=torch.bfloat16)
+    scale = 1.0 / (head_dim**0.5)
+    k[:, :, 0, 0] = delta_nats / scale
+    const_val = 1.5
+    v = torch.full((1, 2, kv_len, head_dim), const_val, device="cuda", dtype=torch.bfloat16)
+
+    actual = ck.int8_attention(q, k, v, scale=scale)
+    assert torch.isfinite(actual).all()
+    rel_err = (actual.float() - const_val).abs().max().item() / const_val
+    assert rel_err < 0.01, f"constant-V sink relative error too large: {rel_err:.4f}"
+
+
+@requires_int8_attention
+@pytest.mark.skipif(not _fp8pv_selected(), reason="requires a gfx12 HIP device")
+def test_fp8pv_large_logits_remain_finite():
+    """Very large logits (scaled row max >= 2^21 in log2) must not produce e4m3 NaN."""
+    torch.manual_seed(11)
+    q, k, v = _qkv(1, 2, 2, 64, 128, 128, torch.bfloat16)
+    actual = ck.int8_attention(q, k, v, scale=5.0e4)
+    assert torch.isfinite(actual).all()
+
+
+@requires_int8_attention
+@pytest.mark.skipif(not _fp8pv_selected(), reason="requires a gfx12 HIP device")
+@pytest.mark.parametrize("bad_scale", [-0.1, 0.0, float("nan"), float("inf")])
+def test_fp8pv_rejects_non_positive_or_non_finite_scale(bad_scale):
+    """Both Python sage_int8_attend and C++ launch_sage_fp8pv_attn reject bad scales."""
+    hip = sage_attention_module._hip_backend
+    q, k, v = _qkv(1, 2, 2, 64, 64, 128, torch.bfloat16)
+    bufs = hip.sage_int8_quantize(q, k, v, fp8_v=True)
+
+    with pytest.raises(ValueError, match="positive finite attention_scale"):
+        hip.sage_int8_attend(
+            bufs["q_int8"],
+            bufs["k_int8"],
+            bufs["v_int8"],
+            bufs["q_scale"],
+            bufs["k_scale"],
+            bufs["v_scale"],
+            attention_scale=bad_scale,
+            attn_mask=None,
+            output_dtype=torch.bfloat16,
+        )
+
+    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    with pytest.raises(RuntimeError, match="sm_scale must be positive and finite"):
+        hip._C.sage_sdpa_prequantized_fp8pv(
+            hip._dl(bufs["q_int8"]),
+            hip._dl(bufs["k_int8"]),
+            hip._dl(bufs["v_int8"].view(torch.int8)),
+            hip._dl(out),
+            hip._dl(bufs["q_scale"]),
+            hip._dl(bufs["k_scale"]),
+            hip._dl(bufs["v_scale"]),
+            float(bad_scale),
+            hip.DTYPE_TO_CODE[torch.bfloat16],
+            hip._stream(q),
+        )
+
+
+@pytest.mark.skipif(not _CUDA_READY or not torch.version.hip, reason="requires HIP int8 attention")
+def test_fp8pv_direct_helpers_reject_non_gfx12(monkeypatch):
+    hip = sage_attention_module._hip_backend
+    monkeypatch.setattr(hip, "_gfx_arch", lambda device=None: "gfx1100")
+    q, k, v = _qkv(1, 2, 2, 64, 64, 128, torch.bfloat16)
+
+    with pytest.raises(ValueError, match="requires a gfx12 HIP device"):
+        hip.sage_int8_quantize(q, k, v, fp8_v=True)
+
+    dummy_q = torch.zeros(1, 2, 64, 128, device="cuda", dtype=torch.int8)
+    dummy_k = torch.zeros(1, 2, 64, 128, device="cuda", dtype=torch.int8)
+    dummy_v = torch.zeros(2 * 128, 64, device="cuda", dtype=torch.float8_e4m3fn)
+    dummy_qs = torch.ones(1, 2, 64, device="cuda", dtype=torch.float32)
+    dummy_ks = torch.ones(1, 2, 4, device="cuda", dtype=torch.float32)
+    dummy_vs = torch.ones(1, 2, 128, device="cuda", dtype=torch.float32)
+    with pytest.raises(ValueError, match="requires a gfx12 HIP device"):
+        hip.sage_int8_attend(
+            dummy_q,
+            dummy_k,
+            dummy_v,
+            dummy_qs,
+            dummy_ks,
+            dummy_vs,
+            attention_scale=0.1,
+            attn_mask=None,
+            output_dtype=torch.bfloat16,
+        )
+
+
+@requires_int8_attention
+@pytest.mark.skipif(not _fp8pv_selected(), reason="requires a gfx12 HIP device")
+def test_fp8pv_rejects_misaligned_scale_pointers():
+    hip = sage_attention_module._hip_backend
+    q, k, v = _qkv(1, 2, 2, 64, 64, 128, torch.bfloat16)
+    bufs = hip.sage_int8_quantize(q, k, v, fp8_v=True)
+    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+
+    # Shift v_scale by 4 bytes (breaks 16-byte float4 alignment).
+    vs_buf = torch.ones(bufs["v_scale"].numel() + 1, device="cuda", dtype=torch.float32)
+    vs_bad = vs_buf[1:].view_as(bufs["v_scale"])
+    assert vs_bad.data_ptr() % 16 != 0
+    with pytest.raises(RuntimeError, match="v_scale base pointers must be 16-byte aligned"):
+        hip._C.sage_sdpa_prequantized_fp8pv(
+            hip._dl(bufs["q_int8"]),
+            hip._dl(bufs["k_int8"]),
+            hip._dl(bufs["v_int8"].view(torch.int8)),
+            hip._dl(out),
+            hip._dl(bufs["q_scale"]),
+            hip._dl(bufs["k_scale"]),
+            hip._dl(vs_bad),
+            0.1,
+            hip.DTYPE_TO_CODE[torch.bfloat16],
+            hip._stream(q),
+        )
+
+    # Shift k_scale by 4 bytes (breaks 8-byte float2 alignment).
+    ks_buf = torch.ones(bufs["k_scale"].numel() + 1, device="cuda", dtype=torch.float32)
+    ks_bad = ks_buf[1:].view_as(bufs["k_scale"])
+    assert ks_bad.data_ptr() % 8 != 0
+    with pytest.raises(RuntimeError, match="k_scale base pointer must be 8-byte aligned"):
+        hip._C.sage_sdpa_prequantized_fp8pv(
+            hip._dl(bufs["q_int8"]),
+            hip._dl(bufs["k_int8"]),
+            hip._dl(bufs["v_int8"].view(torch.int8)),
+            hip._dl(out),
+            hip._dl(bufs["q_scale"]),
+            hip._dl(ks_bad),
+            hip._dl(bufs["v_scale"]),
+            0.1,
+            hip.DTYPE_TO_CODE[torch.bfloat16],
+            hip._stream(q),
+        )

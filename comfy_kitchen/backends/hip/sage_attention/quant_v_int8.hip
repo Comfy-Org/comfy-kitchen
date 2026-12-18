@@ -35,6 +35,7 @@ __forceinline__ __device__ int8_t float_to_fp8_e4m3(float x) {
     return static_cast<int8_t>(__builtin_amdgcn_cvt_pk_fp8_f32(x, 0.0f, 0, false));
 #else
     (void)x;
+    __builtin_trap();
     return 0;
 #endif
 }
