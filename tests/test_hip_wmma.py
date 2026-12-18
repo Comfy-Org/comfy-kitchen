@@ -269,6 +269,41 @@ def test_int8_convrot_linear_is_row_independent(hip, input_act, k, out_dtype, wi
 
 
 @needs_wmma
+@pytest.mark.parametrize("input_act", [None, "gelu_tanh", "swiglu"])
+@pytest.mark.parametrize("k", [2560, 3072, 5376, 6144, 8192])
+def test_convrot_int8_quant_is_row_independent(hip, input_act, k):
+    # Below M=1024 the fused producer quantizes a bf16 row, from 1024 the transposed
+    # one does. Both must round every butterfly alike.
+    skip_unless_gfx12_wmma()
+    torch.manual_seed(414)
+    width = k * (2 if input_act == "swiglu" else 1)
+    x = (torch.randn(1153, width, device=DEV) *
+         torch.logspace(-3, 3, width, device=DEV)).bfloat16()
+    q, scale = hip._rotate_quant_int8(x, 256, input_act)
+    q_short, scale_short = hip._rotate_quant_int8(x[:1023].contiguous(), 256, input_act)
+    assert torch.equal(q[:1023], q_short)
+    assert torch.equal(scale[:1023], scale_short)
+
+
+@needs_wmma
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("k", [2560, 3072, 5376, 8192])
+def test_convrot_int8_rms_norm_quant_is_row_independent(hip, dtype, k):
+    # The fused RMSNorm producer reduces each row's sum across the block, so its
+    # block width must not change with M.
+    skip_unless_gfx12_wmma()
+    torch.manual_seed(415)
+    x = (torch.randn(1153, k, device=DEV) *
+         torch.logspace(-3, 3, k, device=DEV)).to(dtype)
+    weight = (torch.rand(k, device=DEV) + 0.5).to(dtype)
+    q, scale = hip._rotate_quant_int8(x, 256, "rms_norm", act_weight=weight, act_eps=1e-6)
+    q_short, scale_short = hip._rotate_quant_int8(
+        x[:1023].contiguous(), 256, "rms_norm", act_weight=weight, act_eps=1e-6)
+    assert torch.equal(q[:1023], q_short)
+    assert torch.equal(scale[:1023], scale_short)
+
+
+@needs_wmma
 def test_gfx12_modulated_qkv_is_exact(hip):
     skip_unless_gfx12_wmma()
 
@@ -623,6 +658,40 @@ def _gated_input(act, m, k, dtype):
     flat[::1021] = 2000.0
     flat[511::1021] = -2000.0
     return h
+
+
+def test_swiglu_convrot_direct_binding_handles_bf16_offset_input(hip):
+    """A contiguous BF16 view whose data pointer is not 8-byte aligned.
+
+    Since v0.2.40 the binding rejects such a pointer and the public wrapper
+    realigns it, so check both halves of that contract: the binding refuses the
+    offset view, and the wrapper quantizes it exactly like the aligned copy.
+    """
+    torch.manual_seed(0)
+    m, k, group = 17, 1024, 256
+
+    aligned = torch.randn(m, 2 * k, device=DEV, dtype=torch.bfloat16)
+    offset = _offset_copy(aligned)
+
+    assert aligned.is_contiguous()
+    assert offset.is_contiguous()
+    assert aligned.data_ptr() % 8 == 0
+    assert offset.data_ptr() % 8 != 0
+
+    q = torch.empty((m, k), dtype=torch.int8, device=DEV)
+    scales = torch.empty((m,), dtype=torch.float32, device=DEV)
+    with pytest.raises(RuntimeError, match="8-byte aligned"):
+        hip._C.quantize_int8_convrot(
+            hip._dl(offset), hip._dl(q), hip._dl(scales), None, None,
+            m, k, group, 2, hip._stream(offset), None, 0.0,  # 2 = kActSwiGLU
+        )
+
+    q_aligned, s_aligned = hip._rotate_quant_int8(aligned, group, "swiglu")
+    q_offset, s_offset = hip._rotate_quant_int8(offset, group, "swiglu")
+    torch.cuda.synchronize()
+
+    assert torch.equal(q_offset, q_aligned)
+    assert torch.equal(s_offset, s_aligned)
 
 
 # Shapes give the activated width K; the input row is 2 * K.
@@ -3574,6 +3643,32 @@ def test_convrot_spill_rotated_must_match_input_dtype(hip):
         )
 
 
+@pytest.mark.parametrize(("dtype", "align"), [(torch.bfloat16, 8), (torch.float16, 8), (torch.float32, 16)])
+def test_convrot_spill_rotated_must_be_aligned(hip, dtype, align):
+    """The spill quantization pass reads spill_rotated four elements per load."""
+    m, k = 2, 256
+    x = torch.randn(m, k, device=DEV, dtype=dtype)
+    q = torch.zeros(m, k, dtype=torch.int8, device=DEV)
+    scales = torch.zeros(m, dtype=torch.float32, device=DEV)
+    spill_rotated = torch.empty(m * k + 1, dtype=dtype, device=DEV)[1:]
+    spill_partials = torch.empty(m, k // 256, dtype=torch.float32, device=DEV)
+    assert spill_rotated.is_contiguous()
+    assert spill_rotated.data_ptr() % align != 0
+    with pytest.raises(RuntimeError, match=f"spill_rotated must be {align}-byte aligned"):
+        hip._C.quantize_int8_convrot(
+            hip._dl(x),
+            hip._dl(q),
+            hip._dl(scales),
+            hip._dl(spill_rotated),
+            hip._dl(spill_partials),
+            m,
+            k,
+            256,
+            0,
+            hip._stream(x),
+        )
+
+
 @pytest.mark.parametrize(
     "operand_name",
     ["x", "norm_weight", "modulation_scale", "q", "scales"],
@@ -3631,7 +3726,9 @@ def test_convrot_int8_needs_spill_probe(hip):
 def test_convrot_wide_global_is_exact_to_fused_lds(hip):
     """The global-spill implementation matches the fused-LDS one row for row."""
     torch.manual_seed(37)
-    m, k = 96, 24576
+    # The single-buffer fused producer (PR #183) still fits 24576 in LDS at 768
+    # threads, so use the first width whose narrowest multi-wave block overflows.
+    m, k = 96, 28672
     in_code = hip.DTYPE_TO_CODE[torch.bfloat16]
     with torch.cuda.device(DEV):
         # 96 rows of this width take the global path; 64 fit the one-wave
