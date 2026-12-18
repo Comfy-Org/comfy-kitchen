@@ -61,6 +61,9 @@ def quantize_per_tensor_fp8(
 def dequantize_per_tensor_fp8(
     x: torch.Tensor, scale: torch.Tensor, output_type: torch.dtype = torch.bfloat16
 ) -> torch.Tensor:
+    if x.device.type == "mps":
+        lut = torch.arange(256, dtype=torch.uint8).view(x.dtype).to(output_type).to(x.device)
+        return lut[x.view(torch.uint8).int()] * scale.to(dtype=output_type)
     dq_tensor = x.to(dtype=output_type) * scale.to(dtype=output_type)
     return dq_tensor
 
