@@ -1072,6 +1072,55 @@ def int8_linear_tiled_weight(x, weight, weight_scale, bias=None, out_dtype=torch
     return int8_linear(x, weight, weight_scale, bias, out_dtype, weight_tiled=True, **kwargs)
 
 
+def int8_linear_multi_fuses(
+    rows: int,
+    widths: list[int],
+    k: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    out_dtype: torch.dtype = torch.bfloat16,
+    convrot: bool = False,
+    convrot_groupsize: int = 256,
+    swiglu: bool = False,
+) -> bool:
+    """Whether :func:`int8_linear_multi` runs these operands as one multi-weight GEMM.
+
+    ``rows`` is the activation's row count (tokens), ``widths`` the weights' output
+    widths (for SwiGLU the gate's and the up's), ``k`` their input width. Everywhere
+    else it still answers, bitwise the same, by per-weight GEMMs from one quantization
+    and, for SwiGLU, an eager FP32 epilogue: inside an opaque op that epilogue costs
+    more than the quantization it saves, where a caller's compiled graph would have
+    fused it. So a caller that can run the weights itself asks this first.
+
+    The same tests as the launcher (``launch_int8_gemm_multi_kernel``) and the
+    Python checks in front of it: BF16 out, one to three weights (two equal ones for
+    SwiGLU) in whole 128-column tiles, K in whole 128-byte steps, at least 1024 rows
+    and enough 256x128 blocks to fill every WGP, on gfx1151 with the schedule not
+    disabled (``COMFY_HIP_GFX1151_VARIANT17_DISABLE``).
+    """
+    if not (_EXT_AVAILABLE and hasattr(_C, "int8_gemm_multi")):
+        return False
+    if out_dtype != torch.bfloat16 or not 1 <= len(widths) <= 3:
+        return False
+    if swiglu and (len(widths) != 2 or widths[0] != widths[1]):
+        return False
+    if rows < 1024 or k < 128 or k % 128 != 0 or any(n <= 0 or n % 128 for n in widths):
+        return False
+    if os.environ.get("COMFY_HIP_GFX1151_VARIANT17_DISABLE", "") == "1":
+        return False
+    if _gfx_arch(device) != "gfx1151" or _use_tiled_int8(rows, max(widths), k, device):
+        return False
+    if convrot and (convrot_groupsize not in (16, 64, 256) or k % convrot_groupsize != 0
+                    or not _convrot_supported(k, convrot_groupsize, device, dtype,
+                                              int8_global_spill=True)):
+        return False
+    try:
+        wgps = torch.cuda.get_device_properties(device).multi_processor_count or 16
+    except Exception:
+        wgps = 16
+    return ((rows + 255) // 256) * (sum(widths) // 128) >= wgps
+
+
 def int8_linear_multi(
     x: torch.Tensor,
     weights: list[torch.Tensor],

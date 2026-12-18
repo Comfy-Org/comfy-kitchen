@@ -446,6 +446,41 @@ def int8_linear_multi_operands(weights) -> tuple[list, list, bool, int] | None:
     return qdata, scales, convrot, group_size
 
 
+def int8_linear_multi_fuses(x: torch.Tensor, weights, *, swiglu: bool = False,
+                            out_dtype: torch.dtype | None = None) -> bool:
+    """Whether :func:`int8_linear_multi` would run ``x`` through ``weights`` as one GEMM.
+
+    True only where the multi-weight kernel serves (gfx1151 today; see the HIP
+    backend's ``int8_linear_multi_fuses``). Elsewhere :func:`int8_linear_multi` is
+    still exact but composes per-weight GEMMs and, for SwiGLU, an eager epilogue
+    inside its opaque op; a caller under ``torch.compile`` running the weights itself
+    keeps that epilogue fused into its graph, so it asks this first. Safe to call
+    while tracing: it reads shapes, dtypes and the device, never data.
+    """
+    operands = int8_linear_multi_operands(list(weights))
+    if (operands is None or not x.is_cuda or torch.version.hip is None
+            or not registry.is_available("hip")):
+        return False
+    qdata, _, convrot, group_size = operands
+    k = x.shape[-1]
+    if k != qdata[0].shape[1]:
+        return False
+    widths = [w.shape[0] for w in qdata]
+    if swiglu and len(widths) == 1:
+        if widths[0] % 2:
+            return False
+        widths = [widths[0] // 2] * 2
+    dtype = x.dtype
+    if torch.is_autocast_enabled(x.device.type) and dtype in (
+            torch.float32, torch.float16, torch.bfloat16):
+        dtype = torch.get_autocast_dtype(x.device.type)       # what int8_linear_multi casts to
+    from comfy_kitchen.backends.hip import int8_linear_multi_fuses as _hip_fuses
+
+    rows = x.numel() // k if k else 0
+    return _hip_fuses(rows, widths, k, x.device, dtype,
+                      dtype if out_dtype is None else out_dtype, convrot, group_size, swiglu)
+
+
 def int8_linear_multi(
     x: torch.Tensor,
     weights,

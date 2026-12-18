@@ -8,7 +8,12 @@ import torch
 import torch.nn.functional as F
 
 import comfy_kitchen as ck
-from comfy_kitchen.tensor import QuantizedTensor, int8_linear_multi, int8_linear_multi_operands
+from comfy_kitchen.tensor import (
+    QuantizedTensor,
+    int8_linear_multi,
+    int8_linear_multi_fuses,
+    int8_linear_multi_operands,
+)
 
 _HIP = (torch.cuda.is_available() and getattr(torch.version, "hip", None) is not None
         and ck.list_backends().get("hip", {}).get("available", False))
@@ -118,6 +123,49 @@ def test_gfx1151_serves_large_m_in_one_launch(monkeypatch, swiglu):
     monkeypatch.undo()
     ref = _swiglu_ref(x, *ws) if swiglu else torch.cat([F.linear(x, w) for w in ws], dim=-1)
     assert torch.equal(out, ref)
+
+
+@pytest.mark.skipif(not _gfx1151(), reason="the multi-weight kernel is gfx1151-only")
+@torch.inference_mode()
+@pytest.mark.parametrize(("m", "k", "ns", "swiglu"), [
+    (4096, 1024, (1024, 1024, 1024), False),
+    (1037, 1024, (512, 256, 384), False),
+    (1500, 2048, (640,), False),
+    (300, 1024, (512, 512), False),      # below the kernel's 1024 rows
+    (1000, 1024, (2048, 2048), False),   # the row floor alone: blocks enough, rows not
+    (2048, 1024, (1000,), False),        # a width off the 128-column tile
+    (1024, 1024, (128,), False),         # too few blocks to fill the WGPs
+    (4096, 1024, (1536, 1536), True),
+    (300, 1024, (512, 512), True),
+])
+def test_fuses_answers_what_the_launcher_does(monkeypatch, m, k, ns, swiglu):
+    from comfy_kitchen.backends import hip
+
+    x = _act(m, k)
+    ws = [_weight(n, k, 70 + i) for i, n in enumerate(ns)]
+    predicted = int8_linear_multi_fuses(x, ws, swiglu=swiglu)
+    proxy = _CountGemm(hip._C)
+    monkeypatch.setattr(hip, "_C", proxy)
+    int8_linear_multi(x, ws, swiglu=swiglu)
+    assert predicted == (proxy.multi_served == 1 and proxy.single == 0)
+
+
+@pytest.mark.skipif(not _gfx1151(), reason="the multi-weight kernel is gfx1151-only")
+@torch.inference_mode()
+def test_fuses_follows_the_schedule_switch_and_the_fused_gate_up_halves(monkeypatch):
+    x = _act(4096, 1024)
+    gate_up = _weight(2048, 1024, 80)
+    assert int8_linear_multi_fuses(x, (gate_up,), swiglu=True)
+    assert not int8_linear_multi_fuses(x, (_weight(1920, 1024, 81),), swiglu=True)  # 960 halves
+    monkeypatch.setenv("COMFY_HIP_GFX1151_VARIANT17_DISABLE", "1")
+    assert not int8_linear_multi_fuses(x, (gate_up,), swiglu=True)
+
+
+@torch.inference_mode()
+def test_fuses_is_false_off_the_hip_device():
+    ws = [_weight(1024, 1024, 90 + i, device="cpu") for i in range(2)]
+    assert not int8_linear_multi_fuses(_act(4096, 1024, device="cpu"), ws)
+    assert not int8_linear_multi_fuses(_act(4096, 1024, device="cpu"), ws, swiglu=True)
 
 
 @requires_gpu
