@@ -2112,6 +2112,8 @@ void sol_group_top_py(
         throw std::runtime_error("sol_group_top: src and dst must have one shape");
     if (levels < 1 || levels > 5 || size % (64 << levels))
         throw std::runtime_error("sol_group_top: 1 to 5 levels, down to nodes of whole 64-slot blocks");
+    if (scratch.dtype() != nb::dtype<int32_t>())   // the kernel keeps a 32-bit word per slot
+        throw std::runtime_error("sol_group_top: scratch must be int32");
     need_elems(scratch, bh * total, kFn, "scratch");
     need_contiguous(scratch, kFn, "scratch");
     sol_group_top(feat.data(), src ? src->data() : nullptr, dst.data(), scratch.data(), (int)bh,

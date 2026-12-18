@@ -1347,8 +1347,9 @@ def test_key_order_batched_fp16():
 
 
 def test_key_order_with_constant_queries():
-    """A head whose queries are all equal has no query covariance to compare keys in: still a valid order
-    (CUDA leaves its rows in sequence, HIP takes the plain key metric), on the direct and on the producer path."""
+    """A head whose queries are all equal has no query covariance to compare keys in (on CUDA its rows tie at
+    every split, HIP takes the plain key metric): still a valid order on the direct path and a finite output on
+    the producer path."""
     g = torch.Generator().manual_seed(17)
     t, h, rot = 64 * 40, 2, 64
     q, k, v = (torch.randn(1, t, h, HD, generator=g).bfloat16().cuda() for _ in range(3))

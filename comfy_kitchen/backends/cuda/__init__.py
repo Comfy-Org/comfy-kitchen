@@ -3388,7 +3388,7 @@ def sol_key_order(
         return x.round_().to(torch.int8)
 
     dir8, dsc, _ = _key_basis(sample(q, _SOL_GROUP_BASIS_ROWS[0]), sample(k, _SOL_GROUP_BASIS_ROWS[1]),
-                              torch.zeros(bh, d, device=dev))
+                              torch.zeros(bh, d, dtype=torch.float32, device=dev))
     w = (dir8 * dsc.unsqueeze(-1)).transpose(1, 2).to(k.dtype)
     feat = torch.zeros(bh, n + 1, r, dtype=torch.int8, device=dev)   # row n: what padded node slots read
     for b in range(batch):
@@ -3405,7 +3405,8 @@ def _key_basis(q8: torch.Tensor, k8: torch.Tensor, kmean: torch.Tensor) -> tuple
     int8 ``[BH, 16, D]``, their scales and the mean's features, fp32 ``[BH, 16]``."""
     bh, d, dev, r = q8.shape[0], q8.shape[2], q8.device, _SOL_GROUP_DIMS
     dir8 = torch.empty(bh, r, d, dtype=torch.int8, device=dev)
-    dsc, doff = torch.empty(bh, r, device=dev), torch.empty(bh, r, device=dev)
+    dsc = torch.empty(bh, r, dtype=torch.float32, device=dev)
+    doff = torch.empty(bh, r, dtype=torch.float32, device=dev)
     scratch = torch.empty(bh, 6, d + 1, d, dtype=torch.int32, device=dev)
     _C.sol_key_basis(_wrap_for_dlpack(q8), _wrap_for_dlpack(k8), _wrap_for_dlpack(kmean), _wrap_for_dlpack(scratch),
                      _wrap_for_dlpack(dir8), _wrap_for_dlpack(dsc), _wrap_for_dlpack(doff),
