@@ -39,6 +39,32 @@ def test_packed_int8_exact(m, n, dtype, bias, scale_stride):
     assert torch.equal(output[0, :16], expected.to(dtype))
 
 
+# M = 3969 keeps the same 16 block rows as 4096, but its last block has 129 valid rows,
+# so waves past them take the staging-only (dead) path.
+@pytest.mark.parametrize(('m', 'n', 'k'), [(4096, 4096, 3072), (4096, 8192, 4096), (3969, 8192, 4096)])
+@pytest.mark.parametrize('weight_tiled', [False, True])
+def test_big_tiled_int8_matches_plain_gemm(m, n, k, weight_tiled):
+    # Large enough for gemm_int8_big_tiled_kernel. Repeated because a staging race
+    # shows up as a few wrong outputs that change from run to run.
+    skip_unless_gfx12_wmma()
+    torch.manual_seed(7)
+    a = torch.randint(-127, 128, ((m + 127) // 128 * 128, k), dtype=torch.int8, device='cuda')
+    at = a.reshape(-1, 128, k // 128, 128).transpose(1, 2).contiguous()
+    a = a[:m].contiguous()
+    b = torch.randint(-127, 128, (n, k), dtype=torch.int8, device='cuda')
+    bt = b.reshape(n // 256, 256, k // 64, 64).transpose(1, 2).contiguous() if weight_tiled else b
+    sa = torch.rand(m, device='cuda') * .01
+    sb = torch.rand(n, device='cuda') * .01
+    dl, code, stream = hip._dl, hip.DTYPE_TO_CODE[torch.bfloat16], hip._stream(a)
+    reference = torch.empty((m, n), device='cuda', dtype=torch.bfloat16)
+    hip._C.int8_gemm(dl(a), dl(b), dl(reference), dl(sa), dl(sb), 1, None, m, n, k, code, stream)
+    for _ in range(5):
+        output = torch.full_like(reference, float('nan'))
+        hip._C.int8_gemm_a_tiled128(dl(at), dl(bt), dl(output), dl(sa), dl(sb), 1, None,
+                                    m, n, k, code, stream, int(weight_tiled))
+        assert torch.equal(output, reference)
+
+
 def test_packed_linear_decompositions_do_not_untile(monkeypatch):
     skip_unless_gfx12_wmma()
     torch.manual_seed(7)
