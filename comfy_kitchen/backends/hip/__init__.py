@@ -3279,7 +3279,8 @@ def sol_key_order(
     """A row order for ``sol_attn(order=...)`` whose 64-token blocks hold similar
     keys: int32 ``[B, H, T]``, rows below ``start`` (a multiple of 64) in place,
     the rest grouped per head. q, k: ``(B, T, H, D)`` post-rope, as given to
-    ``sol_attn``. Same planner as the CUDA backend's ``sol_key_order``.
+    ``sol_attn``. The same idea as the CUDA backend's ``sol_key_order`` out of torch
+    operations: the two orders differ.
     """
     if q.dim() != 4 or k.shape != q.shape:
         raise ValueError("sol_key_order: q and k must be (B, T, H, D) tensors of one shape")
