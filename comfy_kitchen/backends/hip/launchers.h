@@ -52,12 +52,40 @@ void launch_flash_decode_tree_merge(
     int64_t o_batch_stride, int64_t o_row_stride, int64_t m_batch_stride, int64_t m_row_stride,
     hipStream_t stream);
 
+// Exact BF16 attention for 128- and 256-wide heads on gfx11 WMMA; see
+// ops/bf16_attention.hip. q/k/v are [B, H(k), L, head_dim] with unit channel stride and
+// every other stride a multiple of 8 elements; out is token-major,
+// out[b, l, h * head_dim + c]. heads % kv_heads == 0. Returns 0 on launch, -1 off gfx11,
+// -2 for an unsupported grid, -3 for an unsupported head width.
+int launch_bf16_attention(const void* q, const void* k, const void* v, void* out, int head_dim,
+                          int batch, int heads, int kv_heads, int q_len, int kv_len,
+                          int64_t q_batch_stride, int64_t q_head_stride, int64_t q_row_stride,
+                          int64_t k_batch_stride, int64_t k_head_stride, int64_t k_row_stride,
+                          int64_t v_batch_stride, int64_t v_head_stride, int64_t v_row_stride,
+                          int64_t o_batch_stride, int64_t o_row_stride, float scale,
+                          hipStream_t stream);
+// Queries per workgroup for a head width (0 when unsupported): the host's offset checks.
+int bf16_attention_block_rows(int head_dim);
+// Copy [1, H, L, 128] token-major to contiguous; row_stride is in BF16 elements.
+void launch_pack_bf16_heads(const void* src, void* dst, int heads, int length,
+                            int64_t row_stride, hipStream_t stream);
+
 // ldc is c's row stride, so a caller writing an N-column slice of a wider output
 // passes that output's width; a whole GEMM passes N.
 void launch_int8_gemm_kernel(const void* a, const void* b, void* c, const void* scale_a,
                              const void* scale_b, int scale_b_stride, const void* bias,
                              int bias_code, int M, int N, int K, int ldc, int out_code,
                              hipStream_t stream);
+
+// Up to three row-major [n[s], K] int8 weights against one quantized activation,
+// one launch (gfx1151 dual-M kernel). swiglu = 0: c is [M, sum n] with weight s in
+// its own column range. swiglu = 1: two weights of equal n, c is [M, n] =
+// silu(a W_0^T) * (a W_1^T). scale_b[s] is weight s's per-channel float32 scale.
+// Returns false, launching nothing, where the kernel does not serve the shape.
+bool launch_int8_gemm_multi_kernel(const void* a, const void* const* b,
+                                   const void* const* scale_b, const int* n, int segments,
+                                   int swiglu, void* c, const void* scale_a, int M, int K,
+                                   int out_code, hipStream_t stream);
 
 // A is physically [M_tile, K_tile, 128, 128]; B is row-major, or when
 // b_tiled is set, [N/256, K/64, 256, 64] (bf16 output, per-channel scale, no bias).

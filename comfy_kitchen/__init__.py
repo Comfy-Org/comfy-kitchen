@@ -40,6 +40,9 @@ from .sage_attention import (
     prequantize_int8_attention,
 )
 from .sage_attention import is_available as int8_attention_is_available
+from .bf16_attention import HEAD_DIMS as BF16_ATTENTION_HEAD_DIMS
+from .bf16_attention import bf16_attention
+from .bf16_attention import is_available as bf16_attention_is_available
 from .tensor.convrot_w4a4 import (
     convrot_w4a4_linear,
     dequantize_convrot_w4a4_weight,
@@ -79,6 +82,9 @@ __all__ = [
     "int8_attention",
     "int8_attention_from_prequantized",
     "int8_attention_is_available",
+    "BF16_ATTENTION_HEAD_DIMS",
+    "bf16_attention",
+    "bf16_attention_is_available",
     "prequantize_int8_attention",
     "flash_attention_decode",
     "flash_attention_decode_gqa",

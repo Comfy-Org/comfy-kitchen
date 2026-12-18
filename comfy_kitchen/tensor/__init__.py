@@ -17,7 +17,7 @@ from .convrot_w4a4 import (
     quantize_convrot_w4a4_weight,
 )
 from .fp8 import TensorCoreFP8Layout
-from .int8 import TensorWiseINT8Layout
+from .int8 import TensorWiseINT8Layout, int8_linear_multi, int8_linear_multi_operands
 from .mxfp8 import TensorCoreMXFP8Layout
 from .nvfp4 import TensorCoreNVFP4Layout
 from .svdquant_w4a4 import (
@@ -52,6 +52,8 @@ __all__ = [
     "dequantize_w4a8_int8_weight",
     "get_cuda_capability",
     "get_layout_class",
+    "int8_linear_multi",
+    "int8_linear_multi_operands",
     "register_layout_class",
     "register_layout_op",
     "quantize_convrot_w4a4_weight",

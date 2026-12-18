@@ -98,6 +98,16 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
     if (K == 6144) {
         return 768;
     }
+    // Measured on gfx1151 at M=4126 (one 1024x1024 DiT step): 576 threads keep nine
+    // 256-wide groups in flight, two full passes over K=4608 where 1024 threads leave the
+    // second pass 2/16 busy (505 -> 354 us); at K=4096 512 threads beat one full pass of
+    // 1024 by holding more rows per CU (350 -> 300 us). Outputs are bitwise unchanged.
+    if (K == 4608) {
+        return 576;
+    }
+    if (K == 4096) {
+        return 512;
+    }
     // Empirical block-size tuning for K=10240 (640 over default).
     if (K == 10240) {
         return 640;
@@ -215,6 +225,8 @@ inline void dispatch_convrot_fused_block_threads(int block_threads, Fn fn) {
         fn.template operator()<64>();
     } else if (block_threads == 512) {
         fn.template operator()<512>();
+    } else if (block_threads == 576) {
+        fn.template operator()<576>();
     } else if (block_threads == 640) {
         fn.template operator()<640>();
     } else if (block_threads == 768) {
@@ -675,6 +687,28 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
     }
 
     const int iters = (n_groups + kGroupsInFlight - 1) / kGroupsInFlight;
+    // A bf16 row of up to kPrefetch passes is loaded whole before the first FHT: one
+    // pass's loads alone are too few bytes in flight to cover DRAM latency with the
+    // few rows a WGP holds, and each later pass would otherwise wait out its own.
+    // Same bits, same arithmetic; only the load is hoisted. Indexed by selects, since
+    // a dynamically indexed register array would live in scratch.
+    constexpr int kPrefetch = 4;
+    const bool prefetched = ACT == kActNone && in_dtype == 2 && iters <= kPrefetch;
+    uint64_t pre0 = 0, pre1 = 0, pre2 = 0, pre3 = 0;
+    if constexpr (ACT == kActNone) {
+        if (prefetched) {
+            const __bf16* xr = static_cast<const __bf16*>(x) + in_row_offset + lane * 4;
+            auto fetch = [&](int it) -> uint64_t {
+                const int group = it * kGroupsInFlight + sub;
+                return it < iters && group < n_groups
+                    ? *reinterpret_cast<const uint64_t*>(xr + group * kConvRotGroup256) : 0;
+            };
+            pre0 = fetch(0);
+            pre1 = fetch(1);
+            pre2 = fetch(2);
+            pre3 = fetch(3);
+        }
+    }
     for (int it = 0; it < iters; ++it) {
         const int group = it * kGroupsInFlight + sub;
         const bool active = group < n_groups;
@@ -686,7 +720,14 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
         float xv1 = 0.0f;
         float xv2 = 0.0f;
         float xv3 = 0.0f;
-        if (active) {
+        if (active && prefetched) {
+            const uint64_t pack = it == 0 ? pre0 : it == 1 ? pre1 : it == 2 ? pre2 : pre3;
+            const __bf16* elems = reinterpret_cast<const __bf16*>(&pack);
+            xv0 = static_cast<float>(elems[0]);
+            xv1 = static_cast<float>(elems[1]);
+            xv2 = static_cast<float>(elems[2]);
+            xv3 = static_cast<float>(elems[3]);
+        } else if (active) {
             if constexpr (ACT == kActRmsNorm) {
                 const RowT* xr = static_cast<const RowT*>(x) + in_row_offset;
                 const RowT* wr = static_cast<const RowT*>(act_weight);
@@ -745,11 +786,19 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
         scaleout[row] = scale;
     }
 
-    for (int col = tid; col < K; col += BLOCK_THREADS) {
-        const float v = load_row_value(row_buf[col]);
-        int q = static_cast<int>(rintf(v * inv));
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        qout[int8_quant_index<TILED_QOUT>(row, col, K)] = static_cast<int8_t>(q);
+    // Four adjacent columns per thread, stored as one 32-bit word: a byte per lane
+    // fills only 32 bytes of a wave's store. K is a multiple of 256 and the tiled
+    // layout keeps 128-column runs contiguous, so every word is whole and aligned.
+    for (int c4 = tid * 4; c4 < K; c4 += BLOCK_THREADS * 4) {
+        uint32_t packed = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float v = load_row_value(row_buf[c4 + j]);
+            int q = static_cast<int>(rintf(v * inv));
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            packed |= (static_cast<uint32_t>(q) & 0xffu) << (8 * j);
+        }
+        *reinterpret_cast<uint32_t*>(qout + int8_quant_index<TILED_QOUT>(row, c4, K)) = packed;
     }
 }
 

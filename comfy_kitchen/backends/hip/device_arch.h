@@ -28,6 +28,12 @@ inline bool cached_device_query() {
     return selected == 2;
 }
 
+inline bool select_gfx1151(int device) {
+    hipDeviceProp_t p{};
+    return hipGetDeviceProperties(&p, device) == hipSuccess &&
+           std::strncmp(p.gcnArchName, "gfx1151", 7) == 0;
+}
+
 inline bool select_nonduplicated_wmma(int device) {
     hipDeviceProp_t properties{};
     return hipGetDeviceProperties(&properties, device) == hipSuccess &&

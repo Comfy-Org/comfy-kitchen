@@ -565,6 +565,58 @@ void int8_gemm(nb::ndarray<> a, nb::ndarray<> b, nb::ndarray<> c, nb::ndarray<> 
     check_hip_launch();
 }
 
+// One quantized activation against up to three int8 weights in one launch; see
+// launch_int8_gemm_multi_kernel. Returns False, launching nothing, where the
+// kernel does not serve the call: the caller then runs int8_gemm per weight.
+bool int8_gemm_multi(nb::ndarray<> a, nb::ndarray<> b0, OptArray b1, OptArray b2,
+                     nb::ndarray<> c, nb::ndarray<> scale_a, nb::ndarray<> scale_b0,
+                     OptArray scale_b1, OptArray scale_b2, int swiglu, int M, int K,
+                     int out_code, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "int8_gemm_multi";
+    require_nonneg(M, kFn, "M");
+    require_positive(K, kFn, "K");
+    if (b1.has_value() != scale_b1.has_value() || b2.has_value() != scale_b2.has_value() ||
+        (b2.has_value() && !b1.has_value())) {
+        throw std::runtime_error(std::string(kFn) + ": each weight needs its own scale");
+    }
+    require_dtype(a, 4, 4, kFn, "a");
+    require_dtype(c, 0, 2, kFn, "c");
+    require_out_matches(c, out_code, kFn);
+    require_len(a, static_cast<int64_t>(M) * K, kFn, "a");
+    require_scale_len(scale_a, static_cast<size_t>(M), kFn, "scale_a");
+    const nb::ndarray<>* bs[3] = {&b0, b1 ? &*b1 : nullptr, b2 ? &*b2 : nullptr};
+    const nb::ndarray<>* ss[3] = {&scale_b0, scale_b1 ? &*scale_b1 : nullptr,
+                                  scale_b2 ? &*scale_b2 : nullptr};
+    const void* b_ptr[3] = {};
+    const void* s_ptr[3] = {};
+    int n[3] = {};
+    int segments = 0;
+    int64_t total = 0;
+    for (int s = 0; s < 3 && bs[s]; ++s) {
+        require_dtype(*bs[s], 4, 4, kFn, "b");
+        require_packed_contiguous(*bs[s], kFn, "b");
+        if (bs[s]->size() % static_cast<size_t>(K) != 0) {
+            throw std::runtime_error(std::string(kFn) + ": weight size is not a multiple of K");
+        }
+        n[s] = static_cast<int>(bs[s]->size() / K);
+        require_scale_len(*ss[s], static_cast<size_t>(n[s]), kFn, "scale_b");
+        b_ptr[s] = bs[s]->data();
+        s_ptr[s] = ss[s]->data();
+        total += n[s];
+        ++segments;
+    }
+    if (swiglu && (segments != 2 || n[0] != n[1])) {
+        throw std::runtime_error(std::string(kFn) + ": swiglu takes two weights of equal width");
+    }
+    require_len(c, static_cast<int64_t>(M) * (swiglu ? n[0] : total), kFn, "c");
+    require_packed_contiguous(c, kFn, "c");
+    const bool served = launch_int8_gemm_multi_kernel(
+        a.data(), b_ptr, s_ptr, n, segments, swiglu, c.data(), scale_a.data(), M, K, out_code,
+        reinterpret_cast<hipStream_t>(stream_ptr));
+    if (served) check_hip_launch();
+    return served;
+}
+
 void rms_gated_residual_bf16(
     nb::ndarray<> activation, nb::ndarray<> norm_weight,
     nb::ndarray<> residual, nb::ndarray<> gate, nb::ndarray<> output,
@@ -2429,6 +2481,118 @@ void flash_attention_decode(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v,
     check_hip_launch();
 }
 
+void pack_bf16_heads(nb::ndarray<> src, nb::ndarray<> dst, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "pack_bf16_heads";
+    for (const auto* t : {&src, &dst}) {
+        require_dtype(*t, 2, 2, kFn, "operand");
+        if (t->device_type() != nb::device::rocm::value || t->device_id() != src.device_id() ||
+            t->ndim() != 4 || t->shape(0) != 1 || t->shape(3) != 128 ||
+            t->shape(1) == 0 || t->shape(1) > 65535 || t->shape(2) == 0 ||
+            t->shape(2) > INT32_MAX || reinterpret_cast<uintptr_t>(t->data()) % 16 != 0) {
+            throw std::runtime_error("pack_bf16_heads: expected aligned [1,H,L,128] on one ROCm device");
+        }
+    }
+    require_packed_contiguous(dst, kFn, "dst");
+    if (src.shape(1) != dst.shape(1) || src.shape(2) != dst.shape(2) ||
+        src.stride(3) != 1 || (src.shape(1) > 1 && src.stride(1) != 128) ||
+        src.stride(2) < 0 || src.stride(2) % 8 != 0 || src.data() == dst.data()) {
+        throw std::runtime_error("pack_bf16_heads: incompatible shapes, strides or buffers");
+    }
+    launch_pack_bf16_heads(src.data(), dst.data(), static_cast<int>(src.shape(1)),
+                           static_cast<int>(src.shape(2)), src.stride(2),
+                           reinterpret_cast<hipStream_t>(stream_ptr));
+    check_hip_launch();
+}
+
+// Exact BF16 attention for 128- and 256-wide heads (gfx11 WMMA): q [B, H, Lq, D] over k/v
+// [B, Hk, Lk, D] into output [B, Lq, H, D] (token-major; any batch and row stride, heads
+// packed). Strides are read, not assumed, so a strided view of a fused projection is
+// consumed in place. See ops/bf16_attention.hip.
+void bf16_attention(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> output,
+                    float scale, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "bf16_attention";
+    if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || output.ndim() != 4) {
+        throw std::runtime_error(std::string(kFn) + ": q, k, v and output must be 4-D");
+    }
+    const nb::ndarray<>* operands[] = {&q, &k, &v, &output};
+    for (const nb::ndarray<>* t : operands) {
+        // DTYPE_TO_CODE 2 is bfloat16, the only type the kernel's WMMA takes.
+        require_dtype(*t, 2, 2, kFn, "every operand");
+        if (t->device_type() != nb::device::rocm::value || t->device_id() != q.device_id()) {
+            throw std::runtime_error(std::string(kFn) +
+                                     ": every operand must be ROCm device memory on q's device");
+        }
+    }
+    const int64_t batch = q.shape(0), heads = q.shape(1), q_len = q.shape(2);
+    const int64_t kv_heads = k.shape(1), kv_len = k.shape(2), width = q.shape(3);
+    const int block_rows = bf16_attention_block_rows(static_cast<int>(width));
+    if (block_rows == 0 || k.shape(3) != width || v.shape(3) != width) {
+        throw std::runtime_error(std::string(kFn) + ": head_dim must be 128 or 256");
+    }
+    if (k.shape(0) != batch || v.shape(0) != batch || v.shape(1) != kv_heads ||
+        v.shape(2) != kv_len || kv_heads <= 0 || heads % kv_heads != 0) {
+        throw std::runtime_error(std::string(kFn) + ": incompatible q/k/v shapes");
+    }
+    if (output.shape(0) != batch || output.shape(1) != q_len || output.shape(2) != heads ||
+        output.shape(3) != width || output.stride(3) != 1 || output.stride(2) != width) {
+        throw std::runtime_error(std::string(kFn) + ": output must be [B, Lq, H, head_dim] "
+                                 "with packed heads");
+    }
+    if (batch == 0 || heads == 0 || q_len == 0) return;
+    if (kv_len == 0) {
+        throw std::runtime_error(std::string(kFn) + ": k and v must hold at least one key");
+    }
+    if (heads > 65535 || batch > INT32_MAX || q_len > INT32_MAX || kv_len > INT32_MAX) {
+        throw std::runtime_error(std::string(kFn) + ": problem too large for one launch");
+    }
+    // A size-1 axis is never stepped, so its stride is whatever the view says: pass 0.
+    const auto stride = [](const nb::ndarray<>& t, int axis) -> int64_t {
+        return t.shape(axis) == 1 ? 0 : t.stride(axis);
+    };
+    // Rows move 16 bytes at a time, through a 32-bit buffer descriptor per head.
+    for (const nb::ndarray<>* t : {&q, &k, &v}) {
+        if (t->stride(3) != 1) {
+            throw std::runtime_error(std::string(kFn) + ": q, k and v need a unit channel stride");
+        }
+        for (int axis = 0; axis < 3; ++axis) {
+            const int64_t st = stride(*t, axis);
+            if (st % 8 != 0 || st < 0) {
+                throw std::runtime_error(std::string(kFn) +
+                                         ": strides must be non-negative multiples of 8");
+            }
+        }
+    }
+    if (stride(output, 0) % 8 != 0 || stride(output, 1) % 8 != 0) {
+        throw std::runtime_error(std::string(kFn) + ": output strides must be multiples of 8");
+    }
+    for (const nb::ndarray<>* t : operands) {
+        if (reinterpret_cast<uintptr_t>(t->data()) % 16 != 0) {
+            throw std::runtime_error(std::string(kFn) + ": operands must be 16-byte aligned");
+        }
+    }
+    // The furthest key row offset formed is under 64 rows past the last key, and a block's
+    // query rows end block_rows in: both must stay below 2^32 bytes.
+    const int64_t limit = int64_t(1) << 32;
+    if ((kv_len + 64) * stride(k, 2) * 2 >= limit || (kv_len + 64) * stride(v, 2) * 2 >= limit ||
+        int64_t(block_rows) * stride(q, 2) * 2 >= limit) {
+        throw std::runtime_error(std::string(kFn) + ": rows too far apart for a 32-bit offset");
+    }
+    const int rc = launch_bf16_attention(
+        q.data(), k.data(), v.data(), output.data(), static_cast<int>(width),
+        static_cast<int>(batch), static_cast<int>(heads), static_cast<int>(kv_heads),
+        static_cast<int>(q_len), static_cast<int>(kv_len), stride(q, 0), stride(q, 1),
+        stride(q, 2), stride(k, 0), stride(k, 1), stride(k, 2), stride(v, 0), stride(v, 1),
+        stride(v, 2), stride(output, 0), stride(output, 1), scale,
+        reinterpret_cast<hipStream_t>(stream_ptr));
+    if (rc == -1) {
+        throw std::runtime_error(std::string(kFn) + ": needs a gfx11 (RDNA3/3.5) device");
+    }
+    if (rc != 0) {
+        throw std::runtime_error(std::string(kFn) + ": unsupported launch configuration");
+    }
+    check_hip_launch();
+}
+
 // The head-first GQA entry: q [B, H, S, 256] over k/v [B, Hk, capacity, 256] into
 // output [B, S, H*256] (contiguous), bottom-right causal over kv_lengths[b] slots
 // when `causal`. The kernel runs the G*S rows of one kv head together, so K/V
@@ -3718,6 +3882,7 @@ NB_MODULE(_C, m) {
     m.def("stochastic_round_fp8", &stochastic_round_fp8);
     m.def("scaled_mm_fp8", &scaled_mm_fp8);
     m.def("int8_gemm", &int8_gemm);
+    m.def("int8_gemm_multi", &int8_gemm_multi);
     m.def("rms_gated_residual_bf16", &rms_gated_residual_bf16);
     m.def("int8_gemm_a_tiled128", &int8_gemm_a_tiled128,
           nb::arg("a"), nb::arg("b"), nb::arg("c"), nb::arg("scale_a"),
@@ -3797,6 +3962,9 @@ NB_MODULE(_C, m) {
     m.def("flash_attention_decode_tree_merge", &flash_attention_decode_tree_merge, nb::arg("out"),
           nb::arg("lse"), nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("mask"),
           nb::arg("merged"), nb::arg("stream_ptr"));
+    m.def("pack_bf16_heads", &pack_bf16_heads, nb::arg("src"), nb::arg("dst"), nb::arg("stream_ptr"));
+    m.def("bf16_attention", &bf16_attention, nb::arg("q"), nb::arg("k"), nb::arg("v"),
+          nb::arg("output"), nb::arg("scale"), nb::arg("stream_ptr"));
     m.def("sage_prepare_key_mask", &sage_prepare_key_mask,
           nb::arg("mask"), nb::arg("packed"), nb::arg("stream_ptr"));
     m.def("sage_prepare_dense_mask", &sage_prepare_dense_mask,

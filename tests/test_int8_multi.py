@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: Apache-2.0
+"""int8_linear_multi: up to three INT8 weights over one activation, quantized once (one GEMM
+launch with a concat or SwiGLU epilogue on gfx1151), against the single-weight INT8 linear
+each output column must reproduce bit for bit."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+import comfy_kitchen as ck
+from comfy_kitchen.tensor import QuantizedTensor, int8_linear_multi, int8_linear_multi_operands
+
+_HIP = (torch.cuda.is_available() and getattr(torch.version, "hip", None) is not None
+        and ck.list_backends().get("hip", {}).get("available", False))
+requires_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+
+
+def _gfx1151() -> bool:
+    if not _HIP:
+        return False
+    from comfy_kitchen.backends import hip
+
+    return hip._gfx_arch() == "gfx1151"
+
+
+def _weight(n, k, seed, convrot=True, device="cuda"):
+    g = torch.Generator(device=device).manual_seed(seed)
+    w = (torch.randn(n, k, generator=g, device=device) * 0.02).to(torch.bfloat16)
+    kw = dict(convrot=True, convrot_groupsize=256) if convrot else {}
+    return QuantizedTensor.from_float(w, "TensorWiseINT8Layout", per_channel=True, **kw)
+
+
+def _act(m, k, seed=0, device="cuda", dtype=torch.bfloat16):
+    g = torch.Generator(device=device).manual_seed(seed)
+    return torch.randn(1, m, k, generator=g, device=device).to(dtype)
+
+
+def _swiglu_ref(x, gate, up):
+    g, u = F.linear(x, gate), F.linear(x, up)
+    return (F.silu(g.float()) * u.float()).to(g.dtype)
+
+
+class _CountGemm:
+    """Proxy over the HIP extension: per-weight int8_gemm launches and served multi launches."""
+
+    def __init__(self, real):
+        self._real, self.single, self.multi_served = real, 0, 0
+
+    def __getattr__(self, name):
+        if name == "int8_gemm":
+            def gemm(*args):
+                self.single += 1
+                return self._real.int8_gemm(*args)
+            return gemm
+        if name == "int8_gemm_multi":
+            def multi(*args):
+                served = self._real.int8_gemm_multi(*args)
+                self.multi_served += int(bool(served))
+                return served
+            return multi
+        return getattr(self._real, name)
+
+
+@requires_gpu
+@torch.inference_mode()
+@pytest.mark.parametrize("convrot", [True, False])
+@pytest.mark.parametrize(("m", "k", "ns"), [
+    (4096, 1024, (1024, 1024, 1024)),   # QKV, one launch on gfx1151
+    (1280, 3072, (1024, 512, 512)),     # full raw tiles vs multi-weight schedule
+    (1281, 3072, (1024, 512, 512)),     # partial second tile in final pair
+    (1037, 1024, (512, 256, 384)),      # odd M, unequal widths
+    (300, 1024, (512, 512)),            # small M: per-weight GEMMs from one quantization
+    (1500, 2048, (640,)),               # a single weight
+])
+def test_concat_is_bitwise_the_separate_linears(convrot, m, k, ns):
+    x = _act(m, k)
+    ws = [_weight(n, k, 10 + i, convrot) for i, n in enumerate(ns)]
+    out = int8_linear_multi(x, ws)
+    ref = torch.cat([F.linear(x, w) for w in ws], dim=-1)
+    assert out.shape == ref.shape and out.dtype == ref.dtype
+    assert torch.equal(out, ref)
+
+
+@requires_gpu
+@torch.inference_mode()
+@pytest.mark.parametrize(("m", "k", "n"), [(4096, 1024, 1536), (1500, 3072, 1024), (300, 1024, 512)])
+def test_swiglu_is_bitwise_silu_of_the_stored_products(m, k, n):
+    x = _act(m, k)
+    gate, up = _weight(n, k, 1), _weight(n, k, 2)
+    out = int8_linear_multi(x, (gate, up), swiglu=True)
+    assert torch.equal(out, _swiglu_ref(x, gate, up))
+
+
+@requires_gpu
+@torch.inference_mode()
+def test_swiglu_single_fused_weight_splits_its_row_halves():
+    k, n = 1024, 768
+    gate_up = _weight(2 * n, k, 3)
+    x = _act(2048, k)
+    out = int8_linear_multi(x, (gate_up,), swiglu=True)
+    full = F.linear(x, gate_up)
+    ref = (F.silu(full[..., :n].float()) * full[..., n:].float()).to(full.dtype)
+    assert torch.equal(out, ref)
+
+
+@pytest.mark.skipif(not _gfx1151(), reason="the multi-weight kernel is gfx1151-only")
+@torch.inference_mode()
+@pytest.mark.parametrize("swiglu", [False, True])
+def test_gfx1151_serves_large_m_in_one_launch(monkeypatch, swiglu):
+    from comfy_kitchen.backends import hip
+
+    proxy = _CountGemm(hip._C)
+    monkeypatch.setattr(hip, "_C", proxy)
+    x = _act(4096, 1024)
+    ws = [_weight(1024, 1024, 20 + i) for i in range(2 if swiglu else 3)]
+    out = int8_linear_multi(x, ws, swiglu=swiglu)
+    assert proxy.multi_served == 1 and proxy.single == 0  # one launch, no per-weight GEMMs
+    monkeypatch.undo()
+    ref = _swiglu_ref(x, *ws) if swiglu else torch.cat([F.linear(x, w) for w in ws], dim=-1)
+    assert torch.equal(out, ref)
+
+
+@requires_gpu
+@torch.inference_mode()
+def test_autocast_quantizes_what_f_linear_would_see():
+    k = 1024
+    ws = [_weight(512, k, 30), _weight(512, k, 31)]
+    x32 = _act(1024, k, dtype=torch.float32)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        out = int8_linear_multi(x32, ws)
+        ref = torch.cat([F.linear(x32, w) for w in ws], dim=-1)
+    assert out.dtype == torch.bfloat16
+    assert torch.equal(out, ref)
+
+
+@requires_gpu
+@torch.inference_mode()
+def test_compiles_fullgraph_and_matches_eager():
+    k = 1024
+    ws = [_weight(1024, k, 40 + i) for i in range(3)]
+    x = _act(2048, k)
+
+    def f(t):
+        return int8_linear_multi(t * 1.0, ws) + 0.0
+
+    out = torch.compile(f, fullgraph=True)(x)
+    assert torch.equal(out, f(x))
+
+
+@requires_gpu
+def test_operands_reject_mixed_settings():
+    k = 1024
+    a, b = _weight(256, k, 50, convrot=True), _weight(256, k, 51, convrot=False)
+    assert int8_linear_multi_operands([a, b]) is None
+    assert int8_linear_multi_operands([a, _weight(256, 2048, 52)]) is None
+    assert int8_linear_multi_operands([a, torch.zeros(256, k, device="cuda")]) is None
+    assert int8_linear_multi_operands([]) is None
+    with pytest.raises(ValueError):
+        int8_linear_multi(_act(64, k), [a, b])
+    with pytest.raises(ValueError):
+        int8_linear_multi(_act(64, k), [a, a, a, a])
+    with pytest.raises(ValueError):
+        int8_linear_multi(_act(64, k), [a, _weight(512, k, 53)], swiglu=True)
+    with pytest.raises(ValueError):
+        int8_linear_multi(_act(64, 2048), [a])
+
+
+@torch.inference_mode()
+def test_cpu_composes_the_single_weight_linear():
+    k = 256
+    ws = [_weight(128, k, 60 + i, device="cpu") for i in range(2)]
+    x = _act(32, k, device="cpu")
+    out = int8_linear_multi(x, ws)
+    assert torch.equal(out, torch.cat([F.linear(x, w) for w in ws], dim=-1))
+    sw = int8_linear_multi(x, ws, swiglu=True)
+    assert torch.equal(sw, _swiglu_ref(x, *ws))

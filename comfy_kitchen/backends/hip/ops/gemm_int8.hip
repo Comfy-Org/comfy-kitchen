@@ -16,12 +16,6 @@
 namespace comfy::hip_backend {
 
 // The dual-M schedule is measured on Strix Halo, not a universal gfx11 policy.
-inline bool select_gfx1151(int device) {
-    hipDeviceProp_t p{};
-    return hipGetDeviceProperties(&p, device) == hipSuccess &&
-           std::strncmp(p.gcnArchName, "gfx1151", 7) == 0;
-}
-
 inline bool use_gfx1151_int8_variant17() {
     const char* disabled = std::getenv("COMFY_HIP_GFX1151_VARIANT17_DISABLE");
     return !(disabled && disabled[0] == '1') &&
@@ -31,6 +25,14 @@ inline bool use_gfx1151_int8_variant17() {
 inline bool use_gfx1151_int8_xor_swizzle() {
     const char* enabled = std::getenv("COMFY_HIP_GFX1151_INT8_LDS_XOR_SWIZZLE");
     return !enabled || enabled[0] != '0';
+}
+
+// Stagger the K walk of the dual-M blocks (see gemm_int8_dual_m_tiled_kernel).
+// Only row strides that are a multiple of 4 KiB alias this way; at K = 4608 the
+// stagger measured slightly slower, so other widths keep the in-order walk.
+inline bool use_gfx1151_int8_k_rotation(int K) {
+    const char* enabled = std::getenv("COMFY_HIP_GFX1151_INT8_K_ROTATE");
+    return (!enabled || enabled[0] != '0') && K % 4096 == 0;
 }
 
 static void launch_int8_raw_gfx1151(const uint8_t*, const uint8_t*, __bf16*,
@@ -167,27 +169,67 @@ extern "C" void launch_int8_gemm_kernel(
 
 namespace comfy::hip_backend {
 
+// Round-to-nearest-even bf16 bits of a finite float.
+__forceinline__ __device__ uint32_t bf16_rne_bits(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+}
+
+// Several row-major weights [N_s, K] that read one quantized activation, in one
+// launch (int8_gemm_multi). The block's 128 B rows come from the weights instead
+// of one matrix, and the epilogue reads each weight's per-channel scale.
+//   EpiConcat: C = [x W_0^T | x W_1^T | ...]; weight s owns B rows and output
+//              columns [n_begin[s], n_begin[s + 1]), every boundary a multiple of 128.
+//   EpiSwiglu: C = silu(x W_0^T) * (x W_1^T), N_out = n_begin[1] columns. A
+//              128-row B tile holds 64 gate rows, then the same 64 up rows; wave
+//              column wn takes its gate fragments (j = 0, 1) from rows wn * 32 + 16j
+//              and its up fragments (j = 2, 3) 64 rows further, so one wave owns
+//              both factors of its outputs. Both products are rounded to bf16
+//              first, as the unfused GEMMs store them, and the activation is
+//              g / (1 + exp(-g)) * u in FP32 with a single rounding, the order of
+//              inductor's fused silu-mul.
+struct EpiMultiB {
+    const float* scale_a;
+    const uint8_t* b[3];
+    const float* scale_b[3];
+    int n_begin[4];
+};
+struct EpiConcat : EpiMultiB {};
+struct EpiSwiglu : EpiMultiB {};
+
 // Two 128-row activation tiles share one weight tile. Each half of the block
 // retains the single-M accumulator shape and K order; only B staging is shared.
 // TILED_A keeps the existing physical tile layout; raw A uses row-major loads.
 // Keep BSrc independent of A layout for packed weights.
 template <typename Epi, typename BSrc = const uint8_t*, bool TILED_A = true,
-          bool FULL_TILE = false, bool LDS_XOR_SWIZZLE = false>
+          bool FULL_TILE = false, bool LDS_XOR_SWIZZLE = false, bool K_ROTATE = false>
 __global__ __launch_bounds__(512) void gemm_int8_dual_m_tiled_kernel(
     const uint8_t* __restrict__ A, typename GemmOperandA<BSrc>::type B,
     __bf16* __restrict__ C, int M, int N, int K, int ldc, Epi epi) {
     #pragma clang fp contract(off)
     #pragma clang fp reassociate(off)
     constexpr int BM = 128, BN = 128, BK = 128;
+    static_assert(!K_ROTATE || !TILED_A, "K rotation walks row-major operands only");
+    constexpr bool kConcat = std::is_same_v<Epi, EpiConcat>;
+    constexpr bool kSwiglu = std::is_same_v<Epi, EpiSwiglu>;
+    static_assert(!(kConcat || kSwiglu) || !TILED_A, "multi-B reads row-major operands");
     constexpr int stride = BK + (LDS_XOR_SWIZZLE ? 0 : kLdsPad);
-    constexpr int TM = 2, TN = 4, steps = BK / MmaInt8::kStepBytes;
+    // On full, non-rotating gfx1151 tiles a 64x64 wave reuses each B fragment
+    // across four A fragments (8 LDS reads per 16 WMMAs instead of 6 per 8).
+    // Retain the smaller tile for tails, K rotation and multi-weight epilogues.
+    constexpr bool wide = !TILED_A && FULL_TILE && LDS_XOR_SWIZZLE && !K_ROTATE &&
+                          std::is_same_v<Epi, EpiRowwise>;
+    constexpr int TM = wide ? 4 : 2;
+    constexpr int TN = 4, steps = BK / MmaInt8::kStepBytes;
+    constexpr int threads = wide ? 256 : 512;
+    constexpr int waves_per_half = threads / (2 * kWave);
     __shared__ __align__(16) uint8_t As[2][BM * stride];
     __shared__ __align__(16) uint8_t Bs[BN * stride];
 
     const int lane = threadIdx.x % kWave;
     const int warp = threadIdx.x / kWave;
-    const int half = warp / 8;
-    const int wm = (warp % 8) / 2;
+    const int half = warp / waves_per_half;
+    const int wm = (warp % waves_per_half) / 2;
     const int wn = warp % 2;
 
     // Two block-rows retain the four-M-tile B locality of the single-M kernel.
@@ -208,18 +250,71 @@ __global__ __launch_bounds__(512) void gemm_int8_dual_m_tiled_kernel(
         #pragma unroll
         for (int j = 0; j < TN; ++j) acc[i][j] = MmaInt8::zero();
 
-    TileStager<BM, BK, 512, true> sa0, sa1;
-    TileStager<BN, BK, 512> sb;
+    TileStager<BM, BK, threads, true> sa0, sa1;
+    TileStager<BN, BK, threads> sb;
     const int64_t tile0 = static_cast<int64_t>(pair * 2) * (K / BK);
     const int64_t tile1 = tile0 + K / BK;
+    // Rows lie K bytes apart, so when K is a multiple of 4 KiB every row of a
+    // K-block shares its low address bits, and with the grid in lockstep so does
+    // every resident block: they all queue on the same L2 channels. K_ROTATE
+    // starts each of 16 consecutive blocks 256 bytes further along K and wraps
+    // around (the launcher only selects it for K % 4096 == 0). The int32 sums are
+    // order independent, so the result is bitwise unchanged.
+    const int k_rot = K_ROTATE ? (bid % 16) * 256 % K : 0;
+    auto k_at = [&](int kb) { const int s = kb + k_rot; return s < K ? s : s - K; };
+    // EpiConcat: the weight this block's columns belong to, chosen by selects
+    // (indexing the by-value argument arrays would copy them to scratch).
+    const uint8_t* seg_b = nullptr;
+    const float* seg_scale = nullptr;
+    int seg_begin = 0, seg_rows = 0;
+    if constexpr (kConcat) {
+        const bool s1 = n0 >= epi.n_begin[1], s2 = n0 >= epi.n_begin[2];
+        seg_b = s2 ? epi.b[2] : s1 ? epi.b[1] : epi.b[0];
+        seg_scale = s2 ? epi.scale_b[2] : s1 ? epi.scale_b[1] : epi.scale_b[0];
+        seg_begin = s2 ? epi.n_begin[2] : s1 ? epi.n_begin[1] : 0;
+        seg_rows = (s2 ? epi.n_begin[3] : s1 ? epi.n_begin[2] : epi.n_begin[1]) - seg_begin;
+    }
+    // EpiSwiglu: B row r of the block is row (n0 / 128) * 64 + r % 64 of gate
+    // (r < 64) or up. The B stager's thread-major split gives each thread one row
+    // (tid / 4) and two adjacent 16-byte chunks of it (gemm_wmma.h), so the row's
+    // address is fixed for the whole K walk. N_out is a multiple of 128 and K of
+    // 128, so no chunk is out of range.
+    const uint8_t* swiglu_row = nullptr;
+    if constexpr (kSwiglu) {
+        static_assert(BN == 128 && BK == 128, "one B row per four threads");
+        const int r = threadIdx.x / 4;
+        swiglu_row = (r < 64 ? epi.b[0] : epi.b[1])
+                     + static_cast<int64_t>((n0 / BN) * 64 + r % 64) * K + (threadIdx.x % 4) * 32;
+    }
+    // The B rows of wave column wn's fragment j.
+    auto b_frag_row = [&](int j) {
+        if constexpr (kSwiglu) return (j < 2 ? 0 : 64) + wn * 32 + (j % 2) * 16;
+        else return wn * TN * 16 + j * 16;
+    };
+    auto load_b = [&](int kbyte) {
+        if constexpr (kSwiglu) {
+            // Through a native vector: a uint4 struct copy from global memory becomes a
+            // memcpy that keeps the staging registers in a (LDS-promoted) alloca.
+            typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const u32x4 v = *reinterpret_cast<const u32x4*>(swiglu_row + kbyte + i * 16);
+                sb.regs[i] = make_uint4(v.x, v.y, v.z, v.w);
+            }
+        } else if constexpr (kConcat) {
+            sb.load(seg_b, n0 - seg_begin, seg_rows, kbyte, K);
+        } else {
+            sb.load(B, n0, N, kbyte, K);
+        }
+    };
     if constexpr (TILED_A) {
         sa0.load_contiguous(A + tile0 * BM * BK);
         if (second_tile) sa1.load_contiguous(A + tile1 * BM * BK);
     } else {
-        sa0.load(A, m_pair, M, 0, K);
-        if (second_tile) sa1.load(A, m_pair + BM, M, 0, K);
+        sa0.load(A, m_pair, M, k_at(0), K);
+        if (second_tile) sa1.load(A, m_pair + BM, M, k_at(0), K);
     }
-    sb.load(B, n0, N, 0, K);
+    load_b(k_at(0));
     if constexpr (LDS_XOR_SWIZZLE) {
         sa0.store_xor_swizzled(As[0]);
         if (second_tile) sa1.store_xor_swizzled(As[1]);
@@ -241,13 +336,15 @@ __global__ __launch_bounds__(512) void gemm_int8_dual_m_tiled_kernel(
                 if (second_tile)
                     sa1.load_contiguous(A + (tile1 + next / BK) * BM * BK);
             } else {
-                sa0.load(A, m_pair, M, next, K);
-                if (second_tile) sa1.load(A, m_pair + BM, M, next, K);
+                sa0.load(A, m_pair, M, k_at(next), K);
+                if (second_tile) sa1.load(A, m_pair + BM, M, k_at(next), K);
             }
-            sb.load(B, n0, N, next, K);
+            load_b(k_at(next));
         }
         // An absent second tile must participate in barriers, but not read LDS.
-        if (FULL_TILE || m0 < M) {
+        // Neither does a wave whose rows all lie past M: in a partial last
+        // tile (M = 4096 + 30 text tokens) its WMMAs would only spend power.
+        if (FULL_TILE || m0 + wm * TM * 16 < M) {
             MmaInt8::Frag af[2][TM], bf[2][TN];
             #pragma unroll
             for (int i = 0; i < TM; ++i)
@@ -256,7 +353,7 @@ __global__ __launch_bounds__(512) void gemm_int8_dual_m_tiled_kernel(
             #pragma unroll
             for (int j = 0; j < TN; ++j)
                 bf[0][j] = load_int8_dual_m_fragment<LDS_XOR_SWIZZLE>(
-                    Bs, wn * TN * 16 + j * 16 + row, 0, stride, lane);
+                    Bs, b_frag_row(j) + row, 0, stride, lane);
             #pragma unroll
             for (int kk = 0; kk < steps; ++kk) {
                 const int cur = kk & 1, nxt = cur ^ 1;
@@ -269,7 +366,7 @@ __global__ __launch_bounds__(512) void gemm_int8_dual_m_tiled_kernel(
                     #pragma unroll
                     for (int j = 0; j < TN; ++j)
                         bf[nxt][j] = load_int8_dual_m_fragment<LDS_XOR_SWIZZLE>(
-                            Bs, wn * TN * 16 + j * 16 + row, kbyte, stride, lane);
+                            Bs, b_frag_row(j) + row, kbyte, stride, lane);
                 }
                 #pragma unroll
                 for (int i = 0; i < TM; ++i)
@@ -293,37 +390,82 @@ __global__ __launch_bounds__(512) void gemm_int8_dual_m_tiled_kernel(
         }
     }
 
-    // Keep channel operands in registers across output rows. Preserve the
-    // producer's (acc * row_scale) * channel_scale, followed by a separate add.
-    float col_scale[TN], col_bias[TN];
     const int col_lane = acc_col(lane);
-    #pragma unroll
-    for (int j = 0; j < TN; ++j) {
-        const int col = n0 + wn * TN * 16 + j * 16 + col_lane;
-        if constexpr (std::is_same_v<Epi, EpiRowwiseNoBias>) {
-            col_scale[j] = (FULL_TILE || col < N) ? epi.scale_b[col] : 0.0f;
-        } else {
-            col_scale[j] = (FULL_TILE || col < N) ? epi.scale_b[col * epi.scale_b_stride] : 0.0f;
-            col_bias[j] = (FULL_TILE || col < N) && epi.bias
-                ? load_scalar(epi.bias, epi.bias_code, col) : 0.0f;
-        }
-    }
-    #pragma unroll
-    for (int i = 0; i < TM; ++i) {
+    if constexpr (kSwiglu) {
+        // Fragments j < 2 are gate columns c, j + 2 the up columns of the same c.
+        const int n_out = N / 2;
+        const int c_base = (n0 / BN) * (BN / 2) + wn * 32 + col_lane;
+        float gate_scale[2], up_scale[2];
         #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const int r = m0 + wm * TM * 16 + i * 16 + acc_row(lane, e);
-            if (!FULL_TILE && r >= M) continue;
-            const float row_scale = epi.scale_a[r];
+        for (int j = 0; j < 2; ++j) {
+            const int c = c_base + j * 16;
+            gate_scale[j] = (FULL_TILE || c < n_out) ? epi.scale_b[0][c] : 0.0f;
+            up_scale[j] = (FULL_TILE || c < n_out) ? epi.scale_b[1][c] : 0.0f;
+        }
+        #pragma unroll
+        for (int i = 0; i < TM; ++i) {
             #pragma unroll
-            for (int j = 0; j < TN; ++j) {
-                const int col = n0 + wn * TN * 16 + j * 16 + col_lane;
-                if (!FULL_TILE && col >= N) continue;
-                float value = MmaInt8::get(acc[i][j], e) * row_scale;
-                value *= col_scale[j];
-                if constexpr (!std::is_same_v<Epi, EpiRowwiseNoBias>)
-                    value += col_bias[j];
-                C[static_cast<int64_t>(r) * ldc + col] = static_cast<__bf16>(value);
+            for (int e = 0; e < 8; ++e) {
+                const int r = m0 + wm * TM * 16 + i * 16 + acc_row(lane, e);
+                if (!FULL_TILE && r >= M) continue;
+                const float row_scale = epi.scale_a[r];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int c = c_base + j * 16;
+                    if (!FULL_TILE && c >= n_out) continue;
+                    float g = MmaInt8::get(acc[i][j], e) * row_scale;
+                    g *= gate_scale[j];
+                    g += 0.0f;
+                    float u = MmaInt8::get(acc[i][j + 2], e) * row_scale;
+                    u *= up_scale[j];
+                    u += 0.0f;
+                    // Every value here is finite (int32 sums times finite scales; the
+                    // quotient of a finite by 1 + exp is finite), so RNE needs no NaN
+                    // path: the bits static_cast<__bf16> gives, in three integer ops.
+                    const float gb = __uint_as_float(bf16_rne_bits(g) << 16);
+                    const float ub = __uint_as_float(bf16_rne_bits(u) << 16);
+                    const float act = gb / (1.0f + expf(-gb));
+                    reinterpret_cast<uint16_t*>(C)[static_cast<int64_t>(r) * ldc + c] =
+                        static_cast<uint16_t>(bf16_rne_bits(act * ub));
+                }
+            }
+        }
+    } else {
+        // Keep channel operands in registers across output rows. Preserve the
+        // producer's (acc * row_scale) * channel_scale, followed by a separate add.
+        float col_scale[TN], col_bias[TN];
+        #pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int col = n0 + wn * TN * 16 + j * 16 + col_lane;
+            if constexpr (std::is_same_v<Epi, EpiRowwiseNoBias>) {
+                col_scale[j] = (FULL_TILE || col < N) ? epi.scale_b[col] : 0.0f;
+            } else if constexpr (kConcat) {
+                // int8_gemm adds its absent bias as 0.0f; so does every segment here.
+                col_scale[j] = (FULL_TILE || col < N) ? seg_scale[col - seg_begin] : 0.0f;
+                col_bias[j] = 0.0f;
+            } else {
+                col_scale[j] = (FULL_TILE || col < N) ? epi.scale_b[col * epi.scale_b_stride] : 0.0f;
+                col_bias[j] = (FULL_TILE || col < N) && epi.bias
+                    ? load_scalar(epi.bias, epi.bias_code, col) : 0.0f;
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < TM; ++i) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int r = m0 + wm * TM * 16 + i * 16 + acc_row(lane, e);
+                if (!FULL_TILE && r >= M) continue;
+                const float row_scale = epi.scale_a[r];
+                #pragma unroll
+                for (int j = 0; j < TN; ++j) {
+                    const int col = n0 + wn * TN * 16 + j * 16 + col_lane;
+                    if (!FULL_TILE && col >= N) continue;
+                    float value = MmaInt8::get(acc[i][j], e) * row_scale;
+                    value *= col_scale[j];
+                    if constexpr (!std::is_same_v<Epi, EpiRowwiseNoBias>)
+                        value += col_bias[j];
+                    C[static_cast<int64_t>(r) * ldc + col] = static_cast<__bf16>(value);
+                }
             }
         }
     }
@@ -682,9 +824,16 @@ static void launch_int8_raw_gfx1151(const uint8_t* A, const uint8_t* B,
     dim3 grid((N + BN - 1) / BN, (M + 2 * BM - 1) / (2 * BM));
     const bool full_tile = M % (2 * BM) == 0 && N % BN == 0 && K % 128 == 0;
     const bool xor_swizzle = use_gfx1151_int8_xor_swizzle();
-    if (full_tile && xor_swizzle) {
+    if (xor_swizzle && use_gfx1151_int8_k_rotation(K)) {
+        if (full_tile)
+            gemm_int8_dual_m_tiled_kernel<EpiRowwise, const uint8_t*, false, true, true, true>
+                <<<grid, 512, 0, stream>>>(A, B, C, M, N, K, ldc, epi);
+        else
+            gemm_int8_dual_m_tiled_kernel<EpiRowwise, const uint8_t*, false, false, true, true>
+                <<<grid, 512, 0, stream>>>(A, B, C, M, N, K, ldc, epi);
+    } else if (full_tile && xor_swizzle) {
         gemm_int8_dual_m_tiled_kernel<EpiRowwise, const uint8_t*, false, true, true>
-            <<<grid, 512, 0, stream>>>(A, B, C, M, N, K, ldc, epi);
+            <<<grid, 256, 0, stream>>>(A, B, C, M, N, K, ldc, epi);
     } else if (full_tile) {
         gemm_int8_dual_m_tiled_kernel<EpiRowwise, const uint8_t*, false, true, false>
             <<<grid, 512, 0, stream>>>(A, B, C, M, N, K, ldc, epi);
@@ -697,7 +846,63 @@ static void launch_int8_raw_gfx1151(const uint8_t* A, const uint8_t* B,
     }
 }
 
+// N is the B rows the grid walks: the concatenated width, or twice the SwiGLU
+// output width. ldc is the output row stride.
+template <typename Epi>
+static void launch_int8_multi_gfx1151(const uint8_t* A, __bf16* C, int M, int N, int K,
+                                      int ldc, Epi epi, hipStream_t stream) {
+    constexpr int BM = 128, BN = 128;
+    dim3 grid(N / BN, (M + 2 * BM - 1) / (2 * BM));
+    const bool full_tile = M % (2 * BM) == 0;
+    const bool rotate = use_gfx1151_int8_k_rotation(K);
+    if (full_tile && rotate)
+        gemm_int8_dual_m_tiled_kernel<Epi, const uint8_t*, false, true, true, true>
+            <<<grid, 512, 0, stream>>>(A, nullptr, C, M, N, K, ldc, epi);
+    else if (full_tile)
+        gemm_int8_dual_m_tiled_kernel<Epi, const uint8_t*, false, true, true, false>
+            <<<grid, 512, 0, stream>>>(A, nullptr, C, M, N, K, ldc, epi);
+    else if (rotate)
+        gemm_int8_dual_m_tiled_kernel<Epi, const uint8_t*, false, false, true, true>
+            <<<grid, 512, 0, stream>>>(A, nullptr, C, M, N, K, ldc, epi);
+    else
+        gemm_int8_dual_m_tiled_kernel<Epi, const uint8_t*, false, false, true, false>
+            <<<grid, 512, 0, stream>>>(A, nullptr, C, M, N, K, ldc, epi);
+}
+
 }  // namespace comfy::hip_backend
+
+extern "C" bool launch_int8_gemm_multi_kernel(
+    const void* a, const void* const* b, const void* const* scale_b, const int* n,
+    int segments, int swiglu, void* c, const void* scale_a, int M, int K, int out_code,
+    hipStream_t stream) {
+    using namespace comfy::hip_backend;
+    if (out_code != kBF16 || segments < 1 || segments > 3 || (swiglu && segments != 2) ||
+        M < 1024 || K < 128 || K % 128 != 0 || !use_gfx1151_int8_variant17()) {
+        return false;
+    }
+    EpiMultiB base{};
+    base.scale_a = static_cast<const float*>(scale_a);
+    int total = 0;
+    for (int s = 0; s < segments; ++s) {
+        if (n[s] <= 0 || n[s] % 128 != 0) return false;
+        base.b[s] = static_cast<const uint8_t*>(b[s]);
+        base.scale_b[s] = static_cast<const float*>(scale_b[s]);
+        base.n_begin[s] = total;
+        total += n[s];
+    }
+    for (int s = segments; s <= 3; ++s) base.n_begin[s] = total;
+    if (swiglu && n[0] != n[1]) return false;
+    // The same occupancy floor as int8_gemm's dual-M route.
+    if (((M + 255) / 256) * (total / 128) < device_wgp_count()) return false;
+    const uint8_t* A = static_cast<const uint8_t*>(a);
+    __bf16* C = static_cast<__bf16*>(c);
+    if (swiglu) {
+        launch_int8_multi_gfx1151(A, C, M, total, K, n[0], EpiSwiglu{base}, stream);
+    } else {
+        launch_int8_multi_gfx1151(A, C, M, total, K, total, EpiConcat{base}, stream);
+    }
+    return true;
+}
 
 template <typename OutT, typename Epi>
 static void launch_int8_tiled_a(

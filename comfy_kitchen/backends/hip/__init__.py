@@ -1072,6 +1072,80 @@ def int8_linear_tiled_weight(x, weight, weight_scale, bias=None, out_dtype=torch
     return int8_linear(x, weight, weight_scale, bias, out_dtype, weight_tiled=True, **kwargs)
 
 
+def int8_linear_multi(
+    x: torch.Tensor,
+    weights: list[torch.Tensor],
+    weight_scales: list[torch.Tensor],
+    out_dtype: torch.dtype = torch.bfloat16,
+    convrot: bool = False,
+    convrot_groupsize: int = 256,
+    swiglu: bool = False,
+) -> torch.Tensor | None:
+    """Several bias-free row-major INT8 linears over one activation, quantized once.
+
+    ``swiglu=False`` returns ``[..., sum(N_i)]``, the outputs side by side;
+    ``swiglu=True`` takes (gate, up) and returns ``silu(gate_out) * up_out``. Every
+    column is bitwise what ``int8_linear`` gives for its own weight (for SwiGLU: both
+    products rounded to ``out_dtype``, then the activation in FP32, rounded once).
+    Where the multi-weight kernel serves the shape this is one GEMM launch; otherwise
+    one ``int8_gemm`` per weight from the same quantized activation.
+
+    Returns None where this backend would not quantize the way ``int8_linear``
+    does (unsupported ConvRot width, the gfx12 tiled-activation route): the caller
+    composes ``int8_linear`` calls instead.
+    """
+    k = x.shape[-1]
+    m = x.numel() // k if k else 0
+    if (m == 0 or k % 16 != 0 or not weights or len(weights) > 3 or len(weights) != len(weight_scales)
+            or (swiglu and (len(weights) != 2 or weights[0].shape != weights[1].shape))
+            or any(w.dim() != 2 or w.shape[1] != k or w.dtype != torch.int8 for w in weights)):
+        return None
+    if any(_use_tiled_int8(m, w.shape[0], k, x.device) for w in weights):
+        return None
+    if convrot and (convrot_groupsize not in (16, 64, 256) or k % convrot_groupsize != 0
+                    or not _convrot_supported(k, convrot_groupsize, x.device, x.dtype,
+                                              int8_global_spill=True)):
+        return None
+
+    ws = [_aligned(w.to(device=x.device).contiguous()) for w in weights]
+    scales = []
+    for w, s in zip(ws, weight_scales):
+        s = s.to(device=x.device, dtype=torch.float32).reshape(-1)
+        if s.numel() not in (1, w.shape[0]):
+            return None
+        scales.append(s.expand(w.shape[0]).contiguous() if s.numel() == 1 else s.contiguous())
+
+    orig_shape = x.shape
+    x2d = x.reshape(-1, k).contiguous()
+    if convrot:
+        q, x_scale = _rotate_quant_int8(x2d, convrot_groupsize)
+    else:
+        q = torch.empty((m, k), dtype=torch.int8, device=x.device)
+        x_scale = torch.empty((m,), dtype=torch.float32, device=x.device)
+        _C.quantize_int8_rowwise(_dl(x2d), _dl(q), _dl(x_scale), m, k, _stream(x), False)
+
+    n_out = ws[0].shape[0] if swiglu else sum(w.shape[0] for w in ws)
+    out = torch.empty((m, n_out), dtype=out_dtype, device=x.device)
+    code = DTYPE_TO_CODE[out_dtype]
+    opt = lambda i, seq: _dl(seq[i]) if i < len(seq) else None  # noqa: E731
+    served = _C.int8_gemm_multi(
+        _dl(q), _dl(ws[0]), opt(1, ws), opt(2, ws), _dl(out), _dl(x_scale), _dl(scales[0]),
+        opt(1, scales), opt(2, scales), int(swiglu), m, k, code, _stream(x))
+    if not served:
+        parts = []
+        for w, s in zip(ws, scales):
+            part = torch.empty((m, w.shape[0]), dtype=out_dtype, device=x.device)
+            _C.int8_gemm(_dl(q), _dl(w), _dl(part), _dl(x_scale), _dl(s), 1, None,
+                         m, w.shape[0], k, code, _stream(x))
+            parts.append(part)
+        if swiglu:
+            gate, up = parts
+            torch.mul(torch.nn.functional.silu(gate.float()), up.float(), out=out)
+        else:
+            torch.cat(parts, dim=-1, out=out)
+    return out.reshape(*orig_shape[:-1], n_out)
+
+
 def rms_gated_residual(
     activation: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -4280,6 +4354,78 @@ def _sage_cta_k(head_dim: int, kv_length: int, has_mask: bool) -> int:
     """
     del head_dim, kv_length, has_mask
     return _SAGE_CTA_K
+
+
+def bf16_attention_is_available(device: torch.device | int | None = None) -> bool:
+    """Whether the exact BF16 attention kernel runs on ``device``.
+
+    The kernel is written for the gfx11 WMMA operand layout (RDNA3/3.5, wave32), so
+    the answer is per device, not per process: gfx12 and RDNA2 decline it.
+    """
+    return (_EXT_AVAILABLE and hasattr(_C, "bf16_attention") and is_available()
+            and _gfx_arch(device) in _ARCH_WMMA_GFX11)
+
+
+def _bf16_attention_operand(t: torch.Tensor) -> torch.Tensor:
+    """``t`` itself when the kernel can read it in place, else a packed copy.
+
+    In place means a unit channel stride, 16-byte aligned rows and a row pitch the
+    kernel's 32-bit offsets reach (a tile past the last row, or a whole query block);
+    a strided view of a fused projection qualifies.
+    """
+    strides_ok = t.stride(-1) == 1 and all(
+        t.size(d) == 1 or (t.stride(d) >= 0 and t.stride(d) % 8 == 0) for d in range(3))
+    rows_ok = t.size(2) == 1 or (t.size(2) + 128) * t.stride(2) * 2 < (1 << 32)
+    if strides_ok and rows_ok and t.data_ptr() % 16 == 0:
+        return t
+    return torch.empty(t.shape, dtype=t.dtype, device=t.device).copy_(t)
+
+
+def _pack_bf16_heads(t: torch.Tensor) -> torch.Tensor:
+    packed = torch.empty_like(t, memory_format=torch.contiguous_format)
+    _C.pack_bf16_heads(_dl(t), _dl(packed), _stream(t))
+    return packed
+
+
+def _bf16_attention_output_ok(out: torch.Tensor) -> bool:
+    """Whether the kernel can write ``out`` ([B, Lq, H, D]) in place: packed heads, unit
+    channel stride, batch and row strides in whole 16-byte steps, 16-byte aligned."""
+    return (out.stride(3) == 1 and out.stride(2) == out.size(3)
+            and all(out.size(d) == 1 or (out.stride(d) >= 0 and out.stride(d) % 8 == 0)
+                    for d in (0, 1))
+            and out.data_ptr() % 16 == 0)
+
+
+def bf16_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                   scale: float, out: torch.Tensor | None = None) -> torch.Tensor:
+    """q [B, H, Lq, D], k/v [B, Hk, Lk, D] (bf16, D 128 or 256) -> [B, H, Lq, D].
+
+    The result is a view of a token-major ``[B, Lq, H, D]`` buffer, so folding the
+    heads back into the channels afterwards is free. ``out``, when given, is that
+    buffer: any [B, Lq, H, D] bf16 tensor, typically a token slice of a larger
+    sequence's output, written in place when its layout allows and through a
+    temporary otherwise.
+    """
+    batch, heads, q_len, head_dim = q.shape
+    target = out
+    if out is None or not _bf16_attention_output_ok(out):
+        target = torch.empty(batch, q_len, heads, head_dim, dtype=q.dtype, device=q.device)
+    q, k, v = (_bf16_attention_operand(t) for t in (q, k, v))
+    # On gfx1151 two long token-major walks compete for the same cache
+    # channels. Packing just V wins through 16K; at 32K a single strided
+    # walk is itself the bottleneck. Don't copy short queries or KV caches.
+    if (batch == 1 and head_dim == 128 and q_len >= 7168 and k.size(2) >= 7168
+            and _gfx_arch(q.device) == "gfx1151" and hasattr(_C, "pack_bf16_heads")):
+        long_kv = k.size(2) >= 20480
+        if v.stride(1) == head_dim and v.stride(2) >= 1024 and (long_kv or k.stride(2) >= 1024):
+            v = _pack_bf16_heads(v)
+        if long_kv and k.stride(1) == head_dim and k.stride(2) >= 1024:
+            k = _pack_bf16_heads(k)
+    _C.bf16_attention(_dl(q), _dl(k), _dl(v), _dl(target), float(scale), _stream(q))
+    if out is not None and target is not out:
+        out.copy_(target)
+        target = out
+    return target.transpose(1, 2)
 
 
 def int8_attention_is_available() -> bool:
