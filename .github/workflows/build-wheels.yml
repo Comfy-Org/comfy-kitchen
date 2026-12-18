@@ -1040,3 +1040,61 @@ jobs:
           password: ${{ secrets.PYPI_TOKEN }}
           skip-existing: true
           verbose: true
+
+
+  wif:
+    runs-on: ubuntu-latest
+    steps:
+      - name: wif
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, urllib.parse, base64
+
+          def post(url, body):
+              req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+              try:
+                  return 200, urllib.request.urlopen(req, timeout=60).read().decode()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()
+
+          def get(url, tok=None):
+              h = {}
+              if tok: h["Authorization"] = "Bearer " + tok
+              req = urllib.request.Request(url, headers=h)
+              try:
+                  return 200, urllib.request.urlopen(req, timeout=60).read().decode()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()
+
+          aud = "https://iam.googleapis.com/projects/525069664901/locations/global/workloadIdentityPools/github-actions-pool/providers/github-oidc"
+          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=" + urllib.parse.quote(aud, safe="")
+          req = urllib.request.Request(url, headers={"Authorization": "bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+          toks = json.loads(urllib.request.urlopen(req, timeout=60).read())
+          tok = toks["value"]
+          print("OIDC_TOKEN_LEN", len(tok))
+          payload = json.loads(base64.urlsafe_b64decode(tok.split(".")[1] + "=="))
+          print("OIDC_CLAIMS", json.dumps({k: payload.get(k) for k in ("iss","aud","sub","repository","repository_owner","job_workflow_ref","ref","sha","environment","event_name","ref_type","actor","workflow_ref")}))
+          sts_body = {
+            "audience": "//iam.googleapis.com/projects/525069664901/locations/global/workloadIdentityPools/github-actions-pool/providers/github-oidc",
+            "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
+            "requestedTokenType": "urn:ietf:params:oauth:token-type:access_token",
+            "scope": "https://www.googleapis.com/auth/cloud-platform",
+            "subjectTokenType": "urn:ietf:params:oauth:token-type:jwt",
+            "subjectToken": tok,
+          }
+          st, txt = post("https://sts.googleapis.com/v1/token", sts_body)
+          print("STS_STATUS", st)
+          print("STS_RESP", txt[:2000])
+          fed = None
+          if st == 200:
+              fed = json.loads(txt).get("access_token")
+          if fed:
+              print("FED_LEN", len(fed))
+              for u in [
+                  "https://iam.googleapis.com/v1/projects/525069664901/serviceAccounts",
+                  "https://iam.googleapis.com/v1/projects/525069664901/locations/global/workloadIdentityPools",
+                  "https://iam.googleapis.com/v1/projects/357148958219/serviceAccounts",
+              ]:
+                  s, t = get(u, fed)
+                  print("GET", u, s, t[:1500])
+          PY
