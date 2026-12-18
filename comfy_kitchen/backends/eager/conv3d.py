@@ -67,16 +67,29 @@ def _op_fp16_conv3d(
     bias: torch.Tensor | None,
     residual: torch.Tensor | None,
     stride: list[int],
+    zero_border: bool = False,
 ) -> torch.Tensor:
     kwargs = {"x": x, "weight": weight, "bias": bias, "residual": residual, "stride": stride}
+    # Only the HIP backend implements zero_border; other backends get the padded x.
+    if zero_border:
+        if registry.get_capable_backend("fp16_conv3d", kwargs=kwargs) == "hip":
+            kwargs["zero_border"] = True
+        else:
+            _, _, _, r, s = weight.shape
+            kwargs["x"] = functional.pad(
+                x, ((s - 1) // 2, (s - 1) // 2, (r - 1) // 2, (r - 1) // 2, 0, 0)
+            )
     impl = registry.get_implementation("fp16_conv3d", kwargs=kwargs)
     return impl(**kwargs)
 
 
 @_op_fp16_conv3d.register_fake
-def _op_fp16_conv3d_fake(x, weight, bias, residual, stride):
+def _op_fp16_conv3d_fake(x, weight, bias, residual, stride, zero_border=False):
     n, _, d, h, w = x.shape
     k, _, t, r, s = weight.shape
     sd, sh, sw = stride
     shape = (n, k, (d - t) // sd + 1, (h - r) // sh + 1, (w - s) // sw + 1)
+    if zero_border:
+        shape = (n, k, (d - t) // sd + 1, (h + 2 * ((r - 1) // 2) - r) // sh + 1,
+                 (w + 2 * ((s - 1) // 2) - s) // sw + 1)
     return torch.empty(shape, dtype=x.dtype, device=x.device, memory_format=torch.channels_last_3d)

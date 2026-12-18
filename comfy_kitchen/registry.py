@@ -17,6 +17,19 @@ from .exceptions import (
 logger = logging.getLogger("comfy_kitchen.dispatch")
 
 
+def _dispatch_log_enabled() -> bool:
+    """Silence dispatch logging while torch.compile traces on ROCm.
+
+    ``logger.debug`` is a call dynamo rejects ("logging.Logger method not
+    supported for non-export cases"), and the resulting graph break can make the
+    trace fail. ``torch.compiler.is_compiling()`` is constant-folded by dynamo, so
+    this removes the call from the traced graph while leaving eager logging
+    unchanged. Other backends keep upstream's unconditional logging.
+    """
+    return (getattr(torch.version, "hip", None) is None
+            or not torch.compiler.is_compiling())
+
+
 class BackendRegistry:
     def __init__(self):
         self._backends = {}  # {name: backend_module}
@@ -218,11 +231,13 @@ class BackendRegistry:
             elif validate:
                 result = self.validate_backend_for_call(override, func_name, kwargs)
                 if result.success:
-                    logger.debug("Backend %s selected for %s (override)", override, func_name)
+                    if _dispatch_log_enabled():
+                        logger.debug("Backend %s selected for %s (override)", override, func_name)
                     return override
                 failures[override] = f"{result.failed_param}: {result.failure_reason}"
             else:
-                logger.debug("Backend %s selected for %s (override)", override, func_name)
+                if _dispatch_log_enabled():
+                    logger.debug("Backend %s selected for %s (override)", override, func_name)
                 return override
 
         # Try backends in priority order
@@ -238,7 +253,8 @@ class BackendRegistry:
                     failures[backend_name] = f"{result.failed_param}: {result.failure_reason}"
                     continue
 
-            logger.debug("Backend %s selected for %s", backend_name, func_name)
+            if _dispatch_log_enabled():
+                logger.debug("Backend %s selected for %s", backend_name, func_name)
             return backend_name
 
         raise NoCapableBackendError(func_name, failures)

@@ -29,15 +29,42 @@ __global__ void unpack_int4_kernel(const int8_t* __restrict__ q, int8_t* __restr
     out[2 * i + 1] = static_cast<int8_t>(hi > 7 ? hi - 16 : hi);
 }
 
+// W4A4 tile selection. The tiles come from upstream and are a starting point
+// rather than a tuned set.
 template <typename OutT>
 static void launch_w4a4(const uint8_t* A, const uint8_t* B, OutT* C, int M, int N, int K,
                         EpiRowwise epi, hipStream_t stream) {
     const int kbytes = K / 2;
     if (M >= 512 && N >= 128 && K > N) {
-        constexpr int BM = 256, BN = 128, BKB = 64;
-        dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
-        gemm_wmma_kernel<MmaInt4, EpiRowwise, OutT, BM, BN, BKB, 4, 2, 4, 4>
-            <<<grid, 256, 0, stream>>>(A, B, C, M, N, kbytes, N, epi);
+        // The deep-K branch takes BKB=128 instead of 64, and that is the whole
+        // point. gfx11's MmaInt4 has **kStepBytes = 8** (gfx12's is 16), so BKB=64
+        // gives 8 steps per iteration and K=8192 walks 512 K-iterations, each
+        // staging only 8 bytes per row. BKB=128 doubles that to 16 steps and
+        // halves the trip count -- the same trade the int8 heuristic makes.
+        //
+        // The tile is the shallow-K one, 64x64x128 with 2x2 warps of 2x2. On deep K
+        // it beats 256x128 on a second axis too: 64x64 at BKB=128 stages 16 KB of
+        // LDS against 256x128's 24 KB, which is already over a third of this
+        // part's 64 KB, so 256x128 runs few blocks per CU.
+        //
+        // The switch is on kbytes, and the threshold sits between K=2048 (one
+        // BKB=128 tile is most of the row) and K=4096 (eight tiles); 2048 is the
+        // midpoint of that gap and the crossover is there. Output is
+        // bit-identical either way.
+        //
+        // **Gated to the small iGPU, like the int8 arm beside it in gemm_wmma.h,**
+        // so every other architecture keeps upstream's 256x128x64 unchanged.
+        if (comfy_small_igpu() && kbytes >= 2048) {
+            constexpr int BM = 64, BN = 64, BKB = 128;
+            dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+            gemm_wmma_kernel<MmaInt4, EpiRowwise, OutT, BM, BN, BKB, 2, 2, 2, 2>
+                <<<grid, 128, 0, stream>>>(A, B, C, M, N, kbytes, N, epi);
+        } else {
+            constexpr int BM = 256, BN = 128, BKB = 64;
+            dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+            gemm_wmma_kernel<MmaInt4, EpiRowwise, OutT, BM, BN, BKB, 4, 2, 4, 4>
+                <<<grid, 256, 0, stream>>>(A, B, C, M, N, kbytes, N, epi);
+        }
     } else if (M >= 96 && N >= 96) {
         constexpr int BM = 128, BN = 128, BKB = 64;
         dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
@@ -76,6 +103,23 @@ extern "C" void launch_convrot_w4a4_gemm_kernel(
 
     const uint8_t* A = static_cast<const uint8_t*>(a);
     const uint8_t* B = static_cast<const uint8_t*>(b);
+
+    // RDNA2 has no matrix cores, so MmaInt4 is a trap there. But it has
+    // v_dot8_i32_i4, which is the same product sum: eight signed 4x4-bit products
+    // per lane per instruction, and the operands are already in the layout it
+    // wants (signed int4, two per byte, low nibble = even k). Branch on the
+    // launching device, the way launch_int8_gemm_kernel branches on
+    // comfy_is_gfx10(), so a box holding both an RDNA2 iGPU and a matrix-core dGPU
+    // sends each call to the tile that part has rather than deciding once for the
+    // process.
+    if (comfy_is_gfx10()) {
+        // The VALU tile takes the same EpiRowwise the WMMA path above builds, so
+        // the operands and the epilogue are identical; only the product sum moves.
+        // K is a multiple of 32, which is what launch_int4_gemm_kernel requires.
+        launch_int4_gemm_kernel(a, b, c, x_scale, w_scale, 1, bias, bias_code,
+                                M, N, K, N /*ldc*/, out_code, stream);
+        return;
+    }
 
     if (out_code == kBF16) {
         launch_w4a4<__bf16>(A, B, static_cast<__bf16*>(c), M, N, K, epi, stream);

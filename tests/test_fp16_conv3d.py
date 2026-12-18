@@ -76,6 +76,65 @@ class TestFp16Conv3d:
         ref = _ref(x, weight, bias, residual, (1, 1, 1))
         assert rel_err(got.float(), ref) < fp16_accum_tol(512 * 27)
 
+    @pytest.mark.parametrize(
+        "c,k,d,h,w,ksize",
+        [
+            (128, 128, 1, 64, 64, (3, 3, 3)),
+            (256, 256, 1, 32, 32, (3, 3, 3)),
+            (64, 64, 1, 16, 1, (3, 3, 3)),
+        ],
+    )
+    def test_hip_small_launch_is_served(self, c, k, d, h, w, ksize, seed, cuda_available):
+        """A launch too small for the 128-row tiles is served by the fused kernel.
+
+        The HIP backend's envelope used to hand these to the framework's conv.
+        That is the right call where the framework's conv is good; on the small
+        iGPU it is not -- MIOpen has no optimized kernel for the grouped case
+        and falls back to a much slower one -- and the VAE's own convolutions
+        are exactly these small ones.
+        """
+        if not cuda_available:
+            pytest.skip("CUDA required")
+        if not getattr(torch.version, "hip", None):
+            pytest.skip("requires HIP")
+        from comfy_kitchen.backends import hip as hip_backend
+
+        if not ck.list_backends().get("hip", {}).get("available", False):
+            pytest.skip("compiled HIP backend required")
+        if not hip_backend._is_small_igpu():
+            pytest.skip("the small-launch envelope is small-iGPU-only")
+        x, weight, bias, _ = _inputs(c, k, d, h, w, ksize)
+        # The fused kernel computes a valid convolution, so the input carries
+        # the pad the callers add.
+        xp = functional.pad(x, (0, ksize[2] - 1, 0, ksize[1] - 1, 0, ksize[0] - 1)).contiguous(
+            memory_format=CL3D)
+        got = hip_backend._wmma_fp16_conv3d(xp, weight, bias, None, [1, 1, 1])
+        assert got is not None, "the small launch was declined"
+        ref = functional.conv3d(xp.float(), weight.float(), bias.float())
+        kdim = c * math.prod(ksize)
+        assert rel_err(got.float(), ref) < fp16_accum_tol(kdim)
+
+    @pytest.mark.parametrize("c,k", [(128, 128), (256, 64)])
+    def test_hip_ncdhw_out_matches_the_channels_last_result(self, c, k, seed, cuda_available):
+        """An NCDHW out gets the same values as the channels_last one.
+
+        The kernel writes channels_last, so the NCDHW out is filled by the
+        backend's own transpose: a plain copy into an NCDHW destination is the
+        much slower scattered-write direction.
+        """
+        if not cuda_available:
+            pytest.skip("CUDA required")
+        if not getattr(torch.version, "hip", None):
+            pytest.skip("requires HIP")
+        if not ck.list_backends().get("hip", {}).get("available", False):
+            pytest.skip("compiled HIP backend required")
+        x, weight, bias, _ = _inputs(c, k, 3, 40, 40, (3, 3, 3))
+        ref = ck.fp16_conv3d(x, weight, bias, None, (1, 1, 1))
+        out = torch.empty(ref.shape, dtype=ref.dtype, device=ref.device)
+        got = ck.fp16_conv3d(x, weight, bias, None, (1, 1, 1), out=out)
+        assert got.data_ptr() == out.data_ptr()
+        assert torch.equal(out, ref)
+
     def test_token_launch_declined(self, seed, cuda_available):
         """A launch below even the smallest config's threshold stays on cuDNN;
         the public op must still return the right answer."""
@@ -111,6 +170,27 @@ class TestFp16Conv3d:
         for kwargs in ({}, {"out": out}):
             with pytest.raises(RuntimeError):
                 ck.fp16_conv3d(x, weight, bias, stride=(0, 1, 1), **kwargs)
+
+    def test_zero_border_non_hip_backends(self, seed):
+        """zero_border is folded into padding for backends other than HIP."""
+        from comfy_kitchen.registry import registry
+
+        x = torch.randn(1, 4, 3, 5, 6, dtype=torch.float32)
+        weight = torch.randn(8, 4, 1, 3, 3, dtype=torch.float32)
+        bias = torch.randn(8, dtype=torch.float32)
+        residual = torch.randn(1, 8, 3, 5, 6, dtype=torch.float32)
+        ref = functional.conv3d(
+            functional.pad(x, (1, 1, 1, 1, 0, 0)), weight, bias) + residual
+        with registry.use_backend("eager"):
+            got = ck.fp16_conv3d(x, weight, bias, residual, 1, zero_border=True)
+            out = torch.empty_like(got)
+            returned = ck.fp16_conv3d(
+                x, weight, bias, residual, 1, out=out, zero_border=True)
+        assert got.shape == (1, 8, 3, 5, 6)
+        assert got.is_contiguous(memory_format=CL3D)
+        torch.testing.assert_close(got, ref)
+        assert returned.data_ptr() == out.data_ptr()
+        torch.testing.assert_close(out, ref)
 
     def test_residual_shape_mismatch_falls_back(self, seed, cuda_available):
         if not cuda_backend_available():

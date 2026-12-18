@@ -139,6 +139,11 @@ class CMakeBuildExt(build_ext):
         cuda_archs = self.cuda_archs
         enable_lineinfo = self.lineinfo
 
+        # CMake itself does not read the ROCm root from an argument alone, so
+        # backends that pull in torch's Caffe2 LoadHIP.cmake are handed it through
+        # the environment as well. See the ROCM_PATH note below.
+        cmake_env = os.environ.copy()
+
         cmake_args = [
             f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={cmake_path(ext_dir)}",
             f"-DCMAKE_BUILD_TYPE={config}",
@@ -183,6 +188,19 @@ class CMakeBuildExt(build_ext):
                 rocm_posix = pathlib.Path(rocm_home).as_posix()
                 cmake_args.append(f"-DCMAKE_PREFIX_PATH={rocm_posix}")
                 cmake_args.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm_posix}")
+
+                # torch's Caffe2 LoadHIP.cmake ignores both arguments above: it
+                # re-derives ROCM_PATH by running whichever `rocm-sdk` comes first
+                # on PATH, then overwrites CMAKE_HIP_COMPILER with that install's
+                # clang++. Two interpreters with rocm-sdk installed is enough to
+                # make it pick the other one. The overwrite lands after project()
+                # has already determined HIP, so CMake treats the compiler as
+                # changed, wipes the cache and re-configures -- and that re-run
+                # loses the CXX/RC compilers pinned above, dying in project() with
+                # "No CMAKE_CXX_COMPILER could be found". LoadHIP takes ROCM_PATH
+                # from the environment before probing anything, so pass the root
+                # that resolved the compiler here and the two agree.
+                cmake_env["ROCM_PATH"] = rocm_posix
 
             # --hip-archs beats the environment, which beats what setup_hip_extension
             # resolved from the visible devices. The CLI value is raw, so normalize it
@@ -266,6 +284,7 @@ class CMakeBuildExt(build_ext):
                 cwd=build_temp,
                 check=True,
                 capture_output=False,
+                env=cmake_env,
             )
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"CMake configuration failed for {ext.name}") from e
@@ -279,6 +298,7 @@ class CMakeBuildExt(build_ext):
                 cwd=build_temp,
                 check=True,
                 capture_output=False,
+                env=cmake_env,
             )
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"CMake build failed for {ext.name}") from e
@@ -690,7 +710,14 @@ def setup_cuda_extension() -> CMakeExtension | None:
 def get_extensions() -> list[setuptools.Extension]:
     extensions = []
 
-    if not BUILD_NO_CUDA:
+    # A ROCm PyTorch cannot load a CUDA extension, so when the interpreter itself
+    # is a ROCm build the CUDA backend is skipped even if a stray CUDA toolkit
+    # (nvcc on PATH) sits next to the ROCm one: that configure needs MSVC and
+    # cannot succeed here, and the module could never load anyway. A CUDA PyTorch
+    # still reports "cuda" and keeps the CUDA-only default, and an isolated build
+    # environment without torch reports None and keeps it too, so the wheel jobs
+    # are unaffected.
+    if not BUILD_NO_CUDA and get_torch_gpu_runtime() != "hip":
         try:
             cuda_ext = setup_cuda_extension()
             if cuda_ext is not None:
@@ -714,7 +741,8 @@ def get_extensions() -> list[setuptools.Extension]:
     # A CUDA source build stays CUDA-only unless HIP was explicitly requested.
     # This prevents an incidental ROCm SDK from multiplying build time and failure
     # surface on NVIDIA workstations. ROCm-only hosts still auto-select HIP after
-    # the missing-CUDA path above, and combined-wheel CI opts in explicitly.
+    # the missing-CUDA path above or the ROCm-PyTorch skip, and combined-wheel CI
+    # opts in explicitly.
     build_hip_extension = BUILD_HIP or (not BUILD_NO_CUDA and not extensions)
     if build_hip_extension:
         hip_ext = setup_hip_extension()
@@ -804,7 +832,7 @@ if BUILD_NO_CUDA and not extensions:
     readme_path = pathlib.Path("README.md")
     if readme_path.exists():
         setup_kwargs.update({
-            "long_description": readme_path.read_text(),
+            "long_description": readme_path.read_text(encoding="utf-8"),
             "long_description_content_type": "text/markdown",
         })
 

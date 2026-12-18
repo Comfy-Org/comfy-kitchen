@@ -6,6 +6,8 @@
 #   Copyright (c) Meta Platforms, Inc. and affiliates.
 #   Licensed under the BSD 3-Clause License (see NOTICE file for details)
 
+from functools import cache
+
 import torch
 
 from comfy_kitchen.backends._activations import apply_input_act as _apply_input_act
@@ -747,11 +749,83 @@ def _round_up(value: int, alignment: int) -> int:
     return ((value + alignment - 1) // alignment) * alignment
 
 
+@cache
+def _is_gfx103x_index(device_index: int) -> bool:
+    try:
+        return torch.cuda.get_device_properties(device_index).gcnArchName.startswith("gfx103")
+    except Exception:
+        return False
+
+
+def _is_gfx103x(device: torch.device | int | None = None) -> bool:
+    """True on RDNA2 (gfx103x), which has no matrix cores and no hipblasLt INT8 path.
+
+    Kept self-contained on purpose: ``backends/eager`` must import and work without
+    the HIP extension, so it cannot reach ``backends/hip``'s manifest loader. The
+    predicate matches the same RDNA2 set the rest of the tree uses -- the
+    ``elementwise_only`` group of ``backends/hip/architectures.json`` (gfx1030-1036),
+    ``hip.rdna2_is_available``, and the C++ ``comfy_is_gfx10()``. The gate is
+    the architecture class, not one part: every gfx103x device lacks matrix cores, so
+    every one of them needs this path. If that group is ever renamed or extended, this
+    predicate has to move with it.
+    """
+    if not getattr(torch.version, "hip", None) or not torch.cuda.is_available():
+        return False
+    if device is None:
+        index = torch.cuda.current_device()
+    elif isinstance(device, int):
+        index = device
+    else:
+        index = device.index
+        if index is None:
+            index = torch.cuda.current_device()
+    return _is_gfx103x_index(index)
+
+
+def _exact_int8_mm(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    """INT8 matmul by exact float accumulation, for devices without an INT8 GEMM.
+
+    The int8 products are exact integers; only the accumulation can lose them, and
+    only through the float format's integer range. fp32 represents integers exactly
+    only up to 2**24, and 128*128*K reaches that at K > 1024, which the test suite
+    does reach (K up to 2048). So promote to fp64 -- exact to 2**53, which no K
+    comes near -- when the fp32 bound would be exceeded. fp32 is kept for the common
+    small-K case because it is materially faster on a part with no int8 tensor cores.
+
+    The bound is over K, the reduction dimension (``lhs`` is [M, K]), and the product
+    is the largest an int8 pair can make: -128 * -128 is 16384, which 127 * 127 =
+    16129 does not reach, and int8 runs to -128 at both ends. Using M, the other
+    dimension of lhs, made the check pass on essentially every shape (the caller pads
+    M to at least 32) while saying nothing about K, so the deep-K rows this function
+    exists for ran in fp32 and came back with the wrong integers and no error.
+
+    Correct by construction: this path has not been run on RDNA2 hardware from
+    this tree, and is a reference/fallback, not a hot path.
+    """
+    if 128 * 128 * lhs.shape[-1] <= (1 << 24):
+        return (lhs.float() @ rhs.float()).to(torch.int32)
+    return (lhs.double() @ rhs.double()).to(torch.int32)
+
+
 def _int8_matmul_accumulate(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Multiply INT8 matrices and return INT32 accumulators."""
     def fast_int8_mm(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
         if hasattr(torch, "int8_mm"):
             return torch.int8_mm(lhs, rhs)
+        # RDNA2 (gfx103x) has no matrix cores, so hipblasLt offers no INT8 GEMM and
+        # torch._int_mm raises for shapes a WMMA part accepts. Gated: on every other
+        # architecture this is upstream's torch._int_mm and nothing else.
+        # torch._int_mm is exact once the padding below rounds M to >= 32 and N to
+        # _int8_mm_n_alignment, so the fallback catches only rejected shapes.
+        #
+        # An int16 matmul is not a substitute: ROCm has no int16 matmul, and its
+        # accumulation would overflow past K=2. _exact_int8_mm promotes to float
+        # instead.
+        if _is_gfx103x(lhs.device):
+            try:
+                return torch._int_mm(lhs, rhs)
+            except RuntimeError:
+                return _exact_int8_mm(lhs, rhs)
         return torch._int_mm(lhs, rhs)
 
     orig_m = a.size(0)

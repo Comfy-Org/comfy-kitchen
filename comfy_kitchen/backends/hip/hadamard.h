@@ -21,6 +21,7 @@
 #include <hip/hip_runtime.h>
 
 #include "device_arch.h"
+#include "launchers.h"  // comfy_small_igpu
 #include "rope_math.h"
 
 namespace comfy::hip_backend {
@@ -52,6 +53,25 @@ inline size_t convrot_static_lds_bytes(int block_threads) {
 }
 
 constexpr int kConvRotGroup256 = 256;
+
+// One float of padding after every 16 group elements removes the LDS bank
+// conflicts in the FHT stages. Applied only in the small-iGPU device pass; every
+// other architecture keeps upstream's unpadded scratch.
+constexpr int kConvRotGroup256DevicePad = kConvRotGroup256 + (kConvRotGroup256 / 16);
+#if defined(COMFY_MMA_GFX1103)
+constexpr int kConvRotGroup256Pad = kConvRotGroup256DevicePad;
+#else
+constexpr int kConvRotGroup256Pad = kConvRotGroup256;
+#endif
+
+// The pad the device pass uses, as a host-side query. The host pass cannot see
+// COMFY_MMA_GFX1103 and the launching device need not be the current one, so
+// LDS accounting always charges the padded upper bound: over-allocating a few
+// hundred bytes is harmless, while under-allocating would let the padded FHT
+// scratch run past the block's dynamic LDS.
+inline int convrot_group256_host_pad() {
+    return kConvRotGroup256DevicePad;
+}
 
 // convrot_quant_kernel stages the whole rotated row in dynamic LDS, preserving
 // the input dtype's rounding contract. K is therefore bounded by both the
@@ -85,7 +105,11 @@ inline int convrot_max_k(int in_dtype, int block_threads = 256) {
     return static_cast<int>((static_cast<size_t>(lds) - static_lds) / element_size);
 }
 
-inline int convrot_quant_fused_block_threads(int M, int K) {
+// Upstream's width table, kept as its own function so that the small-iGPU table
+// below can defer to it. The small-iGPU tuning changes the width the fused
+// quantizer launches at; it does not change which path a row takes, and that
+// decision is upstream's ladder (see convrot_pick_fused_block_threads).
+inline int convrot_quant_fused_block_threads_upstream(int M, int K) {
     if (M == 1) {
         return 512;
     }
@@ -103,6 +127,51 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
         return 640;
     }
     return 1024;
+}
+
+inline int convrot_quant_fused_block_threads(int M, int K) {
+    if (M == 1) {
+        return 512;
+    }
+    // The small RDNA3 iGPU: the quantity that decides this kernel's shape is how
+    // many 256-wide Hadamard groups the row has: BLOCK_THREADS/64 subgroups each
+    // own one group, so a block wider than the row's group count leaves threads
+    // idle.
+    //
+    // The split follows the LDS footprint: the rotated row is K * sizeof(RowT)
+    // and the transform scratch is BLOCK_THREADS/64 * 2 KB, so a wide block on a
+    // short row asks for tens of kilobytes of LDS to move a couple. This is the
+    // activation quantizer, a large share of every convrot=True int8_linear call.
+    if (comfy_small_igpu()) {
+        return (K / kConvRotGroup256) <= 10 ? 64 : 256;
+    }
+    if (comfy_is_gfx10() && comfy_is_integrated()) {
+        // The upstream ladder is tuned for discrete RDNA2 parts and does not fit
+        // the LDS budget of the integrated RDNA2 device pass. The width follows
+        // the row's group count: a 64-thread block is one subgroup and a
+        // 128-thread block is two, so the wider one pays only where the row has
+        // enough groups to keep the second subgroup busy.
+        const int groups = K / kConvRotGroup256;
+        if (K == 10240) {
+            return 640;
+        }
+        // Four groups is the one row where a two-subgroup block pays; at 1, 2,
+        // 3 or 5 groups the second subgroup idles while the scratch doubles.
+        if (K == 1024) {
+            return 128;
+        }
+        if (groups <= 10) {
+            return 64;
+        }
+        if (groups <= 20) {
+            return 256;
+        }
+        if (groups <= 24) {
+            return 512;
+        }
+        return 1024;
+    }
+    return convrot_quant_fused_block_threads_upstream(M, K);
 }
 
 inline int convrot_device_lds_limit() {
@@ -132,16 +201,20 @@ inline bool convrot_fused_lds_fits(int K, int block_threads, int in_dtype) {
         return false;
     }
     const int groups_in_flight = block_threads / 64;
+    // The scratch term is kConvRotGroup256Pad, not kConvRotGroup256: the FHT stages
+    // address the padded buffers, so charging the dense size here would let a launch
+    // pick a block width whose dynamic LDS request the driver then refuses.
     const size_t need =
         (static_cast<size_t>(block_threads / 32) + 1) * sizeof(float) +
         static_cast<size_t>(K) * row_element_size +
-        static_cast<size_t>(groups_in_flight) * 2 * kConvRotGroup256 * sizeof(float);
+        static_cast<size_t>(groups_in_flight) * 2 * convrot_group256_host_pad() * sizeof(float);
     return need <= static_cast<size_t>(lds);
 }
 
-// Heuristic block first, then narrower blocks before global spill. Returns 0 to spill.
-inline int convrot_pick_fused_block_threads(int M, int K, int in_dtype) {
-    const int preferred = convrot_quant_fused_block_threads(M, K);
+// Upstream's ladder: the heuristic width first, then narrower blocks, and 0
+// when nothing fits, which sends the row to the cooperative two-pass schedule.
+inline int convrot_pick_fused_block_threads_upstream(int M, int K, int in_dtype) {
+    const int preferred = convrot_quant_fused_block_threads_upstream(M, K);
     if (convrot_fused_lds_fits(K, preferred, in_dtype)) {
         return preferred;
     }
@@ -160,6 +233,24 @@ inline int convrot_pick_fused_block_threads(int M, int K, int in_dtype) {
         }
     }
     return 0;
+}
+
+// Heuristic block first, then narrower blocks before global spill. Returns 0 to spill.
+//
+// The small-iGPU table picks the *width* the fused kernel launches at; upstream's
+// ladder picks the *path*. A row that upstream's own ladder cannot fit goes to
+// the cooperative two-pass schedule here too, so the table never changes which
+// schedule a row runs on -- only how wide a block the fused one gets.
+inline int convrot_pick_fused_block_threads(int M, int K, int in_dtype) {
+    const int upstream_pick = convrot_pick_fused_block_threads_upstream(M, K, in_dtype);
+    if (upstream_pick == 0) {
+        return 0;
+    }
+    const int preferred = convrot_quant_fused_block_threads(M, K);
+    if (convrot_fused_lds_fits(K, preferred, in_dtype)) {
+        return preferred;
+    }
+    return upstream_pick;
 }
 
 // Mirrors launch_convrot_quant() spill fallback for Python buffer allocation.
@@ -209,10 +300,16 @@ inline void dispatch_convrot_row_type(int in_dtype, Fn fn) {
 }
 
 // Pick fused-kernel block width from convrot_quant_fused_block_threads().
+// Every width the selector returns has an instantiation below; other values fall
+// through to the default arm.
 template <typename Fn>
 inline void dispatch_convrot_fused_block_threads(int block_threads, Fn fn) {
     if (block_threads == 64) {
         fn.template operator()<64>();
+    } else if (block_threads == 128) {
+        fn.template operator()<128>();
+    } else if (block_threads == 256) {
+        fn.template operator()<256>();
     } else if (block_threads == 512) {
         fn.template operator()<512>();
     } else if (block_threads == 640) {
@@ -324,6 +421,110 @@ __forceinline__ __device__ void load_input_act4_bf16(
     o3 = static_cast<float>(elems[3]);
 }
 
+// Four consecutive row values in one vector load, 16 bytes for f32 and 8 for the
+// 16-bit types. Same values as four load_in() calls: the conversion is per
+// element either way.
+template <int CODE>
+__forceinline__ __device__ void load_row4(const void* x, int64_t in_row, int col, float* out) {
+    if constexpr (CODE == 0) {
+        const float4 v = *reinterpret_cast<const float4*>(
+            static_cast<const char*>(x) + (in_row + col) * 4);
+        out[0] = v.x;
+        out[1] = v.y;
+        out[2] = v.z;
+        out[3] = v.w;
+    } else {
+        const uint2 v = *reinterpret_cast<const uint2*>(
+            static_cast<const char*>(x) + (in_row + col) * 2);
+        if constexpr (CODE == 1) {
+            const __half* elems = reinterpret_cast<const __half*>(&v);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) out[i] = __half2float(elems[i]);
+        } else {
+            const __bf16* elems = reinterpret_cast<const __bf16*>(&v);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) out[i] = static_cast<float>(elems[i]);
+        }
+    }
+}
+
+// The vectorized form of four load_input_act() calls, which is what the fused
+// kernel's butterfly needs.
+//
+// Only the bf16 case had one before, so every fp16 -- which is what both SDXL
+// and Anima run -- issued four separate 2-byte global loads per lane, a warp
+// asking for four 64 B runs where one 256 B run would do. The index is always a
+// multiple of four (group * 256 + lane * 4, over a whole-row stride), so the
+// wide form is legal whenever the tensor base is aligned, which is what every
+// allocation on this path is. gelu and swiglu are applied per element exactly
+// as the scalar path applies them, so the output is bit-identical.
+// Whether the fused kernel may read its four values per lane in one vector
+// load, and up to which block width.
+//
+// Gated to the RDNA2 and small-RDNA3 device passes: a schedule tuned for one
+// architecture is not assumed on another. On RDNA2 the vector load wins at narrow
+// blocks, where the block count keeps the memory system busy, and loses at the
+// widest block because the extra registers cost more than the requests saved. On
+// the small RDNA3 part it wins at every block width the production dispatch picks.
+// Output is bit-identical in every case. This is the activation quantizer, a large
+// share of every convrot=True int8_linear call.
+//
+// Every other architecture keeps the scalar loads.
+//
+// The answer is computed **on the host and passed in**, because
+// ``comfy_is_gfx10`` is a host function (it calls ``hipGetDeviceProperties``, which
+// has no device-side form) and the consumer is device code. That also keeps the
+// kernel's codegen identical for every architecture: one branch on a uniform
+// argument, not a different load sequence per target.
+constexpr int kConvrotVecLoadMaxBlock = 512;
+
+inline bool convrot_vec_load_enabled(int block_threads) {
+    return block_threads <= kConvrotVecLoadMaxBlock &&
+           (comfy_is_gfx10() || comfy_small_igpu());
+}
+
+template <int CODE, int ACT>
+__forceinline__ __device__ void load_input_act4(
+    const void* x, int64_t in_row, int col, int K, float* out) {
+    if constexpr (ACT == kActSwiGLU) {
+        float gate[4], up[4];
+        load_row4<CODE>(x, in_row, col, gate);
+        load_row4<CODE>(x, in_row + K, col, up);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            out[i] = (gate[i] / (1.0f + expf(-gate[i]))) * up[i];
+    } else if constexpr (ACT == kActSiTU) {
+        // Same two halves as load_input_act's SiTU branch, so the gated pair keeps
+        // one vector load per half instead of falling into the K-wide else below,
+        // which would read the wrong row.
+        float hidden[4], gate[4];
+        load_row4<CODE>(x, in_row, col, hidden);
+        load_row4<CODE>(x, in_row + K, col, gate);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float gate_cap = 4.0f * stable_tanh(gate[i] / 4.0f);
+            const float hidden_cap = 25.0f * stable_tanh(hidden[i] / 25.0f);
+            out[i] = gate_cap / (1.0f + expf(-gate[i])) * hidden_cap;
+        }
+    } else {
+        float v[4];
+        load_row4<CODE>(x, in_row, col, v);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) out[i] = apply_input_act<ACT>(v[i]);
+    }
+}
+
+// The scalar spelling of the same four values, for the widest blocks. Kept
+// because it is what the original kernel compiled and what the narrow blocks
+// are compared against; the arithmetic is identical either way.
+template <int ACT>
+__forceinline__ __device__ void load_input_act4_scalar(
+    const void* x, int64_t in_row, int col, int K, int in_dtype, float* out) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        out[i] = load_input_act<ACT>(x, in_row, col + i, K, in_dtype);
+}
+
 template <typename RowT>
 __forceinline__ __device__ RowT store_row_value(float v) {
     return static_cast<RowT>(v);
@@ -405,28 +606,44 @@ __forceinline__ __device__ float block_reduce_sum(float v, float* warp_smem, flo
     return *block_smem;
 }
 
+// Maps a 0..255 slot of a FHT scratch buffer to its padded LDS address. Only the
+// scratch uses this; the caller's row_buf/output stays a dense array, so the
+// quantize pass keeps reading it contiguously. The padding is applied only in
+// the small-iGPU device pass, matching kConvRotGroup256Pad.
+__forceinline__ __device__ int convrot_fht_slot(int i) {
+#if defined(COMFY_MMA_GFX1103)
+    return i + (i / 16);
+#else
+    return i;
+#endif
+}
+
 template <int S>
 __forceinline__ __device__ void convrot_fht_stage64(
     const float* __restrict__ src, float* __restrict__ dst, int lane) {
     const int base = (lane % S) + (lane / S) * (4 * S);
-    const float x0 = src[base];
-    const float x1 = src[base + S];
-    const float x2 = src[base + 2 * S];
-    const float x3 = src[base + 3 * S];
-    dst[base] = 0.5f * (x0 + x1 + x2 - x3);
-    dst[base + S] = 0.5f * (x0 + x1 - x2 + x3);
-    dst[base + 2 * S] = 0.5f * (x0 - x1 + x2 + x3);
-    dst[base + 3 * S] = 0.5f * (-x0 + x1 + x2 + x3);
+    const int p0 = convrot_fht_slot(base);
+    const int p1 = convrot_fht_slot(base + S);
+    const int p2 = convrot_fht_slot(base + 2 * S);
+    const int p3 = convrot_fht_slot(base + 3 * S);
+    const float x0 = src[p0];
+    const float x1 = src[p1];
+    const float x2 = src[p2];
+    const float x3 = src[p3];
+    dst[p0] = 0.5f * (x0 + x1 + x2 - x3);
+    dst[p1] = 0.5f * (x0 + x1 - x2 + x3);
+    dst[p2] = 0.5f * (x0 - x1 + x2 + x3);
+    dst[p3] = 0.5f * (-x0 + x1 + x2 + x3);
 }
 
 template <int S>
 __forceinline__ __device__ float convrot_fht_stage64_store_absmax(
     const float* __restrict__ src, float* __restrict__ row_buf, int lane) {
     const int base = (lane % S) + (lane / S) * (4 * S);
-    const float x0 = src[base];
-    const float x1 = src[base + S];
-    const float x2 = src[base + 2 * S];
-    const float x3 = src[base + 3 * S];
+    const float x0 = src[convrot_fht_slot(base)];
+    const float x1 = src[convrot_fht_slot(base + S)];
+    const float x2 = src[convrot_fht_slot(base + 2 * S)];
+    const float x3 = src[convrot_fht_slot(base + 3 * S)];
     const float y0 = 0.5f * (x0 + x1 + x2 - x3);
     const float y1 = 0.5f * (x0 + x1 - x2 + x3);
     const float y2 = 0.5f * (x0 - x1 + x2 + x3);
@@ -442,10 +659,10 @@ template <int S, typename RowT>
 __forceinline__ __device__ float convrot_fht_stage64_store_absmax_typed(
     const float* __restrict__ src, RowT* __restrict__ output, int lane) {
     const int base = (lane % S) + (lane / S) * (4 * S);
-    const float x0 = src[base];
-    const float x1 = src[base + S];
-    const float x2 = src[base + 2 * S];
-    const float x3 = src[base + 3 * S];
+    const float x0 = src[convrot_fht_slot(base)];
+    const float x1 = src[convrot_fht_slot(base + S)];
+    const float x2 = src[convrot_fht_slot(base + 2 * S)];
+    const float x3 = src[convrot_fht_slot(base + 3 * S)];
     const float y0 = 0.5f * (x0 + x1 + x2 - x3);
     const float y1 = 0.5f * (x0 + x1 - x2 + x3);
     const float y2 = 0.5f * (x0 - x1 + x2 + x3);
@@ -474,8 +691,10 @@ __forceinline__ __device__ float finite_absmax_for_quant(float abs_max) {
 
 constexpr int kConvrotGlobalGroupsPerBlock = 4;
 constexpr int kConvrotGlobalBlockThreads = kConvrotGlobalGroupsPerBlock * 64;
-constexpr size_t kConvrotGlobalSmemBytes =
-    static_cast<size_t>(kConvrotGlobalGroupsPerBlock) * 2 * kConvRotGroup256 * sizeof(float);
+inline size_t convrot_global_smem_bytes() {
+    return static_cast<size_t>(kConvrotGlobalGroupsPerBlock) * 2 *
+           convrot_group256_host_pad() * sizeof(float);
+}
 
 // Large K: rotate 8 groups/block into global memory, record per-group absmax, then
 // quantize in a second kernel. Fixed 16 KiB LDS regardless of K.
@@ -497,10 +716,11 @@ __global__ __launch_bounds__(GROUPS_PER_BLOCK* 64) void convrot_rotate_groups64_
     const int64_t in_row_offset = row_offset * kInWidth;
     const int group_col = group * kConvRotGroup256;
 
-    float* buf0 = smem + sub * (2 * kConvRotGroup256);
-    float* buf1 = buf0 + kConvRotGroup256;
+    float* buf0 = smem + sub * (2 * kConvRotGroup256Pad);
+    float* buf1 = buf0 + kConvRotGroup256Pad;
 
     const int base = lane * 4;
+    const int seed_base = convrot_fht_slot(base);
     const int col = group_col + base;
     float xv0 = 0.0f;
     float xv1 = 0.0f;
@@ -524,15 +744,15 @@ __global__ __launch_bounds__(GROUPS_PER_BLOCK* 64) void convrot_rotate_groups64_
         }
     }
     if constexpr (ACT == kActNone) {
-        buf1[base] = 0.5f * (xv0 + xv1 + xv2 - xv3);
-        buf1[base + 1] = 0.5f * (xv0 + xv1 - xv2 + xv3);
-        buf1[base + 2] = 0.5f * (xv0 - xv1 + xv2 + xv3);
-        buf1[base + 3] = 0.5f * (-xv0 + xv1 + xv2 + xv3);
+        buf1[seed_base] = 0.5f * (xv0 + xv1 + xv2 - xv3);
+        buf1[seed_base + 1] = 0.5f * (xv0 + xv1 - xv2 + xv3);
+        buf1[seed_base + 2] = 0.5f * (xv0 - xv1 + xv2 + xv3);
+        buf1[seed_base + 3] = 0.5f * (-xv0 + xv1 + xv2 + xv3);
     } else {
         // Same FP32 order as the transposed producer, so both round alike.
         #pragma unroll
         for (int j = 0; j < 4; ++j)
-            buf1[base + j] = convrot_ordered_stage<ACT, true>(j, xv0, xv1, xv2, xv3);
+            buf1[seed_base + j] = convrot_ordered_stage<ACT, true>(j, xv0, xv1, xv2, xv3);
     }
     __syncthreads();
 
@@ -612,7 +832,7 @@ inline void launch_convrot_quant_global(
         (n_groups + kConvrotGlobalGroupsPerBlock - 1) / kConvrotGlobalGroupsPerBlock;
     const dim3 rotate_grid(static_cast<unsigned int>(M), static_cast<unsigned int>(group_blocks));
     convrot_rotate_groups64_amax_kernel<kConvrotGlobalGroupsPerBlock, RowT, ACT>
-        <<<rotate_grid, kConvrotGlobalBlockThreads, kConvrotGlobalSmemBytes, stream>>>(
+        <<<rotate_grid, kConvrotGlobalBlockThreads, convrot_global_smem_bytes(), stream>>>(
             x, in_dtype, rotated, partial_absmax, K);
 
     const int quant_threads = K >= 4096 ? 512 : 256;
@@ -632,11 +852,26 @@ void launch_convrot_quant_global_managed(
 
 // Fused single-kernel path: FHT in LDS, vectorized loads, warp-shuffle absmax.
 // One block per row; the rotated row stays in shared memory as RowT.
-template <typename RowT, int BLOCK_THREADS, int ACT, bool TILED_QOUT = false>
+//
+// **The LDS round-trip below is worth keeping. PR 183 removes it -- do not.**
+// The kernel runs at over 90% of the documented GEMM bandwidth ceiling on this
+// part (see gemm_wmma.h), so it is **HBM-bandwidth-bound**. Its LDS traffic is a
+// small fraction of the HBM traffic it must move, and a bandwidth-bound kernel does
+// not get faster by removing internal LDS traffic -- the bytes still have to cross
+// the memory bus.
+//
+// The size argument agrees: the rotation is only a few percent of the int8_linear
+// call, so even eliminating the whole rotation would move the GEMM's share by well
+// under a percent, and PR 183 removes only part of it.
+//
+// Same conclusion as PR 174 in gemm_wmma.h, reached the other way round: that one
+// lost by removing a compare from a K loop that had slack to spare; this one would
+// lose by trying to unblock a kernel that is already at the memory bus.
+template <typename RowT, bool PACK_INT4, int BLOCK_THREADS, int ACT, bool TILED_QOUT = false>
 __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
     const void* __restrict__ x, int in_dtype, int8_t* __restrict__ qout,
     float* __restrict__ scaleout, int M, int K, const void* __restrict__ act_weight,
-    float act_eps) {
+    float act_eps, int vec_load) {
 
     constexpr int kGroupThreads = 64;
     constexpr int kGroupsInFlight = BLOCK_THREADS / kGroupThreads;
@@ -658,9 +893,14 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
     const int64_t in_row_offset = row_offset * kInWidth;
     const int n_groups = K / kConvRotGroup256;
 
-    float* buf0 = tmp + sub * (2 * kConvRotGroup256);
-    float* buf1 = buf0 + kConvRotGroup256;
+    float* buf0 = tmp + sub * (2 * kConvRotGroup256Pad);
+    float* buf1 = buf0 + kConvRotGroup256Pad;
     float abs_max = 0.0f;
+    // The register butterfly that seeds each group has to land at the same padded
+    // slots convrot_fht_slot() hands the first FHT stage, so it writes through the
+    // map rather than at raw `lane * 4`. Loop invariant: it does not depend on the
+    // group, only on the lane.
+    const int seed_base = convrot_fht_slot(lane * 4);
 
     // RmsNorm needs the row's mean square before the first group.
     float rstd = 1.0f;
@@ -694,32 +934,44 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
                 xv1 = load_row_value(xr[col + 1]) * rstd * load_row_value(wr[col + 1]);
                 xv2 = load_row_value(xr[col + 2]) * rstd * load_row_value(wr[col + 2]);
                 xv3 = load_row_value(xr[col + 3]) * rstd * load_row_value(wr[col + 3]);
-            } else if constexpr (ACT == kActNone) {
+            } else if (vec_load) {
+                // One vector load for the four the butterfly consumes; see
+                // load_input_act4 above for why the fp16 case used to be four,
+                // and convrot_vec_load_enabled for which architectures get it.
+                float v[4];
                 if (in_dtype == 2) {
-                    load_input_act4_bf16(x, in_row_offset, col, xv0, xv1, xv2, xv3);
+                    load_input_act4<2, ACT>(x, in_row_offset, col, K, v);
+                } else if (in_dtype == 1) {
+                    load_input_act4<1, ACT>(x, in_row_offset, col, K, v);
                 } else {
-                    xv0 = load_input_act<ACT>(x, in_row_offset, col, K, in_dtype);
-                    xv1 = load_input_act<ACT>(x, in_row_offset, col + 1, K, in_dtype);
-                    xv2 = load_input_act<ACT>(x, in_row_offset, col + 2, K, in_dtype);
-                    xv3 = load_input_act<ACT>(x, in_row_offset, col + 3, K, in_dtype);
+                    load_input_act4<0, ACT>(x, in_row_offset, col, K, v);
                 }
+                xv0 = v[0];
+                xv1 = v[1];
+                xv2 = v[2];
+                xv3 = v[3];
             } else {
-                xv0 = load_input_act<ACT>(x, in_row_offset, col, K, in_dtype);
-                xv1 = load_input_act<ACT>(x, in_row_offset, col + 1, K, in_dtype);
-                xv2 = load_input_act<ACT>(x, in_row_offset, col + 2, K, in_dtype);
-                xv3 = load_input_act<ACT>(x, in_row_offset, col + 3, K, in_dtype);
+                // Every other architecture, and blocks above the vector-load
+                // limit: the scalar loads, which is what this kernel always
+                // compiled.
+                float v[4];
+                load_input_act4_scalar<ACT>(x, in_row_offset, col, K, in_dtype, v);
+                xv0 = v[0];
+                xv1 = v[1];
+                xv2 = v[2];
+                xv3 = v[3];
             }
         }
         if constexpr (ACT == kActNone || ACT == kActRmsNorm) {
-            buf1[base] = 0.5f * (xv0 + xv1 + xv2 - xv3);
-            buf1[base + 1] = 0.5f * (xv0 + xv1 - xv2 + xv3);
-            buf1[base + 2] = 0.5f * (xv0 - xv1 + xv2 + xv3);
-            buf1[base + 3] = 0.5f * (-xv0 + xv1 + xv2 + xv3);
+            buf1[seed_base] = 0.5f * (xv0 + xv1 + xv2 - xv3);
+            buf1[seed_base + 1] = 0.5f * (xv0 + xv1 - xv2 + xv3);
+            buf1[seed_base + 2] = 0.5f * (xv0 - xv1 + xv2 + xv3);
+            buf1[seed_base + 3] = 0.5f * (-xv0 + xv1 + xv2 + xv3);
         } else {
             // Same FP32 order as the transposed producer, so both round alike.
             #pragma unroll
             for (int j = 0; j < 4; ++j)
-                buf1[base + j] = convrot_ordered_stage<ACT, true>(j, xv0, xv1, xv2, xv3);
+                buf1[seed_base + j] = convrot_ordered_stage<ACT, true>(j, xv0, xv1, xv2, xv3);
         }
         __syncthreads();
 
@@ -738,30 +990,62 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
     }
 
     abs_max = block_reduce_max<kWarps>(abs_max, warp_smem, &block_smem);
+    // The int4 activation range is +-7, not +-127 (convrot_quant_kernel's kQMax).
+    // Symmetric, so the absmax/scale/inv algebra below is unchanged apart from the
+    // constant: rintf(v * inv) then clamped to +-kQMax is the same expression the
+    // legacy kernel evaluates, so packing nibbles costs no accuracy over it.
+    constexpr float kQMax = PACK_INT4 ? 7.0f : 127.0f;
     const float rowmax = fmaxf(finite_absmax_for_quant<RowT>(abs_max), 1e-10f);
-    const float scale = rowmax / 127.0f;
-    const float inv = convrot_int8_inverse_scale(rowmax);
+    const float scale = rowmax / kQMax;
+    float inv;
+    if constexpr (PACK_INT4) {
+        inv = kQMax / rowmax;
+    } else {
+        inv = convrot_int8_inverse_scale(rowmax);
+    }
     if (tid == 0) {
         scaleout[row] = scale;
     }
 
-    for (int col = tid; col < K; col += BLOCK_THREADS) {
-        const float v = load_row_value(row_buf[col]);
-        int q = static_cast<int>(rintf(v * inv));
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        qout[int8_quant_index<TILED_QOUT>(row, col, K)] = static_cast<int8_t>(q);
+    // Quantize the rotated row out of LDS and write one int8 per element. PACK_INT4
+    // writes one byte per *two* elements, low nibble = even index, which is the
+    // layout convrot_quant_kernel emits and MmaInt4's loader expects.
+    if constexpr (PACK_INT4) {
+        const int Kp = K / 2;
+        // row*K is the *input* stride; a packed output row is K/2 bytes, so it needs
+        // its own base. Indexing with row_offset here would write K/2 bytes past the
+        // intended row and overrun the buffer on the last one.
+        const int64_t out_row = static_cast<int64_t>(row) * Kp;
+        for (int jb = tid; jb < Kp; jb += BLOCK_THREADS) {
+            const float a = load_row_value(row_buf[2 * jb]);
+            const float b = load_row_value(row_buf[2 * jb + 1]);
+            int qa = static_cast<int>(rintf(a * inv));
+            int qb = static_cast<int>(rintf(b * inv));
+            qa = qa < -7 ? -7 : (qa > 7 ? 7 : qa);
+            qb = qb < -7 ? -7 : (qb > 7 ? 7 : qb);
+            qout[out_row + jb] =
+                static_cast<int8_t>(((qa & 0xF) | ((qb & 0xF) << 4)) & 0xFF);
+        }
+    } else {
+        for (int col = tid; col < K; col += BLOCK_THREADS) {
+            const float v = load_row_value(row_buf[col]);
+            int q = static_cast<int>(rintf(v * inv));
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+            qout[int8_quant_index<TILED_QOUT>(row, col, K)] = static_cast<int8_t>(q);
+        }
     }
 }
 
-template <typename RowT, int ACT, int BLOCK_THREADS, bool TILED_QOUT>
+template <typename RowT, bool PACK_INT4, int ACT, int BLOCK_THREADS, bool TILED_QOUT>
 inline bool launch_convrot_quant_fused_impl(
     const void* x, int in_dtype, int8_t* qout, float* scaleout, int M, int K,
     const void* act_weight, float act_eps, hipStream_t stream) {
     const int groups_in_flight = BLOCK_THREADS / 64;
     const size_t shmem =
         static_cast<size_t>(K) * sizeof(RowT) +
-        static_cast<size_t>(groups_in_flight) * 2 * kConvRotGroup256 * sizeof(float);
-    auto kernel = convrot_quant_fused_kernel<RowT, BLOCK_THREADS, ACT, TILED_QOUT>;
+        static_cast<size_t>(groups_in_flight) * 2 * convrot_group256_host_pad() * sizeof(float);
+    auto kernel =
+        convrot_quant_fused_kernel<RowT, PACK_INT4, BLOCK_THREADS, ACT, TILED_QOUT>;
     const hipError_t attr_err = hipFuncSetAttribute(
         reinterpret_cast<const void*>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(shmem));
@@ -769,11 +1053,12 @@ inline bool launch_convrot_quant_fused_impl(
         return false;
     }
     kernel<<<M, BLOCK_THREADS, shmem, stream>>>(x, in_dtype, qout, scaleout, M, K, act_weight,
-                                                act_eps);
+                                                act_eps,
+                                                convrot_vec_load_enabled(BLOCK_THREADS) ? 1 : 0);
     return hipGetLastError() == hipSuccess;
 }
 
-template <typename RowT, int ACT, bool TILED_QOUT>
+template <typename RowT, bool PACK_INT4, int ACT, bool TILED_QOUT>
 struct LaunchConvrotQuantFusedForBlock {
     const void* x;
     int in_dtype;
@@ -788,12 +1073,13 @@ struct LaunchConvrotQuantFusedForBlock {
 
     template <int BLOCK_THREADS>
     void operator()() const {
-        *launched = launch_convrot_quant_fused_impl<RowT, ACT, BLOCK_THREADS, TILED_QOUT>(
+        *launched = launch_convrot_quant_fused_impl<RowT, PACK_INT4, ACT, BLOCK_THREADS,
+                                                     TILED_QOUT>(
             x, in_dtype, qout, scaleout, M, K, act_weight, act_eps, stream);
     }
 };
 
-template <int ACT, bool TILED_QOUT = false>
+template <bool PACK_INT4, int ACT, bool TILED_QOUT = false>
 struct LaunchConvrotQuantFusedForRow {
     const void* x;
     int in_dtype;
@@ -811,7 +1097,7 @@ struct LaunchConvrotQuantFusedForRow {
     void operator()() const {
         dispatch_convrot_fused_block_threads(
             block_threads,
-            LaunchConvrotQuantFusedForBlock<RowT, ACT, TILED_QOUT>{
+            LaunchConvrotQuantFusedForBlock<RowT, PACK_INT4, ACT, TILED_QOUT>{
                 x, in_dtype, qout, scaleout, M, K, act_weight, act_eps, stream, launched});
     }
 };
@@ -1472,39 +1758,86 @@ inline void launch_convrot_quant(
     void* spill_rotated = nullptr, void* spill_partials = nullptr) {
     static_assert(!PACK_INT4 || !TILED_QOUT);
 
-    // INT8 G=256: fused when (M, K) fits in LDS, else caller-owned global spill.
-    if (!PACK_INT4 && group_size == 256) {
+    // G=256: fused when (M, K) fits in LDS, else caller-owned global spill.
+    //
+    // PACK_INT4 takes this path too now. It used to be excluded by `!PACK_INT4`,
+    // which sent every W4A4 activation through the legacy kernel far below the
+    // copy ceiling. The two kernels agree bit for bit -- both round the rotated
+    // value through RowT, derive scale = rowmax/kQMax and inv = kQMax/rowmax, and
+    // evaluate the same rintf(v * inv) clamped to +-kQMax; the int4 tail differs
+    // only in packing two nibbles per byte.
+    //
+    // PACK_INT4 takes the fused path only on the two architectures whose fused
+    // block-width table exists in convrot_quant_fused_block_threads. The kernels
+    // are bit-identical, so restricting the routing can only cost speed.
+    const bool pack4_takes_fused = comfy_small_igpu() || comfy_is_gfx10();
+    if (group_size == 256 && (PACK_INT4 ? pack4_takes_fused : true)) {
         const int block_threads = convrot_pick_fused_block_threads(M, K, in_dtype);
         if (block_threads > 0) {
             bool launched = false;
             dispatch_convrot_row_type(
                 in_dtype,
-                LaunchConvrotQuantFusedForRow<ACT, TILED_QOUT>{
+                LaunchConvrotQuantFusedForRow<PACK_INT4, ACT, TILED_QOUT>{
                     x, in_dtype, qout, scaleout, M, K, nullptr, 0.0f, stream, block_threads,
                     &launched});
             if (launched) {
                 return;
             }
         }
-        if (spill_rotated == nullptr || spill_partials == nullptr) {
-            throw std::runtime_error(
-                "convrot global spill requires caller-provided workspace buffers");
+        if constexpr (!PACK_INT4) {
+            // Only the int8 path has a global spill, and only the int8 path has
+            // callers that allocate its workspace (convrot_int8_needs_spill). An
+            // int4 row too big for LDS therefore falls through to the legacy
+            // kernel below, which has no LDS limit on the rotated row beyond the
+            // per-group block width.
+            if (spill_rotated == nullptr || spill_partials == nullptr) {
+                throw std::runtime_error(
+                    "convrot global spill requires caller-provided workspace buffers");
+            }
+            launch_convrot_quant_global_managed<ACT, TILED_QOUT>(
+                x, in_dtype, qout, scaleout, M, K, stream, spill_rotated, spill_partials);
+            return;
         }
-        launch_convrot_quant_global_managed<ACT, TILED_QOUT>(
-            x, in_dtype, qout, scaleout, M, K, stream, spill_rotated, spill_partials);
-        return;
     }
 
-    // INT4 G=256 with K>=512: 1024-thread blocks process 4 Hadamard groups/pass
-    // (15->4 passes at K=3840). INT8 G=256 returns above. Smaller configs keep
-    // 256 threads for occupancy on narrow K.
-    const int block_threads = (group_size == 256 && K >= 512) ? 1024 : 256;
-    if (block_threads == 1024) {
-        launch_convrot_quant_for_block<PACK_INT4, ACT, 1024, TILED_QOUT>(
-            x, in_dtype, qout, scaleout, M, K, group_size, stream);
+    // Legacy widths. Upstream picks 1024 threads for G=256 with K >= 512 and 256
+    // otherwise. The widths below are the small iGPU's own and stay off every other
+    // part: a 64-thread block leaves a large discrete GPU idle, so the G=64
+    // narrowing and the INT4 group-count split are small-iGPU-only. The block widths
+    // change no output bit, so the routing restriction can only cost speed.
+    int block_threads;
+    if (comfy_small_igpu()) {
+        if constexpr (!PACK_INT4) {
+            block_threads = (group_size == 64) ? 64
+                            : (group_size == 256 && K >= 512) ? 1024 : 256;
+        } else {
+            block_threads = (group_size == 256) ? ((K / kConvRotGroup256) <= 20 ? 256 : 512)
+                                                : 256;
+        }
     } else {
-        launch_convrot_quant_for_block<PACK_INT4, ACT, 256, TILED_QOUT>(
-            x, in_dtype, qout, scaleout, M, K, group_size, stream);
+        block_threads = (group_size == 256 && K >= 512) ? 1024 : 256;
+    }
+    switch (block_threads) {
+        case 64:
+            launch_convrot_quant_for_block<PACK_INT4, ACT, 64, TILED_QOUT>(
+                x, in_dtype, qout, scaleout, M, K, group_size, stream);
+            break;
+        case 128:
+            launch_convrot_quant_for_block<PACK_INT4, ACT, 128, TILED_QOUT>(
+                x, in_dtype, qout, scaleout, M, K, group_size, stream);
+            break;
+        case 512:
+            launch_convrot_quant_for_block<PACK_INT4, ACT, 512, TILED_QOUT>(
+                x, in_dtype, qout, scaleout, M, K, group_size, stream);
+            break;
+        case 1024:
+            launch_convrot_quant_for_block<PACK_INT4, ACT, 1024, TILED_QOUT>(
+                x, in_dtype, qout, scaleout, M, K, group_size, stream);
+            break;
+        default:
+            launch_convrot_quant_for_block<PACK_INT4, ACT, 256, TILED_QOUT>(
+                x, in_dtype, qout, scaleout, M, K, group_size, stream);
+            break;
     }
 }
 
@@ -1523,7 +1856,7 @@ inline void launch_convrot_quant_rms_norm(
     if (block_threads > 0) {
         dispatch_convrot_row_type(
             in_dtype,
-            LaunchConvrotQuantFusedForRow<kActRmsNorm, TILED_QOUT>{
+            LaunchConvrotQuantFusedForRow<false, kActRmsNorm, TILED_QOUT>{
                 x, in_dtype, qout, scaleout, M, K, act_weight, act_eps, stream, block_threads,
                 &launched});
     }
