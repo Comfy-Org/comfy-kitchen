@@ -2324,16 +2324,10 @@ def mesh_bvh(triangles: torch.Tensor) -> MeshBVH:
     finite = centre.isfinite()
     lo = torch.where(finite, centre, float("inf")).amin(0)
     hi = torch.where(finite, centre, float("-inf")).amax(0)
-    # each temporary goes once used: with them all alive to the end, a build peaked at 163 B per triangle, not 116
-    del finite
     cell = ((centre - lo) / (hi - lo).clamp_min(1e-30) * (2**21 - 1)).long().clamp(0, 2**21 - 1)
-    del centre
     codes = _morton_spread21(cell[:, 0]) << 2 | _morton_spread21(cell[:, 1]) << 1 | _morton_spread21(cell[:, 2])
-    del cell
     codes, order = torch.sort(codes)
     tris = triangles[order]
-    index = order.int()
-    del order
     child = torch.empty((max(n - 1, 1), 2), dtype=torch.int32, device=device)
     parent = torch.empty(2 * n - 1, dtype=torch.int32, device=device)
     visits = torch.zeros(max(n - 1, 1), dtype=torch.int32, device=device)
@@ -2341,7 +2335,7 @@ def mesh_bvh(triangles: torch.Tensor) -> MeshBVH:
     w = _dl
     _C.mesh_bvh_build(w(codes), w(tris), n, w(child), w(parent), w(visits), w(box),
                       torch.cuda.current_stream(device).cuda_stream)
-    return MeshBVH(tris, index, child[: n - 1], box)
+    return MeshBVH(tris, order.int(), child[: n - 1], box)
 
 
 def closest_point_on_mesh(
