@@ -84,6 +84,29 @@ def test_long_token_major_kv_matches_packed(length):
 
 
 @requires_kernel
+def test_gqa_value_from_a_wide_projection_matches_packed():
+    """Head-major K beside a GQA V read out of a wide fused projection: the long-key
+    case the wrapper packs V for (each V head serves several query heads)."""
+    from comfy_kitchen.backends import hip
+
+    length, heads, kv_heads = 12288, 4, 1
+    q = _randn(1, heads, length, 128, seed=5)
+    k = _randn(1, kv_heads, length, 128, seed=6)
+    v = _randn(1, length, 36, 128, seed=7)[:, :, 30:30 + kv_heads].transpose(1, 2)
+    assert v.stride(2) >= 4096
+    packed = []
+    real = hip._pack_bf16_heads
+    try:
+        hip._pack_bf16_heads = lambda t: packed.append(t.shape) or real(t)
+        out = ck.bf16_attention(q, k, v)
+    finally:
+        hip._pack_bf16_heads = real
+    if hip._gfx_arch(q.device) == "gfx1151":
+        assert packed == [v.shape]
+    assert torch.equal(out, ck.bf16_attention(q, k, v.contiguous()))
+
+
+@requires_kernel
 def test_pack_heads_partial_group_and_fused_pitch():
     from comfy_kitchen.backends import hip
 

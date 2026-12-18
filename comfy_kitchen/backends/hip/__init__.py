@@ -4414,10 +4414,16 @@ def bf16_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     # On gfx1151 two long token-major walks compete for the same cache
     # channels. Packing just V wins through 16K; at 32K a single strided
     # walk is itself the bottleneck. Don't copy short queries or KV caches.
+    # GQA re-reads each V head for every query head it serves, so a V read
+    # out of a wide fused projection is packed from 12K keys even beside a
+    # head-major K: 4% faster at 13K keys, 14% at 17K (Krea 2, 48/12 heads,
+    # a 9216 row pitch); without that reuse the copy costs 2-4% at any pitch.
     if (batch == 1 and head_dim == 128 and q_len >= 7168 and k.size(2) >= 7168
             and _gfx_arch(q.device) == "gfx1151" and hasattr(_C, "pack_bf16_heads")):
         long_kv = k.size(2) >= 20480
-        if v.stride(1) == head_dim and v.stride(2) >= 1024 and (long_kv or k.stride(2) >= 1024):
+        shared_wide_v = heads > k.size(1) and k.size(2) >= 12288 and v.stride(2) >= 4096
+        if v.stride(1) == head_dim and v.stride(2) >= 1024 and (
+                long_kv or k.stride(2) >= 1024 or shared_wide_v):
             v = _pack_bf16_heads(v)
         if long_kv and k.stride(1) == head_dim and k.stride(2) >= 1024:
             k = _pack_bf16_heads(k)
