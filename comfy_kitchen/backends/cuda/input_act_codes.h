@@ -14,6 +14,9 @@ namespace comfy {
 // pointer and eps.
 enum : int { kActNone = 0, kActGeluTanh = 1, kActSwiGLU = 2, kActRmsNorm = 3, kActSiTU = 4 };
 
+// Separate-input transforms use the SwiGLU code or the sigmoid gate below.
+constexpr int kActSigmoidGate = 5;
+
 // Raw input columns per activated column.
 constexpr int input_act_width(int act) { return (act == kActSwiGLU || act == kActSiTU) ? 2 : 1; }
 
