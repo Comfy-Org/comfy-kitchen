@@ -808,8 +808,10 @@ def _quantize_rowwise_kernel(
     else:
         q_f = x / scale
 
-    # Round and Clamp
-    q_i = tl.clamp(libdevice.rint(q_f.to(tl.float32)), -128.0, 127.0).to(tl.int32)
+    # Round and Clamp. nearbyint (round-half-to-even) replaces rint for ROCm
+    # compatibility: the HIP libdevice mapping covers nearbyint but not rint.
+    # Both share the default FP rounding mode, so results are identical.
+    q_i = tl.clamp(libdevice.nearbyint(q_f.to(tl.float32)), -128.0, 127.0).to(tl.int32)
 
     # 4. Store
     tl.store(y_row_ptr + offsets, q_i.to(tl.int8), mask=mask)
