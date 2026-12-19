@@ -1347,9 +1347,8 @@ def test_key_order_batched_fp16():
 
 
 def test_key_order_with_constant_queries():
-    """A head whose queries are all equal has no query covariance to compare keys in (on CUDA its rows tie at
-    every split, HIP takes the plain key metric): still a valid order on the direct path and a finite output on
-    the producer path."""
+    """A head whose queries are all equal has no query covariance to compare keys in: its rows tie at every
+    split, still a valid order on the direct path and a finite output on the producer path."""
     g = torch.Generator().manual_seed(17)
     t, h, rot = 64 * 40, 2, 64
     q, k, v = (torch.randn(1, t, h, HD, generator=g).bfloat16().cuda() for _ in range(3))
@@ -1364,7 +1363,6 @@ def test_key_order_with_constant_queries():
     assert torch.isfinite(out.float()).all()
 
 
-@pytest.mark.skipif(backend is not cuda_backend, reason="the CUDA planner's kernel")
 @pytest.mark.parametrize("d", [64, 96, 128, 256])
 def test_key_basis_spans_the_leading_subspace(d):
     """W of the basis kernel against the top eigenvectors of M S, M the queries' covariance and S the keys' second
@@ -1382,8 +1380,8 @@ def test_key_basis_spans_the_leading_subspace(d):
     kmean = rand(4, d).contiguous()
     strided = torch.zeros(3000, 5, d, dtype=torch.int8, device="cuda")   # queries come as [rows, heads, D]
     strided[:, :4] = q8.transpose(0, 1)
-    dir8, dsc, doff = cuda_backend._key_basis(strided[:, :4].transpose(0, 1), k8, kmean)
-    again = cuda_backend._key_basis(strided[:, :4].transpose(0, 1), k8, kmean)
+    dir8, dsc, doff = backend._key_basis(strided[:, :4].transpose(0, 1), k8, kmean)
+    again = backend._key_basis(strided[:, :4].transpose(0, 1), k8, kmean)
     assert all(torch.equal(a, b) for a, b in zip((dir8, dsc, doff), again, strict=True))
     w = (dir8.double() * dsc.double().unsqueeze(-1)).mT
     assert torch.isfinite(w).all() and (w[3] == 0).all()   # no query varies: no features, rows stay in sequence
@@ -1395,8 +1393,9 @@ def test_key_basis_spans_the_leading_subspace(d):
     kept = torch.linalg.eigvalsh(w[:3].mT @ s @ w[:3])
     assert (kept.sum(-1) > 0.98 * best.sum(-1)).all(), (kept, best)
     assert ((kept - best).abs() < 0.02 * best[:, -1:]).all(), (kept, best)
-    # the carriers store channel c at perm_d(c), the mean key comes in logical order
-    stored = kmean[:3].view(3, -1, 2, 4, 4).transpose(2, 3).reshape(3, d).double()
+    stored = kmean[:3].double()
+    if backend is cuda_backend:   # the carriers store channel c at perm_d(c), the mean key comes in logical order
+        stored = stored.view(3, -1, 2, 4, 4).transpose(2, 3).reshape(3, d)
     assert _rel(doff[:3], torch.einsum("bd,bdr->br", stored, w[:3])) < 0.02
 
 
@@ -1406,14 +1405,13 @@ def _block_spread(rows):
     feat = torch.nn.functional.pad(rows / rows.norm(dim=-1, keepdim=True), (0, 0, 0, 1))   # row n: zero
     feat = (feat * 127).round().to(torch.int8)
     order = torch.arange(n, device="cuda", dtype=torch.int32).expand(h, n).contiguous()
-    cuda_backend._group_rows(feat, order, 0)
+    backend._group_rows(feat, order, 0)
     assert torch.equal(order.long().sort(-1).values, torch.arange(n, device="cuda").expand_as(order))
     rows = feat.float().gather(1, order.long()[..., None].expand(-1, -1, 16))
     blocks = rows.unflatten(1, (-1, 64))
     return (blocks.var(2, correction=0).sum(-1).mean(-1) / rows.var(1, correction=0).sum(-1)).mean().item()
 
 
-@pytest.mark.skipif(backend is not cuda_backend, reason="CUDA kernels")
 def test_grouping_sees_the_whole_sequence():
     """Rows of two scenes with a cut at a block are grouped as well as the same rows shuffled."""
     g = torch.Generator(device="cuda").manual_seed(23)
@@ -1427,7 +1425,6 @@ def test_grouping_sees_the_whole_sequence():
     assert in_sequence < 1.1 * shuffled, (in_sequence, shuffled)
 
 
-@pytest.mark.skipif(backend is not cuda_backend, reason="CUDA kernels")
 def test_grouping_along_a_direction_of_zero_sum():
     """Two opposite kinds of rows end up apart, also when the entries of the line between them cancel."""
     rows = torch.zeros(1, 64 * 62, 16, device="cuda")
