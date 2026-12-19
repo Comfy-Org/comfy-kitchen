@@ -3,15 +3,24 @@ name: Build halo wheels (HIP-only, pip ROCm SDK)
 # Fork-specific counterpart to build-wheels.yml: no CUDA, toolchain comes from the
 # pip ROCm SDK (see FORK.md), and every wheel must pass the spill gate in
 # tools/wheel_spill_check.py before it is attached to the release.
+# Pull requests into halo build here too: build-wheels.yml's wheels use upstream's
+# pinned ROCm, which spills on gfx1151, so they are not the ones to test.
 
 on:
   push:
     tags:
       - "tn*"
+  pull_request:
+    branches:
+      - halo
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: halo-wheels-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   SDK_VERSION: 10.3.0rc0
@@ -41,9 +50,18 @@ jobs:
             "rocm==$SDK_VERSION" "rocm-sdk-core==$SDK_VERSION" "rocm-sdk-devel==$SDK_VERSION" \
             --index-url "$SDK_INDEX"
           python -m rocm_sdk path --root
-      - name: Build
+      - name: Version label
+        shell: bash
         env:
-          COMFY_KITCHEN_LOCAL_VERSION: rocm10.3.0.${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # A tnN tag names the release; anything else is labelled by its commit, as a
+          # branch name can hold characters a PEP 440 local version cannot ("/").
+          if [ "$REF_TYPE" = tag ]; then label="$REF_NAME"; else label="g${HEAD_SHA::7}"; fi
+          echo "COMFY_KITCHEN_LOCAL_VERSION=rocm10.3.0.$label" >> "$GITHUB_ENV"
+      - name: Build
         run: python setup.py bdist_wheel build_ext --no-cuda --hip
       - name: Spill gate
         run: |
@@ -87,11 +105,21 @@ jobs:
             --find-links "https://repo.radeon.com/rocm/windows/rocm-rel-${SDK_VERSION%rc0}/" \
             "rocm[libraries,devel]"
           python -m rocm_sdk path --root
+      - name: Version label
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # A tnN tag names the release; anything else is labelled by its commit, as a
+          # branch name can hold characters a PEP 440 local version cannot ("/").
+          if [ "$REF_TYPE" = tag ]; then label="$REF_NAME"; else label="g${HEAD_SHA::7}"; fi
+          echo "COMFY_KITCHEN_LOCAL_VERSION=rocm10.3.0.$label" >> "$GITHUB_ENV"
       - name: Build
         shell: bash
         env:
           COMFY_KITCHEN_BUILD_HIP: "1"
-          COMFY_KITCHEN_LOCAL_VERSION: rocm10.3.0.${{ github.ref_name }}
         run: python setup.py bdist_wheel build_ext --no-cuda --hip
       # Advisory only: the allocator cliff the gate exists for is a property of the
       # device clang, identical to Linux's from the same SDK wheel; host-toolchain
@@ -121,6 +149,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/tn')
     needs: [linux_hip, windows_hip]
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:

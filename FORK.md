@@ -41,7 +41,10 @@ the long-standing spills in `int8_attention` (worst instantiation 708→98) and 
    `rocm-sdk-{core,devel}==$SDK_VERSION` from the AMD next index, builds the full
    default gfx list (`ARCHS=gfx1151;…` narrows it for development), then runs the gate.
    `.github/workflows/build-halo-wheels.yml` is the CI form: tag `tnN` → Linux +
-   Windows wheels → GitHub Release assets. The gate is release-blocking on Linux only;
+   Windows wheels → GitHub Release assets. Pull requests into `halo` build the same
+   wheels as run artifacts (`wheels-linux`, `wheels-windows`; version label
+   `+rocm10.3.0.g<sha>`): test those, not `build-wheels.yml`'s `*-cuda-hip` wheels,
+   which upstream's pinned ROCm compiles. The gate is release-blocking on Linux only;
    on Windows it runs advisory (same device clang as Linux, host drift measured at
    +-2 SGPR) and its spill map is published as an artifact.
 3. `tools/wheel_spill_check.py` + `tools/spill_baseline_0.2.42.json` +
