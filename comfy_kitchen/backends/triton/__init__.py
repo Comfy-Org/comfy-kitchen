@@ -1,5 +1,6 @@
 __all__ = [
     "adaln",
+    "gated_residual_adaln",
     "na3d",
     "rms_adaln",
     "apply_rope",
@@ -72,6 +73,7 @@ try:
     )
 
     from .adaln import adaln, rms_adaln
+    from .gated_residual_adaln import gated_residual_adaln, gated_residual_adaln_call_rule
     from .adapters import (
         adapter_constraints,
         channel_scale,
@@ -178,6 +180,14 @@ def _build_constraints() -> dict:
                 "shift": ParamConstraint(dtypes=standard_floats),
             },
             default_devices=triton_devices,
+        ),
+        "gated_residual_adaln": FunctionConstraints(
+            params={
+                name: ParamConstraint(dtypes=frozenset({torch.bfloat16}), shape_rules=(ExactDims(5),))
+                for name in ("x", "update", "gate", "scale", "shift")
+            },
+            default_devices=cuda_devices,
+            call_rules=(gated_residual_adaln_call_rule,),
         ),
         "rms_adaln": FunctionConstraints(
             params={
