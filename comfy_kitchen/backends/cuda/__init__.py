@@ -3249,6 +3249,9 @@ def sol_attn(
     q_offset: int = 0,
     order: torch.Tensor | None = None,
     key_order_from: int | None = None,
+    *,
+    _lse: torch.Tensor | None = None,
+    _inspect_routes=None,
 ) -> torch.Tensor:
     """Sol-Attn sparse attention over ``(B, T, H, D)`` bf16 or fp16 tensors;
     k and v may be longer than q. See sage_attention/sol_attn.cu and the
@@ -3311,7 +3314,8 @@ def sol_attn(
         elif order is not None:
             raise ValueError("sol_attn: give order or key_order_from, not both")
         else:
-            order = sol_key_order(q, k, key_order_from)
+            with _spark_profile_range("key_order"):
+                order = sol_key_order(q, k, key_order_from)
     kb = None
     if key_bias is not None:
         # exact branch only, in log2 units; biased blocks must be sink-covered
@@ -3322,27 +3326,42 @@ def sol_attn(
     workspace = torch.empty(p["total"], dtype=torch.uint8, device=q.device)
     # an order's blocks hold similar keys, not similar queries: the tail is taken per row (kernel tail 2)
     ktail = (2 if order is not None else 1) if tail else 0
-    _C.sol_attn(
-        _wrap_for_dlpack(q),
-        _wrap_for_dlpack(k),
-        _wrap_for_dlpack(v),
-        _wrap_for_dlpack(out),
-        _wrap_for_dlpack(workspace),
-        batch, t, h, d,
-        float(tau), float(scale),
-        sb[0], sb[1], sq[0], sq[1],
-        torch.cuda.current_stream(q.device).cuda_stream,
-        key_bias=None if kb is None else _wrap_for_dlpack(kb),
-        block_len=None if block_len is None else _wrap_for_dlpack(block_len),
-        tail=ktail, token_aug=int(token_aug), q_offset=int(q_offset),
-        order=None if order is None else _wrap_for_dlpack(order),
-        topk_count=_topk_budget(p, sb, topk_ratio),
-    )
+    with _spark_profile_range("native_attention"):
+        _C.sol_attn(
+            _wrap_for_dlpack(q),
+            _wrap_for_dlpack(k),
+            _wrap_for_dlpack(v),
+            _wrap_for_dlpack(out),
+            _wrap_for_dlpack(workspace),
+            batch, t, h, d,
+            float(tau), float(scale),
+            sb[0], sb[1], sq[0], sq[1],
+            torch.cuda.current_stream(q.device).cuda_stream,
+            key_bias=None if kb is None else _wrap_for_dlpack(kb),
+            block_len=None if block_len is None else _wrap_for_dlpack(block_len),
+            tail=ktail, token_aug=int(token_aug), q_offset=int(q_offset),
+            order=None if order is None else _wrap_for_dlpack(order),
+            topk_count=_topk_budget(p, sb, topk_ratio),
+            **({"lse": _wrap_for_dlpack(_lse)} if _lse is not None else {}),
+        )
+    if _inspect_routes is not None:
+        _inspect_routes(workspace, p, order)
     if coarse_gate is not None:
         lengths = _block_lengths(t, (t + 63) // 64, q.device, block_len)
         add_coarse_(out, coarse_output(*_ws_block_means(workspace, p, batch * h, lengths), scale),
                     coarse_gate)
     return out
+
+
+# Process-start diagnostic opt-in. The ranges describe host submission, not
+# elapsed GPU time. No CUDA synchronization or tensor work is added.
+_SPARK_NVTX = os.environ.get("CK_SPARK_NVTX", "") == "1"
+
+
+def _spark_profile_range(label):
+    if not _SPARK_NVTX:
+        return contextlib.nullcontext()
+    return torch.cuda.nvtx.range(f"CK/Sol/{label}")
 
 
 _SOL_GROUP_DIMS = 16           # feature width (principal subspace of the keys)
@@ -3387,14 +3406,16 @@ def sol_key_order(
         x *= 127.0 / x.abs().amax(-1, keepdim=True).clamp_(min=1e-20)
         return x.round_().to(torch.int8)
 
-    dir8, dsc, _ = _key_basis(sample(q, _SOL_GROUP_BASIS_ROWS[0]), sample(k, _SOL_GROUP_BASIS_ROWS[1]),
-                              torch.zeros(bh, d, dtype=torch.float32, device=dev))
-    w = (dir8 * dsc.unsqueeze(-1)).transpose(1, 2).to(k.dtype)
-    feat = torch.zeros(bh, n + 1, r, dtype=torch.int8, device=dev)   # row n: what padded node slots read
-    for b in range(batch):
-        f = torch.bmm(head_rows(k, b, slice(start, None)), w[b * h:(b + 1) * h])
-        f *= 127.0 / torch.linalg.vector_norm(f, dim=-1, keepdim=True, dtype=torch.float32).clamp_(min=1e-12)
-        feat[b * h:(b + 1) * h, :n] = f.round_()
+    with _spark_profile_range("feature_basis"):
+        dir8, dsc, _ = _key_basis(sample(q, _SOL_GROUP_BASIS_ROWS[0]), sample(k, _SOL_GROUP_BASIS_ROWS[1]),
+                                  torch.zeros(bh, d, dtype=torch.float32, device=dev))
+    with _spark_profile_range("feature_projection"):
+        w = (dir8 * dsc.unsqueeze(-1)).transpose(1, 2).to(k.dtype)
+        feat = torch.zeros(bh, n + 1, r, dtype=torch.int8, device=dev)   # row n: what padded node slots read
+        for b in range(batch):
+            f = torch.bmm(head_rows(k, b, slice(start, None)), w[b * h:(b + 1) * h])
+            f *= 127.0 / torch.linalg.vector_norm(f, dim=-1, keepdim=True, dtype=torch.float32).clamp_(min=1e-12)
+            feat[b * h:(b + 1) * h, :n] = f.round_()
     _group_rows(feat, order, start)
     return order.view(batch, h, t)
 
@@ -3430,11 +3451,13 @@ def _group_rows(feat: torch.Tensor, order: torch.Tensor, start: int, stored: boo
     while done < levels:
         nd = (levels - done - 1) % 2 + 1   # one set of directions serves a pass: more than 2 levels group worse
         dst, scratch = torch.empty(2, bh, total, dtype=torch.int32, device=dev)
-        _C.sol_group_top(_wrap_for_dlpack(feat), None if perm is None else _wrap_for_dlpack(perm),
-                         _wrap_for_dlpack(dst), _wrap_for_dlpack(scratch), total >> done, nd, stream)
+        with _spark_profile_range("group_top"):
+            _C.sol_group_top(_wrap_for_dlpack(feat), None if perm is None else _wrap_for_dlpack(perm),
+                             _wrap_for_dlpack(dst), _wrap_for_dlpack(scratch), total >> done, nd, stream)
         perm, done = dst, done + nd
-    _C.sol_group_leaves(_wrap_for_dlpack(feat), None if perm is None else _wrap_for_dlpack(perm),
-                        _wrap_for_dlpack(order), start, total >> levels, stored, stream)
+    with _spark_profile_range("group_leaves"):
+        _C.sol_group_leaves(_wrap_for_dlpack(feat), None if perm is None else _wrap_for_dlpack(perm),
+                            _wrap_for_dlpack(order), start, total >> levels, stored, stream)
 
 
 def _key_order_from_carriers(ws, staging, p, kmean, t, h, start):

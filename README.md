@@ -390,3 +390,49 @@ pytest -v
 # Run specific test
 pytest tests/test_backends.py::TestBackendSystem::test_list_backends
 ```
+
+### Grouped Spark attention with partition statistics
+
+On a compatible CUDA build, `spark_attention_with_lse(q, k, v, topk_ratio=...)`
+returns the attention output and an FP32 natural-log normalizer from the same
+Spark reduction. Inputs and output have layout `[batch, tokens, heads, width]`.
+The normalizer has layout `[batch, heads, tokens]` in the original query order.
+Use `spark_attention_lse_is_available(device, head_dim)` to check availability.
+
+Spark evaluates selected 64-token blocks and represents each remaining block
+with one weighted key/value and a logit bias. The returned normalizer covers
+both branches, including quantization of scores and probabilities. For an
+independent partition with output `O` and natural-log normalizer `L`, weight
+`O` by `exp(L - logsumexp(all_partition_L))` when recombining the outputs.
+
+The grouped API accepts nonempty, unmasked, equal-shape fp16/bf16 Q/K/V with
+a supported head width. SM75 and SM80 also accept FP32 and return FP32.
+The CUDA path restores the score shift removed by
+key centering. The ordinary output-only and chunked APIs keep their existing
+contracts. Grouping uses the same CUDA ordering kernels as output-only Spark.
+
+`python samples/benchmark_spark_lse.py` measures grouped Spark, Spark with
+normalizer output, and dense INT8 at 7,744, 24,025, and 73,984 tokens. It
+compares sampled Spark and dense INT8 output rows against FP64. Only Spark
+with normalizer output reports LSE, text mass and recombination errors.
+The benchmark uses synthetic tensors, so checkpoint quality and guidance
+fidelity require evaluation with model inputs.
+
+
+### Grouped Spark timeline profiling
+
+Set `CK_SPARK_NVTX=1` before importing Comfy Kitchen to annotate CUDA Sol/Spark
+submission ranges (including grouped Spark with LSE). These mark key ordering,
+basis estimation, feature projection, recursive splits, leaf grouping and
+native attention submission. Use kernel launch correlation for device time.
+Disable profiling for latency measurements.
+
+### Spark grouping and numerical checks
+
+Run `python samples/compare_spark_grouping.py --fixture block.pt` to compare
+CUDA subspace iteration with an FP64 eigensolve on the same sampled INT8
+queries and keys. Both paths quantize directions before grouping. Supply
+a trusted dictionary of post-RoPE BHND image tensors `q`, `k` and `v` of
+width 128 or omit the fixture for seeded data. Inspect projection differences,
+retained-key overlap, output and LSE. A repeated eigenvalue at the rank
+cutoff permits different valid subspaces and routing decisions.
