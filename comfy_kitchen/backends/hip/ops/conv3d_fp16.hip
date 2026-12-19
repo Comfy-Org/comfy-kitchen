@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// FP16 NDHWC conv3d as an implicit GEMM on the WMMA tile core, with bias and an
+// FP16 or BF16 NDHWC conv3d as an implicit GEMM on the WMMA tile core, with bias and an
 // optional residual in the epilogue. Zero padding only: callers pre-pad
 // (group_norm_pad3d.hip). Row m of the implicit A operand is the input patch under
 // output position m, gathered 8 channels at a time straight from x, so no im2col
@@ -13,7 +13,7 @@
 
 namespace comfy::hip_backend {
 
-// One 16-byte chunk (8 fp16 channels) of the patch row under output position `row`.
+// One 16-byte chunk (8 channels) of the patch row under output position `row`.
 struct ConvPatchSrc {
     const uint8_t* x;
     int zpq, pq, q_out;
@@ -42,6 +42,15 @@ struct ConvPatchSrc {
     }
 };
 
+template <typename Mma, typename T>
+void launch_conv3d(const ConvPatchSrc& src, const void* w, const void* bias, const void* resid,
+                   void* out, int M, int K, int kbytes, hipStream_t stream) {
+    const Epi16<T> epi{static_cast<const T*>(bias), nullptr, static_cast<const T*>(resid), K};
+    launch_gemm_wmma<Mma, Epi16<T>, T, ConvPatchSrc>(src, static_cast<const uint8_t*>(w),
+                                                     static_cast<T*>(out), M, K, kbytes, K, epi,
+                                                     stream);
+}
+
 }  // namespace comfy::hip_backend
 
 // resid is the full NZPQK output-shaped residual, or null. xs_* are the element strides of
@@ -49,7 +58,7 @@ struct ConvPatchSrc {
 extern "C" bool launch_fp16_conv3d_kernel(
     const void* x, const void* w, const void* bias, const void* resid, void* out, int N, int D,
     int H, int W, int C, int K, int T, int R, int S, int Z, int P, int Q, int sd, int sh, int sw,
-    int xs_w, int xs_h, int xs_d, int xs_n, hipStream_t stream) {
+    int xs_w, int xs_h, int xs_d, int xs_n, bool bf16, hipStream_t stream) {
 
     using namespace comfy::hip_backend;
 
@@ -85,9 +94,11 @@ extern "C" bool launch_fp16_conv3d_kernel(
     const int64_t xn = packed ? static_cast<int64_t>(D) * H * W * C : xs_n;
     const ConvPatchSrc src{static_cast<const uint8_t*>(x), Z * P * Q, P * Q, Q, C, xw, xh, xd, xn,
                            R * S, S, sd, sh, sw};
-    EpiFp16 epi{static_cast<const __half*>(bias), nullptr, static_cast<const __half*>(resid), K};
-    launch_gemm_wmma<MmaF16, EpiFp16, __half, ConvPatchSrc>(
-        src, static_cast<const uint8_t*>(w), static_cast<__half*>(out), M, K,
-        static_cast<int>(2 * depth), K, epi, stream);
+    const int kbytes = static_cast<int>(2 * depth);
+    if (bf16) {
+        launch_conv3d<MmaBf16, __bf16>(src, w, bias, resid, out, M, K, kbytes, stream);
+    } else {
+        launch_conv3d<MmaF16, __half>(src, w, bias, resid, out, M, K, kbytes, stream);
+    }
     return true;
 }
