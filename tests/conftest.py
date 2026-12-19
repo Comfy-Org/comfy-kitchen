@@ -73,6 +73,14 @@ def skip_unless_gfx12_wmma() -> None:
         pytest.skip("requires non-duplicated WMMA (gfx12 or gfx117)")
 
 
+def skip_unless_big_tiled_int8() -> None:
+    skip_unless_gfx12_wmma()
+    from comfy_kitchen.backends import hip
+
+    if hip._gfx_arch() not in hip._ARCH_WMMA_GFX12:
+        pytest.skip("requires the gfx12 big-tile INT8 GEMM")
+
+
 def gpu_backend_available() -> bool:
     """Whether the compiled CUDA or HIP backend is loadable, for ops both implement."""
     backends = ck.list_backends()
