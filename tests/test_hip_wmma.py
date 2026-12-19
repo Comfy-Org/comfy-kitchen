@@ -1041,14 +1041,13 @@ def test_fp16_conv3d_rejects_mixed_dtypes(hip):
 
 
 @needs_wmma
-def test_fp16_conv3d_declines_like_cuda(hip):
+def test_fp16_conv3d_declines_token_launches(hip):
     torch.manual_seed(0)
-    # a token launch, and a deep (C*T*R*S > 16384) launch large enough to fill the device
-    for shape in [(64, 64, 3, 6, 6), (640, 640, 5, 66, 66)]:
-        x, weight, bias, residual = _conv_inputs(*shape, (3, 3, 3), with_residual=True)
-        assert hip._wmma_fp16_conv3d(x, weight, bias, residual, [1, 1, 1]) is None
-        got = hip.fp16_conv3d(x, weight, bias, residual, [1, 1, 1])
-        assert _rel_err(got, _conv_ref(x, weight, bias, residual, (1, 1, 1))) < 5e-3
+    # too few tiles to fill the device, and too shallow to pay for the small schedule
+    x, weight, bias, residual = _conv_inputs(64, 64, 3, 6, 6, (3, 3, 3), with_residual=True)
+    assert hip._wmma_fp16_conv3d(x, weight, bias, residual, [1, 1, 1]) is None
+    got = hip.fp16_conv3d(x, weight, bias, residual, [1, 1, 1])
+    assert _rel_err(got, _conv_ref(x, weight, bias, residual, (1, 1, 1))) < 5e-3
     # a residual that does not match the output shape
     x, weight, bias, residual = _conv_inputs(128, 128, 5, 130, 130, (3, 3, 3), with_residual=True)
     assert hip._wmma_fp16_conv3d(x, weight, bias, residual[:, :64], [1, 1, 1]) is None
@@ -1131,13 +1130,50 @@ def test_fp16_conv3d_bad_stride_is_reported_by_torch(hip):
 
 
 @needs_wmma
-def test_fp16_conv3d_deep_large_launch_is_served(hip):
-    """512 channels x 27 taps, the depth CUDA's gate admits; HIP accumulates in fp32."""
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("c", [512, 640, 1024])
+def test_fp16_conv3d_deep_large_launch_is_served(hip, c, dtype):
+    """Large launches at any reduction depth, past the 16384 CUDA hands back for its FP16
+    accumulator: HIP accumulates in FP32 (1024 channels x 27 taps is Wan 2.2's decoder)."""
     torch.manual_seed(0)
-    x, weight, bias, residual = _conv_inputs(512, 512, 4, 66, 130, (3, 3, 3), with_residual=True)
+    x, weight, bias, residual = _conv_inputs(c, 256, 4, 66, 130, (3, 3, 3), with_residual=True,
+                                             dtype=dtype)
     got = hip._wmma_fp16_conv3d(x, weight, bias, residual, [1, 1, 1])
     assert got is not None
     assert _rel_err(got, _conv_ref(x, weight, bias, residual, (1, 1, 1))) < 5e-3
+
+
+@needs_wmma
+@pytest.mark.parametrize(
+    ("c", "k", "d", "h", "w", "ksize", "stride"),
+    [
+        (128, 128, 5, 130, 130, (3, 3, 3), (1, 1, 1)),
+        (128, 128, 9, 129, 129, (3, 3, 3), (1, 2, 2)),
+        (128, 256, 5, 128, 128, (1, 1, 1), (1, 1, 1)),
+        (512, 512, 7, 18, 18, (3, 3, 3), (1, 1, 1)),
+        (3, 128, 5, 130, 130, (3, 3, 3), (1, 1, 1)),
+        (1024, 256, 4, 66, 130, (3, 3, 3), (1, 1, 1)),
+        (1024, 1024, 3, 32, 54, (3, 3, 3), (1, 1, 1)),
+        (1024, 512, 1, 34, 34, (1, 3, 3), (1, 1, 1)),
+        (64, 64, 3, 6, 6, (3, 3, 3), (1, 1, 1)),
+        (256, 12, 4, 66, 130, (3, 3, 3), (1, 1, 1)),
+        (12, 128, 3, 34, 34, (3, 3, 3), (1, 1, 1)),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fp16_conv3d_serves_answers_what_the_kernel_does(hip, c, k, d, h, w, ksize, stride,
+                                                         dtype):
+    import comfy_kitchen as ck
+
+    torch.manual_seed(0)
+    x, weight, bias, _ = _conv_inputs(c, k, d, h, w, ksize, dtype=dtype)
+    if ksize == (1, 1, 1) and stride == (1, 1, 1):
+        ran = True                                  # fp16_conv3d's GEMM, not torch's conv
+    else:
+        ran = hip._wmma_fp16_conv3d(x, weight, bias, None, list(stride)) is not None
+    assert hip.fp16_conv3d_serves(x.shape, weight.shape, stride, dtype) is ran
+    assert ck.fp16_conv3d_serves(x, weight, stride) is ran
+    assert not ck.fp16_conv3d_serves(x.float(), weight.float(), stride)
 
 
 @needs_wmma

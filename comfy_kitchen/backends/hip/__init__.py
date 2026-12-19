@@ -75,6 +75,7 @@ __all__ = [
     "rms_adaln",
     "fp16_conv3d",
     "fp16_conv3d_out",
+    "fp16_conv3d_serves",
     "fp16_linear",
     "gemv_awq_w4a16",
     "rms_gated_residual",
@@ -2776,6 +2777,49 @@ def fp16_conv3d_out(
             and _wmma_fp16_conv3d(x, weight, bias, residual, stride, out=out) is not None):
         return
     out.copy_(fp16_conv3d(x, weight, bias, residual, stride))
+
+
+def fp16_conv3d_serves(
+    x_shape: Sequence[int],
+    weight_shape: Sequence[int],
+    stride: Sequence[int],
+    dtype: torch.dtype,
+) -> bool:
+    """Whether :func:`fp16_conv3d` answers these operands without torch's conv.
+
+    That is the 1x1x1 GEMM or the fused kernel; a caller holding NDHWC activations gains
+    nothing from the fallback, which hands torch a channels-last conv. The tests of
+    ``_wmma_fp16_conv3d`` and of its launcher (``launch_fp16_conv3d_kernel``) that depend
+    on shapes and dtype only: a matching dtype for bias, residual and out, 16-byte aligned
+    pointers and an ``out`` the kernel can index remain the caller's to keep. Answers for
+    the devices this process can launch on (:func:`has_wmma`).
+    """
+    if not (has_wmma() and hasattr(_C, "fp16_conv3d")) or dtype not in (
+            torch.float16, torch.bfloat16):
+        return False
+    if len(x_shape) != 5 or len(weight_shape) != 5 or len(stride) != 3:
+        return False
+    n, c, d, h, w = (int(v) for v in x_shape)
+    k, wc, t, r, s = (int(v) for v in weight_shape)
+    sd, sh, sw = (int(v) for v in stride)
+    if wc != c or min(sd, sh, sw) < 1 or d < t or h < r or w < s:
+        return False
+    if (t, r, s) == (1, 1, 1) and (sd, sh, sw) == (1, 1, 1):
+        return True
+    if not (c % 8 == 0 or c < 8) or k % 8:
+        return False
+    c = max(c, 8)                                  # the wrapper pads pixel-sized inputs
+    z, p, q = (d - t) // sd + 1, (h - r) // sh + 1, (w - s) // sw + 1
+    m, depth = n * z * p * q, c * t * r * s
+    if m == 0 or k == 0:
+        return True
+    if m > 0x7FFFFFFF or 2 * depth > 0x7FFFFFFF:
+        return False
+
+    def tiles(tm: int, tn: int) -> int:
+        return -(-m // tm) * -(-k // tn)
+
+    return tiles(128, 128) >= 128 or (depth > 8192 and tiles(64, 64) >= 16)
 
 
 def group_norm_silu_pad3d(

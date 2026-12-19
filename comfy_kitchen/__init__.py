@@ -74,6 +74,7 @@ __all__ = [
     "adaln",
     "rms_gated_residual",
     "fp16_conv3d",
+    "fp16_conv3d_serves",
     "group_norm_silu_pad3d",
     "group_norm_stats3d",
     "rms_adaln",
@@ -497,6 +498,29 @@ def fp16_conv3d(
         return torch.ops.comfy_kitchen.fp16_conv3d(x, weight, bias, residual, stride)
     torch.ops.comfy_kitchen.fp16_conv3d_out(x, weight, bias, residual, stride, out)
     return out
+
+
+def fp16_conv3d_serves(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    stride: int | tuple[int, int, int] = 1,
+) -> bool:
+    """Whether :func:`fp16_conv3d` answers ``x`` and ``weight`` without torch's conv.
+
+    ROCm only, False elsewhere. A caller that keeps its activations NDHWC for this op
+    asks first: the fallback hands torch a channels-last conv, which MIOpen runs far
+    slower than the NCDHW one. Reads shapes, dtype and device, never data.
+    """
+    if not getattr(torch.version, "hip", None) or x.device.type != "cuda":
+        return False
+    if x.dtype != weight.dtype or not registry.is_available("hip"):
+        return False
+    if registry.get_constraints("hip", "fp16_conv3d") is None:
+        return False
+    from .backends import hip as _hip
+
+    stride = [stride] * 3 if isinstance(stride, int) else list(stride)
+    return _hip.fp16_conv3d_serves(tuple(x.shape), tuple(weight.shape), stride, x.dtype)
 
 
 def group_norm_silu_pad3d(

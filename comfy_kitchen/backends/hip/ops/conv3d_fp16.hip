@@ -75,14 +75,14 @@ extern "C" bool launch_fp16_conv3d_kernel(
     }
     const int M = static_cast<int>(m64);
 
-    // CUDA's envelope, in its own tile units: launches too small to fill the device
-    // run the framework conv, deep small launches are taken down to 16 of its 64x64
-    // tiles, and past a reduction depth of 16384 only those small launches are.
+    // In its own tile units: launches too small to fill the device run the framework
+    // conv, unless deep enough to pay for 16 of its 64x64 tiles. CUDA also hands large
+    // launches past a reduction depth of 16384 back, for its FP16 accumulator; this
+    // kernel accumulates in FP32 at any depth, and on gfx1151 it beat MIOpen there.
+    // fp16_conv3d_serves in __init__.py mirrors this test.
     auto tiles = [&](int64_t tm, int64_t tn) { return ((M + tm - 1) / tm) * ((K + tn - 1) / tn); };
     const bool small_launch = tiles(128, 128) < 128;
-    const bool served = depth > 16384 || (small_launch && depth > 8192)
-                            ? small_launch && tiles(64, 64) >= 16
-                            : !small_launch;
+    const bool served = !small_launch || (depth > 8192 && tiles(64, 64) >= 16);
     if (!served) {
         return false;
     }
