@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import re
 import subprocess
@@ -53,7 +54,7 @@ def code_objects(wheel_or_so: Path):
         data = wheel_or_so.read_bytes()
     starts = [m.start() for m in ELF64.finditer(data)] + [len(data)]
     seen = set()
-    for a, b in zip(starts, starts[1:]):
+    for a, b in itertools.pairwise(starts):
         blob = data[a:b]
         if blob[18:20] != AMDGPU:
             continue

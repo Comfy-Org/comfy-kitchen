@@ -167,6 +167,7 @@ set(HIP_SOURCES
     ops/rms_convrot_quant.hip
     ops/group_norm_pad3d.hip
     ops/na3d.hip
+    ops/bf16_attention.hip
     sage_attention/quant_qk_int8.hip
     sage_attention/quant_v_int8.hip
     sage_attention/int8_attn.hip
@@ -214,6 +215,11 @@ set_property(SOURCE ops/mesh_bvh.hip APPEND PROPERTY COMPILE_OPTIONS -ffp-contra
 # adding bias. Fast math can fuse the add or reassociate the scales.
 set_source_files_properties(ops/gemm_int8.hip PROPERTIES
     COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+
+# The softmax runs from -inf and masks the tail tile with -inf; fast math may assume
+# neither occurs.
+set_source_files_properties(ops/bf16_attention.hip PROPERTIES
+    COMPILE_OPTIONS "-fno-fast-math")
 
 # Both E2M1 and E4M3 encode signed zero. Preserve its sign through the
 # scale multiplication and narrowing, and match CUDA FTZ for fp32 products.

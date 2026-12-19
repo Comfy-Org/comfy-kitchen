@@ -13,6 +13,7 @@ RDNA2 (gfx103x) has no matrix cores. It runs the elementwise kernels (RoPE,
 AdaLN and RMS-AdaLN, the quantizers, stochastic rounding, the AWQ GEMV) and
 declines the GEMMs, which fall through to triton/eager.
 """
+import contextlib
 import functools
 import importlib.util
 import json
@@ -289,6 +290,19 @@ def has_wmma() -> bool:
 
 def _stream(t: torch.Tensor) -> int:
     return torch.cuda.current_stream(t.device).cuda_stream
+
+
+def _on_device(t: torch.Tensor):
+    """``t``'s GPU made current around a native launch.
+
+    A launcher picks its kernel from the current device (``cached_device_query``), and
+    ``_stream`` does not change which device that is: in a process with GPUs of different
+    architectures the pick has to read the operand's own. A no-op where it already is.
+    """
+    index = t.device.index
+    if index is None or index == torch.cuda.current_device():
+        return contextlib.nullcontext()
+    return torch.cuda.device(index)
 
 
 # The epilogues read a scalar per element with one dtype code.
@@ -1070,6 +1084,137 @@ def int8_linear(
 def int8_linear_tiled_weight(x, weight, weight_scale, bias=None, out_dtype=torch.bfloat16, **kwargs):
     """int8_linear on a weight in the big-tile B order (TensorWiseINT8Layout.optimize_for_gemm)."""
     return int8_linear(x, weight, weight_scale, bias, out_dtype, weight_tiled=True, **kwargs)
+
+
+def int8_linear_multi_fuses(
+    rows: int,
+    widths: list[int],
+    k: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    out_dtype: torch.dtype = torch.bfloat16,
+    convrot: bool = False,
+    convrot_groupsize: int = 256,
+    swiglu: bool = False,
+) -> bool:
+    """Whether :func:`int8_linear_multi` runs these operands as one multi-weight GEMM.
+
+    ``rows`` is the activation's row count (tokens), ``widths`` the weights' output
+    widths (for SwiGLU the gate's and the up's), ``k`` their input width. Everywhere
+    else it still answers, bitwise the same, by per-weight GEMMs from one quantization
+    and, for SwiGLU, an eager FP32 epilogue: inside an opaque op that epilogue costs
+    more than the quantization it saves, where a caller's compiled graph would have
+    fused it. So a caller that can run the weights itself asks this first.
+
+    The same tests as the launcher (``launch_int8_gemm_multi_kernel``) and the
+    Python checks in front of it: BF16 out, one to three weights (two equal ones for
+    SwiGLU) in whole 128-column tiles, K in whole 128-byte steps, at least 1024 rows
+    and enough 256x128 blocks to fill every WGP, on gfx1151 with the schedule not
+    disabled (``COMFY_HIP_GFX1151_VARIANT17_DISABLE``).
+    """
+    if not (_EXT_AVAILABLE and hasattr(_C, "int8_gemm_multi")):
+        return False
+    if out_dtype != torch.bfloat16 or not 1 <= len(widths) <= 3:
+        return False
+    if swiglu and (len(widths) != 2 or widths[0] != widths[1]):
+        return False
+    if rows < 1024 or k < 128 or k % 128 != 0 or any(n <= 0 or n % 128 for n in widths):
+        return False
+    # The launcher's own test (use_gfx1151_int8_variant17): any value starting with 1.
+    if os.environ.get("COMFY_HIP_GFX1151_VARIANT17_DISABLE", "").startswith("1"):
+        return False
+    if _gfx_arch(device) != "gfx1151" or _use_tiled_int8(rows, max(widths), k, device):
+        return False
+    if convrot and (convrot_groupsize not in (16, 64, 256) or k % convrot_groupsize != 0
+                    or not _convrot_supported(k, convrot_groupsize, device, dtype,
+                                              int8_global_spill=True)):
+        return False
+    try:
+        wgps = torch.cuda.get_device_properties(device).multi_processor_count or 16
+    except Exception:
+        wgps = 16
+    return ((rows + 255) // 256) * (sum(widths) // 128) >= wgps
+
+
+def int8_linear_multi(
+    x: torch.Tensor,
+    weights: list[torch.Tensor],
+    weight_scales: list[torch.Tensor],
+    out_dtype: torch.dtype = torch.bfloat16,
+    convrot: bool = False,
+    convrot_groupsize: int = 256,
+    swiglu: bool = False,
+) -> torch.Tensor | None:
+    """Several bias-free row-major INT8 linears over one activation, quantized once.
+
+    ``swiglu=False`` returns ``[..., sum(N_i)]``, the outputs side by side;
+    ``swiglu=True`` takes (gate, up) and returns ``silu(gate_out) * up_out``. Every
+    column is bitwise what ``int8_linear`` gives for its own weight (for SwiGLU: both
+    products rounded to ``out_dtype``, then the activation in FP32, rounded once).
+    Where the multi-weight kernel serves the shape this is one GEMM launch; otherwise
+    one ``int8_gemm`` per weight from the same quantized activation.
+
+    Returns None where this backend would not quantize the way ``int8_linear``
+    does (unsupported ConvRot width, the gfx12 tiled-activation route), where ``x``'s
+    device has no matrix cores (RDNA2), or where the extension predates the
+    multi-weight kernel: the caller composes ``int8_linear`` calls instead. Each check
+    comes before the activation is quantized.
+    """
+    if (not (_EXT_AVAILABLE and hasattr(_C, "int8_gemm_multi"))
+            or _gfx_arch(x.device) not in _ARCH_WMMA):
+        return None
+    k = x.shape[-1]
+    m = x.numel() // k if k else 0
+    if (m == 0 or k % 16 != 0 or not weights or len(weights) > 3 or len(weights) != len(weight_scales)
+            or (swiglu and (len(weights) != 2 or weights[0].shape != weights[1].shape))
+            or any(w.dim() != 2 or w.shape[1] != k or w.dtype != torch.int8 for w in weights)):
+        return None
+    if any(_use_tiled_int8(m, w.shape[0], k, x.device) for w in weights):
+        return None
+    if convrot and (convrot_groupsize not in (16, 64, 256) or k % convrot_groupsize != 0
+                    or not _convrot_supported(k, convrot_groupsize, x.device, x.dtype,
+                                              int8_global_spill=True)):
+        return None
+
+    ws = [_aligned(w.to(device=x.device).contiguous()) for w in weights]
+    scales = []
+    for w, s in zip(ws, weight_scales, strict=True):
+        s = s.to(device=x.device, dtype=torch.float32).reshape(-1)
+        if s.numel() not in (1, w.shape[0]):
+            return None
+        scales.append(s.expand(w.shape[0]).contiguous() if s.numel() == 1 else s.contiguous())
+
+    orig_shape = x.shape
+    x2d = x.reshape(-1, k).contiguous()
+    n_out = ws[0].shape[0] if swiglu else sum(w.shape[0] for w in ws)
+    out = torch.empty((m, n_out), dtype=out_dtype, device=x.device)
+    code = DTYPE_TO_CODE[out_dtype]
+    opt = lambda i, seq: _dl(seq[i]) if i < len(seq) else None  # noqa: E731
+    # The multi-weight launcher and the per-weight fallback's schedule checks both read
+    # the current device: make it x's.
+    with _on_device(x):
+        if convrot:
+            q, x_scale = _rotate_quant_int8(x2d, convrot_groupsize)
+        else:
+            q = torch.empty((m, k), dtype=torch.int8, device=x.device)
+            x_scale = torch.empty((m,), dtype=torch.float32, device=x.device)
+            _C.quantize_int8_rowwise(_dl(x2d), _dl(q), _dl(x_scale), m, k, _stream(x), False)
+        served = _C.int8_gemm_multi(
+            _dl(q), _dl(ws[0]), opt(1, ws), opt(2, ws), _dl(out), _dl(x_scale), _dl(scales[0]),
+            opt(1, scales), opt(2, scales), int(swiglu), m, k, code, _stream(x))
+        if not served:
+            parts = []
+            for w, s in zip(ws, scales, strict=True):
+                part = torch.empty((m, w.shape[0]), dtype=out_dtype, device=x.device)
+                _C.int8_gemm(_dl(q), _dl(w), _dl(part), _dl(x_scale), _dl(s), 1, None,
+                             m, w.shape[0], k, code, _stream(x))
+                parts.append(part)
+            if swiglu:
+                gate, up = parts
+                torch.mul(torch.nn.functional.silu(gate.float()), up.float(), out=out)
+            else:
+                torch.cat(parts, dim=-1, out=out)
+    return out.reshape(*orig_shape[:-1], n_out)
 
 
 def rms_gated_residual(
@@ -4280,6 +4425,123 @@ def _sage_cta_k(head_dim: int, kv_length: int, has_mask: bool) -> int:
     """
     del head_dim, kv_length, has_mask
     return _SAGE_CTA_K
+
+
+def bf16_attention_is_available(device: torch.device | int | None = None) -> bool:
+    """Whether the exact BF16 attention kernel runs on ``device``.
+
+    The kernel is written for the gfx11 WMMA operand layout (RDNA3/3.5, wave32), so
+    the answer is per device, not per process: gfx12 and RDNA2 decline it.
+    """
+    return (_EXT_AVAILABLE and hasattr(_C, "bf16_attention") and is_available()
+            and _gfx_arch(device) in _ARCH_WMMA_GFX11)
+
+
+def _bf16_attention_operand(t: torch.Tensor) -> torch.Tensor:
+    """``t`` itself when the kernel can read it in place, else a packed copy.
+
+    In place means a unit channel stride, 16-byte aligned rows and a row pitch the
+    kernel's 32-bit offsets reach (a tile past the last row, or a whole query block);
+    a strided view of a fused projection qualifies.
+    """
+    strides_ok = t.stride(-1) == 1 and all(
+        t.size(d) == 1 or (t.stride(d) >= 0 and t.stride(d) % 8 == 0) for d in range(3))
+    rows_ok = t.size(2) == 1 or (t.size(2) + 128) * t.stride(2) * 2 < (1 << 32)
+    if strides_ok and rows_ok and t.data_ptr() % 16 == 0:
+        return t
+    return torch.empty(t.shape, dtype=t.dtype, device=t.device).copy_(t)
+
+
+def _pack_bf16_heads(t: torch.Tensor) -> torch.Tensor:
+    packed = torch.empty_like(t, memory_format=torch.contiguous_format)
+    _C.pack_bf16_heads(_dl(t), _dl(packed), _stream(t))
+    return packed
+
+
+#: Longest query or key sequence :func:`bf16_attention` takes: the kernel's tile and
+#: grid arithmetic is 32-bit, and a broadcast K/V view can claim any length without
+#: holding it.
+BF16_ATTENTION_MAX_LEN = 1 << 30
+
+
+def _overlapping_rows(out: torch.Tensor) -> bool:
+    """Whether two of ``out``'s positions may share an address (a broadcast or otherwise
+    overlapping view of [B, Lq, H, D]), so no write could leave every result in it.
+
+    Walks the dimensions from the smallest stride up: each has to step past the whole
+    extent of those inside it. That admits every layout a token slice, a transpose or a
+    packed buffer gives; an exotic interleaving it cannot prove disjoint is refused too.
+    """
+    extent = 1
+    for stride, size in sorted((out.stride(d), out.size(d)) for d in range(out.dim())
+                               if out.size(d) > 1):
+        if stride < extent:
+            return True
+        extent += (size - 1) * stride
+    return False
+
+
+def _bf16_attention_output_ok(out: torch.Tensor) -> bool:
+    """Whether the kernel can write ``out`` ([B, Lq, H, D]) in place: packed heads, unit
+    channel stride, batch and row strides in whole 16-byte steps, 16-byte aligned."""
+    return (out.stride(3) == 1 and out.stride(2) == out.size(3)
+            and all(out.size(d) == 1 or (out.stride(d) >= 0 and out.stride(d) % 8 == 0)
+                    for d in (0, 1))
+            and out.data_ptr() % 16 == 0)
+
+
+def bf16_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                   scale: float, out: torch.Tensor | None = None) -> torch.Tensor:
+    """q [B, H, Lq, D], k/v [B, Hk, Lk, D] (bf16, D 128 or 256) -> [B, H, Lq, D].
+
+    The result is a view of a token-major ``[B, Lq, H, D]`` buffer, so folding the
+    heads back into the channels afterwards is free. ``out``, when given, is that
+    buffer: any [B, Lq, H, D] bf16 tensor, typically a token slice of a larger
+    sequence's output, written in place when its layout allows and through a
+    temporary otherwise.
+    """
+    batch, heads, q_len, head_dim = q.shape
+    if max(q_len, k.size(2)) > BF16_ATTENTION_MAX_LEN:
+        raise ValueError(f"bf16_attention: sequences longer than {BF16_ATTENTION_MAX_LEN} "
+                         f"are not supported, got q_len={q_len} kv_len={k.size(2)}")
+    if out is not None and _overlapping_rows(out):
+        raise ValueError("bf16_attention: out's rows or batches overlap, so it cannot hold "
+                         "every result")
+    target = out
+    # The kernel writes each query block's rows while other blocks still read every key
+    # and value row: an out over q, k or v goes through a temporary.
+    if (out is None or not _bf16_attention_output_ok(out)
+            or any(_tensors_overlap(out, t) for t in (q, k, v))):
+        target = torch.empty(batch, q_len, heads, head_dim, dtype=q.dtype, device=q.device)
+    with _on_device(q):
+        _launch_bf16_attention(q, k, v, target, scale)
+    if out is not None and target is not out:
+        out.copy_(target)
+        target = out
+    return target.transpose(1, 2)
+
+
+def _launch_bf16_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                           target: torch.Tensor, scale: float) -> None:
+    batch, heads, q_len, head_dim = q.shape
+    q, k, v = (_bf16_attention_operand(t) for t in (q, k, v))
+    # On gfx1151 two long token-major walks compete for the same cache
+    # channels. Packing just V wins through 16K; at 32K a single strided
+    # walk is itself the bottleneck. Don't copy short queries or KV caches.
+    # GQA re-reads each V head for every query head it serves, so a V read
+    # out of a wide fused projection is packed from 12K keys even beside a
+    # head-major K: 4% faster at 13K keys, 14% at 17K (Krea 2, 48/12 heads,
+    # a 9216 row pitch); without that reuse the copy costs 2-4% at any pitch.
+    if (batch == 1 and head_dim == 128 and q_len >= 7168 and k.size(2) >= 7168
+            and _gfx_arch(q.device) == "gfx1151" and hasattr(_C, "pack_bf16_heads")):
+        long_kv = k.size(2) >= 20480
+        shared_wide_v = heads > k.size(1) and k.size(2) >= 12288 and v.stride(2) >= 4096
+        if v.stride(1) == head_dim and v.stride(2) >= 1024 and (
+                long_kv or k.stride(2) >= 1024 or shared_wide_v):
+            v = _pack_bf16_heads(v)
+        if long_kv and k.stride(1) == head_dim and k.stride(2) >= 1024:
+            k = _pack_bf16_heads(k)
+    _C.bf16_attention(_dl(q), _dl(k), _dl(v), _dl(target), float(scale), _stream(q))
 
 
 def int8_attention_is_available() -> bool:

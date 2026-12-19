@@ -372,6 +372,204 @@ class TensorWiseINT8Layout(QuantizedLayout):
 
 
 # =============================================================================
+# Several INT8 weights over one activation
+# =============================================================================
+
+_DTYPE_FROM_CODE = {code: dtype for dtype, code in _INT8_DEQUANT_DTYPE_TO_CODE.items()}
+
+
+def _hip_runs_int8_linear() -> bool:
+    """Whether the registry hands a plain ``int8_linear`` to the HIP backend.
+
+    The multi-weight path is that backend's, so it follows the same choice: not under
+    ``registry.use_backend`` of another backend, not with HIP disabled, and not where HIP
+    does not offer the GEMM at all (RDNA2, which has no matrix cores).
+    """
+    try:
+        return registry.get_capable_backend("int8_linear") == "hip"
+    except NoCapableBackendError:
+        return False
+
+
+# The query is traced by callers' compiled graphs, which cannot step into the registry
+# (it logs); the answer is fixed while a graph is traced. A graph that outlives a later
+# override only keeps its choice of path: the op asks the registry again when it runs.
+_hip_runs_int8_linear_traced = torch.compiler.assume_constant_result(_hip_runs_int8_linear)
+
+
+def _int8_linear_multi_composite(x, weights, weight_scales, output_dtype_code, convrot,
+                                 convrot_groupsize, swiglu):
+    outs = [
+        torch.ops.comfy_kitchen.int8_linear(
+            x, w, s, None, output_dtype_code, convrot, convrot_groupsize)
+        for w, s in zip(weights, weight_scales, strict=True)
+    ]
+    if swiglu:
+        gate, up = outs
+        # FP32 activation, one rounding: what the fused epilogue (and inductor's
+        # fused silu-mul over the two stored products) computes.
+        return (torch.nn.functional.silu(gate.float()) * up.float()).to(gate.dtype)
+    return torch.cat(outs, dim=-1)
+
+
+@torch.library.custom_op("comfy_kitchen::int8_linear_multi", mutates_args=())
+def _op_int8_linear_multi(
+    x: torch.Tensor,
+    weights: list[torch.Tensor],
+    weight_scales: list[torch.Tensor],
+    output_dtype_code: int,
+    convrot: bool,
+    convrot_groupsize: int,
+    swiglu: bool,
+) -> torch.Tensor:
+    if x.is_cuda and torch.version.hip is not None and _hip_runs_int8_linear():
+        from comfy_kitchen.backends.hip import int8_linear_multi as _hip_multi
+
+        out = _hip_multi(x, list(weights), list(weight_scales), _DTYPE_FROM_CODE[output_dtype_code],
+                         convrot, convrot_groupsize, swiglu)
+        if out is not None:
+            return out
+    return _int8_linear_multi_composite(x, weights, weight_scales, output_dtype_code, convrot,
+                                        convrot_groupsize, swiglu)
+
+
+@_op_int8_linear_multi.register_fake
+def _op_int8_linear_multi_fake(x, weights, weight_scales, output_dtype_code, convrot,
+                               convrot_groupsize, swiglu):
+    n = weights[0].shape[0] if swiglu else sum(w.shape[0] for w in weights)
+    return x.new_empty(*x.shape[:-1], n, dtype=_DTYPE_FROM_CODE[output_dtype_code])
+
+
+def int8_linear_multi_operands(weights) -> tuple[list, list, bool, int] | None:
+    """Storage, scales and ConvRot settings for :func:`int8_linear_multi`, or None.
+
+    None unless every weight is a row-major ``TensorWiseINT8Layout`` tensor (not
+    transposed, not in the tiled GEMM order) of one width with the same ConvRot
+    settings, i.e. unless one quantized activation serves them all.
+    """
+    if not weights:
+        return None
+    qdata, scales, settings = [], [], set()
+    for w in weights:
+        if not isinstance(w, QuantizedTensor) or w._layout_cls != "TensorWiseINT8Layout":
+            return None
+        params = w._params
+        if params.transposed or params.tiled or w._qdata.dim() != 2:
+            return None
+        qdata.append(w._qdata)
+        scales.append(params.scale)
+        settings.add((bool(params.convrot), int(params.convrot_groupsize), w._qdata.shape[1]))
+    if len(settings) != 1:
+        return None
+    convrot, group_size, _ = settings.pop()
+    return qdata, scales, convrot, group_size
+
+
+def int8_linear_multi_fuses(x: torch.Tensor, weights, *, swiglu: bool = False,
+                            out_dtype: torch.dtype | None = None) -> bool:
+    """Whether :func:`int8_linear_multi` would run ``x`` through ``weights`` as one GEMM.
+
+    True only where the multi-weight kernel serves (gfx1151 today; see the HIP
+    backend's ``int8_linear_multi_fuses``). Elsewhere :func:`int8_linear_multi` is
+    still exact but composes per-weight GEMMs and, for SwiGLU, an eager epilogue
+    inside its opaque op; a caller under ``torch.compile`` running the weights itself
+    keeps that epilogue fused into its graph, so it asks this first. Safe to call
+    while tracing: it reads shapes, dtypes and the device, never data.
+    """
+    operands = int8_linear_multi_operands(list(weights))
+    if (operands is None or not x.is_cuda or torch.version.hip is None
+            or not _hip_runs_int8_linear_traced()):
+        return False
+    qdata, _, convrot, group_size = operands
+    k = x.shape[-1]
+    if k != qdata[0].shape[1]:
+        return False
+    widths = [w.shape[0] for w in qdata]
+    if swiglu and len(widths) == 1:
+        if widths[0] % 2:
+            return False
+        widths = [widths[0] // 2] * 2
+    dtype = x.dtype
+    if torch.is_autocast_enabled(x.device.type) and dtype in (
+            torch.float32, torch.float16, torch.bfloat16):
+        dtype = torch.get_autocast_dtype(x.device.type)       # what int8_linear_multi casts to
+    from comfy_kitchen.backends.hip import int8_linear_multi_fuses as _hip_fuses
+
+    rows = x.numel() // k if k else 0
+    return _hip_fuses(rows, widths, k, x.device, dtype,
+                      dtype if out_dtype is None else out_dtype, convrot, group_size, swiglu)
+
+
+def int8_linear_multi(
+    x: torch.Tensor,
+    weights,
+    *,
+    swiglu: bool = False,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """``x`` through up to three bias-free INT8 weights that all read it.
+
+    ``weights`` are ``TensorWiseINT8Layout`` QuantizedTensors over the same input
+    width and ConvRot settings (see :func:`int8_linear_multi_operands`). Returns the
+    outputs side by side, ``[..., sum(N_i)]``, or with ``swiglu=True`` and weights
+    ``(gate, up)`` of equal width, ``silu(x @ gate.T) * (x @ up.T)``: both products
+    rounded to ``out_dtype`` as separate linears would store them, then the
+    activation in FP32 with one rounding. A single SwiGLU weight holds ``[gate; up]``
+    as its two row halves, the ``input_act="swiglu"`` convention.
+
+    Each output column is bitwise what ``F.linear(x, weight)`` gives, by one of three
+    routes:
+
+    * one quantization of ``x`` and one GEMM launch, the SwiGLU product formed in the
+      GEMM epilogue: where the multi-weight kernel serves the shape (gfx1151, from 1024
+      rows; :func:`int8_linear_multi_fuses` answers exactly when);
+    * one quantization of ``x`` shared by per-weight GEMMs, SwiGLU applied after them:
+      on other HIP matrix-core devices, and on gfx1151 for shapes the kernel declines
+      (a 300-row activation, say);
+    * the registered single-weight INT8 linear per weight, each quantizing ``x``
+      itself: on other backends, under ``registry.use_backend`` of another one, and on
+      HIP devices without matrix cores.
+
+    Only the first saves work over separate layers. A caller that can run the weights
+    itself, and fuse a SwiGLU into its own graph, asks :func:`int8_linear_multi_fuses`
+    first.
+    """
+    operands = int8_linear_multi_operands(list(weights))
+    if operands is None:
+        raise ValueError("int8_linear_multi needs row-major TensorWiseINT8Layout weights "
+                         "sharing their input width and ConvRot settings")
+    qdata, scales, convrot, group_size = operands
+    if swiglu and len(qdata) == 1:
+        rows = qdata[0].shape[0]
+        if rows % 2 != 0:
+            raise ValueError(f"int8_linear_multi: a fused [gate; up] weight needs an even row count, got {rows}")
+        half = rows // 2
+        scale = scales[0].reshape(-1)
+        qdata = [qdata[0][:half], qdata[0][half:]]
+        scales = [scale[:half], scale[half:]] if scale.numel() == rows else [scale, scale]
+    if swiglu and (len(qdata) != 2 or qdata[0].shape != qdata[1].shape):
+        raise ValueError("int8_linear_multi: swiglu takes (gate, up) weights of equal shape")
+    if len(qdata) > 3:
+        raise ValueError("int8_linear_multi takes at most three weights")
+    if x.shape[-1] != qdata[0].shape[1]:
+        raise ValueError(f"int8_linear_multi: input width {x.shape[-1]} does not match the "
+                         f"weights' {qdata[0].shape[1]}")
+    if isinstance(x, QuantizedTensor):
+        x = x.dequantize()
+    if torch.is_autocast_enabled(x.device.type):
+        # Under autocast F.linear sees its input cast to the autocast dtype (a norm in
+        # front of it typically answers FP32); match it, or the activation would be
+        # quantized from different numbers and the outputs come back FP32. The op itself
+        # is not registered for autocast: that would also cast the FP32 weight scales.
+        dtype = torch.get_autocast_dtype(x.device.type)
+        if x.dtype in (torch.float32, torch.float16, torch.bfloat16) and x.dtype != dtype:
+            x = x.to(dtype)
+    out_dtype = x.dtype if out_dtype is None else out_dtype
+    return torch.ops.comfy_kitchen.int8_linear_multi(
+        x.contiguous(), qdata, scales, _dtype_code(out_dtype), convrot, group_size, swiglu)
+
+
+# =============================================================================
 # INT8 Tensor-wise Operations
 # =============================================================================
 
