@@ -995,6 +995,9 @@ def fp16_linear(
     return _apply_residual(out, residual, residual_scale)
 
 
+_INT8_LINEAR_SCALE_CHUNK_BYTES = 256 * 1024 * 1024
+
+
 def int8_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -1069,10 +1072,11 @@ def int8_linear(
     # which causes OOM for large models
 
     m, n = result.shape
-    chunk_size = max(1, min(m, 256 * 1024 * 1024 // (n * 4)))  # Estimate safe chunk size
+    chunk_size = max(1, min(m, _INT8_LINEAR_SCALE_CHUNK_BYTES // (n * 4)))
 
     weight_scale = weight_scale.reshape(1, -1)
-    scaled_parts = []
+    # Allocate once after the first chunk; release temporaries before copying.
+    scaled_result = None
     for i in range(0, m, chunk_size):
         end_i = min(i + chunk_size, m)
         chunk = result[i:end_i].float()
@@ -1083,9 +1087,14 @@ def int8_linear(
 
         # Convert to output dtype immediately to free memory
         chunk_scaled = chunk_scaled.to(out_dtype)
-        scaled_parts.append(chunk_scaled)
+        del chunk, chunk_scales
+        if scaled_result is None:
+            scaled_result = torch.empty((m, n), device=result.device, dtype=out_dtype)
+        scaled_result[i:end_i].copy_(chunk_scaled)
+        del chunk_scaled
 
-    result = torch.cat(scaled_parts, dim=0)
+    result = scaled_result
+    del scaled_result
 
     if bias is not None:
         result = result + bias.to(device=result.device, dtype=result.dtype).reshape(1, -1)
