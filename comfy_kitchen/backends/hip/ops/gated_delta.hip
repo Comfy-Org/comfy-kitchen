@@ -885,3 +885,154 @@ extern "C" bool launch_deltanet_conv_deferred_kernel(
 #undef CK_CONV_DEFERRED_LAUNCH
     return true;
 }
+
+namespace comfy::hip_backend {
+
+// General-length GatedDeltaNet recurrent kernel (prefill / arbitrary S >= 1).
+// Grid: (B * Hv, DV / 32), Block: 128 (4 wave32). Each block owns one (b, h) and
+// 32 value columns; each thread holds 32 fp32 state elements in VGPRs across all
+// S timesteps, reading/writing global state at most once.
+template <typename T>
+__global__ __launch_bounds__(128) void gated_delta_rule_kernel(
+    const T* __restrict__ query,        // [B, S, Hk, DK]
+    const T* __restrict__ key,          // [B, S, Hk, DK]
+    const T* __restrict__ value,        // [B, S, Hv, DV]
+    const float* __restrict__ g_log,    // [B, S, Hv]
+    const float* __restrict__ beta_in,  // [B, S, Hv]
+    const float* __restrict__ init_st,  // [B, Hv, DK, DV] or null
+    T* __restrict__ out,                // [B, S, Hv, DV]
+    float* __restrict__ final_st,       // [B, Hv, DK, DV] or null
+    int B, int S, int Hv, int Hk, int DV, float scale) {
+
+    constexpr int DK = kDeltaKeyDim;
+    __shared__ float sq[DK];
+    __shared__ float sk[DK];
+    __shared__ float red_p[4][32];
+    __shared__ float red_y[4][32];
+    __shared__ float wq[4];
+    __shared__ float wk[4];
+
+    const int bh = static_cast<int>(blockIdx.x);
+    const int b = bh / Hv;
+    const int h = bh % Hv;
+    const int hk = h / (Hv / Hk);
+    const int v_base = static_cast<int>(blockIdx.y) * 32;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int kg = tid >> 5;
+    const int k_base = kg * 32;
+    const int v_idx = v_base + lane;
+
+    float st[32];
+    const int64_t state_base = static_cast<int64_t>(bh) * DK * DV;
+    if (init_st != nullptr) {
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            st[i] = init_st[state_base + static_cast<int64_t>(k_base + i) * DV + v_idx];
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            st[i] = 0.0f;
+        }
+    }
+
+    for (int t = 0; t < S; ++t) {
+        const int64_t qk_off = ((static_cast<int64_t>(b) * S + t) * Hk + hk) * DK;
+        const int64_t v_off = ((static_cast<int64_t>(b) * S + t) * Hv + h) * DV;
+        const int64_t gb_off = (static_cast<int64_t>(b) * S + t) * Hv + h;
+
+        const float qv = to_f<T>(query[qk_off + tid]);
+        const float kv = to_f<T>(key[qk_off + tid]);
+        float q2 = qv * qv;
+        float k2 = kv * kv;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            q2 += __shfl_xor(q2, off, 32);
+            k2 += __shfl_xor(k2, off, 32);
+        }
+        if (lane == 0) {
+            wq[kg] = q2;
+            wk[kg] = k2;
+        }
+        __syncthreads();
+
+        const float q_inv = scale / fmaxf(sqrtf(wq[0] + wq[1] + wq[2] + wq[3]), 1e-12f);
+        const float k_inv = 1.0f / fmaxf(sqrtf(wk[0] + wk[1] + wk[2] + wk[3]), 1e-12f);
+        sq[tid] = qv * q_inv;
+        sk[tid] = kv * k_inv;
+        __syncthreads();
+
+        const float decay = expf(g_log[gb_off]);
+        const float beta = beta_in[gb_off];
+        const float vv = to_f<T>(value[v_off + v_idx]);
+
+        float pred = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            st[i] *= decay;
+            pred = fmaf(st[i], sk[k_base + i], pred);
+        }
+        red_p[kg][lane] = pred;
+        __syncthreads();
+
+        const float tot_pred = red_p[0][lane] + red_p[1][lane] + red_p[2][lane] + red_p[3][lane];
+        const float upd = (vv - tot_pred) * beta;
+
+        float y = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            st[i] = fmaf(sk[k_base + i], upd, st[i]);
+            y = fmaf(st[i], sq[k_base + i], y);
+        }
+        red_y[kg][lane] = y;
+        __syncthreads();
+
+        if (kg == 0) {
+            const float tot_y = red_y[0][lane] + red_y[1][lane] + red_y[2][lane] + red_y[3][lane];
+            rope_store<T>(out, v_off + v_idx, tot_y);
+        }
+        __syncthreads();
+    }
+
+    if (final_st != nullptr) {
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            final_st[state_base + static_cast<int64_t>(k_base + i) * DV + v_idx] = st[i];
+        }
+    }
+}
+
+}  // namespace comfy::hip_backend
+
+extern "C" bool launch_gated_delta_rule_kernel(
+    const void* query, const void* key, const void* value, const void* g_log, const void* beta,
+    const void* initial_state, void* out, void* final_state, int B, int S, int Hv, int Hk, int DK,
+    int DV, float scale, int dtype_code, hipStream_t stream) {
+
+    using namespace comfy::hip_backend;
+    if (DK != kDeltaKeyDim || DV <= 0 || DV % 32 != 0 || B <= 0 || S <= 0 || Hv <= 0 || Hk <= 0 ||
+        Hv % Hk != 0 || dtype_code < 0 || dtype_code > 2) {
+        return false;
+    }
+
+    const dim3 grid(static_cast<unsigned int>(B) * static_cast<unsigned int>(Hv),
+                    static_cast<unsigned int>(DV / 32));
+
+#define CK_DELTA_RULE_LAUNCH(T)                                                              \
+    gated_delta_rule_kernel<T><<<grid, 128, 0, stream>>>(                                    \
+        static_cast<const T*>(query), static_cast<const T*>(key),                            \
+        static_cast<const T*>(value), static_cast<const float*>(g_log),                      \
+        static_cast<const float*>(beta), static_cast<const float*>(initial_state),           \
+        static_cast<T*>(out), static_cast<float*>(final_state), B, S, Hv, Hk, DV, scale)
+
+    if (dtype_code == 0) {
+        CK_DELTA_RULE_LAUNCH(float);
+    } else if (dtype_code == 1) {
+        CK_DELTA_RULE_LAUNCH(__half);
+    } else {
+        CK_DELTA_RULE_LAUNCH(__bf16);
+    }
+#undef CK_DELTA_RULE_LAUNCH
+    return true;
+}

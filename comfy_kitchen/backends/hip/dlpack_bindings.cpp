@@ -120,6 +120,11 @@ bool launch_deltanet_conv_deferred_kernel(const void* proj, void* proj_buf, void
                                           const void* conv_w, const void* conv_b, void* qkv_buf,
                                           const void* ctl, int B, int C, int S, int KS,
                                           int dtype_code, hipStream_t stream);
+bool launch_gated_delta_rule_kernel(const void* query, const void* key, const void* value,
+                                    const void* g_log, const void* beta,
+                                    const void* initial_state, void* out, void* final_state,
+                                    int B, int S, int Hv, int Hk, int DK, int DV, float scale,
+                                    int dtype_code, hipStream_t stream);
 int wxa8_requant_max_k_kernel(int);
 void launch_na3d_kernel(const void*, const void*, const void*, void*, int, int, int, int, int, int,
                         int, int, int, int, int, int, float, int, hipStream_t);
@@ -3136,6 +3141,59 @@ bool gated_delta_decode_fused(nb::ndarray<> mixed_qkv, nb::ndarray<> x, nb::ndar
     return used;
 }
 
+bool gated_delta_rule(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray<> value,
+                      nb::ndarray<> g_log, nb::ndarray<> beta, OptArray initial_state,
+                      nb::ndarray<> out, OptArray final_state, int B, int S, int Hv, int Hk,
+                      int DK, int DV, double scale, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "gated_delta_rule";
+    require_positive(B, kFn, "B");
+    require_positive(S, kFn, "S");
+    require_positive(Hv, kFn, "Hv");
+    require_positive(Hk, kFn, "Hk");
+    require_positive(DK, kFn, "DK");
+    require_positive(DV, kFn, "DV");
+    if (Hv % Hk != 0) {
+        throw std::runtime_error(std::string(kFn) + ": Hk must divide Hv");
+    }
+    const int dtype_code = map_dtype_to_code(query.dtype());
+    require_code(dtype_code, 0, 2, kFn, "activation dtype");
+    require_same_dtype(key, dtype_code, kFn, "key");
+    require_same_dtype(value, dtype_code, kFn, "value");
+    require_same_dtype(out, dtype_code, kFn, "out");
+    require_len(query, static_cast<int64_t>(B) * S * Hk * DK, kFn, "query");
+    require_len(key, static_cast<int64_t>(B) * S * Hk * DK, kFn, "key");
+    require_len(value, static_cast<int64_t>(B) * S * Hv * DV, kFn, "value");
+    require_len(out, static_cast<int64_t>(B) * S * Hv * DV, kFn, "out");
+    require_scale_len(g_log, static_cast<size_t>(B) * S * Hv, kFn, "g_log");
+    require_scale_len(beta, static_cast<size_t>(B) * S * Hv, kFn, "beta");
+    require_packed_contiguous(query, kFn, "query");
+    require_packed_contiguous(key, kFn, "key");
+    require_packed_contiguous(value, kFn, "value");
+    require_packed_contiguous(g_log, kFn, "g_log");
+    require_packed_contiguous(beta, kFn, "beta");
+    require_packed_contiguous(out, kFn, "out");
+    const void* init_ptr = nullptr;
+    if (initial_state.has_value()) {
+        require_scale_len(*initial_state, static_cast<size_t>(B) * Hv * DK * DV, kFn,
+                          "initial_state");
+        require_packed_contiguous(*initial_state, kFn, "initial_state");
+        init_ptr = initial_state->data();
+    }
+    void* final_ptr = nullptr;
+    if (final_state.has_value()) {
+        require_scale_len(*final_state, static_cast<size_t>(B) * Hv * DK * DV, kFn,
+                          "final_state");
+        require_packed_contiguous(*final_state, kFn, "final_state");
+        final_ptr = final_state->data();
+    }
+    const bool used = launch_gated_delta_rule_kernel(
+        query.data(), key.data(), value.data(), g_log.data(), beta.data(), init_ptr, out.data(),
+        final_ptr, B, S, Hv, Hk, DK, DV, static_cast<float>(scale), dtype_code,
+        reinterpret_cast<hipStream_t>(stream_ptr));
+    check_hip_launch();
+    return used;
+}
+
 // Depthwise causal conv decode step with silu. conv_state is updated in place and
 // conv_snaps, when given, records it after steps 0..S-2.
 bool deltanet_conv_step(nb::ndarray<> proj, nb::ndarray<> conv_state, nb::ndarray<> conv_w,
@@ -3792,6 +3850,11 @@ NB_MODULE(_C, m) {
     m.def("deltanet_conv_deferred", &deltanet_conv_deferred, nb::arg("proj"),
           nb::arg("proj_buf"), nb::arg("conv_state"), nb::arg("conv_w"),
           nb::arg("conv_b").none(), nb::arg("qkv_buf"), nb::arg("ctl"), nb::arg("stream_ptr"));
+    m.def("gated_delta_rule", &gated_delta_rule, nb::arg("query"), nb::arg("key"),
+          nb::arg("value"), nb::arg("g_log"), nb::arg("beta"), nb::arg("initial_state").none(),
+          nb::arg("out"), nb::arg("final_state").none(), nb::arg("B"), nb::arg("S"),
+          nb::arg("Hv"), nb::arg("Hk"), nb::arg("DK"), nb::arg("DV"), nb::arg("scale"),
+          nb::arg("stream_ptr"));
     m.def("na3d", &na3d);
     m.def("window_attention", &window_attention);
     m.def("flash_attention_decode", &flash_attention_decode, nb::arg("q"), nb::arg("k"),
