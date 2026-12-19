@@ -36,8 +36,8 @@ def _unavailable_reason() -> str | None:
     """Why the backend cannot register here, or None if it can."""
     if not torch.backends.mps.is_available():
         return "Apple MPS device is not available"
-    if not hasattr(torch.mps, "compile_shader"):
-        return "torch.mps.compile_shader is not available in this PyTorch version"
+    if not hasattr(torch.mps, "compile_shader") or not hasattr(torch.backends.mps, "get_name"):
+        return "PyTorch 2.9 or newer is required"
     macos = tuple(int(x) for x in platform.mac_ver()[0].split(".")[:2])
     if macos < (26, 2):
         return "macOS 26.2 or newer is required for the GPU neural accelerators"

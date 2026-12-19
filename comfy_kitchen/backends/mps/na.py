@@ -33,6 +33,7 @@ constant int WINDOW_H[] = {@WINDOW_H@};
 constant int WINDOW_W[] = {@WINDOW_W@};
 // Weights are stored as exp(score - max + log(1024)) to use more of the fp16 range.
 constant float LOG_WEIGHT_SCALE = 6.931471806f;
+constant float LOWEST_SCORE = -1e38f;
 
 typedef vec<T, 4> T4;
 template <int A, int B> using DeviceMat = tensor<device T, extents<int, A, B>, tensor_inline>;
@@ -68,13 +69,15 @@ inline void attend(thread Acc& acc, threadgroup T* query, threadgroup T* weights
 
   threadgroup float4* row_scores = (threadgroup float4*)(scores + row * N);
   threadgroup T4* row_weights = (threadgroup T4*)(weights + row * N);
-  float4 masked[N / 4];
-  float chunk_max = -1e9f;
+  // Infinities are undefined under fast math, so excluded columns use a finite
+  // value here and get an explicit zero weight below.
+  float chunk_max = LOWEST_SCORE;
   for (int j = 0; j < N / 4; j++) {
     const int4 col = j * 4 + int4(0, 1, 2, 3);
-    // Finite on purpose: infinities are undefined under fast math.
-    masked[j] = select(float4(-1e6f), row_scores[j], col >= lo && col < hi);
-    chunk_max = max(chunk_max, max(max(masked[j].x, masked[j].y), max(masked[j].z, masked[j].w)));
+    // Scaled here in float: a scaled query could overflow fp16.
+    row_scores[j] *= SCALE;
+    const float4 s4 = select(float4(LOWEST_SCORE), row_scores[j], col >= lo && col < hi);
+    chunk_max = max(chunk_max, max(max(s4.x, s4.y), max(s4.z, s4.w)));
   }
 
   const float new_max = max(row_max, chunk_max);
@@ -84,7 +87,9 @@ inline void attend(thread Acc& acc, threadgroup T* query, threadgroup T* weights
   row_sum *= factor;
   rescale[row] = factor;
   for (int j = 0; j < N / 4; j++) {
-    const T4 e = T4(exp(masked[j] - new_max + LOG_WEIGHT_SCALE));
+    const int4 col = j * 4 + int4(0, 1, 2, 3);
+    const float4 weight = exp(min(row_scores[j] - new_max, 0.0f) + LOG_WEIGHT_SCALE);
+    const T4 e = T4(select(float4(0), weight, col >= lo && col < hi));
     row_sum += dot(float4(e), float4(1));
     row_weights[j] = e;
   }
@@ -123,7 +128,7 @@ kernel void window_attention(device T* out [[buffer(0)]], device T* q [[buffer(1
   {
     device T4* src = (device T4*)(q + ((query_row + query_x) * NUM_HEADS + head) * HEAD_DIM);
     threadgroup T4* dst = (threadgroup T4*)(query + row * HEAD_DIM);
-    for (int j = 0; j < HEAD_DIM / 4; j++) dst[j] = T4(float4(src[j]) * SCALE);
+    for (int j = 0; j < HEAD_DIM / 4; j++) dst[j] = src[j];
   }
   simdgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -131,7 +136,7 @@ kernel void window_attention(device T* out [[buffer(0)]], device T* q [[buffer(1
   auto acc = value_op.get_destination_cooperative_tensor<GroupMat<@MAX_CHUNK@, ROWS>, DeviceMat<HEAD_DIM, @MAX_CHUNK@>, float>();
   #pragma clang loop unroll(full)
   for (ushort i = 0; i < acc.get_capacity(); i++) acc[i] = 0;
-  float row_max = -1e9f, row_sum = 0;
+  float row_max = LOWEST_SCORE, row_sum = 0;
 
   const int last = t + KEY_PLANES - QUERY_PLANES;
   for (int p = max(0, last - TEMPORAL_WINDOW + 1); p <= last; p++) {

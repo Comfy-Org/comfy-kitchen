@@ -5,6 +5,7 @@ import pytest
 import torch
 
 import comfy_kitchen as ck
+from comfy_kitchen.backends import mps as mps_backend
 from tests.conftest import assert_values_close
 from tests.test_window_attention import CASES, _inputs, _ref_window_attention
 
@@ -47,6 +48,29 @@ def test_window_attention_scale(scale):
 def test_window_attention_peaked_scores():
     # Scores in the hundreds: the running maximum keeps moving between chunks.
     _check((1, 1, 9, 40, 4, 64), 3, 2, [(7, 21)], None, False, torch.float16, gain=6.0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("query,key,scale", [
+    (1000.0, -1000.0, None),  # every score is far below zero
+    (40000.0, 0.0, 2.0),      # query * scale does not fit in fp16
+])
+@pytest.mark.parametrize("width", [8, 100])
+def test_window_attention_extreme_scores(query, key, scale, dtype, width):
+    shape = (1, 1, 1, width, 1, 16)
+    q = torch.full(shape, query, dtype=dtype, device="mps")
+    k = torch.full(shape, key, dtype=dtype, device="mps")
+    v = torch.arange(width, dtype=dtype, device="mps").view(1, 1, 1, width, 1, 1).expand(shape)
+    with ck.use_backend("mps"):
+        out = ck.window_attention(q, k, v, (1, 1), None, False, scale)
+    # A window of one key returns that key's value.
+    assert_values_close(out.cpu().float(), v.cpu().float(), 2e-2, 2e-2, name="window_attention[mps]")
+
+
+def test_unavailable_without_get_name(monkeypatch):
+    # PyTorch 2.7 and 2.8 have compile_shader but not get_name.
+    monkeypatch.delattr(torch.backends.mps, "get_name")
+    assert "PyTorch 2.9" in mps_backend._unavailable_reason()
 
 
 def test_window_attention_non_contiguous_inputs():
