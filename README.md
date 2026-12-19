@@ -63,6 +63,15 @@ Ascend support for `quantize_and_rotate_rowwise` requires
 These capabilities are registered only when the
 corresponding operator is available.
 
+## Apple GPU (MPS) backend
+
+The optional `mps` backend compiles Metal kernels at first use with
+`torch.mps.compile_shader`; there is no build step. It currently provides
+`window_attention` for FP16 and BF16 on M5 or newer GPUs with macOS 26.2 or
+newer and PyTorch 2.9 or newer, using their neural accelerators. Frames must be
+at least 8 wide and `head_dim` a multiple of 16 up to 128. Every other MPS call
+uses the eager implementation.
+
 ## Huawei Ascend backend
 
 Ascend `convrot_w4a4_linear` requires `npu_quant_matmul`, not RotateQuant.
