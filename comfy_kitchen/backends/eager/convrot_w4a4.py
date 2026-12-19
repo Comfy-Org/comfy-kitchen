@@ -104,14 +104,17 @@ def _round_int4(scaled: torch.Tensor, stochastic_rounding: int | None = 0) -> to
     return scaled.round_().clamp_(-_INT4_MAX, _INT4_MAX).to(torch.int8)
 
 
+def _signed_int4_row_scales(x: torch.Tensor) -> torch.Tensor:
+    return x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10) / _INT4_MAX
+
+
 def _quantize_signed_int4_rowwise_unpacked(
     x: torch.Tensor,
     stochastic_rounding: int | None = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return signed INT4 codes in INT8 storage, without packing nibbles."""
     rows, _ = x.shape
-    absmax = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
-    scales = absmax / _INT4_MAX
+    scales = _signed_int4_row_scales(x)
     q = _round_int4(x / scales, stochastic_rounding=stochastic_rounding)
     return q, scales.reshape(rows).to(torch.float32)
 

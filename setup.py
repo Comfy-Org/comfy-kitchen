@@ -29,6 +29,9 @@ if "--no-cuda" in sys.argv:
     print("CUDA backend disabled (--no-cuda flag)")
     print("=" * 80 + "\n")
 
+# AscendC source builds use the active PyTorch, torch-npu and CANN development environment.
+BUILD_ASCEND = os.getenv("COMFY_KITCHEN_BUILD_ASCEND") == "1"
+
 # HIP is automatic on a ROCm-only build. --hip also adds it to a CUDA build and
 # turns a missing compiler into an error; --no-hip suppresses it.
 BUILD_HIP = os.getenv("COMFY_KITCHEN_BUILD_HIP") == "1"
@@ -201,7 +204,7 @@ class CMakeBuildExt(build_ext):
             cxx_launcher = os.environ.get("COMFY_CXX_COMPILER_LAUNCHER")
             if cxx_launcher:
                 cmake_args.append(f"-DCOMFY_CXX_COMPILER_LAUNCHER={cxx_launcher}")
-        else:
+        elif ext.backend == "cuda":
             cmake_args.append(f"-DCOMFY_CUDA_ARCHS={cuda_archs}")
 
             # Let CMake manage its own configuration cache. Reconfiguring with the
@@ -256,8 +259,9 @@ class CMakeBuildExt(build_ext):
         print(f"  Source directory: {source_dir}")
         print(f"  Build directory: {build_temp}")
         print(f"  Config: {config}")
-        print(f"  CUDA architectures: {cuda_archs}")
-        print(f"  Line info: {'enabled' if enable_lineinfo else 'disabled'}")
+        if ext.backend == "cuda":
+            print(f"  CUDA architectures: {cuda_archs}")
+            print(f"  Line info: {'enabled' if enable_lineinfo else 'disabled'}")
 
         configure_cmd = ["cmake", source_dir, *cmake_args]
         try:
@@ -690,7 +694,7 @@ def setup_cuda_extension() -> CMakeExtension | None:
 def get_extensions() -> list[setuptools.Extension]:
     extensions = []
 
-    if not BUILD_NO_CUDA:
+    if not BUILD_NO_CUDA and not BUILD_ASCEND:
         try:
             cuda_ext = setup_cuda_extension()
             if cuda_ext is not None:
@@ -715,11 +719,18 @@ def get_extensions() -> list[setuptools.Extension]:
     # This prevents an incidental ROCm SDK from multiplying build time and failure
     # surface on NVIDIA workstations. ROCm-only hosts still auto-select HIP after
     # the missing-CUDA path above, and combined-wheel CI opts in explicitly.
-    build_hip_extension = BUILD_HIP or (not BUILD_NO_CUDA and not extensions)
+    build_hip_extension = BUILD_HIP or (not BUILD_NO_CUDA and not BUILD_ASCEND and not extensions)
     if build_hip_extension:
         hip_ext = setup_hip_extension()
         if hip_ext is not None:
             extensions.append(hip_ext)
+
+    if BUILD_ASCEND:
+        extensions.append(CMakeExtension(
+            name="comfy_kitchen.backends.ascend._C",
+            source_dir=str(pathlib.Path(__file__).parent / "comfy_kitchen/backends/ascend"),
+            backend="ascend",
+        ))
 
     if not extensions:
         print("\n" + "=" * 80)
@@ -746,7 +757,7 @@ def get_cmdclass(has_extensions):
                 # version-specific. Both CMakeLists build against the limited API
                 # there, so a wheel carrying either or both keeps the abi3 tag and
                 # the HIP backend does not multiply the wheel matrix.
-                if has_extensions and sys.version_info >= (3, 12):
+                if has_extensions and not BUILD_ASCEND and sys.version_info >= (3, 12):
                     self.py_limited_api = "cp312"
 
         cmdclass["bdist_wheel"] = ComfyBdistWheel

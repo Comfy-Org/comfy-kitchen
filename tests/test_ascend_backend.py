@@ -1,3 +1,7 @@
+import subprocess
+import sys
+from textwrap import dedent
+
 import pytest
 import torch
 
@@ -162,6 +166,7 @@ def test_convrot_w4a4_linear_matches_eager(ascend_device, dtype):
 @requires_ascend_w4a4
 def test_convrot_w4a4_linear_preserves_codes_and_accumulator(ascend_device, monkeypatch):
     calls = []
+    monkeypatch.setattr(ascend_backend, "_ascend_native", None)  # Verify the INT8-container fallback.
     original_quant_matmul = torch_npu.npu_quant_matmul
     torch.manual_seed(123)
     qweight = torch.randint(-128, 128, (128, 128), device=ascend_device, dtype=torch.int8)
@@ -213,6 +218,176 @@ def test_convrot_w4a4_linear_preserves_codes_and_accumulator(ascend_device, monk
     assert calls == [True]
     assert len(unpacked_inputs) == 1
     torch.testing.assert_close(qweight, original_weight, rtol=0, atol=0)
+
+
+def test_native_w4a4_first_pack_in_fresh_process(ascend_device):
+    if ascend_backend._ascend_native is None or not torch.npu.get_device_name(ascend_device).startswith(
+        ("Ascend910B", "Ascend910_93")
+    ):
+        pytest.skip("requires the A2/A3 packed kernel")
+    # A fresh process exercises the first Vector launch before the rest of the suite warms the device.
+    script = dedent("""
+        import sys
+        import torch
+        import torch_npu
+        import comfy_kitchen
+
+        torch.npu.set_device(int(sys.argv[1]))
+        scaled = torch.tensor([7., -7., 2.5, 3.5]).repeat(17, 64).npu()
+        packed = torch.ops.comfy_kitchen._ascend_pack_w4a4(scaled)
+        # The four signed nibbles are 7, -7, 2, 4, least significant first.
+        torch.testing.assert_close(packed.cpu(), torch.full((17, 32), 0x42974297, dtype=torch.int32),
+                                   rtol=0, atol=0)
+        weight = torch.full((128, 128), 0x11, device=scaled.device, dtype=torch.uint8)
+        acc = torch.ops.comfy_kitchen._ascend_w4a4_mm(packed, weight)
+        torch.testing.assert_close(acc.cpu(), torch.full((17, 128), 64 * 6, dtype=torch.int32),
+                                   rtol=0, atol=0)
+    """)
+    subprocess.run([sys.executable, "-c", script, str(ascend_device.index)], check=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_native_w4a4_pack_rounding(ascend_device, dtype):
+    values = torch.tensor(
+        [
+            -float("inf"),
+            float("inf"),
+            float("nan"),
+            -0.0,
+            0.0,
+            -7.5,
+            -6.5,
+            -5.5,
+            -1.5,
+            -0.5,
+            0.5,
+            1.5,
+            5.5,
+            6.5,
+            7.5,
+            17.0,
+        ],
+        dtype=dtype,
+    )
+    below = torch.nextafter(values, torch.full_like(values, -float("inf")))
+    above = torch.nextafter(values, torch.full_like(values, float("inf")))
+    # Include ties and points only one storage ulp from a tie; cover a partial final vector chunk.
+    scaled = torch.cat([below, values, above, -values]).repeat(65, 1).to(ascend_device)
+    if not ascend_backend._use_packed_w4a4(scaled, 16):
+        pytest.skip("requires the A2/A3 packed kernel")
+    packed = torch.ops.comfy_kitchen._ascend_pack_w4a4(scaled)
+    expected = scaled.round().clamp_(-7, 7).to(torch.int8)
+    actual = _unpack_int4_row_major(packed.cpu().view(torch.int8))
+    torch.testing.assert_close(actual, expected.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("m", "n"), [(1, 6144), (256, 6144), (129, 272)])
+def test_native_w4a4_column_partitions(ascend_device, m, n):
+    # The default CANN plans start panels at 308, 615 and 55 columns, respectively.
+    k = 6144
+    rows = torch.arange(m, dtype=torch.int32) % 15 - 7
+    columns = torch.arange(n, dtype=torch.int32) % 16 - 8
+    packed_x = ((rows & 15) * 0x11111111)[:, None].expand(m, k // 8).contiguous().to(ascend_device)
+    w = (
+        ((columns & 15) * 17)
+        .to(torch.uint8)[:, None]
+        .expand(n, k // 2)
+        .contiguous()
+        .to(ascend_device)
+    )
+    if ascend_backend._ascend_native is None or not torch.npu.get_device_name(
+        ascend_device
+    ).startswith(("Ascend910B", "Ascend910_93")):
+        pytest.skip("requires the A2/A3 packed kernel")
+    acc = torch.ops.comfy_kitchen._ascend_w4a4_mm(packed_x, w)
+    assert acc is not None
+    torch.testing.assert_close(acc.cpu(), rows[:, None] * columns[None, :] * k, rtol=0, atol=0)
+
+
+def test_native_w4a4_stream_order(ascend_device, monkeypatch):
+    torch.manual_seed(71)
+    x = torch.randn(17, 256, device=ascend_device)
+    if not ascend_backend._use_packed_w4a4(x, 64):
+        pytest.skip("requires the A2/A3 packed kernel")
+    w = torch.randint(-128, 128, (64, 128), dtype=torch.int8, device=ascend_device)
+    scale = torch.rand(64, device=ascend_device)
+    initial = torch.npu.current_stream()
+    streams = [torch.npu.Stream(), torch.npu.Stream()]
+    for stream in streams:
+        stream.wait_stream(initial)
+    outputs = []
+    for i in range(8):
+        with torch.npu.stream(streams[i % 2]):
+            source = w + i
+            inputs = x * (i + 1)
+            with monkeypatch.context() as disabled:
+                disabled.setattr(ascend_backend, "_ascend_native", None)
+                reference = ck.convrot_w4a4_linear(inputs, source, scale)
+            result = ck.convrot_w4a4_linear(inputs, source, scale)
+            outputs.append((result + 1, reference + 1))
+    for stream in streams:
+        initial.wait_stream(stream)
+    for actual, expected in outputs:
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_native_w4a4_tiling_decline_uses_fallback(ascend_device, monkeypatch):
+    x = torch.randn(3, 256, device=ascend_device)
+    if not ascend_backend._use_packed_w4a4(x, 128):
+        pytest.skip("requires the A2/A3 packed kernel")
+    w = torch.randint(-128, 128, (128, 128), device=ascend_device, dtype=torch.int8)
+    s = torch.ones(128, device=ascend_device)
+    with monkeypatch.context() as disabled:
+        disabled.setattr(ascend_backend, "_ascend_native", None)
+        expected = ck.convrot_w4a4_linear(x, w, s)
+    monkeypatch.setattr(torch.ops.comfy_kitchen, "_ascend_w4a4_mm", lambda *args: None)
+    torch.testing.assert_close(ck.convrot_w4a4_linear(x, w, s), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_native_w4a4_codes_dot_and_epilogue(ascend_device, monkeypatch, dtype):
+    if ascend_backend._ascend_native is None:
+        pytest.skip("optional AscendC extension is not built")
+    torch.manual_seed(20261126)
+    x = torch.randn(17, 256, device=ascend_device, dtype=dtype)
+    if not ascend_backend._use_packed_w4a4(x, 128):
+        pytest.skip("requires an Atlas A2/A3 device")
+    x[0].zero_()
+    # A contiguous but byte-offset weight exercises DMA alignment. Every nibble is legal.
+    storage = torch.arange(128 * 128 + 1, dtype=torch.int32).to(torch.uint8).to(ascend_device)
+    weight = storage[1:].view(128, 128)
+    scale = torch.randn(128, device=ascend_device)
+    bias = torch.randn(128, device=ascend_device, dtype=dtype)
+    h = _build_hadamard(64, device=x.device, dtype=dtype)
+    expected_codes, token = eager_convrot._quantize_signed_int4_rowwise_unpacked(
+        _rotate_activation(x, h, 64)
+    )
+    actual_mm = torch.ops.comfy_kitchen._ascend_w4a4_mm
+    called = []
+
+    def unpack_cpu(data):
+        octets = data.cpu().contiguous().view(torch.uint8).long()
+        return torch.stack(((octets % 16 + 8) % 16 - 8, (octets // 16 + 8) % 16 - 8), -1).flatten(1)
+
+    def checked_mm(packed_x, packed_w):
+        codes = unpack_cpu(packed_x)
+        torch.testing.assert_close(codes, expected_codes.cpu().long(), rtol=0, atol=0)
+        oracle = codes @ unpack_cpu(packed_w).T
+        result = actual_mm(packed_x, packed_w)
+        torch.testing.assert_close(result.cpu().long(), oracle, rtol=0, atol=0)
+        called.append(oracle)
+        return result
+
+    monkeypatch.setattr(torch.ops.comfy_kitchen, "_ascend_w4a4_mm", checked_mm)
+    with ck.use_backend("ascend"):
+        for offset in (0, 1):
+            weight.add_(offset)
+            actual = ck.convrot_w4a4_linear(x, weight, scale, bias, convrot_groupsize=64)
+            expected = called[-1].to(ascend_device, dtype=dtype)
+            expected = expected * token.to(dtype)[:, None] * scale.to(dtype) + bias
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    assert len(called) == 2
+    assert not torch.equal(called[0], called[1])
 
 
 @requires_ascend_w4a4

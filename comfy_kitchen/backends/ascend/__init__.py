@@ -8,6 +8,9 @@ require torch-npu on CPU, CUDA, HIP, or XPU installations.
 
 from __future__ import annotations
 
+from contextlib import suppress
+from importlib import import_module
+
 import torch
 
 from comfy_kitchen.backends._activations import INPUT_ACT_TO_CODE as _INPUT_ACT_TO_CODE
@@ -20,7 +23,10 @@ from comfy_kitchen.backends._activations import (
 from comfy_kitchen.backends._activations import (
     input_act_width as _input_act_width,
 )
-from comfy_kitchen.backends.eager.convrot_w4a4 import _quantize_signed_int4_rowwise_unpacked
+from comfy_kitchen.backends.eager.convrot_w4a4 import (
+    _quantize_signed_int4_rowwise_unpacked,
+    _signed_int4_row_scales,
+)
 from comfy_kitchen.backends.eager.svdquant import _unpack_int4_row_major
 from comfy_kitchen.constraints import (
     ExactDims,
@@ -138,6 +144,13 @@ if _ASCEND_RMS_ROPE_AVAILABLE:
         "rms_rope_split_half1_",
         "rms_rope_split_half_",
     ]
+
+
+# Only source builds with the DAV-2201 extension supply this operator.
+_ascend_native = None
+if _ASCEND_DEVICE_AVAILABLE:
+    with suppress(ImportError, OSError):
+        _ascend_native = import_module("._C", __name__)
 
 
 _DTYPE_CODE_TO_DTYPE = {
@@ -531,6 +544,41 @@ def int8_linear(
     return _apply_residual(result, residual, residual_scale)
 
 
+def _use_packed_w4a4(x: torch.Tensor, n: int) -> bool:
+    m, k = x.shape
+    return (
+        _ascend_native is not None
+        and k <= torch.iinfo(torch.int32).max // 64
+        and k % 64 == 0
+        and n % 16 == 0
+        and max(m * k, n * k, m * n) <= torch.iinfo(torch.int32).max
+        and torch.npu.get_device_name(x.device).startswith(("Ascend910B", "Ascend910_93"))
+    )
+
+
+def _convrot_integer_dot(
+    rotated: torch.Tensor, qweight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if _use_packed_w4a4(rotated, qweight.shape[0]):
+        scales = _signed_int4_row_scales(rotated)
+        # Keep the division in the input dtype. Only clamp, ties-to-even rounding and
+        # packing are fused. The integer dot consumes checkpoint bytes in their original order.
+        packed = torch.ops.comfy_kitchen._ascend_pack_w4a4(rotated / scales)
+        result = torch.ops.comfy_kitchen._ascend_w4a4_mm(packed, qweight)
+        if result is not None:
+            return result, scales
+
+    codes, scales = _quantize_signed_int4_rowwise_unpacked(rotated)
+    weight = _unpack_int4_row_major(qweight).contiguous()
+    result = torch_npu.npu_quant_matmul(
+        codes.contiguous(),
+        weight.t(),
+        torch.ones(qweight.shape[0], device=rotated.device, dtype=torch.float32),
+        output_dtype=torch.int32,
+    )
+    return result, scales
+
+
 def convrot_w4a4_linear(
     x: torch.Tensor,
     qweight: torch.Tensor,
@@ -540,16 +588,7 @@ def convrot_w4a4_linear(
     quant_group_size: int = _INT4_QUANT_GROUP_SIZE,
     linear_dtype: str = "int4",
 ) -> torch.Tensor:
-    """Run ConvRot W4A4 with reference preprocessing and integer accumulation.
-
-    Do not cast FP32 activations before rotation/quantization: even small
-    perturbations change the rounded A4 codes. The scaled packed-A4W4 kernel
-    also narrows output to FP16/BF16. Instead, retain the same A4/W4 codes in
-    INT8 containers and request an INT32 accumulator without per-token scaling, then
-    reproduce eager's cast, scale and bias order. This intentionally trades
-    packed-kernel performance for the reference's numerical behavior. Activation
-    codes stay in INT8 storage; only the packed weights need unpacking.
-    """
+    """Rotate in the input dtype and preserve the signed dot and eager epilogue."""
     if linear_dtype != "int4":
         raise ValueError(f"Ascend A4W4 requires linear_dtype='int4', got {linear_dtype!r}")
     if quant_group_size != _INT4_QUANT_GROUP_SIZE:
@@ -563,17 +602,8 @@ def convrot_w4a4_linear(
         device=x.device,
         dtype=x.dtype,
     )
-    rotated = _rotate_activation(x_2d, hadamard, convrot_groupsize)
-    # The integer matmul consumes INT8 containers; avoid packing and immediately
-    # unpacking the activation's unchanged signed INT4 codes.
-    quantized_x, activation_scale = _quantize_signed_int4_rowwise_unpacked(rotated)
-    quantized_x = quantized_x.contiguous()
-    quantized_weight = _unpack_int4_row_major(qweight).contiguous()
-    result = torch_npu.npu_quant_matmul(
-        quantized_x,
-        quantized_weight.t(),
-        torch.ones(qweight.shape[0], device=x.device, dtype=torch.float32),
-        output_dtype=torch.int32,
+    result, activation_scale = _convrot_integer_dot(
+        _rotate_activation(x_2d, hadamard, convrot_groupsize), qweight
     )
     result = result.to(x.dtype)
     result = result * activation_scale.to(x.dtype).reshape(-1, 1)
