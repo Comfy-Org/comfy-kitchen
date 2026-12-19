@@ -302,7 +302,14 @@ extern "C" {
     void sol_group_features(const void* staging, const void* dir8, const void* dsc, const void* doff,
                             void* feat, int batch, int seq_len, int num_heads,
                             int b0, int nblocks, cudaStream_t stream);
-    void sol_group_leaves(const void* feat, void* perm, int bh, int n, int size, int total, cudaStream_t stream);
+    // Its row-order planner - see sage_attention/sol_key_order.cu.
+    void sol_key_basis(const void* q8, int64_t q_head, int64_t q_row, int nq, const void* k8, int64_t k_head,
+                       int64_t k_row, int nk, const void* kmean, int bh, int head_dim, void* scratch,
+                       void* dir8, void* dsc, void* doff, cudaStream_t stream);
+    void sol_group_top(const void* feat, const void* src, void* dst, void* scratch, int bh, int n, int size,
+                       int total, int levels, cudaStream_t stream);
+    void sol_group_leaves(const void* feat, const void* perm, void* order, int bh, int n, int size, int total,
+                          int T, int start, bool stored, cudaStream_t stream);
     void launch_sol_attn_core(
         void* workspace, void* out, const void* vscale, void* kmean_next, void* vamax_out,
         const void* blen, int tail,
@@ -2037,8 +2044,8 @@ void sol_group_features_py(
     if (dsc.dtype() != nb::dtype<float>() || (int64_t)dsc.size() != bh * 16 ||
         doff.dtype() != nb::dtype<float>() || (int64_t)doff.size() != bh * 16)
         throw std::runtime_error("sol_group_features: dsc and doff must be float32 [B*H, 16]");
-    if ((int64_t)feat.size() != bh * (nblocks * 64 + 1) * 16 || feat.itemsize() != 2)
-        throw std::runtime_error("sol_group_features: feat must be bfloat16 [B*H, nblocks * 64 + 1, 16]");
+    if ((int64_t)feat.size() != bh * (nblocks * 64 + 1) * 16 || feat.dtype() != nb::dtype<int8_t>())
+        throw std::runtime_error("sol_group_features: feat must be int8 [B*H, nblocks * 64 + 1, 16]");
     need_contiguous(dir8, "sol_group_features", "dir8");
     need_contiguous(dsc, "sol_group_features", "dsc");
     need_contiguous(doff, "sol_group_features", "doff");
@@ -2048,18 +2055,83 @@ void sol_group_features_py(
                                reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
+void sol_key_basis_py(
+    nb::ndarray<nb::device::cuda> q8, nb::ndarray<nb::device::cuda> k8, nb::ndarray<nb::device::cuda> kmean,
+    nb::ndarray<nb::device::cuda> scratch, nb::ndarray<nb::device::cuda> dir8, nb::ndarray<nb::device::cuda> dsc,
+    nb::ndarray<nb::device::cuda> doff, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sol_key_basis";
+    for (const auto* x : {&q8, &k8})
+        if (x->ndim() != 3 || x->dtype() != nb::dtype<int8_t>() || x->stride(2) != 1 || x->shape(1) < 1 ||
+            x->shape(0) != q8.shape(0) || x->shape(2) != q8.shape(2) || x->shape(2) % 32 || x->shape(2) < 32 ||
+            x->shape(2) > 256)
+            throw std::runtime_error("sol_key_basis: q8 and k8 must be int8 [B*H, rows, D], D a multiple of 32, "
+                                     "at most 256");
+    for (const auto* x : {&q8, &k8})   // rows are read 16 bytes at a time
+        if (reinterpret_cast<uintptr_t>(x->data()) % 16 || x->stride(0) % 16 || x->stride(1) % 16)
+            throw std::runtime_error("sol_key_basis: q8 and k8 rows must be 16-byte aligned");
+    const int64_t bh = q8.shape(0), d = q8.shape(2);
+    if (kmean.dtype() != nb::dtype<float>() || dsc.dtype() != nb::dtype<float>() ||
+        doff.dtype() != nb::dtype<float>() || scratch.dtype() != nb::dtype<int32_t>() ||
+        dir8.dtype() != nb::dtype<int8_t>())
+        throw std::runtime_error("sol_key_basis: kmean, dsc and doff must be float32, scratch int32, dir8 int8");
+    need_elems(kmean, bh * d, kFn, "kmean");
+    need_elems(scratch, bh * 6 * (d + 1) * d, kFn, "scratch");
+    need_elems(dir8, bh * 16 * d, kFn, "dir8");
+    need_elems(dsc, bh * 16, kFn, "dsc");
+    need_elems(doff, bh * 16, kFn, "doff");
+    need_contiguous(kmean, kFn, "kmean");
+    need_contiguous(scratch, kFn, "scratch");
+    need_contiguous(dir8, kFn, "dir8");
+    need_contiguous(dsc, kFn, "dsc");
+    need_contiguous(doff, kFn, "doff");
+    sol_key_basis(q8.data(), q8.stride(0), q8.stride(1), (int)q8.shape(1), k8.data(), k8.stride(0), k8.stride(1),
+                  (int)k8.shape(1), kmean.data(), (int)bh, (int)d, scratch.data(), dir8.data(), dsc.data(), doff.data(),
+                  reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+// feat [BH, n + 1, 16] int8 and a permutation [BH, nodes * size] int32; returns the slots per head
+static int64_t need_tree(const nb::ndarray<nb::device::cuda>& feat, const nb::ndarray<nb::device::cuda>& perm,
+                         int64_t size, const char* who) {
+    if (feat.ndim() != 3 || feat.dtype() != nb::dtype<int8_t>() || feat.shape(1) < 2 || feat.shape(2) != 16 ||
+        perm.ndim() != 2 || perm.dtype() != nb::dtype<int32_t>() || perm.shape(0) != feat.shape(0) ||
+        size <= 0 || perm.shape(1) % size || perm.shape(1) + 1 < feat.shape(1))
+        throw std::runtime_error(std::string(who) + ": feat must be int8 [BH, n + 1, 16], the row orders int32 "
+                                                    "[BH, nodes * size]");
+    need_contiguous(feat, who, "feat");
+    need_contiguous(perm, who, "the row order");
+    return (int64_t)perm.shape(1);
+}
+
+void sol_group_top_py(
+    nb::ndarray<nb::device::cuda> feat, std::optional<nb::ndarray<nb::device::cuda>> src,
+    nb::ndarray<nb::device::cuda> dst, nb::ndarray<nb::device::cuda> scratch, int64_t size, int64_t levels,
+    uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sol_group_top";
+    const int64_t total = need_tree(feat, dst, size, kFn), bh = feat.shape(0);
+    if (src && need_tree(feat, *src, size, kFn) != total)
+        throw std::runtime_error("sol_group_top: src and dst must have one shape");
+    if (levels < 1 || levels > 5 || size % (64 << levels))
+        throw std::runtime_error("sol_group_top: 1 to 5 levels, down to nodes of whole 64-slot blocks");
+    if (scratch.dtype() != nb::dtype<int32_t>())   // the kernel keeps a 32-bit word per slot
+        throw std::runtime_error("sol_group_top: scratch must be int32");
+    need_elems(scratch, bh * total, kFn, "scratch");
+    need_contiguous(scratch, kFn, "scratch");
+    sol_group_top(feat.data(), src ? src->data() : nullptr, dst.data(), scratch.data(), (int)bh,
+                  (int)feat.shape(1) - 1, (int)size, (int)total, (int)levels,
+                  reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
 void sol_group_leaves_py(
-    nb::ndarray<nb::device::cuda> feat, nb::ndarray<nb::device::cuda> perm,
-    int64_t bh, int64_t n, int64_t size, uintptr_t stream_ptr) {
-    const int64_t total = bh > 0 ? (int64_t)perm.size() / bh : 0;
-    if ((int64_t)feat.size() != bh * (n + 1) * 16 || feat.itemsize() != 2 || perm.dtype() != nb::dtype<int32_t>() ||
-        size <= 0 || size > 1024 || total < n || total % size || (int64_t)perm.size() != bh * total)
-        throw std::runtime_error(
-            "sol_group_leaves: feat bfloat16 [B*H, n + 1, 16], perm int32 [B*H, nodes * size], size <= 1024");
-    need_contiguous(feat, "sol_group_leaves", "feat");
-    need_contiguous(perm, "sol_group_leaves", "perm");
-    sol_group_leaves(feat.data(), perm.data(), (int)bh, (int)n, (int)size, (int)total,
-                     reinterpret_cast<cudaStream_t>(stream_ptr));
+    nb::ndarray<nb::device::cuda> feat, std::optional<nb::ndarray<nb::device::cuda>> perm,
+    nb::ndarray<nb::device::cuda> order, int64_t start, int64_t size, bool stored, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sol_group_leaves";
+    need_tree(feat, order, 1, kFn);
+    const int64_t bh = feat.shape(0), n = feat.shape(1) - 1, t = order.shape(1);
+    const int64_t total = perm ? need_tree(feat, *perm, size, kFn) : size;
+    if (start < 0 || start + n > t || total < n)
+        throw std::runtime_error("sol_group_leaves: the rows must fit order from start on, and the nodes");
+    sol_group_leaves(feat.data(), perm ? perm->data() : nullptr, order.data(), (int)bh, (int)n, (int)size, (int)total,
+                     (int)t, (int)start, stored, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
 void sol_attn_reorder_py(
@@ -5913,9 +5985,18 @@ NB_MODULE(_C, m) {
           nb::arg("staging"), nb::arg("dir8"), nb::arg("dsc"), nb::arg("doff"), nb::arg("feat"),
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("b0"), nb::arg("nblocks"),
           nb::arg("stream_ptr"), nb::arg("head_dim") = 128);
+    m.def("sol_key_basis", &sol_key_basis_py,
+          "Sol-Attn row-order planner: the map from keys to grouping features, from int8 queries and keys",
+          nb::arg("q8"), nb::arg("k8"), nb::arg("kmean"), nb::arg("scratch"), nb::arg("dir8"), nb::arg("dsc"),
+          nb::arg("doff"), nb::arg("stream_ptr"));
+    m.def("sol_group_top", &sol_group_top_py,
+          "Sol-Attn row-order planner: up to five levels of the grouping tree, src (None: the identity) -> dst",
+          nb::arg("feat"), nb::arg("src").none(), nb::arg("dst"), nb::arg("scratch"), nb::arg("size"),
+          nb::arg("levels"), nb::arg("stream_ptr"));
     m.def("sol_group_leaves", &sol_group_leaves_py,
-          "Sol-Attn row-order planner: the last levels of the grouping tree, in place on perm",
-          nb::arg("feat"), nb::arg("perm"), nb::arg("bh"), nb::arg("n"), nb::arg("size"), nb::arg("stream_ptr"));
+          "Sol-Attn row-order planner: the last levels of the grouping tree, perm (None: the identity) -> order",
+          nb::arg("feat"), nb::arg("perm").none(), nb::arg("order"), nb::arg("start"), nb::arg("size"),
+          nb::arg("stored"), nb::arg("stream_ptr"));
     m.def("sol_attn_reorder", &sol_attn_reorder_py,
           "Sol-Attn producer path: regroup the staged raster carriers into a per-head row order",
           nb::arg("workspace"), nb::arg("staging"), nb::arg("order"), nb::arg("kmean"), nb::arg("vscale"),

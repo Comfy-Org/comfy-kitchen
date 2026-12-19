@@ -68,7 +68,6 @@ void launch_sol_summary(const void*, const void*, const void*, const void*, void
                         int, int, int, int, int, int, int, float, cudaStream_t);
 void launch_sol_group_features(const void*, const void*, const void*, const void*, const void*, void*,
                                int, int, int, int, int, cudaStream_t);
-void launch_sol_group_leaves(const void*, void*, int, int, int, int, cudaStream_t);
 void launch_sol_reorder(const void*, const void*, const void*, const void*, const void*,
                         void*, void*, void*, void*, void*, void*, void*, void*,
                         const void*, const void*, const void*, const void*, int,
@@ -377,19 +376,6 @@ extern "C" void sol_group_features(const void* staging, const void* dir8, const 
                               b0, nblocks, nblocks * BLK + 1, stream);
     check_launch("sol_group_features");
 }
-
-// Row-order planner: the last levels of the grouping tree, in place on perm (group_leaves).
-#if SOL_HEAD_DIM == 128
-extern "C" void sol_group_leaves(const void* feat, void* perm, int bh, int n, int size, int total,
-                                 cudaStream_t stream)
-{
-    if (bh <= 0 || bh > 65535)   // gridDim.y
-        throw std::runtime_error("sol_group_leaves: batch * num_heads must be in [1, 65535], got "
-                                 + std::to_string(bh));
-    launch_sol_group_leaves(feat, perm, bh, n, size, total, stream);
-    check_launch("sol_group_leaves");
-}
-#endif
 
 // The staged raster carriers -> the kernels' carriers and block statistics in `order`, for
 // launch_sol_attn_core with the same order; `staging` is free again once this has run.

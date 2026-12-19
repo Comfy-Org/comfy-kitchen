@@ -74,7 +74,7 @@ bool launch_fp16_gemm_kernel(const void*, const void*, void*, const void*, const
                              const void*, int, int, int, hipStream_t);
 bool launch_fp16_conv3d_kernel(const void*, const void*, const void*, const void*, void*, int, int,
                                int, int, int, int, int, int, int, int, int, int, int, int, int,
-                               int, int, int, int, hipStream_t);
+                               int, int, int, int, bool, hipStream_t);
 
 void launch_quantize_int8_rowwise_kernel(const void*, int, void*, void*, int, int, bool, hipStream_t);
 void launch_quantize_int8_convrot_kernel(const void*, int, void*, void*, void*, void*, int, int,
@@ -768,8 +768,9 @@ bool fp16_gemm(nb::ndarray<> a, nb::ndarray<> b, nb::ndarray<> d, OptArray bias,
     return served;
 }
 
-// NDHWC conv3d, zero padding, x [N, D, H, W, C] and w [K, T, R, S, C] fp16 in that
-// memory order; out and resid are [N, Z, P, Q, K]. false means the caller serves it.
+// NDHWC conv3d, zero padding, x [N, D, H, W, C] and w [K, T, R, S, C] in that
+// memory order; out and resid are [N, Z, P, Q, K]. All operands are fp16 or all are bf16.
+// false means the caller serves it.
 bool fp16_conv3d(nb::ndarray<> x, nb::ndarray<> w, OptArray bias, OptArray resid,
                  nb::ndarray<> out, int N, int D, int H, int W, int C, int K, int T, int R, int S,
                  int sd, int sh, int sw, uintptr_t stream_ptr, int64_t xs_w, int64_t xs_h,
@@ -794,24 +795,31 @@ bool fp16_conv3d(nb::ndarray<> x, nb::ndarray<> w, OptArray bias, OptArray resid
     }
     const int Z = (D - T) / sd + 1, P = (H - R) / sh + 1, Q = (W - S) / sw + 1;
     const int64_t outs = static_cast<int64_t>(N) * Z * P * Q * K;
-    require_fp16(x, kFn, "x");
-    require_fp16(w, kFn, "w");
-    require_fp16(out, kFn, "out");
+    const int dtype = map_dtype_to_code(x.dtype());
+    require_code(dtype, 1, 2, kFn, "x dtype");
+    auto require_dtype = [&](const nb::ndarray<>& t, const char* name) {
+        if (map_dtype_to_code(t.dtype()) != dtype) {
+            throw std::runtime_error(std::string(kFn) + ": " + name + " must have x's dtype");
+        }
+    };
+    require_dtype(w, "w");
+    require_dtype(out, "out");
     require_len(x, static_cast<int64_t>(N) * D * H * W * C, kFn, "x");
     require_len(w, static_cast<int64_t>(K) * T * R * S * C, kFn, "w");
     require_len(out, outs, kFn, "out");
     if (bias.has_value()) {
-        require_fp16(*bias, kFn, "bias");
+        require_dtype(*bias, "bias");
         require_len(*bias, K, kFn, "bias");
     }
     if (resid.has_value()) {
-        require_fp16(*resid, kFn, "resid");
+        require_dtype(*resid, "resid");
         require_len(*resid, outs, kFn, "resid");
     }
     const bool served = launch_fp16_conv3d_kernel(
         x.data(), w.data(), opt_data(bias), opt_data(resid), out.data(), N, D, H, W, C, K, T, R, S,
         Z, P, Q, sd, sh, sw, static_cast<int>(xs_w), static_cast<int>(xs_h),
-        static_cast<int>(xs_d), static_cast<int>(xs_n), reinterpret_cast<hipStream_t>(stream_ptr));
+        static_cast<int>(xs_d), static_cast<int>(xs_n), dtype == 2,
+        reinterpret_cast<hipStream_t>(stream_ptr));
     check_hip_launch();
     return served;
 }

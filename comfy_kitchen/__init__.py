@@ -488,9 +488,9 @@ def fp16_conv3d(
 
     x [N, C, D, H, W], weight [K, C, T, R, S], zero padding only. Same opt-in as
     fp16_linear; on CUDA it accumulates in fp16 except for deep reductions, which take an
-    fp32-accumulate kernel, and on ROCm always in fp32. Shapes the kernel declines run
-    torch's conv. x and out may be NDHWC-ordered views of larger tensors, so a tiled
-    conv needs no per-tile copies.
+    fp32-accumulate kernel, and on ROCm always in fp32. The ROCm kernel also takes bf16
+    operands. Shapes the kernel declines run torch's conv. x and out may be NDHWC-ordered
+    views of larger tensors, so a tiled conv needs no per-tile copies.
     """
     stride = [stride] * 3 if isinstance(stride, int) else list(stride)
     if out is None:
