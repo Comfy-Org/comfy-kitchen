@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -158,6 +160,44 @@ def test_flash_attention_decode_availability_checks_capability_and_kernel(
     monkeypatch.setattr(flash_attention_module._cuda_backend, "_C", extension)
 
     assert flash_attention_module.is_available() is expected
+
+
+@pytest.mark.parametrize("capability", [(7, 0), (7, 5), (8, 0), (9, 0)])
+@pytest.mark.parametrize(
+    "dtype", [None, torch.bfloat16, torch.float16, torch.float32, torch.float64, torch.int8]
+)
+def test_flash_attention_decode_availability_checks_cuda_dtype(monkeypatch, capability, dtype):
+    extension = SimpleNamespace(flash_attention_decode=object(), turing_cache_decode=object())
+    monkeypatch.setattr(flash_attention_module, "_hip_backend", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: capability)
+    monkeypatch.setattr(flash_attention_module._cuda_backend, "_EXT_AVAILABLE", True)
+    monkeypatch.setattr(flash_attention_module._cuda_backend, "_C", extension)
+
+    supported_dtypes = {
+        (7, 0): (),
+        (7, 5): (None, torch.float16, torch.float32),
+        (8, 0): (None, torch.bfloat16),
+        (9, 0): (None, torch.bfloat16),
+    }
+    assert ck.flash_attention_decode_is_available(torch.device("cuda"), dtype) is (
+        dtype in supported_dtypes[capability]
+    )
+    assert not ck.flash_attention_decode_is_available(torch.device("cpu"), dtype)
+
+
+@pytest.mark.parametrize("available", [True, False])
+@pytest.mark.parametrize(
+    "dtype", [None, torch.bfloat16, torch.float16, torch.float32, torch.float64, torch.int8]
+)
+def test_flash_attention_decode_availability_checks_hip_dtype(monkeypatch, available, dtype):
+    backend = SimpleNamespace(flash_attention_decode_is_available=lambda: available)
+    monkeypatch.setattr(flash_attention_module, "_hip_backend", backend)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    assert ck.flash_attention_decode_is_available(dtype=dtype) is (
+        available and dtype in (None, torch.bfloat16)
+    )
 
 
 @pytest.mark.parametrize("has_wmma", [True, False])
