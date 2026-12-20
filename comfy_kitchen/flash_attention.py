@@ -14,8 +14,8 @@ else:
 _MINIMUM_CAPABILITY = (8, 0)
 
 
-def is_available(device: torch.device | None = None) -> bool:
-    """Return whether flash attention decode is available on the requested device."""
+def is_available(device: torch.device | None = None, dtype: torch.dtype | None = None) -> bool:
+    """Return whether flash attention decode is available for the device and optional dtype."""
     if device is not None and device.type != "cuda":
         return False
     if not torch.cuda.is_available():
@@ -27,7 +27,7 @@ def is_available(device: torch.device | None = None) -> bool:
         # loaded. Ask the HIP backend instead, which answers for the process
         # rather than for one device: its arch gates take the intersection over
         # every visible device, the way int8 attention and the op registry do.
-        return _hip_backend.flash_attention_decode_is_available()
+        return (dtype is None or dtype == torch.bfloat16) and _hip_backend.flash_attention_decode_is_available()
     if (
         not _cuda_backend._EXT_AVAILABLE
         or _cuda_backend._C is None
@@ -35,8 +35,9 @@ def is_available(device: torch.device | None = None) -> bool:
     ):
         return False
     capability = torch.cuda.get_device_capability(device)
-    return capability >= _MINIMUM_CAPABILITY or (
+    return (capability >= _MINIMUM_CAPABILITY and (dtype is None or dtype == torch.bfloat16)) or (
         capability == (7, 5) and hasattr(_cuda_backend._C, "turing_cache_decode")
+        and (dtype is None or dtype in (torch.float16, torch.float32))
     )
 
 
