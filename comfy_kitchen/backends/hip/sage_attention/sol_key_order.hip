@@ -860,6 +860,142 @@ void check_heads(const char* op, int bh) {
 }
 
 }  // namespace
+// ---- raw entries: basis rows and grouping features from the unprocessed tensors ----
+//
+// A fused run plans on the producer's int8 carriers (_key_order_from_carriers). The standalone
+// sol_key_order has no carriers, and sampling and projecting them with eager torch ops costs
+// more than the whole tree below: the kernels are a rounding, not a bottleneck. These are the
+// carrier-free counterparts. sample_quant reproduces the old sample()'s arithmetic
+// (rint(x * 127 / max(amax, 1e-20)), off by a quantization step only where -ffast-math's
+// reciprocal changes a rounding boundary); group_features_raw quantizes each key row to
+// int8 - what the carriers feed the projections - whose scale cancels in the
+// renormalization.
+
+template <typename E>
+__global__ __launch_bounds__(kBasisThreads) void sample_quant(
+    const E* __restrict__ x, int64_t sB, int64_t sT, int64_t sH, int h, int start, int step,
+    int count, int d, int8_t* __restrict__ out) {
+    // One wave per sampled row; a lane covers ceil(d / 128) uint2 chunks of 4 elements.
+    const int lane = threadIdx.x & 31;
+    const int i = (blockIdx.x * kBasisThreads + threadIdx.x) >> 5;
+    if (i >= count)
+        return;
+    const int bh = blockIdx.y;
+    const E* src = x + static_cast<int64_t>(bh / h) * sB +
+                   static_cast<int64_t>(start + sample_row(i, step)) * sT +
+                   static_cast<int64_t>(bh % h) * sH;
+    float v[8];
+    int n = 0;
+    float amax = 0.f;
+    for (int c = lane; c < d / 4; c += 32) {
+        uint2 u = *reinterpret_cast<const uint2*>(src + c * 4);
+        const E* e = reinterpret_cast<const E*>(&u);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v[n] = static_cast<float>(e[j]);
+            amax = fmaxf(amax, fabsf(v[n]));
+            ++n;
+        }
+    }
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float s = 127.f / fmaxf(amax, 1e-20f);
+    int8_t* dst = out + (static_cast<size_t>(bh) * count + i) * d;
+    for (int c = lane, j = 0; c < d / 4; c += 32, j += 4) {
+        uint32_t word = 0;
+#pragma unroll
+        for (int b = 0; b < 4; ++b)
+            word |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(
+                        rintf(v[j + b] * s)))) << (8 * b);
+        *reinterpret_cast<uint32_t*>(dst + c * 4) = word;
+    }
+}
+
+template <typename E>
+__global__ __launch_bounds__(64) void group_features_raw(
+    const E* __restrict__ k, int64_t sB, int64_t sT, int64_t sH, int h, int start, int n,
+    const int8_t* __restrict__ dir8, const float* __restrict__ dsc, int d, int r1,
+    int8_t* __restrict__ feat) {
+    // 32 rows per block, two waves of 16: quantize into an int8 tile, then one lane per
+    // (row, 8 directions) pair dots it against the 16 directions - the keys enter as int8
+    // bytes, their scales do not matter here.
+    extern __shared__ __attribute__((aligned(16))) int8_t lds[];
+    __shared__ __attribute__((aligned(16))) int8_t sF[32 * R];
+    const int Dp = d + 4;   // rows 4-byte aligned and a bank apart
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int bh = blockIdx.y;
+    const int wrow = blockIdx.x * 32 + w * 16;
+    int8_t* sK = lds + static_cast<size_t>(w) * 16 * Dp;
+    const int64_t hbase = static_cast<int64_t>(bh / h) * sB + static_cast<int64_t>(bh % h) * sH;
+
+    for (int p = 0; p < 16; ++p) {
+        if (wrow + p >= n)
+            break;
+        const E* src = k + hbase + static_cast<int64_t>(start + wrow + p) * sT;
+        float v[8], amax = 0.f;
+        int nc = 0;
+        for (int c = lane; c < d / 4; c += 32) {
+            uint2 u = *reinterpret_cast<const uint2*>(src + c * 4);
+            const E* e = reinterpret_cast<const E*>(&u);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v[nc] = static_cast<float>(e[j]);
+                amax = fmaxf(amax, fabsf(v[nc]));
+                ++nc;
+            }
+        }
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+        const float s = 127.f / fmaxf(amax, 1e-20f);
+        for (int c = lane, j = 0; c < d / 4; c += 32, j += 4) {
+            uint32_t word = 0;
+#pragma unroll
+            for (int b = 0; b < 4; ++b)
+                word |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(
+                            rintf(v[j + b] * s)))) << (8 * b);
+            *reinterpret_cast<uint32_t*>(sK + p * Dp + c * 4) = word;
+        }
+    }
+    __syncthreads();
+
+    const int row = lane >> 1, dir0 = (lane & 1) * 8;
+    const int8_t* drow = dir8 + (static_cast<size_t>(bh) * 16 + dir0) * d;
+    int acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0;
+    for (int c = 0; c < d / 4; ++c) {
+        const uint32_t kv = *reinterpret_cast<const uint32_t*>(sK + row * Dp + c * 4);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            // RDNA has no dp4a; four byte-extractions per word do the same work.
+            const uint32_t dv = __ldg(reinterpret_cast<const uint32_t*>(drow + j * d + c * 4));
+#pragma unroll
+            for (int b = 0; b < 4; ++b)
+                acc[j] += static_cast<int>(static_cast<int8_t>(kv >> (8 * b))) *
+                          static_cast<int>(static_cast<int8_t>(dv >> (8 * b)));
+        }
+    }
+    float f[8], nrm = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        f[j] = static_cast<float>(acc[j]) * dsc[static_cast<size_t>(bh) * 16 + dir0 + j];
+        nrm += f[j] * f[j];
+    }
+    nrm += __shfl_xor(nrm, 1, 32);   // the row's 16 features sit on its lane pair
+    const float rs = rsqrtf(fmaxf(nrm, 1e-24f));
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        sF[w * 16 * R + row * R + dir0 + j] =
+            static_cast<int8_t>(static_cast<int>(rintf(f[j] * rs * 127.f)));
+    __syncthreads();
+
+    const int grow = blockIdx.x * 32 + (threadIdx.x >> 1);
+    if (grow < n)
+        *reinterpret_cast<uint2*>(feat + (static_cast<size_t>(bh) * r1 + grow) * R +
+                                  (threadIdx.x & 1) * 8) =
+            reinterpret_cast<const uint2*>(sF)[threadIdx.x];
+}
+
 }  // namespace comfy::hip_backend::sol
 
 using namespace comfy::hip_backend::sol;
@@ -881,6 +1017,49 @@ extern "C" void sol_key_basis(const void* q8, int64_t q_head, int64_t q_row, int
         static_cast<const float*>(kmean), head_dim, static_cast<int8_t*>(dir8),
         static_cast<float*>(dsc), static_cast<float*>(doff));
     check_launch("sol_key_basis");
+}
+
+// raw (B, T, H, D) rows by element strides -> int8 [BH, count, D]: row i of out is
+// x[bh / h, start + sample_row(i, step), bh % h, :] quantized per row.
+extern "C" void sol_key_sample_quant(const void* x, int elem, int64_t sB, int64_t sT, int64_t sH,
+                                     int h, int start, int step, int count, int bh, int head_dim,
+                                     void* out, hipStream_t stream) {
+    check_heads("sol_key_sample_quant", bh);
+    const dim3 grid((count + kBasisWaves - 1) / kBasisWaves, bh);
+    if (elem == kSolFp16)
+        sample_quant<_Float16><<<grid, kBasisThreads, 0, stream>>>(
+            static_cast<const _Float16*>(x), sB, sT, sH, h, start, step, count, head_dim,
+            static_cast<int8_t*>(out));
+    else
+        sample_quant<__bf16><<<grid, kBasisThreads, 0, stream>>>(
+            static_cast<const __bf16*>(x), sB, sT, sH, h, start, step, count, head_dim,
+            static_cast<int8_t*>(out));
+    check_launch("sol_key_sample_quant");
+}
+
+// raw (B, T, H, D) keys -> feat [BH, r1, 16] int8 rows [0, n) of the grouped window:
+// each key row, unit-normalized in the 16 directions of dir8 (int8 [BH, 16, D] times dsc
+// [BH, 16]), x127. Rows [n, r1) belong to the caller.
+extern "C" void sol_key_features(const void* k, int elem, int64_t sB, int64_t sT, int64_t sH,
+                                 int h, int start, int n, int r1, const void* dir8,
+                                 const void* dsc, int bh, int head_dim, void* feat,
+                                 hipStream_t stream) {
+    check_heads("sol_key_features", bh);
+    if (n <= 0 || r1 < n)
+        throw std::runtime_error("sol_key_features: 0 < n <= r1 required");
+    const dim3 grid((n + 31) / 32, bh);
+    const int lds = 32 * (head_dim + 4);
+    if (elem == kSolFp16)
+        group_features_raw<_Float16><<<grid, 64, lds, stream>>>(
+            static_cast<const _Float16*>(k), sB, sT, sH, h, start, n,
+            static_cast<const int8_t*>(dir8), static_cast<const float*>(dsc), head_dim, r1,
+            static_cast<int8_t*>(feat));
+    else
+        group_features_raw<__bf16><<<grid, 64, lds, stream>>>(
+            static_cast<const __bf16*>(k), sB, sT, sH, h, start, n,
+            static_cast<const int8_t*>(dir8), static_cast<const float*>(dsc), head_dim, r1,
+            static_cast<int8_t*>(feat));
+    check_launch("sol_key_features");
 }
 
 // feat [BH, n + 1, 16] int8, row n zero; src (null: the identity) and dst [BH, total] int32, nodes

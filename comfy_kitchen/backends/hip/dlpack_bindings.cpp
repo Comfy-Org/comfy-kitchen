@@ -3118,6 +3118,53 @@ void sol_producer_chunk_py(nb::ndarray<> workspace, nb::ndarray<> qkv, nb::ndarr
     check_hip_launch();
 }
 
+// Sampled basis rows: x (B, T, H, D) bfloat16/float16 -> int8 [B*H, count, D], row i from
+// x[bh / h, start + i's strided position, bh % h], quantized per row by its absmax.
+void sol_key_sample_quant_py(nb::ndarray<> x, int64_t start, int64_t step, int64_t count,
+                             nb::ndarray<> out, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sol_key_sample_quant";
+    const int elem = sol_elem_code(x);
+    if (x.ndim() != 4 || elem < 0)
+        throw std::runtime_error(std::string(kFn) + ": x must be (B, T, H, D) bfloat16 or float16");
+    sol_need_staging_layout(x, kFn, "x");
+    const int64_t bh = static_cast<int64_t>(x.shape(0)) * x.shape(2), d = x.shape(3);
+    if (d % 32 || d < 32 || d > 256)
+        throw std::runtime_error(std::string(kFn) + ": D must be a multiple of 32, up to 256");
+    if (map_dtype_to_code(out.dtype()) != 4 || out.ndim() != 3 ||
+        out.shape(0) != static_cast<size_t>(bh) ||
+        out.shape(1) != static_cast<size_t>(count) || out.shape(2) != static_cast<size_t>(d))
+        throw std::runtime_error(std::string(kFn) + ": out must be int8 (B*H, count, D)");
+    sol_need_contiguous(out, kFn, "out");
+    sol_key_sample_quant(x.data(), elem, x.stride(0), x.stride(1), x.stride(2),
+                         static_cast<int>(x.shape(2)), static_cast<int>(start),
+                         static_cast<int>(step), static_cast<int>(count), static_cast<int>(bh),
+                         static_cast<int>(d), out.data(),
+                         reinterpret_cast<hipStream_t>(stream_ptr));
+}
+
+// Grouping features of raw keys: feat int8 [B*H, r1, 16], rows [0, n) filled from
+// k[bh / h, start + row, bh % h]; rows [n, r1) belong to the caller.
+void sol_key_features_py(nb::ndarray<> k, int64_t start, int64_t n, int64_t r1, nb::ndarray<> dir8,
+                         nb::ndarray<> dsc, nb::ndarray<> feat, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sol_key_features";
+    const int elem = sol_elem_code(k);
+    if (k.ndim() != 4 || elem < 0)
+        throw std::runtime_error(std::string(kFn) + ": k must be (B, T, H, D) bfloat16 or float16");
+    sol_need_staging_layout(k, kFn, "k");
+    const int64_t bh = static_cast<int64_t>(k.shape(0)) * k.shape(2), d = k.shape(3);
+    sol_need_elems(dir8, bh * 16 * d, 4, kFn, "dir8");
+    sol_need_elems(dsc, bh * 16, 0, kFn, "dsc");
+    if (map_dtype_to_code(feat.dtype()) != 4 || feat.ndim() != 3 ||
+        feat.shape(0) != static_cast<size_t>(bh) ||
+        feat.shape(1) != static_cast<size_t>(r1) || feat.shape(2) != 16)
+        throw std::runtime_error(std::string(kFn) + ": feat must be int8 (B*H, r1, 16)");
+    sol_need_contiguous(feat, kFn, "feat");
+    sol_key_features(k.data(), elem, k.stride(0), k.stride(1), k.stride(2),
+                     static_cast<int>(k.shape(2)), static_cast<int>(start), static_cast<int>(n),
+                     static_cast<int>(r1), dir8.data(), dsc.data(), static_cast<int>(bh),
+                     static_cast<int>(d), feat.data(), reinterpret_cast<hipStream_t>(stream_ptr));
+}
+
 void sol_group_features_py(nb::ndarray<> staging, nb::ndarray<> dir8, nb::ndarray<> dsc,
                            nb::ndarray<> doff, nb::ndarray<> feat, int64_t batch, int64_t seq_len,
                            int64_t num_heads, int64_t b0, int64_t nblocks, uintptr_t stream_ptr,
@@ -3938,6 +3985,12 @@ NB_MODULE(_C, m) {
           nb::arg("staging"), nb::arg("dir8"), nb::arg("dsc"), nb::arg("doff"), nb::arg("feat"),
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("b0"),
           nb::arg("nblocks"), nb::arg("stream_ptr"), nb::arg("head_dim") = 128);
+    m.def("sol_key_sample_quant", &sol_key_sample_quant_py,
+          "SOL-Attn 2 sampled basis rows, int8 quantized per row", nb::arg("x"), nb::arg("start"),
+          nb::arg("step"), nb::arg("count"), nb::arg("out"), nb::arg("stream_ptr"));
+    m.def("sol_key_features", &sol_key_features_py, "SOL-Attn 2 grouping features from raw keys",
+          nb::arg("k"), nb::arg("start"), nb::arg("n"), nb::arg("r1"), nb::arg("dir8"),
+          nb::arg("dsc"), nb::arg("feat"), nb::arg("stream_ptr"));
     m.def("sol_key_basis", &sol_key_basis_py,
           "Sol-Attn row-order planner: the map from keys to grouping features, from int8 queries and keys",
           nb::arg("q8"), nb::arg("k8"), nb::arg("kmean"), nb::arg("scratch"), nb::arg("dir8"),

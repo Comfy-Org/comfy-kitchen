@@ -153,6 +153,15 @@ void sol_group_features(const void* staging, const void* dir8, const void* dsc, 
                         void* feat, int batch, int seq_len, int num_heads, int b0, int nblocks,
                         hipStream_t stream);
 // Its row-order planner - see sage_attention/sol_key_order.hip.
+// Raw (B, T, H, D) rows -> int8 [BH, count, D] sampled basis rows, quantized per row.
+void sol_key_sample_quant(const void* x, int elem, int64_t sB, int64_t sT, int64_t sH, int h,
+                          int start, int step, int count, int bh, int head_dim, void* out,
+                          hipStream_t stream);
+// Raw (B, T, H, D) keys -> grouping features [BH, r1, 16] int8, rows [0, n) of the window.
+void sol_key_features(const void* k, int elem, int64_t sB, int64_t sT, int64_t sH, int h,
+                      int start, int n, int r1, const void* dir8, const void* dsc, int bh,
+                      int head_dim, void* feat, hipStream_t stream);
+
 void sol_key_basis(const void* q8, int64_t q_head, int64_t q_row, int nq, const void* k8,
                    int64_t k_head, int64_t k_row, int nk, const void* kmean, int bh, int head_dim,
                    void* scratch, void* dir8, void* dsc, void* doff, hipStream_t stream);

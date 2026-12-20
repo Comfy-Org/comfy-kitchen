@@ -3486,25 +3486,19 @@ def sol_key_order(
     if n <= 64:
         return order.view(batch, h, t)
     r = _SOL_GROUP_DIMS
-    # [H, rows, D] views of one batch item: no [BH, T, D] copy of the keys
-    head_rows = lambda x, b, rows: x[b, rows].transpose(0, 1)   # noqa: E731
 
-    def sample(x, want):
+    def basis_rows(x, want):
         step = max(1, n // want)   # sol_key_order.hip sample_row
-        i = torch.arange(n // step, device=dev)
-        rows = start + i * step + (((i * 2654435769) & 0xFFFFFFFF) * step >> 32)
-        x = torch.cat([head_rows(x, b, rows) for b in range(batch)]).float()
-        x *= 127.0 / x.abs().amax(-1, keepdim=True).clamp_(min=1e-20)
-        return x.round_().to(torch.int8)
+        count = n // step
+        out = torch.empty(bh, count, d, dtype=torch.int8, device=dev)
+        _C.sol_key_sample_quant(_dl(x), start, step, count, _dl(out), _stream(x))
+        return out
 
-    dir8, dsc, _ = _key_basis(sample(q, _SOL_GROUP_BASIS_ROWS[0]), sample(k, _SOL_GROUP_BASIS_ROWS[1]),
+    dir8, dsc, _ = _key_basis(basis_rows(q, _SOL_GROUP_BASIS_ROWS[0]),
+                              basis_rows(k, _SOL_GROUP_BASIS_ROWS[1]),
                               torch.zeros(bh, d, dtype=torch.float32, device=dev))
-    w = (dir8 * dsc.unsqueeze(-1)).transpose(1, 2).to(k.dtype)
     feat = torch.zeros(bh, n + 1, r, dtype=torch.int8, device=dev)   # row n: what padded node slots read
-    for b in range(batch):
-        f = torch.bmm(head_rows(k, b, slice(start, None)), w[b * h:(b + 1) * h])
-        f *= 127.0 / torch.linalg.vector_norm(f, dim=-1, keepdim=True, dtype=torch.float32).clamp_(min=1e-12)
-        feat[b * h:(b + 1) * h, :n] = f.round_()
+    _C.sol_key_features(_dl(k), start, n, n + 1, _dl(dir8), _dl(dsc), _dl(feat), _stream(k))
     _group_rows(feat, order, start)
     return order.view(batch, h, t)
 
