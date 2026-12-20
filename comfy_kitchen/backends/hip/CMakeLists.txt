@@ -178,6 +178,7 @@ set(HIP_SOURCES
     sage_attention/sol_attn_route.hip
     sage_attention/sol_attn_exact.hip
     sage_attention/sol_attn_token.hip
+    sage_attention/sol_key_order.hip
     sage_attention/vsa2_router.hip
     ops/apply_rope.hip
     ops/flash_decode.hip

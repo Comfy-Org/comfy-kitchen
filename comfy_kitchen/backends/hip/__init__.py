@@ -3454,10 +3454,7 @@ def sol_attn(
 
 
 _SOL_GROUP_DIMS = 16           # feature width (principal subspace of the keys)
-_SOL_GROUP_DIRS = 4            # split directions per pass over the features = tree levels per pass
-_SOL_GROUP_SAMPLES = 1024      # tokens per tree node a split direction is estimated from
-_SOL_GROUP_BASIS_ROWS = 4096   # rows the metric and the subspace are estimated from
-_SOL_GROUP_SCORE_MAX = 32766   # split scores are cosines, sorted as int16
+_SOL_GROUP_BASIS_ROWS = (4096, 1024)   # queries and keys it is estimated from (sol_key_order.hip kBasisQueries, kBasisKeys)
 
 
 def sol_key_order(
@@ -3468,100 +3465,83 @@ def sol_key_order(
     """A row order for ``sol_attn(order=...)`` whose 64-token blocks hold similar
     keys: int32 ``[B, H, T]``, rows below ``start`` (a multiple of 64) in place,
     the rest grouped per head. q, k: ``(B, T, H, D)`` post-rope, as given to
-    ``sol_attn``. The same idea as the CUDA backend's ``sol_key_order`` out of torch
-    operations: the two orders differ.
+    ``sol_attn``, D a multiple of 32 up to 256.
+
+    Features are the unit keys under the queries' covariance, in their top
+    principal subspace (covariance, not second moment: the mean query would
+    dominate the metric in deep layers). Rows are halved recursively at exact
+    block capacity along each node's principal directions.
     """
+    if not has_wmma():
+        raise RuntimeError("sol_key_order: requires RDNA3 or newer matrix cores (WMMA); this device has none")
     if q.dim() != 4 or k.shape != q.shape:
         raise ValueError("sol_key_order: q and k must be (B, T, H, D) tensors of one shape")
     batch, t, h, d = q.shape
+    if d % 32 or not 32 <= d <= 256:
+        raise ValueError(f"sol_key_order: the head width must be a multiple of 32 up to 256, got {d}")
     if start < 0 or start % 64 or start >= t:
         raise ValueError(f"sol_key_order: start must be a multiple of 64 inside the sequence, got {start}")
     n, bh, dev = t - start, batch * h, q.device
     order = torch.arange(t, device=dev, dtype=torch.int32).expand(bh, t).contiguous()
     if n <= 64:
         return order.view(batch, h, t)
-    r = min(_SOL_GROUP_DIMS, d)
+    r = _SOL_GROUP_DIMS
     # [H, rows, D] views of one batch item: no [BH, T, D] copy of the keys
-    head_rows = lambda x, b, step: x[b, start::step].transpose(0, 1)   # noqa: E731
-    step = max(1, n // _SOL_GROUP_BASIS_ROWS)
-    w = _feature_basis(lambda: torch.cat([head_rows(q, b, step) for b in range(batch)]).float(),
-                       lambda: torch.cat([head_rows(k, b, step) for b in range(batch)]).float(), r).to(k.dtype)
-    feat = torch.empty(bh, n + 1, r, dtype=k.dtype, device=dev)
+    head_rows = lambda x, b, rows: x[b, rows].transpose(0, 1)   # noqa: E731
+
+    def sample(x, want):
+        step = max(1, n // want)   # sol_key_order.hip sample_row
+        i = torch.arange(n // step, device=dev)
+        rows = start + i * step + (((i * 2654435769) & 0xFFFFFFFF) * step >> 32)
+        x = torch.cat([head_rows(x, b, rows) for b in range(batch)]).float()
+        x *= 127.0 / x.abs().amax(-1, keepdim=True).clamp_(min=1e-20)
+        return x.round_().to(torch.int8)
+
+    dir8, dsc, _ = _key_basis(sample(q, _SOL_GROUP_BASIS_ROWS[0]), sample(k, _SOL_GROUP_BASIS_ROWS[1]),
+                              torch.zeros(bh, d, dtype=torch.float32, device=dev))
+    w = (dir8 * dsc.unsqueeze(-1)).transpose(1, 2).to(k.dtype)
+    feat = torch.zeros(bh, n + 1, r, dtype=torch.int8, device=dev)   # row n: what padded node slots read
     for b in range(batch):
-        torch.bmm(head_rows(k, b, 1), w[b * h:(b + 1) * h], out=feat[b * h:(b + 1) * h, :n])
-    feat[:, :n] /= torch.linalg.vector_norm(feat[:, :n], dim=-1, keepdim=True, dtype=torch.float32).clamp_(min=1e-12)
-    feat[:, n] = 0   # what padded node slots read
-    order[:, start:] = (_group_rows(feat) + start).to(torch.int32)
+        f = torch.bmm(head_rows(k, b, slice(start, None)), w[b * h:(b + 1) * h])
+        f *= 127.0 / torch.linalg.vector_norm(f, dim=-1, keepdim=True, dtype=torch.float32).clamp_(min=1e-12)
+        feat[b * h:(b + 1) * h, :n] = f.round_()
+    _group_rows(feat, order, start)
     return order.view(batch, h, t)
 
 
-def _feature_basis(qs, ks, r: int) -> torch.Tensor:
-    """``[BH, D, r]`` map from rows to grouping features: the Cholesky factor
-    of the query sample's covariance times the top-r principal directions of
-    the key sample's unit features. qs, ks: callables returning their
-    ``[BH, rows, D]`` fp32 sample as a tensor of its own; each sample is built,
-    reduced in place and released before the next, so the two never coexist."""
-    qs = qs()
-    d = qs.shape[-1]
-    qs -= qs.mean(1, keepdim=True)
-    m2 = torch.bmm(qs.transpose(1, 2), qs) / qs.shape[1]
-    del qs
-    # floor: a head with constant queries (zero covariance) gets the identity metric
-    ridge = (1e-3 * m2.diagonal(dim1=1, dim2=2).mean(-1)).clamp_min(1e-12)
-    m2 = m2 + ridge[:, None, None] * torch.eye(d, device=m2.device)
-    chol = torch.linalg.cholesky_ex(m2)[0]
-    xs = torch.bmm(ks(), chol)
-    xs /= xs.norm(2.0, -1, keepdim=True).clamp_min(1e-12)   # unit rows
-    gram = torch.bmm(xs.transpose(1, 2), xs)
-    del xs
-    try:
-        vec = torch.linalg.eigh(gram)[1]
-    except torch.linalg.LinAlgError:   # fp32 can fail to converge when a head's keys span few directions
-        vec = torch.linalg.eigh(gram.double())[1].to(gram.dtype)
-    return torch.bmm(chol, vec[:, :, -r:])
+def _key_basis(q8: torch.Tensor, k8: torch.Tensor, kmean: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """The 16 directions of the grouping features from int8 rows of queries and
+    keys, ``[BH, rows, D]``, and the mean taken off the keys, in their units:
+    int8 ``[BH, 16, D]``, their scales and the mean's features, fp32 ``[BH, 16]``."""
+    bh, d, dev, r = q8.shape[0], q8.shape[2], q8.device, _SOL_GROUP_DIMS
+    dir8 = torch.empty(bh, r, d, dtype=torch.int8, device=dev)
+    dsc = torch.empty(bh, r, dtype=torch.float32, device=dev)
+    doff = torch.empty(bh, r, dtype=torch.float32, device=dev)
+    scratch = torch.empty(bh, 6, d + 1, d, dtype=torch.int32, device=dev)
+    _C.sol_key_basis(_dl(q8), _dl(k8), _dl(kmean), _dl(scratch), _dl(dir8), _dl(dsc), _dl(doff), _stream(q8))
+    return dir8, dsc, doff
 
 
-def _group_rows(feat: torch.Tensor) -> torch.Tensor:
-    """feat ``[BH, n + 1, r]`` unit rows (row n zero) -> ``[BH, n]`` int64 row per
-    position, every 64-run holding similar rows: recursive halving along each
-    node's principal directions. Nodes are aligned windows of a padded position
-    range (padding reads row n and sorts last, so the rows stay a prefix); the
-    last levels, nodes of at most 16 blocks, run in one kernel (group_leaves)."""
-    bh, n, r = feat.shape[0], feat.shape[1] - 1, feat.shape[2]
-    dev, nb = feat.device, (n + 63) // 64
-    levels = max(0, (nb - 1).bit_length() - 4)
-    size = -(-nb // (1 << levels)) * 64   # slots per node the kernel takes
-    total = size << levels
-    perm = torch.arange(total, device=dev).clamp_(max=n).expand(bh, total).contiguous()
-    carried = []
-    for level in range(levels):
-        w = total >> level
-        if not carried:
-            nd = min(_SOL_GROUP_DIRS, levels - level)
-            xg = feat.gather(1, perm.unsqueeze(-1).expand(-1, -1, r)).view(-1, w, r)
-            stride = max(2, -(-w // _SOL_GROUP_SAMPLES))
-            xsm = xg[:, ::stride].float()
-            cnt = (perm.view(-1, w)[:, ::stride] < n).sum(1).clamp(min=1).float()[:, None, None]
-            mean = xsm.sum(1)
-            gram = torch.bmm(xsm.transpose(1, 2), xsm) - (mean[:, :, None] * mean[:, None, :]) / cnt
-            dirs = torch.linalg.eigh(gram)[1][:, :, -nd:].flip(-1)
-            projs = torch.bmm(xg, dirs.to(xg.dtype))
-            del xg   # gone before the scores widen to fp32
-            projs = projs.float().mul_(_SOL_GROUP_SCORE_MAX)
-            projs = projs.clamp_(-_SOL_GROUP_SCORE_MAX, _SOL_GROUP_SCORE_MAX).to(torch.int16)
-            score = projs[:, :, 0].masked_fill(perm.view(-1, w) == n, _SOL_GROUP_SCORE_MAX + 1)
-            for j in range(1, nd):  # the children split on this node's next directions
-                by_row = torch.empty(bh, n + 1, device=dev, dtype=torch.int16)
-                by_row.scatter_(1, perm, projs[:, :, j].reshape(bh, total))
-                by_row[:, n] = _SOL_GROUP_SCORE_MAX + 1                     # padding sorts last
-                carried.append(by_row)
-            del xsm, gram, projs
-        else:
-            score = carried.pop(0).gather(1, perm).view(-1, w)
-        perm = perm.view(-1, w).gather(1, score.argsort(1)).view(bh, total)
-    out = perm.to(torch.int32)
-    _C.sol_group_leaves(_dl(feat.to(torch.bfloat16)), _dl(out), bh, n, size, _stream(feat))
-    return out[:, :n].long()
+def _group_rows(feat: torch.Tensor, order: torch.Tensor, start: int) -> None:
+    """Fills ``order[:, start:start + n]`` (int32 ``[BH, T]``) with the rows of feat,
+    int8 ``[BH, n + 1, 16]`` unit rows x127 (row n zero), so that every 64-run holds
+    similar ones: recursive halving along each node's principal directions. Nodes are
+    aligned windows of a padded position range (padding sorts last, so the rows
+    stay a prefix); the last levels, nodes of at most 32 blocks, run in one kernel
+    (group_leaves)."""
+    bh, n, dev = feat.shape[0], feat.shape[1] - 1, feat.device
+    stream = _stream(feat)
+    nb = (n + 63) // 64
+    levels = max(0, (nb - 1).bit_length() - 5)   # sol_key_order.hip kLeafRows: 32 blocks
+    total = -(-nb // (1 << levels)) * 64 << levels
+    perm, done = None, 0
+    while done < levels:
+        nd = (levels - done - 1) % 2 + 1   # one set of directions serves a pass: more than 2 levels group worse
+        dst, scratch = torch.empty(2, bh, total, dtype=torch.int32, device=dev)
+        _C.sol_group_top(_dl(feat), None if perm is None else _dl(perm), _dl(dst), _dl(scratch), total >> done, nd,
+                         stream)
+        perm, done = dst, done + nd
+    _C.sol_group_leaves(_dl(feat), None if perm is None else _dl(perm), _dl(order), start, total >> levels, stream)
 
 
 def _key_order_from_carriers(ws, staging, p, kmean, t, h, start):
@@ -3577,23 +3557,17 @@ def _key_order_from_carriers(ws, staging, p, kmean, t, h, start):
         return order.view(1, h, t)
     tp = p["Tp"]
     k8 = staging[p["rkiP"]:p["rkiP"] + h * tp * d].view(torch.int8).view(h, tp, d)[:, start:tfull]
-    ks = staging[p["rksb"]:p["rksb"] + h * tp * 8].view(torch.float32).view(h, tp, 2)[:, start:tfull, 0]
-    step = max(1, n // _SOL_GROUP_BASIS_ROWS)
-    q8 = ws[p["qiP"]:p["qiP"] + t * h * d].view(torch.int8).view(t, h, d)[start:tfull:step]
-    qsc = ws[p["qs"]:p["qs"] + t * h * 4].view(torch.float32).view(t, h)[start:tfull:step]
-    w = _feature_basis(lambda: q8.float().mul_(qsc.unsqueeze(-1)).transpose(0, 1),
-                       lambda: k8[:, ::step].float().mul_(ks[:, ::step, None]).add_(kmean[:, None]), r)
-    # features = unit rows of (k8 ks + kmean) W in-kernel: W's columns as int8 rows + scales, kmean W as an offset
-    wt = w.transpose(1, 2).contiguous()
-    dsc = (wt.abs().amax(-1) / 127.0).clamp_min(1e-20)
-    dir8 = torch.round(wt / dsc.unsqueeze(-1)).to(torch.int8)
-    doff = torch.bmm(kmean.unsqueeze(1), w).squeeze(1).contiguous()
+    q8 = ws[p["qiP"]:p["qiP"] + t * h * d].view(torch.int8).view(t, h, d)[start:tfull].transpose(0, 1)
+    # the basis is that of the whole keys: centred ones group worse
+    ks = staging[p["rksb"]:p["rksb"] + h * tp * 8].view(torch.float32).view(h, tp, 2)[:, start:tfull, :1].mean(1)
+    dir8, dsc, doff = _key_basis(q8, k8, kmean / ks)
+    doff *= ks
     # the feature table borrows the V^T slot, which nothing reads or writes before sol_attn_reorder
-    feat = ws[p["vTi"]:p["vTi"] + h * (n + 1) * r * 2].view(torch.bfloat16).view(h, n + 1, r)
+    feat = ws[p["vTi"]:p["vTi"] + h * (n + 1) * r].view(torch.int8).view(h, n + 1, r)
     _C.sol_group_features(_dl(staging), _dl(dir8), _dl(dsc), _dl(doff), _dl(feat), 1, t, h, start // 64, n // 64,
                           _stream(ws), head_dim=d)
     feat[:, n] = 0
-    order[:, start:tfull] = (_group_rows(feat) + start).to(torch.int32)
+    _group_rows(feat, order, start)
     return order.view(1, h, t)
 
 
