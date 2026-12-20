@@ -17,6 +17,10 @@ SCALE = DK ** -0.5
 EPS = 1e-6
 
 
+def _forbid_fallback(*args, **kwargs):
+    raise AssertionError("gated_delta_rule unexpectedly fell back to torch")
+
+
 def _conv_ref(proj, conv_state, w, b, seq):
     combined = torch.cat([conv_state, proj.transpose(1, 2)], dim=-1)
     # fp32 taps rounded once to the activation dtype before silu, the kernels' contract
@@ -74,6 +78,83 @@ def test_gated_delta_capability_dispatch(monkeypatch, capability, expected):
     monkeypatch.setattr(gated_delta_module._cuda_backend, "_C", ext)
     gated_delta_module._device_optin.clear()
     assert gated_delta_module.is_available() is expected
+
+
+def test_gated_delta_rule_empty_sequence():
+    query = torch.empty(1, 0, 2, 4)
+    key = torch.empty_like(query)
+    value = torch.empty(1, 0, 4, 3)
+    g = torch.empty(1, 0, 4)
+    beta = torch.empty_like(g)
+    initial_state = torch.randn(1, 4, 4, 3)
+
+    out, final_state = gated_delta_module.gated_delta_rule(
+        query, key, value, g, beta, initial_state, output_final_state=True
+    )
+    assert out.shape == (1, 0, 4, 3)
+    assert torch.equal(final_state, initial_state)
+    assert final_state.data_ptr() != initial_state.data_ptr()
+
+    out, final_state = gated_delta_module.gated_delta_rule(
+        query, key, value, g, beta, output_final_state=True
+    )
+    assert out.shape == (1, 0, 4, 3)
+    assert torch.count_nonzero(final_state) == 0
+
+
+def test_gated_delta_rule_rejects_incompatible_heads():
+    query = torch.empty(1, 1, 3, 4)
+    key = torch.empty_like(query)
+    value = torch.empty(1, 1, 4, 3)
+    gates = torch.empty(1, 1, 4)
+
+    with pytest.raises(ValueError, match="must be a multiple"):
+        gated_delta_module.gated_delta_rule(query, key, value, gates, gates)
+
+
+def test_gated_delta_rule_rejects_mismatched_shapes():
+    query = torch.empty(1, 2, 2, 4)
+    key = torch.empty(1, 1, 4, 4)
+    value = torch.empty(1, 2, 4, 3)
+    gates = torch.empty(1, 2, 4)
+
+    with pytest.raises(ValueError, match="key shape"):
+        gated_delta_module.gated_delta_rule(query, key, value, gates, gates)
+
+    key = query
+    wrong_g = torch.empty(1, 1, 8)
+    with pytest.raises(ValueError, match="g shape"):
+        gated_delta_module.gated_delta_rule(query, key, value, wrong_g, gates)
+
+    wrong_beta = torch.empty(1, 1, 8)
+    with pytest.raises(ValueError, match="beta shape"):
+        gated_delta_module.gated_delta_rule(query, key, value, gates, wrong_beta)
+
+    wrong_value = torch.empty(1, 1, 8, 3)
+    with pytest.raises(ValueError, match="value batch and sequence"):
+        gated_delta_module.gated_delta_rule(query, key, wrong_value, gates, gates)
+
+    wrong_state = torch.empty(1, 4, 2, 6)
+    with pytest.raises(ValueError, match="initial_state shape"):
+        gated_delta_module.gated_delta_rule(query, key, value, gates, gates, wrong_state)
+
+
+def test_gated_delta_rule_falls_back_for_gradients(monkeypatch):
+    class NativeBackend:
+        def gated_delta_rule(self, *args, **kwargs):
+            raise AssertionError("gated_delta_rule should use the eager path when gradients are enabled")
+
+    monkeypatch.setattr(gated_delta_module, "rule_is_available", lambda *_args: True)
+    monkeypatch.setattr(gated_delta_module, "_hip_backend", NativeBackend())
+    query = torch.randn(1, 4, 2, 8, requires_grad=True)
+    key = torch.randn_like(query)
+    value = torch.randn(1, 4, 4, 8)
+    gates = torch.rand(1, 4, 4)
+
+    out, _ = gated_delta_module.gated_delta_rule(query, key, value, gates, gates)
+    assert out.requires_grad
+    out.sum().backward()
+    assert query.grad is not None
 
 
 @pytest.mark.skipif(not ck.gated_delta_decode_is_available(), reason="fused DeltaNet decode kernels unavailable")
@@ -350,9 +431,6 @@ class TestGatedDeltaRule:
             q, k, v, g, beta, initial_state=init, output_final_state=True
         )
 
-        def _forbid_fallback(*args, **kwargs):
-            raise AssertionError("gated_delta_rule unexpectedly fell back to torch")
-
         monkeypatch.setattr(gated_delta_module, "_gated_delta_rule_torch", _forbid_fallback)
         got_out, got_state = ck.gated_delta_rule(
             q, k, v, g, beta, initial_state=init, output_final_state=True
@@ -365,15 +443,36 @@ class TestGatedDeltaRule:
         assert rel_err(got_out.float(), ref_out.float()) < tol
         assert rel_err(got_state, ref_state) < tol
 
+    def test_matches_qwen35_qkv_layout(self, seed, monkeypatch):
+        batch, seq, hk, hv, dk, dv = 1, 130, 16, 32, 128, 128
+        dtype = torch.bfloat16
+        channels = 2 * hk * dk + hv * dv
+        mixed = functional.silu(torch.randn(batch, channels, seq, device="cuda", dtype=dtype)).transpose(1, 2)
+        query, key, value = mixed.split((hk * dk, hk * dk, hv * dv), dim=-1)
+        query = query.reshape(batch, seq, hk, dk)
+        key = key.reshape(batch, seq, hk, dk)
+        value = value.reshape(batch, seq, hv, dv)
+        g = -torch.rand(batch, seq, hv, device="cuda", dtype=torch.float32) * 0.5
+        beta = torch.rand(batch, seq, hv, device="cuda", dtype=dtype)
+
+        assert not query.is_contiguous() and not key.is_contiguous() and not value.is_contiguous()
+        ref_out, ref_state = gated_delta_module._gated_delta_rule_torch(
+            query, key, value, g, beta, output_final_state=True
+        )
+
+        monkeypatch.setattr(gated_delta_module, "_gated_delta_rule_torch", _forbid_fallback)
+        got_out, got_state = ck.gated_delta_rule(query, key, value, g, beta, output_final_state=True)
+        torch.cuda.synchronize()
+
+        assert rel_err(got_out.float(), ref_out.float()) < 1.5e-2
+        assert rel_err(got_state, ref_state) < 1.5e-2
+
     def test_no_final_state_returns_none(self, seed, monkeypatch):
         q = torch.randn(1, 28, HK, DK, device="cuda", dtype=torch.bfloat16)
         k = torch.randn(1, 28, HK, DK, device="cuda", dtype=torch.bfloat16)
         v = torch.randn(1, 28, HV, DV, device="cuda", dtype=torch.bfloat16)
         g = -torch.rand(1, 28, HV, device="cuda", dtype=torch.float32) * 0.5
         beta = torch.rand(1, 28, HV, device="cuda", dtype=torch.bfloat16)
-
-        def _forbid_fallback(*args, **kwargs):
-            raise AssertionError("gated_delta_rule unexpectedly fell back to torch")
 
         monkeypatch.setattr(gated_delta_module, "_gated_delta_rule_torch", _forbid_fallback)
         out, st = ck.gated_delta_rule(q, k, v, g, beta, output_final_state=False)

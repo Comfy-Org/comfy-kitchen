@@ -378,16 +378,17 @@ def _gated_delta_rule_torch(query, key, value, g, beta, initial_state=None, outp
     state = (
         torch.zeros((batch, num_value_heads, key_dim, value_dim), dtype=torch.float32, device=query.device)
         if initial_state is None
-        else initial_state.float().clone()
+        else initial_state.to(device=query.device, dtype=torch.float32)
     )
-    outs = []
+    out = torch.empty((batch, seq, num_value_heads, value_dim), dtype=initial_dtype, device=query.device)
     for t in range(seq):
         state = state * decay[:, t, :, None, None]
         kv_mem = torch.einsum("bhk,bhkv->bhv", k[:, t], state)
         delta = (v[:, t] - kv_mem) * b[:, t, :, None]
-        state = state + torch.einsum("bhk,bhv->bhkv", k[:, t], delta)
-        outs.append(torch.einsum("bhk,bhkv->bhv", q[:, t], state))
-    out = torch.stack(outs, dim=1).to(initial_dtype)
+        state = torch.addcmul(state, k[:, t].unsqueeze(-1), delta.unsqueeze(-2))
+        out[:, t] = torch.einsum("bhk,bhkv->bhv", q[:, t], state)
+    if seq == 0 and output_final_state and initial_state is not None:
+        state = state.clone()
     return out, (state if output_final_state else None)
 
 
@@ -409,14 +410,37 @@ def gated_delta_rule(
     """
     batch, seq, num_key_heads, key_dim = query.shape
     num_value_heads, value_dim = value.shape[2], value.shape[3]
+    if key.shape != query.shape:
+        raise ValueError(f"key shape {tuple(key.shape)} must match query shape {tuple(query.shape)}")
+    if value.shape[:2] != query.shape[:2]:
+        raise ValueError(
+            f"value batch and sequence dimensions {tuple(value.shape[:2])} must match query {tuple(query.shape[:2])}"
+        )
+    gate_shape = value.shape[:3]
+    if g.shape != gate_shape:
+        raise ValueError(f"g shape {tuple(g.shape)} must match value batch, sequence, and heads {tuple(gate_shape)}")
+    if beta.shape != gate_shape:
+        raise ValueError(
+            f"beta shape {tuple(beta.shape)} must match value batch, sequence, and heads {tuple(gate_shape)}"
+        )
+    state_shape = (batch, num_value_heads, key_dim, value_dim)
+    if initial_state is not None and initial_state.shape != state_shape:
+        raise ValueError(f"initial_state shape {tuple(initial_state.shape)} must match {state_shape}")
+    if num_key_heads == 0 or num_value_heads % num_key_heads != 0:
+        raise ValueError(
+            f"num_value_heads ({num_value_heads}) must be a multiple of num_key_heads ({num_key_heads})"
+        )
     if (
         seq == 0
-        or num_value_heads % num_key_heads != 0
         or query.dtype not in (torch.float32, torch.float16, torch.bfloat16)
         or key.dtype != query.dtype
         or value.dtype != query.dtype
         or key.device != query.device
         or value.device != query.device
+        or (
+            torch.is_grad_enabled()
+            and any(t.requires_grad for t in (query, key, value, g, beta, initial_state) if t is not None)
+        )
         or not rule_is_available(query.device, key_dim, value_dim)
     ):
         return _gated_delta_rule_torch(query, key, value, g, beta, initial_state, output_final_state)

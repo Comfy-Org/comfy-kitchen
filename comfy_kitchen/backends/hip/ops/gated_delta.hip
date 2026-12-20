@@ -902,11 +902,9 @@ __global__ __launch_bounds__(128) void gated_delta_rule_kernel(
     const float* __restrict__ init_st,  // [B, Hv, DK, DV] or null
     T* __restrict__ out,                // [B, S, Hv, DV]
     float* __restrict__ final_st,       // [B, Hv, DK, DV] or null
-    int B, int S, int Hv, int Hk, int DV, float scale) {
+    int S, int Hv, int Hk, int DV, float scale) {
 
     constexpr int DK = kDeltaKeyDim;
-    __shared__ float sq[DK];
-    __shared__ float sk[DK];
     __shared__ float red_p[4][32];
     __shared__ float red_y[4][32];
     __shared__ float wq[4];
@@ -959,19 +957,19 @@ __global__ __launch_bounds__(128) void gated_delta_rule_kernel(
 
         const float q_inv = scale / fmaxf(sqrtf(wq[0] + wq[1] + wq[2] + wq[3]), 1e-12f);
         const float k_inv = 1.0f / fmaxf(sqrtf(wk[0] + wk[1] + wk[2] + wk[3]), 1e-12f);
-        sq[tid] = qv * q_inv;
-        sk[tid] = kv * k_inv;
-        __syncthreads();
+        const float q = qv * q_inv;
+        const float k = kv * k_inv;
 
         const float decay = expf(g_log[gb_off]);
         const float beta = beta_in[gb_off];
         const float vv = to_f<T>(value[v_off + v_idx]);
 
+        // Each wave owns 32 Q/K rows; shuffles replace the shared Q/K round-trip.
         float pred = 0.0f;
 #pragma unroll
         for (int i = 0; i < 32; ++i) {
             st[i] *= decay;
-            pred = fmaf(st[i], sk[k_base + i], pred);
+            pred = fmaf(st[i], __shfl(k, i, kWave), pred);
         }
         red_p[kg][lane] = pred;
         __syncthreads();
@@ -982,8 +980,10 @@ __global__ __launch_bounds__(128) void gated_delta_rule_kernel(
         float y = 0.0f;
 #pragma unroll
         for (int i = 0; i < 32; ++i) {
-            st[i] = fmaf(sk[k_base + i], upd, st[i]);
-            y = fmaf(st[i], sq[k_base + i], y);
+            const float ki = __shfl(k, i, kWave);
+            const float qi = __shfl(q, i, kWave);
+            st[i] = fmaf(ki, upd, st[i]);
+            y = fmaf(st[i], qi, y);
         }
         red_y[kg][lane] = y;
         __syncthreads();
@@ -992,7 +992,7 @@ __global__ __launch_bounds__(128) void gated_delta_rule_kernel(
             const float tot_y = red_y[0][lane] + red_y[1][lane] + red_y[2][lane] + red_y[3][lane];
             rope_store<T>(out, v_off + v_idx, tot_y);
         }
-        __syncthreads();
+        // The next iteration's normalization barrier follows these red_y reads before reuse.
     }
 
     if (final_st != nullptr) {
@@ -1024,7 +1024,7 @@ extern "C" bool launch_gated_delta_rule_kernel(
         static_cast<const T*>(query), static_cast<const T*>(key),                            \
         static_cast<const T*>(value), static_cast<const float*>(g_log),                      \
         static_cast<const float*>(beta), static_cast<const float*>(initial_state),           \
-        static_cast<T*>(out), static_cast<float*>(final_state), B, S, Hv, Hk, DV, scale)
+        static_cast<T*>(out), static_cast<float*>(final_state), S, Hv, Hk, DV, scale)
 
     if (dtype_code == 0) {
         CK_DELTA_RULE_LAUNCH(float);
