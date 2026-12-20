@@ -4344,7 +4344,10 @@ def gated_delta_rule(
     final_state: torch.Tensor | None,
     scale: float,
 ) -> bool:
-    """General-length GatedDeltaNet recurrence into ``out`` (and optional ``final_state``)."""
+    """General-length GatedDeltaNet recurrence into ``out`` and optional ``final_state``.
+
+    Callers must supply contiguous outputs that overlap neither one another nor the inputs.
+    """
     dev = query.device
     if dev.type != "cuda":
         return False

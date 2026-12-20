@@ -373,8 +373,8 @@ def _gated_delta_rule_torch(query, key, value, g, beta, initial_state=None, outp
         q = q.repeat_interleave(rep, dim=2)
         k = k.repeat_interleave(rep, dim=2)
     v = value.float()
-    decay = g.float().exp()
-    b = beta.float()
+    decay = g.to(device=query.device, dtype=torch.float32).exp()
+    b = beta.to(device=query.device, dtype=torch.float32)
     state = (
         torch.zeros((batch, num_value_heads, key_dim, value_dim), dtype=torch.float32, device=query.device)
         if initial_state is None
@@ -431,7 +431,7 @@ def gated_delta_rule(
             f"num_value_heads ({num_value_heads}) must be a multiple of num_key_heads ({num_key_heads})"
         )
     if (
-        seq == 0
+        value.numel() == 0
         or query.dtype not in (torch.float32, torch.float16, torch.bfloat16)
         or key.dtype != query.dtype
         or value.dtype != query.dtype

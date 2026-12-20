@@ -80,25 +80,29 @@ def test_gated_delta_capability_dispatch(monkeypatch, capability, expected):
     assert gated_delta_module.is_available() is expected
 
 
-def test_gated_delta_rule_empty_sequence():
-    query = torch.empty(1, 0, 2, 4)
+@pytest.mark.parametrize("batch,seq", [(1, 0), (0, 3)])
+def test_gated_delta_rule_empty_inputs(batch, seq, monkeypatch):
+    monkeypatch.setattr(gated_delta_module, "rule_is_available", lambda *_args: True)
+    query = torch.empty(batch, seq, 2, 4)
     key = torch.empty_like(query)
-    value = torch.empty(1, 0, 4, 3)
-    g = torch.empty(1, 0, 4)
+    value = torch.empty(batch, seq, 4, 3)
+    g = torch.empty(batch, seq, 4)
     beta = torch.empty_like(g)
-    initial_state = torch.randn(1, 4, 4, 3)
+    initial_state = torch.randn(batch, 4, 4, 3)
 
     out, final_state = gated_delta_module.gated_delta_rule(
         query, key, value, g, beta, initial_state, output_final_state=True
     )
-    assert out.shape == (1, 0, 4, 3)
+    assert out.shape == value.shape
     assert torch.equal(final_state, initial_state)
-    assert final_state.data_ptr() != initial_state.data_ptr()
+    if batch:
+        assert final_state.data_ptr() != initial_state.data_ptr()
 
     out, final_state = gated_delta_module.gated_delta_rule(
         query, key, value, g, beta, output_final_state=True
     )
-    assert out.shape == (1, 0, 4, 3)
+    assert out.shape == value.shape
+    assert final_state.shape == initial_state.shape
     assert torch.count_nonzero(final_state) == 0
 
 
@@ -146,15 +150,17 @@ def test_gated_delta_rule_falls_back_for_gradients(monkeypatch):
 
     monkeypatch.setattr(gated_delta_module, "rule_is_available", lambda *_args: True)
     monkeypatch.setattr(gated_delta_module, "_hip_backend", NativeBackend())
-    query = torch.randn(1, 4, 2, 8, requires_grad=True)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    query = torch.randn(1, 4, 2, 8, device=device, requires_grad=True)
     key = torch.randn_like(query)
-    value = torch.randn(1, 4, 4, 8)
-    gates = torch.rand(1, 4, 4)
+    value = torch.randn(1, 4, 4, 8, device=device)
+    gates = torch.rand(1, 4, 4, device="cpu", requires_grad=True)
 
     out, _ = gated_delta_module.gated_delta_rule(query, key, value, gates, gates)
     assert out.requires_grad
     out.sum().backward()
     assert query.grad is not None
+    assert gates.grad is not None
 
 
 @pytest.mark.skipif(not ck.gated_delta_decode_is_available(), reason="fused DeltaNet decode kernels unavailable")
