@@ -25,6 +25,15 @@ from .flash_attention import is_available as flash_attention_decode_is_available
 from .flash_attention import flash_attention_decode_gqa, flash_attention_decode_gqa_is_available
 from .flash_attention import flash_attention_decode_step_merge, flash_attention_decode_tree_merge
 from .float_utils import from_blocked, swap_nibbles, to_blocked
+from . import prefetch_ring
+from .prefetch_ring import (
+    configure as configure_prefetch_ring,
+    disable as disable_prefetch_ring,
+    is_available as prefetch_ring_is_available,
+    prefetch_once as prefetch_ring_once,
+    retire as retire_prefetch_ring,
+    start as start_prefetch_ring,
+)
 from .gated_delta import deltanet_conv_step, gated_delta_decode_fused
 from .gated_delta import is_available as gated_delta_decode_is_available
 from .gated_delta import deferred_is_available as gated_delta_deferred_is_available
@@ -45,6 +54,7 @@ from .tensor.convrot_w4a4 import (
     dequantize_convrot_w4a4_weight,
     quantize_convrot_w4a4_weight,
 )
+from .tensor import try_relayout_weights
 from .tensor.w4a8_int8 import (
     dequantize_w4a8_int8_weight,
     quantize_w4a8_int8_weight,
@@ -95,6 +105,13 @@ __all__ = [
     "gated_delta_ctl_ints",
     "gated_delta_slot_max",
     "flash_attention_decode_is_available",
+    "prefetch_ring",
+    "configure_prefetch_ring",
+    "disable_prefetch_ring",
+    "retire_prefetch_ring",
+    "prefetch_ring_is_available",
+    "prefetch_ring_once",
+    "start_prefetch_ring",
     "na2d",
     "na3d",
     "window_attention",
@@ -129,6 +146,7 @@ __all__ = [
     "int8_linear_modulated",
     "int8_linear_rms_modulated",
     "w4a8_int8_linear",
+    "try_relayout_weights",
     # Positional encoding
     "apply_rope",
     "apply_rope_",
