@@ -3079,7 +3079,7 @@ extern "C" {
     void launch_flash_decode_gqa(
         const void* q, const void* k, const void* v, const int* kv_lengths,
         void* output, float* softmax_lse, float* softmax_lse_accum, float* output_accum,
-        int batch, int query_length, int heads, int kv_heads, int kv_capacity, int num_splits, bool causal,
+        int batch, int query_length, int heads, int kv_heads, int kv_capacity, int head_dim, int num_splits, bool causal, int window,
         int64_t q_batch_stride, int64_t q_row_stride, int64_t q_head_stride,
         int64_t k_batch_stride, int64_t k_row_stride, int64_t k_head_stride,
         int64_t o_batch_stride, int64_t o_row_stride, int64_t o_head_stride,
@@ -4936,8 +4936,8 @@ void flash_attention_decode(
         k.stride(0), k.stride(1), k.stride(2), reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
-// GQA decode attention, head_dim 256, bottom-right causal over kv_lengths[b] slots:
-// q [B, H, S, 256], k/v [B, Hk, capacity, 256], output [B, S, H*256] (contiguous).
+// GQA decode attention, bottom-right causal over kv_lengths[b] slots:
+// q [B, H, S, D], k/v [B, Hk, capacity, D], output [B, S, H*D] (contiguous).
 template<bool Turing>
 void flash_attention_decode_gqa(
     nb::ndarray<nb::ndim<4>, nb::device::cuda> q,
@@ -4950,11 +4950,15 @@ void flash_attention_decode_gqa(
     nb::ndarray<float, nb::device::cuda> output_accum,
     int num_splits,
     bool causal,
-    uintptr_t stream_ptr) {
+    uintptr_t stream_ptr,
+    int window) {
     const int64_t kHeadDim = q.shape(3);
     const int64_t batch = q.shape(0), heads = q.shape(1), query_length = q.shape(2);
     const int64_t kv_heads = k.shape(1), kv_capacity = k.shape(2);
-    if (batch <= 0 || heads <= 0 || query_length <= 0 || query_length > 64 || kv_heads <= 0 || heads % kv_heads != 0 || kv_capacity <= 0 || (kHeadDim != 256 && (!Turing || (kHeadDim != 64 && kHeadDim != 128)))) {
+    if (window < 0 || window > kv_capacity || (window > 0 && causal && window + query_length - 1 > kv_capacity)) {
+        throw std::runtime_error("Ring decode requires capacity >= window + query_length - 1");
+    }
+    if (batch <= 0 || heads <= 0 || query_length <= 0 || query_length > 64 || kv_heads <= 0 || heads % kv_heads != 0 || kv_capacity <= 0 || (kHeadDim != 128 && kHeadDim != 256 && (!Turing || kHeadDim != 64))) {
         throw std::runtime_error("Invalid Flash Attention GQA decode dimensions");
     }
     if (k.shape(0) != batch || k.shape(3) != kHeadDim || v.shape(0) != batch || v.shape(1) != kv_heads || v.shape(2) != kv_capacity || v.shape(3) != kHeadDim) {
@@ -4979,6 +4983,7 @@ void flash_attention_decode_gqa(
     }
 
     if constexpr (Turing) {
+        if (window != 0) throw std::runtime_error("Turing ring decode is not supported");
         if (heads * query_length > 65535 || batch > 65535 || kv_lengths.stride(0) != 1 ||
             softmax_lse.ndim() != 1 || softmax_lse.stride(0) != 1 ||
             (num_splits > 1 && (softmax_lse_accum.ndim() != 1 || softmax_lse_accum.stride(0) != 1 ||
@@ -5000,7 +5005,7 @@ void flash_attention_decode_gqa(
             q.data(), k.data(), v.data(), kv_lengths.data(), output.data(), softmax_lse.data(),
             num_splits > 1 ? softmax_lse_accum.data() : nullptr,
             num_splits > 1 ? output_accum.data() : nullptr,
-            static_cast<int>(batch), static_cast<int>(groups), static_cast<int>(kv_heads), static_cast<int>(kv_heads), static_cast<int>(kv_capacity), num_splits, false,
+            static_cast<int>(batch), static_cast<int>(groups), static_cast<int>(kv_heads), static_cast<int>(kv_heads), static_cast<int>(kv_capacity), static_cast<int>(kHeadDim), num_splits, false, window,
             q.stride(0), q.stride(1), groups * q.stride(1),
             k.stride(0), k.stride(2), k.stride(1),
             output.stride(0), kHeadDim, groups * kHeadDim, reinterpret_cast<cudaStream_t>(stream_ptr));
@@ -5010,7 +5015,7 @@ void flash_attention_decode_gqa(
         q.data(), k.data(), v.data(), kv_lengths.data(), output.data(), softmax_lse.data(),
         num_splits > 1 ? softmax_lse_accum.data() : nullptr,
         num_splits > 1 ? output_accum.data() : nullptr,
-        static_cast<int>(batch), static_cast<int>(query_length), static_cast<int>(heads), static_cast<int>(kv_heads), static_cast<int>(kv_capacity), num_splits, causal,
+        static_cast<int>(batch), static_cast<int>(query_length), static_cast<int>(heads), static_cast<int>(kv_heads), static_cast<int>(kv_capacity), static_cast<int>(kHeadDim), num_splits, causal, window,
         q.stride(0), q.stride(2), q.stride(1),
         k.stride(0), k.stride(2), k.stride(1),
         output.stride(0), output.stride(1), kHeadDim, reinterpret_cast<cudaStream_t>(stream_ptr));
@@ -6029,12 +6034,17 @@ NB_MODULE(_C, m) {
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("kv_lengths"),
           nb::arg("output"), nb::arg("softmax_lse"), nb::arg("softmax_lse_accum"),
           nb::arg("output_accum"), nb::arg("num_splits"), nb::arg("stream_ptr"));
-    m.def("turing_cache_decode", &flash_attention_decode_gqa<true>);
+    m.def("turing_cache_decode", &flash_attention_decode_gqa<true>,
+          nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("kv_lengths"),
+          nb::arg("output"), nb::arg("softmax_lse"), nb::arg("softmax_lse_accum"),
+          nb::arg("output_accum"), nb::arg("num_splits"), nb::arg("causal"), nb::arg("stream_ptr"),
+          nb::arg("window") = 0);
     m.def("flash_attention_decode_gqa", &flash_attention_decode_gqa<false>,
           "GQA decode attention (head_dim 256) over a [batch, kv_heads, capacity, 256] cache; causal = the verify staircase",
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("kv_lengths"),
           nb::arg("output"), nb::arg("softmax_lse"), nb::arg("softmax_lse_accum"),
-          nb::arg("output_accum"), nb::arg("num_splits"), nb::arg("causal"), nb::arg("stream_ptr"));
+          nb::arg("output_accum"), nb::arg("num_splits"), nb::arg("causal"), nb::arg("stream_ptr"),
+          nb::arg("window") = 0);
 
     m.def("turing_tree_merge", &flash_attention_decode_tree_merge<true>);
     m.def("flash_attention_decode_tree_merge", &flash_attention_decode_tree_merge<false>,
