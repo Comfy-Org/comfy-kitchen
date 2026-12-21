@@ -117,19 +117,38 @@ void sol_producer_begin(void* workspace, int batch, int seq_len, int num_heads, 
 void sol_producer_chunk(void* workspace, const void* qkv, const void* fab, const void* qw,
                         const void* kw, const void* kmean, const void* vscale, const void* blen,
                         float rope_eps, int rot_dim, bool split_half, int t0, int M, int batch,
-                        int seq_len, int num_heads, int n_tok, hipStream_t stream);
+                        int seq_len, int num_heads, int n_tok, hipStream_t stream, void* staging);
+void sol_attn_reorder(void* workspace, const void* staging, const void* order, const void* kmean,
+                      const void* vscale, int batch, int seq_len, int num_heads, hipStream_t stream,
+                      const void* vfac, int vfac_rows);
+void sol_group_features(const void* staging, const void* dir8, const void* dsc, const void* doff,
+                        void* feat, int batch, int seq_len, int num_heads, int b0, int nblocks,
+                        hipStream_t stream);
+// Its row-order planner - see sage_attention/sol_key_order.hip.
+void sol_key_basis(const void* q8, int64_t q_head, int64_t q_row, int nq, const void* k8,
+                   int64_t k_head, int64_t k_row, int nk, const void* kmean, int bh, int head_dim,
+                   void* scratch, void* dir8, void* dsc, void* doff, hipStream_t stream);
+void sol_group_top(const void* feat, const void* src, void* dst, void* scratch, int bh, int n,
+                   int size, int total, int levels, hipStream_t stream);
+void sol_group_leaves(const void* feat, const void* perm, void* order, int bh, int n, int size,
+                      int total, int T, int start, hipStream_t stream);
 void launch_sol_attn_core(void* workspace, void* out, const void* vscale, void* kmean_next,
                           void* vamax_out, const void* blen, int tail, int batch, int seq_len,
-                          int num_heads, float tau, float scale, const void* ext_threshold,
-                          int sink_start, int sink_end, int sink_q_start, int sink_q_end,
-                          int n_tok, hipStream_t stream);
+                          int num_heads, float tau, float scale, int sink_start, int sink_end,
+                          int sink_q_start, int sink_q_end, int n_tok, hipStream_t stream,
+                          const void* order, int topk_count);
 void launch_sol_attn(const void* q, const void* k, const void* v, void* out, void* workspace,
                      int batch, int seq_len, int key_len, int num_heads, int head_dim, int elem,
                      float tau, float scale,
-                     const void* key_bias, const void* ext_threshold, const void* blen, int tail,
+                     const void* key_bias, const void* blen, int tail, int route,
                      int sink_start, int sink_end, int sink_q_start, int sink_q_end, int q_offset,
                      int64_t qs_b,
                      int64_t qs_t, int64_t qs_h, int64_t ks_b, int64_t ks_t, int64_t ks_h,
-                     int64_t vs_b, int64_t vs_t, int64_t vs_h, int n_tok, hipStream_t stream);
+                     int64_t vs_b, int64_t vs_t, int64_t vs_h, int n_tok, hipStream_t stream,
+                     const void* order, int topk_count);
+void launch_vsa2_router(const void* q, const void* k, const void* rows, const void* order,
+                        const void* start, const void* live, void* means, void* scores, int B,
+                        int T, int H, int prefix_rows, int NV, float scale_log2, int elem,
+                        hipStream_t stream);
 
 }  // extern "C"
