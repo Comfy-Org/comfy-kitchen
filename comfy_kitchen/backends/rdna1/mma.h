@@ -219,7 +219,14 @@ struct MmaBf16 {
     using Frag = v16bf;
     using Elem = __bf16;
     static constexpr int kFragElems = 16;
+    static constexpr int kStepBytes = 32;
     static __forceinline__ __device__ int frag_base(int) { return 0; }
+    static __forceinline__ __device__ Frag load(const void* lds, int row, int kbyte, int stride,
+                                                int lane) {
+        return load_frag_16bit<MmaBf16>(
+            reinterpret_cast<const __bf16*>(static_cast<const char*>(lds) + row * stride + kbyte),
+            lane);
+    }
     static __forceinline__ __device__ Acc zero() { return Acc{0, 0, 0, 0, 0, 0, 0, 0}; }
     static __forceinline__ __device__ Acc mma(Frag a, Frag b, Acc c) {
         return software_mma(a, b, c, [] __device__(Frag av, Frag bv, float sum) {

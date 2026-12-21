@@ -69,7 +69,7 @@
 namespace comfy::hip_backend {
 
 // Device pass only; the host pass compiles the kernels' bodies out.
-#if defined(__gfx1010__)
+#if defined(__gfx1010__) || defined(__gfx90c__)
 #define COMFY_SIMT_GEMM 1
 #endif
 // K words unrolled per LDS stage. gfx1010 spills the 8x8 tile's registers from 2 up.

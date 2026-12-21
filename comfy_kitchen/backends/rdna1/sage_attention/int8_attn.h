@@ -216,7 +216,14 @@ __global__ __launch_bounds__((Shape<HD, kMask>::kThreads)) void int8_attn_kernel
             const bool keep = key < kv_len && mask_keep(
                 mask, row + static_cast<int64_t>(key) * mask_stride_k, mask_dtype_code, bias);
             smem_mask[key] = keep ? bias * kLog2e : __uint_as_float(0xff800000u);
+#if defined(__gfx90c__)
+            // Segment the wave64 ballot by 32 keys, as in the bool-bits packing:
+            // __any would mark both segments valid if either has a kept key.
+            const unsigned long long votes = __ballot(keep);
+            const int valid = (((tid & 32) ? (votes >> 32) : votes) != 0);
+#else
             const int valid = __any(keep);
+#endif
             if (lane == 0) smem_mask_valid[key / 32] = valid;
         }
         __syncthreads();
@@ -694,7 +701,7 @@ extern template void launch_int8_attn<128, __bf16>(const Int8AttnLaunch&);
 extern template void launch_int8_attn<256, __half>(const Int8AttnLaunch&);
 extern template void launch_int8_attn<256, __bf16>(const Int8AttnLaunch&);
 
-// gfx1010's fp16 FMA kernel (int8_attn_fp16.hip), unmasked, head_dim 64 or 128. With
+// The fp16 FMA kernel (int8_attn_fp16.hip; gfx1010 and gfx90c), unmasked, head_dim 64 or 128. With
 // a lut, query block b (block_q queries, 64 or 128) attends to the key tiles
 // lut[batch, head, b, :topk]; without one (block_q 128), to all of K.
 void launch_int8_attn_fp16(const Int8AttnLaunch& a, int head_dim, int output_dtype_code,
@@ -702,7 +709,8 @@ void launch_int8_attn_fp16(const Int8AttnLaunch& a, int head_dim, int output_dty
 
 // The same kernel over fp16 Q, K and V, [B, H, L, D] contiguous, unmasked, head_dim 64 or
 // 128, fp16 out; q_scale [B * H_q], k_scale and v_scale [B * H_kv] are the powers of two
-// it multiplies each head's Q, K and V by (see int8_attn_fp16_kernel).
+// it multiplies each head's Q, K and V by (see int8_attn_fp16_kernel). With a lut, query
+// block b (block_q 64 or 128) attends to lut[batch, head, b, :topk]; without one, to all of K.
 struct F16AttnLaunch {
     const void* q;
     const void* k;
@@ -711,7 +719,10 @@ struct F16AttnLaunch {
     const float* q_scale;
     const float* k_scale;
     const float* v_scale;
+    const int* lut;
+    int topk, block_q;
     int batch, qo_len, kv_len, num_qo_heads, num_kv_heads;
+    int64_t o_stride_b, o_stride_h, o_stride_n;
     float sm_scale;
     hipStream_t stream;
 };

@@ -194,7 +194,7 @@ def _validate_inputs(
     if not is_available(q.device):
         raise RuntimeError(
             "INT8 attention requires the comfy-kitchen CUDA extension on SM75 or newer, "
-            "or the HIP extension on RDNA3 or newer or gfx1010"
+            "or the HIP extension on RDNA3 or newer or gfx1010/gfx90c"
         )
 
     batch, q_heads, q_length, head_dim = q.shape
@@ -258,7 +258,8 @@ def _int8_attention_cuda(
     attention_scale = original_head_dim**-0.5 if scale is None else float(scale)
     if not math.isfinite(attention_scale):
         raise ValueError(f"scale must be finite, got {attention_scale}")
-    if attention_scale < 0 and attn_mask is None and _hip_backend is None:
+    amd_backend = _hip_backend_for(q.device)
+    if attention_scale < 0 and attn_mask is None and amd_backend is None:
         # The unmasked CUDA softmax finds a maximum before scaling the logits.
         # Negate Q so the equivalent scale on the quantized scores is positive.
         q = -q
@@ -270,9 +271,8 @@ def _int8_attention_cuda(
         fuse_short_key_mask=kernel_head_dim <= 128,
         fuse_short_dense_mask=kernel_head_dim <= 128,
     )
-    _hip_backend = _hip_backend_for(q.device)
-    if _hip_backend is not None:
-        output = _hip_backend.sage_int8_sdpa(
+    if amd_backend is not None:
+        output = amd_backend.sage_int8_sdpa(
             q,
             k,
             v,
@@ -414,22 +414,22 @@ def prequantize_int8_attention(
     attention_scale = original_head_dim**-0.5 if scale is None else float(scale)
     if not math.isfinite(attention_scale):
         raise ValueError(f"scale must be finite, got {attention_scale}")
-    if attention_scale < 0 and attn_mask is None and _hip_backend is None:
+    amd_backend = _hip_backend_for(q.device)
+    if attention_scale < 0 and attn_mask is None and amd_backend is None:
         # The unmasked CUDA softmax finds a maximum before scaling the logits.
         # Negate Q so the equivalent scale on the quantized scores is positive.
         q = -q
         attention_scale = -attention_scale
 
     attn_mask = _prepare_attn_mask(attn_mask, attention_scale)
-    _hip_backend = _hip_backend_for(q.device)
-    if _hip_backend is not None:
+    if amd_backend is not None:
         # The packed V row width follows this cta_k, so the value that packed the
         # buffers is the one that has to come back to attend over them. Taking the
         # CUDA-side constant here would only agree with the HIP choice by accident.
-        hip_cta_k = _hip_backend._sage_cta_k(
+        hip_cta_k = amd_backend._sage_cta_k(
             kernel_head_dim, k.shape[2], attn_mask is not None
         )
-        packed = _hip_backend.sage_int8_quantize(q, k, v, cta_k=hip_cta_k)
+        packed = amd_backend.sage_int8_quantize(q, k, v, cta_k=hip_cta_k)
         return PrequantizedInt8Attention(
             q=packed["q_int8"],
             k=packed["k_int8"],
@@ -544,7 +544,7 @@ def int8_attention_from_prequantized(
     if not is_available(quantized.q.device):
         raise RuntimeError(
             "INT8 attention requires the comfy-kitchen CUDA extension on SM75 or newer, "
-            "or the HIP extension on RDNA3 or newer or gfx1010"
+            "or the HIP extension on RDNA3 or newer or gfx1010/gfx90c"
         )
 
     batch, q_heads, q_length, kernel_head_dim = quantized.q.shape
@@ -603,7 +603,7 @@ def int8_attention_from_prequantized(
 
 
 def is_block_sparse_available(device: torch.device | None = None) -> bool:
-    """Whether :func:`int8_block_sparse_attention` has a kernel for this device (gfx1010)."""
+    """Whether :func:`int8_block_sparse_attention` has a kernel for this device (gfx1010, gfx90c)."""
     return is_available(device) and hasattr(_hip_backend_for(device), "sage_int8_block_sparse_attend")
 
 
@@ -631,7 +631,7 @@ def int8_block_sparse_attention(
     Requires :func:`is_block_sparse_available`.
     """
     if not is_block_sparse_available(q.device):
-        raise RuntimeError("INT8 block-sparse attention requires the rdna1 backend on gfx1010")
+        raise RuntimeError("INT8 block-sparse attention requires the rdna1 backend on gfx1010 or gfx90c")
     if q.shape[-1] not in (64, 128):
         raise ValueError(f"head_dim must be 64 or 128, got {q.shape[-1]}")
     packed = prequantize_int8_attention(q, k, v, scale=scale)

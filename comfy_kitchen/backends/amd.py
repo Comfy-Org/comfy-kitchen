@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Which AMD backend serves a device, for the callers that bypass the registry.
 
-rdna1 serves gfx1010, built for that one target; every other device stays with the
-hip backend. One process can see both kinds, so callers resolve per device. Import
-only under a ROCm PyTorch build.
+rdna1 serves gfx1010 and gfx90c, built for those targets; every other device stays
+with the hip backend. One process can see both kinds, so callers resolve per device.
+Import only under a ROCm PyTorch build.
 """
 import torch
 

@@ -9,6 +9,7 @@ import torch
 import comfy_kitchen as ck
 from comfy_kitchen.backends import cuda as cuda_backend
 from comfy_kitchen.backends import hip as hip_backend
+from comfy_kitchen.backends import rdna1 as rdna1_backend
 from comfy_kitchen.backends.eager.vsa2_attn import (
     Layout,
     router_scores,
@@ -18,9 +19,23 @@ from comfy_kitchen.backends.eager.vsa2_attn import (
 from comfy_kitchen.backends.eager.vsa2_attn import vsa2_attn as vsa2_eager
 from comfy_kitchen.exceptions import NoCapableBackendError
 
-pytestmark = pytest.mark.skipif(not ck.vsa2_attn_is_available(),
-                                reason="the fused VSA2 path needs CUDA on sm_80+ or HIP with matrix cores")
-_router_scores = (hip_backend if torch.version.hip else cuda_backend)._vsa2_router_scores
+
+def _fused_backend():
+    """The compiled backend that owns vsa2_attn here."""
+    if ck.list_backends().get("cuda", {}).get("available", False):
+        return cuda_backend
+    if rdna1_backend.is_available() and rdna1_backend.serves():
+        return rdna1_backend
+    if hip_backend.is_available() and hip_backend.has_wmma():
+        return hip_backend
+    return None
+
+
+backend = _fused_backend()
+
+pytestmark = pytest.mark.skipif(backend is None,
+                                reason="a compiled CUDA, HIP, or RDNA1 backend with vsa2_attn is required")
+_router_scores = backend._vsa2_router_scores if backend is not None else None
 
 HD = 128
 

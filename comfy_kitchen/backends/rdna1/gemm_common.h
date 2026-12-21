@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstring>
 
 #include "mma.h"
 
@@ -91,6 +92,14 @@ inline int device_wgp_count() {
         if (hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
             n <= 0) {
             n = 16;
+        } else {
+            // gfx90c reports CUs (not WGPs) and shares them with the display. Size
+            // grids for one CU less so launch heuristics match HSA_CU_MASK's reserve.
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+                std::strncmp(prop.gcnArchName, "gfx90c", 6) == 0 && n > 1) {
+                --n;
+            }
         }
         cache[dev].store(n, std::memory_order_relaxed);
     }

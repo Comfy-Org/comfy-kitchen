@@ -86,7 +86,7 @@ def test_accelerated_only_on_simt_gemm_devices(cuda_available):
     if not cuda_available:
         pytest.skip("CUDA required")
     arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] if torch.version.hip else None
-    assert ck.fp16_packed_linear_is_accelerated(torch.device("cuda", 0)) == (arch == "gfx1010")
+    assert ck.fp16_packed_linear_is_accelerated(torch.device("cuda", 0)) == (arch in ("gfx1010", "gfx90c"))
     assert not ck.fp16_packed_linear_is_accelerated(torch.device("cpu"))
 
 

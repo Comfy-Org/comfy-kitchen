@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// gfx1010's fp16 FMA attention kernel over the packed INT8 layouts, dense or
-// block-sparse. See int8_attn.h for the entry point.
+// The fp16 FMA attention kernel over the packed INT8 layouts, dense or
+// block-sparse, for gfx1010 and gfx90c. See int8_attn.h for the entry point.
 #include "int8_attn.h"
 
 namespace comfy::hip_backend::sage::int8_attn {
 namespace {
 
-#if defined(__gfx1010__)
+#if defined(__gfx1010__) || defined(__gfx90c__)
 #define COMFY_SAGE_FP16_SIMT 1
 #endif
 
@@ -530,24 +530,29 @@ void launch_fp16_out(const Int8AttnLaunch& a, int output_dtype_code, const int* 
     }
 }
 
-template <int HD, bool PK>
+template <int HD, bool PK, int kWaves>
 void launch_f16_in(const F16AttnLaunch& a) {
     const int64_t q_stride_h = static_cast<int64_t>(a.qo_len) * HD;
     const int64_t kv_stride_h = static_cast<int64_t>(a.kv_len) * HD;
-    const dim3 grid(div_ceil_host(a.qo_len, 128), a.num_qo_heads, a.batch);
-    int8_attn_fp16_kernel<HD, PK, 8, __half, _Float16><<<grid, 256, 0, a.stream>>>(
+    const dim3 grid(div_ceil_host(a.qo_len, kWaves * 16), a.num_qo_heads, a.batch);
+    int8_attn_fp16_kernel<HD, PK, kWaves, __half, _Float16><<<grid, kWaves * 32, 0, a.stream>>>(
         static_cast<const _Float16*>(a.q), static_cast<const _Float16*>(a.k),
         static_cast<const _Float16*>(a.v), static_cast<__half*>(a.o), a.q_scale, a.k_scale,
-        a.v_scale, nullptr, 0, a.qo_len, a.kv_len, 0, 0, a.num_qo_heads / a.num_kv_heads,
+        a.v_scale, a.lut, a.topk, a.qo_len, a.kv_len, 0, 0, a.num_qo_heads / a.num_kv_heads,
         a.num_qo_heads * q_stride_h, q_stride_h, a.num_kv_heads * kv_stride_h, kv_stride_h,
-        a.num_kv_heads * kv_stride_h, kv_stride_h, 0, a.num_qo_heads * q_stride_h, q_stride_h, HD,
+        a.num_kv_heads * kv_stride_h, kv_stride_h, 0, a.o_stride_b, a.o_stride_h, a.o_stride_n,
         a.sm_scale);
 }
 
 }  // namespace
 
 void launch_f16_attn_fp16(const F16AttnLaunch& a, int head_dim) {
-    head_dim == 64 ? launch_f16_in<64, false>(a) : launch_f16_in<128, true>(a);
+    // 16 queries a wave, so a lut's block_q fixes the waves per block.
+    if (head_dim == 64) {
+        a.lut && a.block_q == 64 ? launch_f16_in<64, false, 4>(a) : launch_f16_in<64, false, 8>(a);
+    } else {
+        a.lut && a.block_q == 64 ? launch_f16_in<128, true, 4>(a) : launch_f16_in<128, true, 8>(a);
+    }
 }
 
 void launch_int8_attn_fp16(const Int8AttnLaunch& a, int head_dim, int output_dtype_code,

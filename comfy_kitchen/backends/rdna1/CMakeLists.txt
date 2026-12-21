@@ -8,7 +8,19 @@ set(CMAKE_HIP_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # Keep this before project(): CMAKE_HIP_ARCHITECTURES must already be set.
-set(CMAKE_HIP_ARCHITECTURES gfx1010)
+# setup.py passes the selected rdna1 targets as COMFY_HIP_ARCHS; a direct CMake
+# build keeps the original single target.
+set(RDNA1_SUPPORTED_ARCHS gfx1010 gfx90c)
+if(NOT DEFINED COMFY_HIP_ARCHS OR COMFY_HIP_ARCHS STREQUAL "")
+    set(COMFY_HIP_ARCHS gfx1010)
+endif()
+foreach(_arch IN LISTS COMFY_HIP_ARCHS)
+    if(NOT _arch IN_LIST RDNA1_SUPPORTED_ARCHS)
+        message(FATAL_ERROR
+            "Unsupported rdna1 target '${_arch}'. Validated targets: ${RDNA1_SUPPORTED_ARCHS}")
+    endif()
+endforeach()
+set(CMAKE_HIP_ARCHITECTURES "${COMFY_HIP_ARCHS}")
 
 # A pip-installed rocm-sdk places the device bitcode under
 # lib/llvm/amdgcn/bitcode rather than the <root>/amdgcn/bitcode clang probes for.
@@ -86,6 +98,8 @@ find_package(hip REQUIRED CONFIG)
 
 set(HIP_SOURCES
     ops/per_tensor_fp8.hip
+    ops/dequantize_nvfp4.hip
+    ops/dequantize_mxfp8.hip
     ops/stochastic_round_fp8.hip
     ops/quantize_int8.hip
     ops/gemm_fp8.hip
@@ -121,6 +135,8 @@ set(HIP_SOURCES
     sage_attention/sol_attn_route.hip
     sage_attention/sol_attn_exact.hip
     sage_attention/sol_attn_token.hip
+    sage_attention/sol_key_order.hip
+    sage_attention/vsa2_router.hip
     ops/apply_rope.hip
     ops/rms_rope.hip
     ops/flash_attn.hip
@@ -204,8 +220,17 @@ set_source_files_properties(
     ops/svdquant_w4a4.hip
     ops/w4a8_dequant.hip
     ops/w4a8_gemv.hip
+    ops/dequantize_nvfp4.hip
+    ops/dequantize_mxfp8.hip
     PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64;-include;${CMAKE_CURRENT_SOURCE_DIR}/wave64.h"
 )
+# Both E2M1 and E4M3 encode signed zero. Preserve its sign through the
+# scale multiplication and narrowing, and match CUDA FTZ for fp32 products.
+set_source_files_properties(ops/dequantize_nvfp4.hip PROPERTIES
+    COMPILE_OPTIONS "-mwavefrontsize64;-include;${CMAKE_CURRENT_SOURCE_DIR}/wave64.h;-fno-fast-math;-fgpu-flush-denormals-to-zero")
+# Eager keeps signed zero and fp32 subnormal products; match it bit for bit.
+set_source_files_properties(ops/dequantize_mxfp8.hip PROPERTIES
+    COMPILE_OPTIONS "-mwavefrontsize64;-include;${CMAKE_CURRENT_SOURCE_DIR}/wave64.h;-fno-fast-math")
 if(COMFY_ENABLE_LINEINFO OR CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_compile_options(
         comfy_kitchen_rdna1_kernels PRIVATE
@@ -217,6 +242,32 @@ target_include_directories(comfy_kitchen_rdna1_kernels PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/sage_attention
 )
 target_link_libraries(comfy_kitchen_rdna1_kernels PRIVATE hip::host)
+
+# Sol-Attn's head width is a compile-time constant (sol_common.h): its sources are built again for
+# every width other than 128. This list is the only one: the binding dispatches on it (SOL_WIDTHS) and
+# Python reads it back as _C.sol_attn_head_dims.
+set(SOL_ATTN_EXTRA_HEAD_DIMS 64 96 256)
+list(TRANSFORM SOL_ATTN_EXTRA_HEAD_DIMS REPLACE "(.+)" "X(\\1, name)" OUTPUT_VARIABLE SOL_WIDTHS)
+list(JOIN SOL_WIDTHS " " SOL_WIDTHS)
+file(CONFIGURE OUTPUT sol_attn_widths.h CONTENT "#define SOL_WIDTHS(X, name) ${SOL_WIDTHS}\n")
+set(SOL_ATTN_SOURCES ${HIP_SOURCES})
+list(FILTER SOL_ATTN_SOURCES INCLUDE REGEX "sol_attn")
+set(SOL_ATTN_WIDTH_OBJECTS)
+foreach(hd ${SOL_ATTN_EXTRA_HEAD_DIMS})
+    add_library(comfy_sol_attn_hd${hd} OBJECT ${SOL_ATTN_SOURCES})
+    target_compile_definitions(comfy_sol_attn_hd${hd} PRIVATE SOL_HEAD_DIM=${hd})
+    target_compile_options(comfy_sol_attn_hd${hd} PRIVATE
+        $<TARGET_PROPERTY:comfy_kitchen_rdna1_kernels,COMPILE_OPTIONS>)
+    set_source_files_properties(
+        sage_attention/sol_attn_route.hip
+        sage_attention/sol_attn_exact.hip
+        PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64;-include;${CMAKE_CURRENT_SOURCE_DIR}/wave64.h"
+    )
+    target_include_directories(comfy_sol_attn_hd${hd} PRIVATE
+        $<TARGET_PROPERTY:comfy_kitchen_rdna1_kernels,INCLUDE_DIRECTORIES>)
+    target_link_libraries(comfy_sol_attn_hd${hd} PRIVATE hip::host)
+    list(APPEND SOL_ATTN_WIDTH_OBJECTS $<TARGET_OBJECTS:comfy_sol_attn_hd${hd}>)
+endforeach()
 
 # NOMINSIZE: nanobind_add_module() otherwise puts -Os on the whole target, which the
 # kernel object target already avoids. Keep it off the binding translation unit too.
@@ -235,11 +286,13 @@ else()
 endif()
 
 target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_kitchen_rdna1_kernels>)
+target_sources(_C PRIVATE ${SOL_ATTN_WIDTH_OBJECTS})
 
 target_compile_definitions(_C PRIVATE NB_STATIC)
 
 target_include_directories(_C PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_BINARY_DIR}
 )
 
 target_link_libraries(_C PRIVATE hip::host)

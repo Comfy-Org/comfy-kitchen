@@ -63,7 +63,7 @@ if getattr(torch.version, "hip", None):
 
     # The HIP backend registers only on a supported AMD device (RDNA2/3/3.5/4),
     # and advertises only the ops that device can run; prefer it where it registers.
-    # rdna1 registers beside it for gfx1010. Triton miscompiles there, so it is
+    # rdna1 registers beside it for gfx1010 and gfx90c. Triton miscompiles there, so it is
     # left out of dispatch wherever rdna1 registers.
     if registry.is_available("rdna1"):
         registry.set_priority(["rdna1", "hip", "eager"])
@@ -1160,8 +1160,8 @@ def fp16_packed_linear(
     """Linear with fp16 weights on packed fp16 math, each fp16 partial sum folded into
     fp32 every 32 products and stored as ``out_dtype`` (x's dtype by default).
 
-    The rdna1 (gfx1010) backend serves it; that part lacks matrix cores and dot
-    instructions. x of any float dtype and range is scaled per row by a
+    The rdna1 backend (gfx1010, gfx90c) serves it; those parts lack matrix cores
+    and dot instructions. x of any float dtype and range is scaled per row by a
     power of two against ``weight_amax`` (the largest |weight|, computed when not
     given) so that no fp16 partial sum overflows. Elsewhere this is
     ``torch.nn.functional.linear``.

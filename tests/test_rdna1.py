@@ -1,7 +1,7 @@
-"""Correctness tests for the rdna1 (gfx1010) backend.
+"""Correctness tests for the rdna1 (gfx1010/gfx90c) backend.
 
 Skipped unless it registered and serves the current device, which requires a
-gfx1010 and the compiled extension.
+gfx1010 or gfx90c and the compiled extension.
 """
 import pytest
 import torch
@@ -29,8 +29,8 @@ def _backend():
     from comfy_kitchen.backends import rdna1
 
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
-    if arch != "gfx1010":
-        return None, f"current device {arch} is not gfx1010"
+    if arch not in ("gfx1010", "gfx90c"):
+        return None, f"current device {arch} is not gfx1010 or gfx90c"
     if not registry.is_available("rdna1"):
         # Reporting the registry's reason keeps a broken build from reading as
         # unsupported hardware.
@@ -2757,13 +2757,13 @@ def test_registers_on_this_device():
     """The backend registered for the device running the suite, and serves it only."""
     hip_backend = _MODULE
 
-    assert hip_backend._gfx_arch() == hip_backend._ARCH
+    assert hip_backend._gfx_arch() in hip_backend._ARCHES
     assert hip_backend.is_available() and hip_backend.has_wmma()
     assert hip_backend.serves(torch.device(DEV, torch.cuda.current_device()))
     assert not hip_backend.serves(torch.device("cpu"))
     for index in range(torch.cuda.device_count()):
         arch = hip_backend._gfx_arch(index)
-        assert hip_backend.serves(torch.device(DEV, index)) == (arch == hip_backend._ARCH)
+        assert hip_backend.serves(torch.device(DEV, index)) == (arch in hip_backend._ARCHES)
 
 
 # The kernels are compiled with -ffast-math, under which isnan() folds to false

@@ -158,7 +158,14 @@ __global__ void prepare_dense_bool_bits_kernel(
         const int key = blockIdx.x * (64 * TilesPerBlock) + index % (64 * TilesPerBlock);
         const int64_t offset = batch * stride_b + head * stride_h + query * stride_q + key * stride_k;
         const bool keep = query < qo_len && key < kv_len && static_cast<const uint8_t*>(mask)[offset] != 0;
+#if defined(__gfx90c__)
+        // One wave64 ballot covers both 32-key halves; a plain uint32 cast would
+        // give the second half the first half's votes.
+        const unsigned long long votes64 = __ballot(keep);
+        const uint32_t votes = static_cast<uint32_t>((tid & 32) ? (votes64 >> 32) : votes64);
+#else
         const uint32_t votes = static_cast<uint32_t>(__ballot(keep));
+#endif
         if ((tid & 31) == 0) row_words[index / 32] = votes;
     }
     __syncthreads();
@@ -316,8 +323,9 @@ extern "C" void launch_sage_int8_block_sparse_attn(
 // v_scale [B * H_kv] are the powers of two the kernel scales each head's inputs by.
 extern "C" void launch_sage_f16_attn(
     const void* q, const void* k, const void* v, void* o, const void* q_scale,
-    const void* k_scale, const void* v_scale, int batch, int qo_len, int kv_len,
-    int num_qo_heads, int num_kv_heads, int head_dim, float sm_scale, hipStream_t stream) {
+    const void* k_scale, const void* v_scale, const void* lut, int topk, int block_q, int batch,
+    int qo_len, int kv_len, int num_qo_heads, int num_kv_heads, int head_dim, int64_t o_stride_b,
+    int64_t o_stride_h, int64_t o_stride_n, float sm_scale, hipStream_t stream) {
     if (reinterpret_cast<uintptr_t>(q) % 16 != 0 || reinterpret_cast<uintptr_t>(k) % 16 != 0 ||
         reinterpret_cast<uintptr_t>(v) % 16 != 0) {
         throw std::runtime_error("sage f16 attention: q, k and v must be 16-byte aligned");
@@ -325,7 +333,9 @@ extern "C" void launch_sage_f16_attn(
     const F16AttnLaunch a{
         .q = q, .k = k, .v = v, .o = o, .q_scale = static_cast<const float*>(q_scale),
         .k_scale = static_cast<const float*>(k_scale), .v_scale = static_cast<const float*>(v_scale),
-        .batch = batch, .qo_len = qo_len, .kv_len = kv_len, .num_qo_heads = num_qo_heads,
-        .num_kv_heads = num_kv_heads, .sm_scale = sm_scale, .stream = stream};
+        .lut = static_cast<const int*>(lut), .topk = topk, .block_q = block_q, .batch = batch,
+        .qo_len = qo_len, .kv_len = kv_len, .num_qo_heads = num_qo_heads, .num_kv_heads = num_kv_heads,
+        .o_stride_b = o_stride_b, .o_stride_h = o_stride_h, .o_stride_n = o_stride_n,
+        .sm_scale = sm_scale, .stream = stream};
     launch_f16_attn_fp16(a, head_dim);
 }

@@ -188,9 +188,10 @@ class CMakeBuildExt(build_ext):
             # resolved from the visible devices. The CLI value is raw, so normalize it
             # the way ext.hip_archs already was: CMake splits its arch list on ";", and
             # an unnormalized "gfx1100,gfx1200" would reach it as a single bad target.
-            # rdna1 fixes its own target and takes no list.
+            # rdna1 takes its own targets from ext.hip_archs (setup_hip_extensions
+            # resolved them), so strip them from the list meant for the hip backend.
             cli_archs = ";".join(
-                arch for arch in normalize_archs(self.hip_archs or "") if arch != RDNA1_ARCH
+                arch for arch in normalize_archs(self.hip_archs or "") if arch not in RDNA1_ARCHS
             )
             hip_archs = (cli_archs or ext.hip_archs) if ext.hip_archs else ""
             if hip_archs:
@@ -339,8 +340,9 @@ if not SUPPORTED_HIP_ARCHS or len(SUPPORTED_HIP_ARCHS) != len(set(SUPPORTED_HIP_
 DEFAULT_HIP_ARCHS = ";".join(SUPPORTED_HIP_ARCHS)
 
 
-# gfx1010 has a backend of its own, rdna1, built for that one target.
-RDNA1_ARCH = "gfx1010"
+# gfx1010 (RDNA1, wave32) and gfx90c (Vega, wave64) have a backend of their own,
+# rdna1, built for those targets: neither has matrix cores or dot instructions.
+RDNA1_ARCHS = ("gfx1010", "gfx90c")
 
 
 def hip_arch_supported(arch: str) -> bool:
@@ -558,43 +560,43 @@ def setup_hip_extensions() -> list[CMakeExtension]:
     print(f"Found HIP compiler: {hip_compiler}")
 
     # RDNA2 has no matrix cores, so it gets the elementwise kernels only; the GEMMs
-    # need the gfx11 or gfx12 WMMA intrinsics. gfx1010 is built as the rdna1 backend
-    # instead. Everything else below RDNA2 (and CDNA, which uses MFMA rather than
-    # WMMA) has no path through these sources at all.
+    # need the gfx11 or gfx12 WMMA intrinsics. gfx1010 and gfx90c are built as the
+    # rdna1 backend instead. Everything else below RDNA2 (and CDNA, which uses MFMA
+    # rather than WMMA) has no path through these sources at all.
     archs = get_hip_archs_override()
     if archs:
-        rdna1 = RDNA1_ARCH in archs
-        archs = [arch for arch in archs if arch != RDNA1_ARCH]
+        rdna1_archs = [arch for arch in archs if arch in RDNA1_ARCHS]
+        archs = [arch for arch in archs if arch not in RDNA1_ARCHS]
         unsupported = [arch for arch in archs if not hip_arch_supported(arch)]
         if unsupported:
             raise RuntimeError(
                 f"ERROR: unsupported HIP architecture target(s): {';'.join(unsupported)}. "
-                f"Validated targets: {';'.join((*SUPPORTED_HIP_ARCHS, RDNA1_ARCH))}"
+                f"Validated targets: {';'.join((*SUPPORTED_HIP_ARCHS, *RDNA1_ARCHS))}"
             )
-        print(f"HIP architectures from the override: {';'.join(archs + [RDNA1_ARCH] * rdna1)}")
+        print(f"HIP architectures from the override: {';'.join(archs + rdna1_archs)}")
     else:
         detected = detect_hip_archs()
-        rdna1 = RDNA1_ARCH in detected
+        rdna1_archs = [arch for arch in detected if arch in RDNA1_ARCHS]
         if detected:
             archs = [arch for arch in detected if hip_arch_supported(arch)]
-            if not archs and not rdna1:
+            if not archs and not rdna1_archs:
                 message = (
-                    f"Visible AMD GPUs ({';'.join(detected)}) are not RDNA2/3/4 or "
-                    "gfx1010; these kernels would not run on them."
+                    f"Visible AMD GPUs ({';'.join(detected)}) are not RDNA2/3/4, "
+                    "gfx1010 or gfx90c; these kernels would not run on them."
                 )
                 if BUILD_HIP:
                     raise RuntimeError(f"ERROR: --hip requested but {message}")
                 print(f"{message} Skipping the HIP backend.")
                 print("Set COMFY_HIP_ARCHS to build for a target anyway.")
                 return []
-            print(f"Detected supported devices: {';'.join(archs + [RDNA1_ARCH] * rdna1)}")
+            print(f"Detected supported devices: {';'.join(archs + rdna1_archs)}")
         else:
             archs = normalize_archs(DEFAULT_HIP_ARCHS)
             print(f"No AMD GPU visible; building for the default {';'.join(archs)}")
 
     backends_dir = pathlib.Path(__file__).resolve().parent / "comfy_kitchen" / "backends"
     extensions = []
-    for name in ["rdna1"] * rdna1 + ["hip"] * bool(archs):
+    for name in ["rdna1"] * bool(rdna1_archs) + ["hip"] * bool(archs):
         backend_dir = backends_dir / name
         if not backend_dir.exists():
             raise RuntimeError(f"HIP backend directory not found: {backend_dir}")
@@ -603,7 +605,7 @@ def setup_hip_extensions() -> list[CMakeExtension]:
             name=f"comfy_kitchen.backends.{name}._C",
             source_dir=str(backend_dir),
             backend="hip",
-            hip_archs=";".join(archs) if name == "hip" else "",
+            hip_archs=";".join(rdna1_archs) if name == "rdna1" else ";".join(archs),
         ))
     return extensions
 

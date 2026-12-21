@@ -233,15 +233,17 @@ Both extensions are built against the Python limited API on 3.12+, so a wheel
 carrying CUDA and HIP side by side keeps its `abi3` tag. At runtime only the
 extension matching PyTorch's CUDA or ROCm runtime is loaded.
 
-## RDNA1 backend (AMD gfx1010)
+## RDNA1 backend (AMD gfx1010 / gfx90c)
 
-The `rdna1` backend serves RDNA1 (`gfx1010`: RX 5700 / 5600 / 5600M class), which the
-`hip` backend does not: the part has neither matrix cores nor dot-product
-instructions, and ROCm ships no hipBLASLt kernels for it, so eager's `int8_linear`
+The `rdna1` backend serves RDNA1 (`gfx1010`: RX 5700 / 5600 / 5600M class) and Vega
+(`gfx90c`: Ryzen 4000 integrated graphics), which the
+`hip` backend does not: the parts have neither matrix cores nor dot-product
+instructions, and ROCm ships no hipBLASLt kernels for them, so eager's `int8_linear`
 (`torch._int_mm`) fails there and INT8 models cannot run. Like `hip`, it does not
 link or call hipBLAS/hipBLASLt; every quantized matmul is compiled from the sources
-in `comfy_kitchen/backends/rdna1/`, a copy of the HIP sources built for that one
-target.
+in `comfy_kitchen/backends/rdna1/`, a copy of the HIP sources built for those
+targets. gfx90c is wave64 where gfx1010 is wave32; the kernels keep a logical
+wave32 tile layout on both. MIOpen's assembled Winograd kernels stay gfx1010-only.
 
 Without matrix cores, the GEMMs are thread-level and register-blocked
 (`gemm_simt.h`): each thread owns a block of the output and multiplies with the
@@ -284,15 +286,15 @@ set of 64-key tiles.
 | fp8, INT8, INT4/INT6, W4A8, ConvRot, SVDQuant and AWQ linears, `fp16_linear` | Thread-level GEMM |
 | ConvRot INT8 (group 256), `fp16_packed_linear`, `fp16_packed_conv3d`, `fp16_packed_conv_transpose3d`, `fp16_conv3d`, `q8_0_linear`, `q4_k_linear` | Packed fp16 GEMM |
 | `direct_conv3d`, `depthwise_conv3d`, `depthwise_conv_transpose3d` | Direct and gather conv kernels |
-| `fp32_winograd_conv2d`, `fp32_winograd_conv_transpose2d` | MIOpen's fp32 Winograd kernels |
+| `fp32_winograd_conv2d`, `fp32_winograd_conv_transpose2d` | MIOpen's fp32 Winograd kernels (gfx1010 only) |
 | `int8_attention`, `sol_attn`, `na3d` | Software tile policy; fp16-FMA kernel for `int8_attention` |
 | Quantizers, RoPE, RMS-RoPE, AdaLN, GroupNorm+SiLU+pad | Elementwise kernels |
 | NVFP4, MXFP8, `na2d`, flash decode, GatedDeltaNet decode | Not provided; eager |
 
-The backend registers when a `gfx1010` is visible and declines tensors on any other
+The backend registers when a `gfx1010` or `gfx90c` is visible and declines tensors on any other
 device, so it runs in one process beside `hip`, each serving its own GPUs. Where it
 registers, dispatch is `rdna1` → `hip` → `eager`; Triton is left out because it
-miscompiles on `gfx1010`. A request outside a kernel's domain falls back to torch
+miscompiles on `gfx1010` and has no `gfx90c` target. A request outside a kernel's domain falls back to torch
 or eager. Set `COMFY_KITCHEN_DISABLE_RDNA1=1` to remove the backend from dispatch.
 
 On upstream ComfyUI with Z-Image Turbo at 1024x1024 on an RX 5600M, the int8_convrot
@@ -304,11 +306,11 @@ on eager at all. The setup and a time breakdown are in
 ### Building
 
 The extension is built by the same ROCm toolchain and options as the HIP backend.
-It is selected when the build machine sees a `gfx1010`, or when `COMFY_HIP_ARCHS`
-lists it; any other targets in the list go to the `hip` extension as usual:
+It is selected when the build machine sees a `gfx1010` or `gfx90c`, or when `COMFY_HIP_ARCHS`
+lists one; any other targets in the list go to the `hip` extension as usual:
 
 ```bash
-COMFY_HIP_ARCHS=gfx1010 pip install .
+COMFY_HIP_ARCHS="gfx1010;gfx90c" pip install .
 ```
 
 It is not part of the default target list, so a build that sees no GPU does not
@@ -440,7 +442,7 @@ The library supports multiple backends:
 - **eager**: Pure PyTorch implementation
 - **cuda**: Custom CUDA C kernels (CUDA only)
 - **hip**: Custom HIP kernels (WMMA GEMMs on RDNA3/3.5/4; non-WMMA kernels also on RDNA2)
-- **rdna1**: Custom HIP kernels for RDNA1 (`gfx1010`), which has no matrix cores
+- **rdna1**: Custom HIP kernels for RDNA1 (`gfx1010`) and Vega (`gfx90c`), which have no matrix cores
 - **triton**: Triton JIT-compiled kernels
 
 ### Automatic Backend Selection

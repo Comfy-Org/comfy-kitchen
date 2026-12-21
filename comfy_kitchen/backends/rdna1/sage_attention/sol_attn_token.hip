@@ -32,6 +32,7 @@ constexpr int DT = HD / 16;  // contraction tiles for S = K Cen^T
 constexpr int KT = BK / 16;  // score token tiles
 constexpr int NT = HD / 16;  // output channel tiles
 
+// Same LDS row padding as int8_attn.hip.
 constexpr int kLdsPad = 8;
 constexpr int kStrideK = HD + kLdsPad;
 constexpr int kStrideV = BK + kLdsPad;
@@ -61,18 +62,18 @@ __forceinline__ __device__ float hist_edge(int b) {
 // per group of kTokGroup query blocks: centroid (quantized like the producer's),
 // best unrouted pooled score, and the blocks unrouted by every member
 __global__ __launch_bounds__(HD) void sol_token_group_kernel(
-    const float* __restrict__ qmean,    // [B*H, NPAD, HD]
+    const float* __restrict__ qmean,    // [B*H, NQ, HD]
     const float* __restrict__ tok_ref,  // [B*H, NQ]
     const uint32_t* __restrict__ bits,  // [B*H, NQ, W] unrouted
     int8_t* __restrict__ gcen8, float* __restrict__ gcens, float* __restrict__ gref,
-    uint32_t* __restrict__ gbits, int NQ, int NPAD, int NG, int W) {
+    uint32_t* __restrict__ gbits, int NQ, int NG, int W) {
     __shared__ __attribute__((aligned(16))) float sred[HD];
     const int grp = blockIdx.x, bh = blockIdx.y, d = threadIdx.x;
     const int qb0 = grp * kTokGroup, qb1 = imin(NQ, qb0 + kTokGroup);
     float c = 0.f;
-    for (int qb = qb0; qb < qb1; ++qb) c += qmean[(static_cast<size_t>(bh) * NPAD + qb) * HD + d];
+    for (int qb = qb0; qb < qb1; ++qb) c += qmean[(static_cast<size_t>(bh) * NQ + qb) * HD + d];
     c /= static_cast<float>(qb1 - qb0);
-    const float csc = fmaxf(block_max128(fabsf(c), sred) / 127.0f, 1e-8f);
+    const float csc = fmaxf(block_max(fabsf(c), sred) / 127.0f, 1e-8f);
     const size_t gs = static_cast<size_t>(bh) * NG + grp;
     gcen8[gs * HD + d] = q8(c, 1.f / csc);
     if (d == 0) {
@@ -220,8 +221,7 @@ __global__ __launch_bounds__(kThreads) void sol_token_kernel(
             for (int idx = tid; idx < HD * (BK / 8); idx += kThreads) {
                 const int c = idx / (BK / 8), part = (idx % (BK / 8)) * 8;
                 *reinterpret_cast<uint2*>(sVt + c * kStrideV + part) =
-                    *reinterpret_cast<const uint2*>(vT + vT_base + static_cast<int64_t>(c) * Tp +
-                                                    k0 + part);
+                    *reinterpret_cast<const uint2*>(vT + vT_base + vt_at(k0 / BK, c) + part);
             }
         }
         __syncthreads();
@@ -467,7 +467,7 @@ void launch_sol_token(const void* qmean, const void* tok_ref, const void* cand_b
                       const void* vT, void* tok_tiles, void* tok_tilecnt, void* tok_hist,
                       void* tok_idx, void* tok_cnt, void* part_o, void* part_m, void* part_l,
                       void* o_part, void* m_part, void* l_part, int B, int Tp, int H, int NQ,
-                      int NPAD, int NTB, int n_tok, int tail, int sink_q_start, int sink_q_end,
+                      int NTB, int n_tok, int tail, int sink_q_start, int sink_q_end,
                       float scale_log2, hipStream_t stream) {
     const int bh = B * H;
     const int W = (NTB + 31) / 32;
@@ -479,7 +479,7 @@ void launch_sol_token(const void* qmean, const void* tok_ref, const void* cand_b
         static_cast<const float*>(qmean), static_cast<const float*>(tok_ref),
         static_cast<const uint32_t*>(cand_bits), static_cast<int8_t*>(gcen8),
         static_cast<float*>(gcens), static_cast<float*>(gref), static_cast<uint32_t*>(gbits), NQ,
-        NPAD, NG, W);
+        NG, W);
     sol_token_tiles_kernel<<<dim3(nctas, bh), 128, 0, stream>>>(
         static_cast<const uint32_t*>(gbits), static_cast<uint16_t*>(tok_tiles),
         static_cast<int32_t*>(tok_tilecnt), NG, NTB, W);

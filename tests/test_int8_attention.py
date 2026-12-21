@@ -15,6 +15,15 @@ requires_int8_attention = pytest.mark.skipif(
     reason="requires a CUDA or HIP extension on an INT8-attention-capable GPU",
 )
 
+from comfy_kitchen.int8_decode import is_available as _int8_decode_available
+
+# The growing decode cache lives in the CUDA/HIP WMMA backends; rdna1-served
+# devices (gfx1010, gfx90c) have no implementation of it.
+requires_int8_decode = pytest.mark.skipif(
+    not _int8_decode_available(),
+    reason="requires the CUDA/HIP INT8 decode cache",
+)
+
 
 def _qkv(batch, q_heads, kv_heads, q_length, kv_length, head_dim, dtype=torch.bfloat16):
     q = torch.randn(batch, q_length, q_heads, head_dim, device="cuda", dtype=dtype).transpose(1, 2)
@@ -31,6 +40,24 @@ def _nrmse(actual, expected):
     error = (actual.float() - expected.float()).square().mean().sqrt()
     magnitude = expected.float().square().mean().sqrt()
     return (error / magnitude).item()
+
+
+# torch's SDPA on gfx1010/gfx90c routes size-1 head dims through a Triton
+# kernel with no target for them; compute those references on the CPU instead.
+_ON_RDNA1 = torch.cuda.is_available() and (
+    torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] in ("gfx1010", "gfx90c")
+)
+
+
+def _sdpa_reference(q, k, v, attn_mask=None):
+    if not _ON_RDNA1:
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+    return torch.nn.functional.scaled_dot_product_attention(
+        q.float().cpu(),
+        k.float().cpu(),
+        v.float().cpu(),
+        attn_mask=None if attn_mask is None else attn_mask.float().cpu(),
+    ).to(q.device)
 
 
 def test_int8_attention_availability_is_bool():
@@ -70,7 +97,7 @@ def test_short_d256_tile_selection(monkeypatch, capability, heads, queries, keys
 
 
 @requires_int8_attention
-@pytest.mark.skipif(torch.version.hip, reason="CUDA split attention")
+@pytest.mark.skipif(bool(torch.version.hip), reason="CUDA split attention")
 def test_two_query_long_d128_cache():
     q, k, v = _qkv(1, 16, 4, 2, 8191, 128)
     actual = ck.int8_attention(q, k, v)
@@ -81,7 +108,7 @@ def test_two_query_long_d128_cache():
 
 
 @requires_int8_attention
-@pytest.mark.skipif(torch.version.hip, reason="CUDA split attention")
+@pytest.mark.skipif(bool(torch.version.hip), reason="CUDA split attention")
 def test_short_d256_cross_attention_with_empty_key_splits():
     q, k, v = _qkv(2, 4, 2, 129, 8193, 256)
     # Empty leading splits and a single live key in the ragged final split.
@@ -96,7 +123,7 @@ def test_short_d256_cross_attention_with_empty_key_splits():
 
 
 @requires_int8_attention
-@pytest.mark.skipif(torch.version.hip, reason="CUDA tile selection")
+@pytest.mark.skipif(bool(torch.version.hip), reason="CUDA tile selection")
 @pytest.mark.parametrize(("q_length", "kv_length"), [(1, 1), (129, 16385)])
 def test_int8_attention_64k_shared_memory(monkeypatch, q_length, kv_length):
     monkeypatch.setattr(
@@ -277,6 +304,9 @@ def test_int8_attention_allocates_only_integer_8bit_scratch(monkeypatch):
         expected_bytes = 2 * q.numel() + 4 * 64 * 192 + 4 * (4 * 2 * 32 + 4 * 3 * 4 + 4 * 64 + 4)
         assert workspace_sizes == [expected_bytes]
         assert allocated_dtypes == [torch.float16, torch.uint8]
+    elif _ON_RDNA1:
+        # Unmasked fp16 stays on the fp16 kernel; Q, K and V are not packed to int8.
+        assert torch.int8 not in allocated_dtypes
     else:
         assert allocated_dtypes.count(torch.int8) == 3
         assert allocated_dtypes.count(torch.int32) == 1
@@ -291,7 +321,7 @@ def test_int8_attention_matches_sdpa(dtype, head_dim):
     assert not q.is_contiguous()
 
     actual = ck.int8_attention(q, k, v)
-    expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+    expected = _sdpa_reference(q, k, v)
 
     assert actual.shape == expected.shape
     assert actual.dtype == dtype
@@ -751,7 +781,7 @@ def test_int8_attention_prepared_mask_all_head_dimensions(head_dim):
     packed = ck.prequantize_int8_attention(q, k, v, attn_mask=mask)
     actual = ck.int8_attention_from_prequantized(packed)
     direct = ck.int8_attention(q, k, v, attn_mask=mask)
-    expected = torch.nn.functional.scaled_dot_product_attention(
+    expected = _sdpa_reference(
         q,
         k.repeat_interleave(2, dim=1),
         v.repeat_interleave(2, dim=1),
@@ -1347,7 +1377,7 @@ def test_block_sparse_rejects_lut_for_another_block_size():
         ck.int8_block_sparse_attention(q, k, v, lut, block_q=64)
 
 
-@requires_int8_attention
+@requires_int8_decode
 @pytest.mark.parametrize("seq", [1, 6, 7, 8, 16])
 @pytest.mark.parametrize("circular", [False, True])
 def test_int8_decode_graph_growing_prefix_and_rollback(seq, circular):

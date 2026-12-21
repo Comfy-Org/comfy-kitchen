@@ -70,24 +70,49 @@ __forceinline__ __device__ float dpp16(float v) {
     return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), kCtrl, 0xF, 0xF, false));
 }
 
+#if defined(__gfx90c__)
+// Vega has no DPP8 or row_share/row_xmask, so the shuffles below use DPP
+// quad_perm inside a quad and ds_bpermute (what HIP's __shfl* lowers to) across
+// quads. A plain ds_bpermute for every mask crashes LLVM 24's instruction
+// selector in the HD 256 instantiation ("Cannot select: f32 = Constant<-1>").
+__forceinline__ __device__ int wave_lane() { return threadIdx.x & 63; }
+
+__forceinline__ __device__ float bpermute(int src_lane, float v) {
+    return __int_as_float(__builtin_amdgcn_ds_bpermute(src_lane << 2, __float_as_int(v)));
+}
+#endif
+
 // The value of the lane `kMask` away (xor), within an aligned group of up to 16 lanes.
 template <int kMask>
 __forceinline__ __device__ float lane_xor(float v) {
+#if defined(__gfx90c__)
+    if constexpr (kMask == 1) {
+        return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xB1, 0xF, 0xF, false));  // quad_perm [1,0,3,2]
+    } else if constexpr (kMask == 2) {
+        return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4E, 0xF, 0xF, false));  // quad_perm [2,3,0,1]
+    }
+    return bpermute(wave_lane() ^ kMask, v);
+#else
     if constexpr (kMask == 8) {
         return dpp16<0x168>(v);  // row_xmask:8
     } else {
         return dpp8<dpp8_selector([](int i) { return i ^ kMask; })>(v);
     }
+#endif
 }
 
 // The value of lane kSrc of this lane's aligned kL-lane group (kL 4, 8 or 16).
 template <int kL, int kSrc>
 __forceinline__ __device__ float group_lane(float v) {
+#if defined(__gfx90c__)
+    return bpermute((wave_lane() & ~(kL - 1)) | kSrc, v);
+#else
     if constexpr (kL == 16) {
         return dpp16<0x150 + kSrc>(v);  // row_share:kSrc
     } else {
         return dpp8<dpp8_selector([](int i) { return (i & ~(kL - 1)) | kSrc; })>(v);
     }
+#endif
 }
 
 // Sum (or max) over the aligned kL-lane group.

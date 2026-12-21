@@ -278,6 +278,33 @@ __forceinline__ __device__ float load_row_value<__half>(__half v) {
     return __half2float(v);
 }
 
+template <int ACT, bool FIRST = false>
+__forceinline__ __device__ float convrot_ordered_stage(
+    int digit, float x0, float x1, float x2, float x3) {
+    // Preserve the generic producer's FP32 association, including its fused
+    // activation's first stage. Algebraic reassociation changes INT8 rounding.
+    #pragma clang fp reassociate(off)
+    #pragma clang fp contract(off)
+    float y0, y1, y2, y3;
+    if constexpr (FIRST && ACT != kActNone) {
+        y0 = (x2 - x3) + (x0 + x1);
+        y1 = (x3 - x2) + (x0 + x1);
+        y2 = ((x2 + x3) - x1) + x0;
+        y3 = ((x2 + x3) + x1) - x0;
+    } else {
+        y0 = ((x1 + x0) + x2) - x3;
+        y1 = ((x1 + x0) - x2) + x3;
+        if constexpr (FIRST) {
+            y2 = ((x3 + x2) + x0) - x1;
+            y3 = ((x3 + x2) - x0) + x1;
+        } else {
+            y2 = (x0 - x1) + (x3 + x2);
+            y3 = (x1 - x0) + (x3 + x2);
+        }
+    }
+    return 0.5f * (digit == 0 ? y0 : digit == 1 ? y1 : digit == 2 ? y2 : y3);
+}
+
 // Reductions fold groups of 32 lanes, which is a whole wave in the wave32 files and
 // half of one in the wave64 files (CMakeLists.txt).
 constexpr int kWarpSize = 32;
@@ -438,10 +465,17 @@ __global__ __launch_bounds__(GROUPS_PER_BLOCK* 64) void convrot_rotate_groups64_
             xv3 = load_input_act<ACT>(x, in_row_offset, col + 3, K, in_dtype);
         }
     }
-    buf1[base] = 0.5f * (xv0 + xv1 + xv2 - xv3);
-    buf1[base + 1] = 0.5f * (xv0 + xv1 - xv2 + xv3);
-    buf1[base + 2] = 0.5f * (xv0 - xv1 + xv2 + xv3);
-    buf1[base + 3] = 0.5f * (-xv0 + xv1 + xv2 + xv3);
+    if constexpr (ACT == kActNone) {
+        buf1[base] = 0.5f * (xv0 + xv1 + xv2 - xv3);
+        buf1[base + 1] = 0.5f * (xv0 + xv1 - xv2 + xv3);
+        buf1[base + 2] = 0.5f * (xv0 - xv1 + xv2 + xv3);
+        buf1[base + 3] = 0.5f * (-xv0 + xv1 + xv2 + xv3);
+    } else {
+        // Same FP32 order as the transposed producer, so both round alike.
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            buf1[base + j] = convrot_ordered_stage<ACT, true>(j, xv0, xv1, xv2, xv3);
+    }
     __syncthreads();
 
     convrot_fht_stage64<4>(buf1, buf0, lane);
@@ -612,10 +646,17 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
                 xv3 = load_input_act<ACT>(x, in_row_offset, col + 3, K, in_dtype);
             }
         }
-        buf1[base] = 0.5f * (xv0 + xv1 + xv2 - xv3);
-        buf1[base + 1] = 0.5f * (xv0 + xv1 - xv2 + xv3);
-        buf1[base + 2] = 0.5f * (xv0 - xv1 + xv2 + xv3);
-        buf1[base + 3] = 0.5f * (-xv0 + xv1 + xv2 + xv3);
+        if constexpr (ACT == kActNone || ACT == kActRmsNorm) {
+            buf1[base] = 0.5f * (xv0 + xv1 + xv2 - xv3);
+            buf1[base + 1] = 0.5f * (xv0 + xv1 - xv2 + xv3);
+            buf1[base + 2] = 0.5f * (xv0 - xv1 + xv2 + xv3);
+            buf1[base + 3] = 0.5f * (-xv0 + xv1 + xv2 + xv3);
+        } else {
+            // Same FP32 order as the transposed producer, so both round alike.
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                buf1[base + j] = convrot_ordered_stage<ACT, true>(j, xv0, xv1, xv2, xv3);
+        }
         __syncthreads();
 
         convrot_fht_stage64<4>(buf1, buf0, lane);

@@ -9,7 +9,19 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 TOLERANCE = {torch.float32: 2e-5, torch.float16: 2e-3, torch.bfloat16: 1e-2}
 
 
+# torch's fp64 matmuls on gfx1010/gfx90c route to a Triton kernel with no
+# target for them; compute the reference on the CPU there.
+_ON_RDNA1 = torch.cuda.is_available() and (
+    torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] in ("gfx1010", "gfx90c")
+)
+
+
 def _reference(q, k, v, mask=None, scale=None, kv_lengths=None):
+    device = q.device
+    if _ON_RDNA1:
+        q, k, v = q.cpu(), k.cpu(), v.cpu()
+        mask = None if mask is None else mask.cpu()
+        kv_lengths = None if kv_lengths is None else kv_lengths.cpu()
     groups = q.shape[1] // k.shape[1]
     k = k.double().repeat_interleave(groups, 1)
     v = v.double().repeat_interleave(groups, 1)
@@ -19,7 +31,7 @@ def _reference(q, k, v, mask=None, scale=None, kv_lengths=None):
     if kv_lengths is not None:
         keep = torch.arange(k.shape[2], device=q.device) < kv_lengths.view(-1, 1, 1, 1)
         scores = scores.masked_fill(~keep, float("-inf"))
-    return (torch.softmax(scores, -1).nan_to_num(0.0) @ v)
+    return (torch.softmax(scores, -1).nan_to_num(0.0) @ v).to(device)
 
 
 def _assert_close(actual, expected, dtype):

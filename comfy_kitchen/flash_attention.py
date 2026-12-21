@@ -30,7 +30,7 @@ def is_available(device: torch.device | None = None) -> bool:
         # loaded. Ask the HIP backend instead, which answers for the process
         # rather than for one device: its arch gates take the intersection over
         # every visible device, the way int8 attention and the op registry do.
-        # rdna1 serves gfx1010 with its float flash attention kernel.
+        # rdna1 serves gfx1010 and gfx90c with its float flash attention kernel.
         return _amd.backend_for(device)[1].flash_attention_decode_is_available()
     if (
         not _cuda_backend._EXT_AVAILABLE
@@ -91,7 +91,7 @@ def flash_attention_decode(
 
     Turing uses FP16 or FP32 inputs. The Ampere-or-newer and HIP kernels use BF16.
 
-    CUDA and HIP support head dimensions 64, 128 and 256; rdna1 (gfx1010) runs its float
+    CUDA and HIP support head dimensions 64, 128 and 256; rdna1 (gfx1010, gfx90c) runs its float
     flash attention instead (fp32, fp16 or bf16, head dims 64 and 128, or fp32 q over an
     fp16 cache), in q's dtype.
     """
@@ -287,9 +287,16 @@ def _tree_merge_torch(out, lse, q, k, v, mask, merged):
     w = torch.exp(scores - m.unsqueeze(-1))
     denom = w_flash + w.sum(-1)
     acc = out.view(batch, rows, heads, head_dim).transpose(1, 2).float() * w_flash.unsqueeze(-1)
-    # One verification row has a single weight per head. Expressing the scale
-    # directly also avoids compiling a batched outer-product kernel on Turing.
-    acc = acc + (w * vf if rows == 1 else torch.matmul(w, vf))
+    if vf.shape[-2] == 1 and _amd is not None and _amd.rdna1._gfx_arch(q.device) in _amd.rdna1._ARCHES:
+        # torch routes this t == 1 matmul to its Triton outer-product kernel,
+        # which has no gfx1010/gfx90c target; the multiply-sum form is the same product.
+        acc = acc + (w.unsqueeze(-1) * vf.unsqueeze(2)).sum(3)
+    elif rows == 1:
+        # One verification row has a single weight per head. Expressing the scale
+        # directly also avoids compiling a batched outer-product kernel on Turing.
+        acc = acc + (w * vf)
+    else:
+        acc = acc + torch.matmul(w, vf)
     merged.copy_((acc / denom.unsqueeze(-1)).transpose(1, 2).reshape(batch, rows, heads * head_dim))
     return merged
 
@@ -319,8 +326,8 @@ def flash_attention_decode_tree_merge(
 
 
 def float_attention_is_available(q: torch.Tensor, k: torch.Tensor) -> bool:
-    """Whether float_attention runs a native kernel for these operands: rdna1 (gfx1010)
-    for fp32, fp16 and bf16 at head dims 64, 128 and 256."""
+    """Whether float_attention runs a native kernel for these operands: rdna1 (gfx1010,
+    gfx90c) for fp32, fp16 and bf16 at head dims 64, 128 and 256."""
     return (_amd is not None and _amd.backend_for(q.device)[0] == "rdna1"
             and _amd.rdna1.flash_attention_supported(q, k))
 
