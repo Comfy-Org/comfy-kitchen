@@ -525,3 +525,142 @@ def test_canonical_residual_matches_addcmul(m, seed):
     got = ck.w4a8_int8_linear(x, qdata, s_rel, s_channel, codebook=cb,
                                         residual=residual, residual_scale=scale)
     assert torch.equal(got, torch.addcmul(residual, linear, scale))
+
+
+@pytest.mark.parametrize("bits", [3, 4, 5, 6])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_w4a8_codebook_gemv_m1_to_m8_matches_reference(bits, out_dtype, use_bias, monkeypatch):
+    """Regression test for nvcc 12.9 sm_120f dynamic acc[] miscompilation across M=1..8."""
+    monkeypatch.setattr(cuda_backend, "_W4A8_CHUNKED", True)
+    n, k = 128, 1024
+    torch.manual_seed(7 + bits)
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02
+    qdata, s_rel, s_channel, correction, cb = eager_w4a8.quantize_w4a8_int8_weight(w, bits=bits)
+    assert correction is None
+    bias = torch.randn(n, device="cuda", dtype=out_dtype) * 0.1 if use_bias else None
+
+    gemv_calls = [0]
+    orig_gemv = cuda_backend._C.w4a8_codebook_gemv
+
+    def _spy_gemv(*args):
+        ok = orig_gemv(*args)
+        assert ok
+        gemv_calls[0] += 1
+        return ok
+
+    monkeypatch.setattr(cuda_backend._C, "w4a8_codebook_gemv", _spy_gemv)
+
+    torch.manual_seed(123)
+    x_full = torch.randn(8, k, device="cuda", dtype=torch.bfloat16)
+    row_refs = []
+    for r in range(8):
+        before = gemv_calls[0]
+        row_out = cuda_backend.w4a8_int8_linear(
+            x_full[r : r + 1].contiguous(),
+            qdata,
+            s_rel,
+            s_channel,
+            codebook=cb,
+            bias=bias,
+            group_size=16,
+            out_dtype=out_dtype,
+        )
+        assert gemv_calls[0] == before + 1
+        row_refs.append(row_out)
+    single_row_ref = torch.cat(row_refs, dim=0)
+
+    for m in range(1, 9):
+        x = x_full[:m].contiguous()
+        before = gemv_calls[0]
+        got = cuda_backend.w4a8_int8_linear(
+            x, qdata, s_rel, s_channel, codebook=cb, bias=bias, group_size=16, out_dtype=out_dtype
+        )
+        assert gemv_calls[0] == before + 1
+        assert torch.equal(got, single_row_ref[:m])
+        ref = eager_w4a8.w4a8_int8_linear(
+            x, qdata, s_rel, s_channel, codebook=cb, bias=bias, group_size=16, out_dtype=out_dtype
+        )
+        torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)
+
+    # Verify CUDA Graph capture + replay at M=8, including mutated input replay.
+    x8 = x_full.clone().contiguous()
+    before = gemv_calls[0]
+    _ = cuda_backend.w4a8_int8_linear(
+        x8, qdata, s_rel, s_channel, codebook=cb, bias=bias, group_size=16, out_dtype=out_dtype
+    )
+    assert gemv_calls[0] == before + 1
+    graph = torch.cuda.CUDAGraph()
+    before = gemv_calls[0]
+    with torch.cuda.graph(graph):
+        g_out = cuda_backend.w4a8_int8_linear(
+            x8, qdata, s_rel, s_channel, codebook=cb, bias=bias, group_size=16, out_dtype=out_dtype
+        )
+    assert gemv_calls[0] == before + 1
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(g_out, single_row_ref)
+
+    x8.neg_()
+    graph.replay()
+    torch.cuda.synchronize()
+    expected_neg = cuda_backend.w4a8_int8_linear(
+        x8, qdata, s_rel, s_channel, codebook=cb, bias=bias, group_size=16, out_dtype=out_dtype
+    )
+    assert torch.equal(g_out, expected_neg)
+
+
+def test_w4a8_codebook_gemv_unaligned_n_and_large_k(monkeypatch):
+    """Cover partial final block (N % 4 != 0) and large K across M=1..8."""
+    monkeypatch.setattr(cuda_backend, "_W4A8_CHUNKED", True)
+    n, k = 129, 8448
+    torch.manual_seed(42)
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02
+    qdata, s_rel, s_channel, correction, cb = eager_w4a8.quantize_w4a8_int8_weight(w, bits=4)
+    assert correction is None
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16) * 0.1
+
+    gemv_calls = [0]
+    orig_gemv = cuda_backend._C.w4a8_codebook_gemv
+
+    def _spy_gemv(*args):
+        ok = orig_gemv(*args)
+        assert ok
+        gemv_calls[0] += 1
+        return ok
+
+    monkeypatch.setattr(cuda_backend._C, "w4a8_codebook_gemv", _spy_gemv)
+
+    x_full = torch.randn(8, k, device="cuda", dtype=torch.bfloat16)
+    row_refs = []
+    for r in range(8):
+        before = gemv_calls[0]
+        row_refs.append(
+            cuda_backend.w4a8_int8_linear(
+                x_full[r : r + 1].contiguous(),
+                qdata,
+                s_rel,
+                s_channel,
+                codebook=cb,
+                bias=bias,
+                group_size=16,
+                out_dtype=torch.bfloat16,
+            )
+        )
+        assert gemv_calls[0] == before + 1
+    single_row_ref = torch.cat(row_refs, dim=0)
+
+    for m in range(1, 9):
+        before = gemv_calls[0]
+        got = cuda_backend.w4a8_int8_linear(
+            x_full[:m].contiguous(),
+            qdata,
+            s_rel,
+            s_channel,
+            codebook=cb,
+            bias=bias,
+            group_size=16,
+            out_dtype=torch.bfloat16,
+        )
+        assert gemv_calls[0] == before + 1
+        assert torch.equal(got, single_row_ref[:m])
