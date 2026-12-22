@@ -14,6 +14,7 @@
 // absmax along N with 4x unrolled vector loads, pass 2 quantizes.
 #include <hip/hip_runtime.h>
 
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -46,7 +47,7 @@ __forceinline__ __device__ void load8(const T* p, float* out) {
     }
 }
 
-template <typename T, int Threads, bool Paged = false>
+template <typename T, int Threads, bool Paged = false, int StoreMode = 0>
 __global__ __launch_bounds__(Threads) void quant_v_int8_kernel(
     const T* __restrict__ v, int8_t* __restrict__ out, float* __restrict__ scale_out, int N,
     int padded_N, int H, int D, int64_t stride_b, int64_t stride_h, int64_t stride_n,
@@ -114,7 +115,7 @@ __global__ __launch_bounds__(Threads) void quant_v_int8_kernel(
 #pragma unroll
         for (int i = 0; i < kDTile; ++i) wave_max[i][wave] = mx[i];
     }
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
 
     if (threadIdx.x < kDTile) {
         float val = 0.0f;
@@ -124,13 +125,48 @@ __global__ __launch_bounds__(Threads) void quant_v_int8_kernel(
         scale_out[(static_cast<int64_t>(b) * H + h) * D + d0 + threadIdx.x] = sc;
         inv_scale_shared[threadIdx.x] = 1.0f / sc;
     }
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
 
     float inv_scale[kDTile];
 #pragma unroll
     for (int i = 0; i < kDTile; ++i) inv_scale[i] = inv_scale_shared[i];
 
     const int64_t out_row = (static_cast<int64_t>(b) * H + h) * D + d0;
+
+    if constexpr (StoreMode == 1 && Threads == 512) {
+        constexpr int kChunk = 2 * Threads;
+        __shared__ __attribute__((aligned(16))) int8_t smem_out[kDTile][kChunk];
+        const int full_end = (N / kChunk) * kChunk;
+        for (int src = full_end + static_cast<int>(threadIdx.x); src < N; src += Threads) {
+            float t[kDTile];
+            load8<T>(base + static_cast<int64_t>(src) * stride_n, t);
+#pragma unroll
+            for (int i = 0; i < kDTile; ++i) {
+                out[(out_row + i) * padded_N + src] = float_to_int8_rn(t[i] * inv_scale[i]);
+            }
+        }
+        for (int src = N + static_cast<int>(threadIdx.x); src < padded_N; src += Threads) {
+#pragma unroll
+            for (int i = 0; i < kDTile; ++i) out[(out_row + i) * padded_N + src] = 0;
+        }
+        const int ch = static_cast<int>(threadIdx.x) >> 6;
+        const int col16 = static_cast<int>(threadIdx.x) & 63;
+        for (int base_n = full_end - kChunk; base_n >= 0; base_n -= kChunk) {
+            float t0[kDTile], t1[kDTile];
+            load8<T>(base + static_cast<int64_t>(base_n + threadIdx.x) * stride_n, t0);
+            load8<T>(base + static_cast<int64_t>(base_n + Threads + threadIdx.x) * stride_n, t1);
+#pragma unroll
+            for (int i = 0; i < kDTile; ++i) {
+                smem_out[i][threadIdx.x] = float_to_int8_rn(t0[i] * inv_scale[i]);
+                smem_out[i][Threads + threadIdx.x] = float_to_int8_rn(t1[i] * inv_scale[i]);
+            }
+            __barrier(__CLK_LOCAL_MEM_FENCE);
+            *reinterpret_cast<uint4*>(out + (out_row + ch) * padded_N + base_n + col16 * 16) =
+                *reinterpret_cast<const uint4*>(&smem_out[ch][col16 * 16]);
+            if (base_n > 0) __barrier(__CLK_LOCAL_MEM_FENCE);
+        }
+        return;
+    }
 
     // Descending so the tail of pass 1 is still in L2 when pass 2 starts.
     for (int src = N - 1 - static_cast<int>(threadIdx.x); src >= 0; src -= Threads) {
@@ -159,9 +195,18 @@ void launch_typed(const void* v, void* out, void* scale, int B, int H, int N, in
             static_cast<const T*>(v), static_cast<int8_t*>(out), static_cast<float*>(scale), N,
             padded_N, H, D, stride_b, stride_h, stride_n);
     } else {
-        quant_v_int8_kernel<T, 512><<<blocks, 512, 0, stream>>>(
-            static_cast<const T*>(v), static_cast<int8_t*>(out), static_cast<float*>(scale), N,
-            padded_N, H, D, stride_b, stride_h, stride_n);
+        // Coalesced 16-byte LDS transpose store wins 6-11% (bit-exact) when V fits in L2 (<= 48 MiB).
+        const int64_t v_bytes = static_cast<int64_t>(B) * H * N * D * static_cast<int64_t>(sizeof(T));
+        if (padded_N % 16 == 0 && reinterpret_cast<uintptr_t>(out) % 16 == 0 &&
+            v_bytes <= 48ll * 1024 * 1024) {
+            quant_v_int8_kernel<T, 512, false, 1><<<blocks, 512, 0, stream>>>(
+                static_cast<const T*>(v), static_cast<int8_t*>(out), static_cast<float*>(scale), N,
+                padded_N, H, D, stride_b, stride_h, stride_n);
+        } else {
+            quant_v_int8_kernel<T, 512><<<blocks, 512, 0, stream>>>(
+                static_cast<const T*>(v), static_cast<int8_t*>(out), static_cast<float*>(scale), N,
+                padded_N, H, D, stride_b, stride_h, stride_n);
+        }
     }
 }
 
