@@ -14,6 +14,13 @@ def adaln(x: Tensor, scale: Tensor, shift: Tensor, eps: float = 1e-6) -> Tensor:
     return normalized * (1 + scale) + shift
 
 
+def gated_residual_adaln(
+    x: Tensor, update: Tensor, gate: Tensor, scale: Tensor, shift: Tensor, eps: float = 1e-6,
+) -> tuple[Tensor, Tensor]:
+    residual = torch.addcmul(x, gate, update)
+    return residual, adaln(residual, scale, shift, eps)
+
+
 def rms_adaln(x: Tensor, scale: Tensor, shift: Tensor, eps: float = 1e-6) -> Tensor:
     """Fused AdaLN with RMSNorm: rmsnorm(x, elementwise_affine=False) * (1 + scale) + shift"""
     normalized = functional.rms_norm(x, x.shape[-1:], eps=eps)
