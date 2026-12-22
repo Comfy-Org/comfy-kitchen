@@ -79,14 +79,8 @@ static void launch_int8(const int8_t* A, const int8_t* B, OutT* C, int M, int N,
     }
 
     if (comfy_is_gfx10()) {
-        // RDNA2: no matrix cores, use VALU v_dot4_i32_i8.
-        //
-        // One block per tile, never a persistent walk: a fixed grid of
-        // min(tiles, wgps * blocks_per_cu) gives the hardware's own block
-        // scheduler no tiles to overlap, so consecutive tiles run back to back on
-        // one CU with a barrier between them.
-        // Shared with gemm_int8_valu_kernel so the grid cannot drift from the
-        // tile the kernel assumes. See kInt8BM in gemm_gfx10.h.
+        // RDNA2: no matrix cores, use VALU v_dot4_i32_i8. One block per tile,
+        // sharing kInt8BM/kInt8BN with gemm_int8_valu_kernel (gemm_gfx10.h).
         constexpr int BM = kInt8BM;
         constexpr int BN = kInt8BN;
         dim3 block(kInt8Threads);
@@ -94,13 +88,9 @@ static void launch_int8(const int8_t* A, const int8_t* B, OutT* C, int M, int N,
         gemm_int8_valu_kernel<OutT><<<grid, block, 0, stream>>>(
             A, B, epi, C, M, N, K, ldc);
     } else {
-        // 8-bit operand, and on gfx11 the fragment is a whole 128-bit K-step
-        // (mma.h's MmaInt8 : LdsPad16), so the heuristic may pick the wider thread
-        // tile. Stated here rather than read off the policy type because the
-        // tile choice is host code and only a device pass resolves MmaInt8 to an
-        // architecture -- see GemmPolicy in gemm_wmma.h. Harmless on gfx12, whose
-        // int8 fragment is 8 bytes: that whole branch is inside
-        // `comfy_small_igpu()`.
+        // On gfx11 int8 uses a whole 128-bit fragment (LdsPad16), so the heuristic
+        // may pick the wider thread tile. Host code cannot resolve MmaInt8; harmless
+        // on gfx12 because this branch is inside comfy_small_igpu().
         launch_gemm_wmma<MmaInt8, EpiRowwise, OutT>(Au, Bu, C, M, N, K, ldc, epi, stream,
                                                     GemmPolicy{false, true});
     }
@@ -163,11 +153,8 @@ extern "C" void launch_int4_gemm_kernel(
     if (M == 0 || N == 0) {
         return;
     }
-    // v_dot8_i32_i4 exists on gfx10 and nowhere else: the stub in gemm_gfx10.h's
-    // !__GFX10__ arm is a trap. This binding is exposed on every target, so a
-    // caller on an RDNA3/4 part would get that trap rather than an answer --
-    // refuse here instead. convrot_w4a4.hip checks comfy_is_gfx10() before
-    // calling, so the only way to land here is a direct call on the wrong device.
+    // v_dot8_i32_i4 exists only on gfx10; gemm_gfx10.h's !__GFX10__ stub traps.
+    // Refuse other targets (convrot_w4a4.hip checks comfy_is_gfx10() first).
     if (!comfy_is_gfx10()) {
         throw std::runtime_error("int4_gemm: v_dot8_i32_i4 is gfx10 only");
     }
@@ -175,9 +162,8 @@ extern "C" void launch_int4_gemm_kernel(
         throw std::runtime_error("int4_gemm: ldc=" + std::to_string(ldc) +
                                  " is narrower than N=" + std::to_string(N));
     }
-    // The tile reads a row 16 bytes at a time and each read is 32 k-values, so
-    // the row has to be a whole number of reads. An empty GEMM does no reads, so
-    // this only applies once there is real work above.
+    // Tile reads 16 bytes = 32 k-values per row, so K must be a multiple of 32.
+    // An empty GEMM does no reads.
     if (K % 32 != 0) {
         throw std::runtime_error("int4_gemm: K=" + std::to_string(K) +
                                  " must be a multiple of 32");
@@ -429,10 +415,8 @@ __global__ __launch_bounds__(256) void gemv_int8_b_tiled_kernel(
 template <int V>
 using IC = std::integral_constant<int, V>;
 
-// The thresholds are tuned for gfx12 against the dual-M kernel. One block of
-// 32 waves fills a WGP, so a grid under a few rounds of the device pays its tail
-// in full. Below 1024 rows the single-M kernel's 128-row tiles waste less of
-// the last tile.
+// One block of 32 waves fills a WGP, so small grids pay their tail. Below 1024
+// rows the single-M kernel's 128-row tiles waste less of the last tile.
 constexpr int kBigTiledMinM = 1024;
 constexpr int kBigTiledMinRounds = 5;
 

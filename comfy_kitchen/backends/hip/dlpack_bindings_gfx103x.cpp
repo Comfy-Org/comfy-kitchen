@@ -1,24 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// The RDNA2 SageAttention port's binding layer.
-//
-// The port arrived as its own CMake project with its own .pyd, because it bound
-// through the torch stable ABI while this extension binds through nanobind and has
-// no torch dependency at all. Registering it here instead is what lets the port's
-// kernels sit in HIP_SOURCES with the rest of the backend, and keeps an RDNA2
-// build to a single extension the way every other architecture already is.
-//
-// The cost of speaking nanobind is that there is no Tensor to hand: every output
-// is allocated on the Python side and passed in, and the current stream arrives as
-// an integer, the same shape every other kernel in dlpack_bindings.cpp already
-// takes. What that buys is the reverse -- nothing here knows about torch, so the
-// extension does not either.
-//
-// The launchers themselves are in ../sage_attention/sage_attn_gfx103x.hip. This
-// file only marshals: shapes and strides in, one args struct out. Anything that is
-// a decision rather than a value -- the mask descriptor, the tile shape, whether Q
-// is quantized in-kernel -- stays next to the kernel that makes the choice.
+// RDNA2 SageAttention bindings: shapes and strides into sage_attn_gfx103x's
+// args structs. Outputs are caller-allocated; stream arrives as an integer.
 
 #include "launchers.h"
 #include "sage_attention/sage_attn_gfx103x.h"
@@ -32,13 +16,11 @@
 
 namespace nb = nanobind;
 
-// Defined in dlpack_bindings.cpp, shared rather than duplicated: it is the one
-// place the DLPack dtype codes are turned into this backend's quantization codes.
+// Defined in dlpack_bindings.cpp: maps DLPack dtype codes to backend codes.
 int map_dtype_to_code(const nb::dlpack::dtype& dtype);
 
-// tensor_layout == kHND. Spelled out rather than shared because the port's own
-// constants live in the .hip's anonymous namespace, and the two must agree on one
-// value; this is the value the Python layer passes for [B, heads, seq, dim].
+// tensor_layout == kHND ([B, heads, seq, dim]); must agree with the launcher's
+// constant.
 constexpr int64_t kLayoutHND = 1;
 
 namespace {
@@ -62,10 +44,8 @@ void require_dtype(const nb::ndarray<>& t, int want, const char* fn, const char*
     }
 }
 
-// nanobind's ndarray has no is_contiguous(), and the mask needs the answer: every
-// prepared mask form is indexed by arithmetic on the row pitch rather than by
-// strides, so a non-contiguous one would be read as the wrong buffer. Recomputing
-// the packed strides is the same test, and it is what the caller has to satisfy.
+// nanobind's ndarray has no is_contiguous(); prepared masks are indexed by row
+// pitch, so a non-contiguous one would be read as the wrong buffer.
 bool is_row_major(const nb::ndarray<>& t) {
     int64_t expect = 1;
     for (int64_t nd = t.ndim(); nd > 0; --nd) {
@@ -77,20 +57,16 @@ bool is_row_major(const nb::ndarray<>& t) {
     return true;
 }
 
-// Both entry points are RDNA2-only: the kernels behind these bindings compile to
-// empty bodies outside __GFX10__, so on any other architecture a call would
-// return success having written nothing and the caller would read back whatever
-// the output buffer happened to hold. The Python-side rdna2_is_available() keeps
-// them off a non-RDNA2 device; this makes a mistake here an error instead.
+// RDNA2-only: the kernels compile to empty bodies outside __GFX10__, so a call
+// elsewhere would silently write nothing. The Python side keeps calls off
+// non-RDNA2 devices; this makes a direct call an error.
 void require_gfx103x(const char* fn) {
     if (!comfy_is_gfx10()) {
         fail(fn, "requires an RDNA2 (gfx103x) device");
     }
 }
 
-// A launch that fails leaves the caller's output untouched, and every other
-// binding in this backend turns that into an exception rather than a plausible
-// buffer of whatever was there before.
+// Turn a failed launch into an exception rather than returning stale output.
 void check_launch(const char* fn) {
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
@@ -104,10 +80,9 @@ void require_ndim(const nb::ndarray<>& t, int want, const char* fn, const char* 
     }
 }
 
-// Every kernel here indexes with the extents it is launched with and has no bounds
-// of its own, so a short buffer is an out-of-bounds device access rather than an
-// error. _C is importable on its own, so that is checked here and not left to the
-// Python layer.
+// Kernels index with the extents they are launched with and have no bounds
+// checks, so a short buffer is an out-of-bounds access. _C is importable on its
+// own, so check here.
 void require_elems(const nb::ndarray<>& t, int64_t need, const char* fn, const char* name) {
     if (t.size() < static_cast<size_t>(need)) {
         fail(fn, std::string(name) + " has " + std::to_string(t.size()) +
@@ -115,19 +90,16 @@ void require_elems(const nb::ndarray<>& t, int64_t need, const char* fn, const c
     }
 }
 
-// The two head dims the port instantiates. launch_attn_cf and
-// gfx103x_launch_quant_qk both dispatch `head_dim == 64 ? HD64 : HD128`, so any
-// other width would silently run the HD128 kernel over rows of a different length
-// and read past the end of K, V and Q.
+// Only head_dim 64 and 128 are instantiated; any other width would silently run
+// the HD128 kernel over shorter rows and read past K, V and Q.
 void require_head_dim(int64_t head_dim, const char* fn) {
     if (head_dim != 64 && head_dim != 128) {
         fail(fn, "head_dim must be 64 or 128, got " + std::to_string(head_dim));
     }
 }
 
-// The kernel derives a query head's KV head as `head / (q_heads / kv_heads)`, an
-// integer division. kv_heads == 0 divides by zero on the device, and kv_heads not
-// dividing q_heads reads a key from a head that does not exist.
+// The kernel computes kvh = head / (q_heads / kv_heads): kv_heads == 0 divides
+// by zero and a non-divisor reads a nonexistent head.
 void require_head_ratio(int64_t q_heads, int64_t kv_heads, const char* fn) {
     if (kv_heads <= 0 || q_heads % kv_heads != 0) {
         fail(fn, "q_heads=" + std::to_string(q_heads) +
@@ -135,8 +107,7 @@ void require_head_ratio(int64_t q_heads, int64_t kv_heads, const char* fn) {
     }
 }
 
-// One scale per quant group the kernel indexes, so a short scale buffer is the same
-// out-of-bounds read as a short operand row.
+// One scale per quant group the kernel indexes.
 int64_t quant_groups(int64_t length, int64_t group) {
     return (length + group - 1) / group;
 }
@@ -147,14 +118,9 @@ hipStream_t as_stream(uintptr_t stream_ptr) {
 
 }  // namespace
 
-// Q and K to int8, with a scale per (b, h, group). Returns nothing: all four
-// outputs are allocated by the caller, which is the only way this can share a
-// module with the rest of the backend.
-//
-// query and key are [B, heads, seq, head_dim] in whichever layout tensor_layout
-// names; key_mean is the optional per-(b,h,d) mean the port's quantizer subtracts
-// and may be empty. When skip_q is set, q_int8 and q_scale are allocated but never
-// written, because the attention kernel quantizes Q itself.
+// Quantize Q and K to int8 with per-(b, h, group) scales; all outputs are
+// caller-allocated. key_mean is the per-(b, h, d) mean subtracted from K. With
+// skip_q, q_int8/q_scale are never written (the attention kernel quantizes Q).
 void gfx103x_quant_qk_int8(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray<> key_mean,
                            nb::ndarray<> q_int8, nb::ndarray<> q_scale, nb::ndarray<> k_int8,
                            nb::ndarray<> k_scale, int64_t tensor_layout, double sm_scale,
@@ -216,12 +182,9 @@ void gfx103x_quant_qk_int8(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray<>
     a.src_bf16 = (code == kBF16) ? 1 : 0;
     a.skip_q = skip_q ? 1 : 0;
 
-    // The key mean is per (b, h, d) and optional; an empty tensor is how the port
-    // said "there is none" and is still how it is said here.
-    if (key_mean.size() > 0) {
-        a.key_mean = key_mean.data();
-        require_dtype(key_mean, code, fn, "key_mean");
-    }
+    require_dtype(key_mean, code, fn, "key_mean");
+    require_elems(key_mean, batch * kv_heads * head_dim, fn, "key_mean");
+    a.key_mean = key_mean.data();
 
     if (!a.skip_q) {
         require_elems(q_int8, batch * q_heads * q_len * head_dim, fn, "q_int8");
@@ -234,15 +197,9 @@ void gfx103x_quant_qk_int8(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray<>
     check_launch(fn);
 }
 
-// The attention itself.
-//
-// Q and K are int8, V is fp16 in [B, kv_heads, seq, head_dim] and output is fp16 or
-// bf16; all four keep the caller's own layout and are read and written in place.
-//
-// query is 4D when it is already packed, and the kernel takes its geometry from
-// there. When it is not, q_fp carries an fp16/bf16 Q source instead: the geometry
-// comes from q_fp, and the kernel quantizes Q in place -- but only for short KV,
-// which is the shape the launcher's dispatch targets.
+// INT8 QK^T attention with fp16 V. Q/K are int8, V fp16, output fp16 or bf16.
+// Query is either packed int8 (4D) or an fp16/bf16 source in q_fp that the
+// kernel quantizes in place for short KV.
 void gfx103x_qk_int8_sv_attn(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray<> value,
                              nb::ndarray<> output, nb::ndarray<> q_scale, nb::ndarray<> k_scale,
                              int64_t tensor_layout, int64_t is_causal, double sm_scale,
@@ -261,8 +218,7 @@ void gfx103x_qk_int8_sv_attn(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray
     if (q_packed) {
         require_dtype(query, kI8, fn, "query");
     } else if (q_fp.size() == 0) {
-        // Neither a packed Q nor a source to quantize one from: there is nothing
-        // for the kernel to read as Q.
+        // Neither a packed Q nor a source to quantize one from.
         fail(fn, "query is not 4D and q_fp is empty, so there is no Q");
     }
 
@@ -289,10 +245,8 @@ void gfx103x_qk_int8_sv_attn(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray
     a.kv_len = key.shape(2);
     a.head_dim = qgeo.shape(3);
 
-    // Same reasons as in gfx103x_quant_qk_int8: the tile is instantiated per head
-    // dim, the KV head of a query head is an integer division of the head counts,
-    // and K/V/scales are read at the extents named here. _C is importable on its
-    // own, so this has to be refused here rather than left to the Python layer.
+    // Same checks as in gfx103x_quant_qk_int8: head dim, head ratio and buffer
+    // extents. _C is importable on its own, so validate here.
     require_head_dim(a.head_dim, fn);
     require_head_ratio(a.q_heads, a.kv_heads, fn);
     if (key.shape(3) != a.head_dim || value.shape(3) != a.head_dim) {
@@ -322,9 +276,7 @@ void gfx103x_qk_int8_sv_attn(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray
     a.k_stride_n = key.stride(2);
     a.k_stride_h = key.stride(1);
 
-    // V and the scales are read in the caller's own layouts; nothing is transposed
-    // and nothing is staged, which is why this port needs no quantizer of its own
-    // for V.
+    // V and the scales are read in the caller's own layouts, unstaged.
     a.v = static_cast<const __half*>(value.data());
     a.v_stride_b = value.stride(0);
     a.v_stride_n = value.stride(1);
@@ -337,38 +289,25 @@ void gfx103x_qk_int8_sv_attn(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray
     a.layout_is_hnd = tensor_layout == kLayoutHND ? 1 : 0;
     a.out_bf16 = (out_code == kBF16) ? 1 : 0;
 
-    // The prepass path hands over an empty q_scale to say "no per-block scale",
-    // which is how it said so before; the launcher zeroes the strides to match.
+    // An empty q_scale means "no per-block scale"; the launcher zeroes the strides
+    // to match.
     require_dtype(q_scale, 0, fn, "q_scale");
     require_dtype(k_scale, 0, fn, "k_scale");
-    // Rank before the strides below: both are [batch, heads, groups], and
-    // nb::ndarray::stride() indexes the stride vector without checking it, so a
-    // 1-D scale of the right element count would be read past the end.
+    // Rank before strides: nb::ndarray::stride() does not bounds-check, so a 1-D
+    // scale of the right element count would be read past the end.
     require_ndim(k_scale, 3, fn, "k_scale");
     if (q_scale.size() > 0) {
         require_ndim(q_scale, 3, fn, "q_scale");
     } else if (q_packed) {
-        // The empty form is only meaningful on the in-kernel-quantize path, where
-        // Q arrives as a source (q_fp), the kernel quantizes it and never reads a
-        // Q scale. With Q already packed the scale is what dequantizes it, and an
-        // empty tensor's data() is null -- so the kernel dereferences address zero
-        // and the whole context dies with an illegal memory access, at a
-        // synchronize the caller has no reason to connect to this call.
-        //
-        // Packed Q with an empty q_scale faults (hipErrorIllegalAddress) while the
-        // same call with a [batch, heads, groups] scale returns finite values. The
-        // rank check above cannot see this, since
-        // there is no rank to be wrong on an empty buffer, and check_launch cannot
-        // either: the launch succeeds and the fault happens later on the device.
-        // Both real callers pair the empty form with a q_fp (rdna2_sageattn's
-        // skip_inq) or pass a real scale, so this is reachable only by a direct _C
-        // call -- which is the same reason the rank checks above exist.
+        // An empty q_scale is only valid on the in-kernel-quantize path (q_fp),
+        // where the kernel never reads a Q scale. With Q packed int8, data() is
+        // null and the kernel faults asynchronously on the device
+        // (hipErrorIllegalAddress), which check_launch cannot catch.
         fail(fn, "q_scale is required when Q is packed int8; an empty q_scale is only "
                  "valid on the in-kernel-quantize path, which passes a Q source in q_fp");
     }
-    // The pointers, not just the strides below. Both are needed for every call, and a
-    // launcher that takes raw pointers cannot report a null one -- it dequantizes
-    // against address zero and returns a plausible-looking answer.
+    // Pointers are needed on every call: a null one makes the launcher dequantize
+    // against address zero.
     a.q_scale = static_cast<const float*>(q_scale.data());
     a.k_scale = static_cast<const float*>(k_scale.data());
     if (q_scale.size() > 0) {
@@ -378,9 +317,8 @@ void gfx103x_qk_int8_sv_attn(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray
     a.ks_stride_b = k_scale.stride(0);
     a.ks_stride_h = k_scale.stride(1);
 
-    // One scale per quant group, at the same extents as the packed operand. An
-    // empty q_scale is the "no per-block scale" case the prepass hands over and the
-    // launcher zeroes the strides for; k_scale is never optional here.
+    // One scale per quant group at the same extents as the packed operand; an
+    // empty q_scale is the no-scale case, k_scale is never optional.
     require_elems(k_scale,
                   a.batch * a.kv_heads *
                       quant_groups(a.kv_len, sageattn_gfx103x::kQuantGroupK),
@@ -396,9 +334,8 @@ void gfx103x_qk_int8_sv_attn(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray
     a.causal = is_causal ? 1 : 0;
     a.q_is_packed = q_packed ? 1 : 0;
 
-    // The mask's rank, extents, strides and contiguity are handed over rather than
-    // interpreted: what a mode means, and which of those it requires, is a
-    // property of the kernel, so the checks live next to it.
+    // The mask descriptor is passed through uninterpreted; mode-specific
+    // validation lives next to the kernel.
     a.mask_mode = static_cast<int>(mask_mode);
     a.mask_dtype = static_cast<int>(mask_dtype);
     if (mask_mode != 0) {
@@ -418,12 +355,9 @@ void gfx103x_qk_int8_sv_attn(nb::ndarray<> query, nb::ndarray<> key, nb::ndarray
 }
 
 void register_gfx103x_ops(nb::module_& m) {
-    // The names are the port's own rather than a mainline one, because the operand
-    // layouts are its own: V read in place as fp16, a skip-Q flag, and the mask
-    // modes below. Registration is unconditional and on every architecture, because
-    // a module has no per-arch scoping; outside __GFX10__ the kernels behind these
-    // compile to empty bodies, so each binding refuses a non-RDNA2 device itself
-    // (require_gfx103x) rather than returning success having written nothing.
+    // Names are the port's own. Registration is unconditional on every arch; each
+    // binding refuses a non-RDNA2 device itself via require_gfx103x, since outside
+    // __GFX10__ the kernels compile to empty bodies.
     m.def("gfx103x_quant_qk_int8", &gfx103x_quant_qk_int8, nb::arg("query"), nb::arg("key"),
           nb::arg("key_mean"), nb::arg("q_int8"), nb::arg("q_scale"), nb::arg("k_int8"),
           nb::arg("k_scale"), nb::arg("tensor_layout"), nb::arg("sm_scale"), nb::arg("skip_q"),

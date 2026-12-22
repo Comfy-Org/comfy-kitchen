@@ -27,20 +27,13 @@ namespace {
 constexpr int kNHD = 0;
 constexpr int kHND = 1;
 
-// Shared with the tile header, which is included at file scope and so cannot see
-// this namespace's constants. Pulled in unqualified so every use below reads as one
-// set rather than two names for the same number.
+// Shared with the tile header; pulled in unqualified so both read the same
+// constants.
 using sageattn_gfx10::kLog2e;
 using sageattn_gfx10::MIN_BLK_K;
 using sageattn_gfx10::MIN_BLK_Q;
 
-// The two warp/block maximum reductions the Q/K quantizer needs, and nothing
-// else. These came from reduction_utils.cuh, a port of vLLM's reduction set that
-// arrived with the rest of the SageAttention reference code. Ten functions came in
-// that way and nine were never called from anywhere in the tree; only
-// blockReduceMax was, once, in quant_qk_int8_gfx103x below, and it needs
-// warpReduceMax to do its work. The header went rather than being trimmed, taking
-// a namespace indirection and a warp-mask macro with it.
+// The two max reductions the Q/K quantizer needs.
 template <typename T>
 __device__ __forceinline__ T warp_reduce_max(T val) {
 #pragma unroll
@@ -49,17 +42,11 @@ __device__ __forceinline__ T warp_reduce_max(T val) {
     return val;
 }
 
-// Maximum over the whole block. The lane-0 slot of each warp goes through shared
-// memory, and the second pass reads those slots back with -1e20f in the lanes past
-// the warp count. That keeps the reduction total-count agnostic, so blockDim.x need
-// not be a multiple of 32.
-//
-// Two barriers, not one: only the first warp reads partial[], and every warp writes
-// it again on the next call (D64 runs this loop four times per block, once per
-// quant group). Without the second barrier a fast warp can overwrite the slot a
-// slower one is still reading, which mixes two groups' maxima into one amax -- too
-// low a maximum clips codes, too high a one throws away precision, and both depend
-// on timing, so nothing reproduces them reliably.
+// Maximum over the whole block. Each warp writes its max to shared memory; the
+// second pass reads those slots with -1e20f past the warp count, so blockDim.x
+// need not be a multiple of 32. The trailing barrier is required because all
+// warps write partial[] again on the next call (D64 runs it four times per
+// block); omitting it mixes adjacent groups' maxima.
 template <typename T>
 __device__ __forceinline__ T block_reduce_max(T val) {
     __shared__ T partial[32];
@@ -74,10 +61,8 @@ __device__ __forceinline__ T block_reduce_max(T val) {
     return val;
 }
 
-// Every operand the attention kernel takes, gathered so the launcher can stay a
-// template over the tile shape and the mask representation instead of a wall of
-// positional arguments. The pointer fields are the raw device pointers; the
-// stride fields are in elements, as the kernels index them.
+// All operands (raw pointers and element strides) for a launch, so the launcher
+// stays a template over tile shape and mask mode.
 struct AttnLaunch {
     const int8_t* q;
     const int8_t* k;
@@ -106,9 +91,7 @@ struct AttnLaunch {
     int64_t mask_k_row_pitch;
 };
 
-// The launch context: the operands plus the geometry of the grid they run on.
-// Bundled so the mask-mode dispatcher below can take one argument instead of six
-// and stay readable at the call sites.
+// Operands plus launch geometry, passed to the mask-mode dispatcher.
 struct AttnLaunchCtx {
     AttnLaunch ops;
     dim3 grid;
@@ -119,10 +102,7 @@ struct AttnLaunchCtx {
 };
 
 // Dispatches one kernel instantiation. MASK and MASK_DTYPE are template
-// parameters rather than arguments to the kernel for the same reason HD and TM
-// are: a runtime mode would put a branch and a live register on the critical
-// path of every key in the inner loop, where the register budget is already the
-// binding constraint on this architecture.
+// parameters so the inner key loop has no mode branch or register.
 template <int HD, bool CAUSAL, int BN, int BM, int TM, typename ODT, bool INQ, int MASK,
           int MASK_DTYPE>
 void launch_attn(const AttnLaunchCtx& c) {
@@ -178,6 +158,8 @@ void launch_attn_mask(const AttnLaunchCtx& c) {
     }
     // kRaw: the dtype selects which load the inner loop uses. 0 fp32, 1 fp16,
     // 2 bf16, 3 bool -- the same codes the main HIP backend's mask helpers use.
+    // An unknown code is an error, not a silent fall back to fp32: reading a
+    // non-float mask as fp32 would return wrong attention instead of failing.
     switch (c.mask_dtype) {
         case 3:
             launch_attn<HD, CAUSAL, BN, BM, TM, ODT, INQ, sageattn_gfx10::MaskMode::kRaw, 3>(c);
@@ -188,17 +170,16 @@ void launch_attn_mask(const AttnLaunchCtx& c) {
         case 2:
             launch_attn<HD, CAUSAL, BN, BM, TM, ODT, INQ, sageattn_gfx10::MaskMode::kRaw, 2>(c);
             return;
-        default:
+        case 0:
             launch_attn<HD, CAUSAL, BN, BM, TM, ODT, INQ, sageattn_gfx10::MaskMode::kRaw, 0>(c);
             return;
+        default:
+            throw std::runtime_error("attn_gfx103x: unknown raw attn_mask dtype code");
     }
 }
 
-// Resolves the runtime tile shape onto the template arguments the kernel takes.
-// Every level is a template parameter for the same reason: the mask lookup and
-// the tile geometry sit in the innermost loop, where a runtime branch would cost
-// a register and an issue slot per key. Only the mask mode and its dtype stay
-// runtime, and those are decided once per launch.
+// Resolves the runtime tile shape onto the kernel's template arguments. Only
+// mask mode and dtype stay runtime (decided once per launch).
 template <bool CAUSAL>
 void launch_attn_cf(const AttnLaunchCtx& c, int64_t head_dim, bool inq, bool out_bf) {
     constexpr int BM = 128;
@@ -231,8 +212,6 @@ void launch_attn_cf(const AttnLaunchCtx& c, int64_t head_dim, bool inq, bool out
 __device__ __forceinline__ float to_float(const __half v) { return __half2float(v); }
 __device__ __forceinline__ float to_float(const __hip_bfloat16 v) { return __bfloat162float(v); }
 __device__ __forceinline__ float to_float(float v) { return v; }
-__device__ __forceinline__ __half from_float_f16(float v) { return __float2half_rn(v); }
-__device__ __forceinline__ __hip_bfloat16 from_float_bf16(float v) { return __float2bfloat16(v); }
 
 __device__ __forceinline__ int8_t float_to_int8(float x) {
     x += (x >= 0.0f) ? 0.5f : -0.5f;
@@ -298,7 +277,7 @@ __global__ void quant_qk_int8_hnd_kernel(
                 const T* v0 = reinterpret_cast<const T*>(&raw0);
                 const T* v1 = reinterpret_cast<const T*>(&raw1);
                 float am = local_amax[r];
-                if (!is_q && key_mean != nullptr) {
+                if (!is_q) {
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         float v = to_float(v0[i]) - to_float(key_mean[(b * heads + head) * HeadDim + d + i]);
@@ -364,7 +343,7 @@ __global__ void quant_qk_int8_hnd_kernel(
                 float w2 = to_float(values1[2]), w3 = to_float(values1[3]);
                 float w4 = to_float(values1[4]), w5 = to_float(values1[5]);
                 float w6 = to_float(values1[6]), w7 = to_float(values1[7]);
-                if (!is_q && key_mean != nullptr) {
+                if (!is_q) {
                     const int64_t mean_base = (b * heads + head) * HeadDim + d;
                     v0 -= to_float(key_mean[mean_base + 0]);
                     v1 -= to_float(key_mean[mean_base + 1]);
@@ -480,11 +459,8 @@ void gfx103x_launch_attn(const AttnArgs& in, hipStream_t stream) {
     if (in.batch == 0 || in.qo_len == 0) {
         return;
     }
-    // In-kernel Q quantization is only instantiated for short KV. Past that the
-    // launcher would quietly fall back to the packed-Q kernel, which then reads a
-    // null `q` for every valid query row, so refuse the combination instead: the
-    // binding hands over an fp16/bf16 Q with no packed counterpart, and the only
-    // correct fix is for the caller to pack Q first.
+    // In-kernel Q quantization is only instantiated for short KV; beyond that,
+    // the packed-Q fallback would read a null `q` for valid query rows.
     if (in.has_q_fp && !in.q_is_packed && in.kv_len > 1024) {
         throw std::runtime_error(
             "attn_gfx103x: quantizing Q in the attention kernel needs kv_len <= 1024; "
@@ -509,11 +485,7 @@ void gfx103x_launch_attn(const AttnArgs& in, hipStream_t stream) {
             mask_sh = in.mask_stride[1];
             mask_sq = in.mask_stride[2];
             mask_sk = in.mask_stride[3];
-            // The compact extents tell the kernel which batch/head indices the
-            // mask actually covers; a stride-0 axis is one it does not. The
-            // strides are passed through unchanged -- they already encode the
-            // broadcast, and rewriting them would break the in-bounds
-            // arithmetic the producer's layout depends on.
+            // Extents actually covered by a broadcast (stride-0) mask axis.
             mask_batch = (mask_sb == 0) ? 1 : in.mask_shape[0];
             mask_heads = (mask_sh == 0) ? 1 : in.mask_shape[1];
         } else if (gmask == sageattn_gfx10::MaskMode::kPreparedKey) {
@@ -626,22 +598,11 @@ void gfx103x_launch_attn(const AttnArgs& in, hipStream_t stream) {
     ctx.mask_mode = gmask;
     ctx.mask_dtype = in.mask_dtype;
 
-    // One launcher covers every combination the old macro set spelled out. The
-    // tile shape (head dim, causal, key tile, rows per thread, in-kernel Q
-    // quantization) and the mask representation are all template arguments, so a
-    // masked launch costs nothing the unmasked one did not already pay: the
-    // lookup sits behind a constant, and the MaskMode::kNone instantiation
-    // compiles to exactly the code it did before masks existed.
-    //
-    // Only the mask mode and its dtype are left as runtime switches, and they
-    // cost one branch per launch. Everything else is a template argument because
-    // a runtime tile choice would put a branch and a live register on the inner
-    // loop's critical path, where the register budget is already the binding
-    // constraint on this architecture.
-    //
-    // causal selects the triangular schedule. comfy_kitchen's int8 attention has
-    // no causal mode, but the ported op exposes the flag, so the instantiation is
-    // kept rather than dropped.
+    // Tile shape (head dim, causal, key tile, rows per thread, in-kernel Q
+    // quantization) and mask mode are template arguments; only mask mode and
+    // dtype are runtime switches, costing one branch per launch. `causal`
+    // keeps its triangular instantiation even though comfy_kitchen's own int8
+    // attention has no causal mode, because the ported op exposes the flag.
     if (in.causal) { launch_attn_cf<true>(ctx, in.head_dim, inq, in.out_bf16 != 0); }
     else           { launch_attn_cf<false>(ctx, in.head_dim, inq, in.out_bf16 != 0); }
 }

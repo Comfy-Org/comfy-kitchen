@@ -5,11 +5,8 @@
 // kernel by value. init() runs once per thread before the writeback loop, so
 // scalar scales are loaded once rather than per output element.
 //
-// The row_scale / col_scale / col_bias accessors and the six-argument
-// operator() let the small-iGPU int8 writeback hoist its loads: the stores go
-// through OutT*, so the compiler must assume aliasing and re-issue every load
-// in the loop. The three-argument form keeps the mainline spelling for every
-// other kernel.
+// row_scale / col_scale / col_bias and the six-argument operator() let the
+// small-iGPU int8 writeback hoist loads out of the aliasing store loop.
 #pragma once
 
 #include <hip/hip_fp16.h>
@@ -93,9 +90,8 @@ struct EpiRowwise {
         return v;
     }
 
-    // Not bit-identical to the three-argument form under -ffast-math: hoisting
-    // changes which multiply clang pairs first. Both are at the output dtype's
-    // rounding floor, and this form is used only on the small-iGPU device pass.
+    // Hoisting changes multiply order under -ffast-math; output differs only at
+    // the dtype's rounding floor. Small-iGPU device pass only.
     __forceinline__ __device__ float operator()(int, int, float acc, float rs, float cs,
                                                 float cb) const {
         float v = acc * rs * cs;

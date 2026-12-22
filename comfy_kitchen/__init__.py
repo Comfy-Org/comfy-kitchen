@@ -209,8 +209,7 @@ def sol_attn(
 
     Each 64-token query block attends a routed subset of key blocks exactly and
     covers the rest with one pooled term per block, so the full sequence still
-    contributes to the softmax denominator. The win grows with sequence length;
-    below roughly 12k tokens dense or a fused attention is usually faster.
+    contributes to the softmax denominator.
 
     Args:
         q, k, v: ``(B, T, H, D)`` tensors of one dtype. k and v share a
@@ -288,8 +287,8 @@ def vsa2_attn(
     scale: float | None = None,
     token_order: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """VSA2 sparse attention (Zhang et al., ICML 2026) over a joint text and video sequence, as FastVideo runs it;
-    backends/eager/vsa2_attn.py is the definition.
+    """VSA2 sparse attention (Zhang et al., ICML 2026) over a joint text and video
+    sequence; backends/eager/vsa2_attn.py is the definition.
 
     Args:
         q, k, v: ``(B, T, H, 128)`` over the ``text_len + t * h * w`` tokens: the text, then the ``thw`` video
@@ -316,9 +315,8 @@ def memmove(dst: torch.Tensor, src: torch.Tensor):
 def sol_attn_is_available(device: torch.device | None = None, head_dim: int = 128) -> bool:
     """Whether the compiled Sol-Attn kernels can run on ``device`` at this head
     width: the CUDA backend on sm_75+ or the HIP backend on a GPU with matrix
-    cores, at the widths it is built for (``SOL_ATTN_HEAD_DIMS`` of the backend).
-    Any other width has no capable backend. The per-call rules (bf16/fp16,
-    matching q/k/v) still apply."""
+    cores, at the widths in the backend's ``SOL_ATTN_HEAD_DIMS``. Per-call dtype
+    rules still apply."""
     if device is not None and device.type != "cuda":
         return False
     if not torch.cuda.is_available():
@@ -336,8 +334,9 @@ def sol_attn_is_available(device: torch.device | None = None, head_dim: int = 12
 
 
 def vsa2_attn_is_available(device: torch.device | None = None) -> bool:
-    """Whether ``vsa2_attn`` has its fused path on ``device``: the CUDA backend on sm_75+, or the HIP backend on a
-    GPU with matrix cores. Elsewhere the op is the eager definition, which scores every pair."""
+    """Whether ``vsa2_attn`` has its fused path on ``device``: the CUDA backend on
+    sm_75+, or the HIP backend on a GPU with matrix cores. Elsewhere it is the
+    eager definition, which scores every pair."""
     if getattr(torch.version, "hip", None):
         return sol_attn_is_available(device) and registry.get_constraints("hip", "vsa2_attn") is not None
     return sol_attn_is_available(device)
@@ -808,9 +807,8 @@ def quantize_svdquant_w4a4(
     Returns:
         (quantized_x uint8 [M_pad, K//2], ascales [K//64, M_pad], lora_act [M_pad, R])
 
-    Note: eager returns fp32 lora_act as a high-precision reference. The CUDA
-    backend returns lora_act in x.dtype because the runtime epilogue consumes it
-    as bf16/fp16; this avoids an otherwise redundant cast/allocation.
+    Note: eager returns fp32 lora_act; the CUDA backend returns lora_act in
+    x.dtype because the runtime epilogue consumes it as bf16/fp16.
     """
     return torch.ops.comfy_kitchen.quantize_svdquant_w4a4(
         x, smooth, lora_down, pad_size, act_unsigned, lora_x,
@@ -830,10 +828,9 @@ def scaled_mm_svdquant_w4a4(
     """SVDQuant W4A4 int4 GEMM + LoRA-up + bias.
 
     Computes out = int4_matmul(act, wgt, ascales, wscales) + lora_act_in @ lora_up^T + bias.
-    The CUDA backend performs int4 MMA + per-group dequant + bias in one
-    kernel and, when lora_act_in/proj_up layout and dtype allow it, fuses
-    LoRA-up into the same writeback epilogue with bf16/fp16 tensor-core MMA.
-    Unsupported combinations fall back to the wrapper's bf16/fp16 addmm_ path.
+    The CUDA backend fuses int4 MMA, per-group dequant, bias and, when layout
+    and dtype allow, LoRA-up into one kernel; unsupported combinations fall back
+    to the wrapper's bf16/fp16 addmm_ path.
 
     Args:
         act: (M, K//2) uint8 packed activations from quantize_svdquant_w4a4.
@@ -1229,11 +1226,9 @@ def int8_linear(
         convrot: If True, apply online activation rotation.
         convrot_groupsize: Group size for Hadamard rotation.
         input_act: Optional activation applied to x before quantization
-            ("gelu_tanh", "swiglu", "situ", "rms_norm", or None). When
-            the fused ConvRot quantizer handles the shape it is folded in, so
-            an MLP's ``linear(act(proj(x)))`` or a pre-norm block's
-            ``linear(rms_norm(x))`` never writes the intermediate to HBM;
-            every other path applies it eagerly for identical results.
+            ("gelu_tanh", "swiglu", "situ", "rms_norm", or None). Folded into
+            the fused ConvRot quantizer where supported; every other path
+            applies it eagerly with identical results.
         input_act_weight: K-element norm weight, required for "rms_norm".
         input_act_eps: Norm eps for "rms_norm".
         residual: Optional [..., N] tensor; the result becomes

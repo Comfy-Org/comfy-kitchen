@@ -1235,8 +1235,8 @@ class TestNVFP4LinearOperations:
         linear handler checked the SECOND operand's rank, so a 1-D one reached a
         shape index and raised IndexError where eager raises a RuntimeError.
         """
-        if not TensorCoreNVFP4Layout.supports_fast_matmul():
-            pytest.skip("NVFP4 matmul not supported on this hardware")
+        if not _nvfp4_fused_gemm_available():
+            pytest.skip("no fused NVFP4 GEMM on this hardware")
 
         in_f, out_f = 64, 20  # 20 pads to 32
         x = torch.randn(4, in_f, device="cuda", dtype=torch.bfloat16) * 0.5

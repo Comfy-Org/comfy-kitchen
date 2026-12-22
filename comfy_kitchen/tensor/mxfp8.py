@@ -24,16 +24,9 @@ logger = logging.getLogger(__name__)
 class TensorCoreMXFP8Layout(QuantizedLayout):
     """MXFP8 block quantization with E8M0 (power-of-2) block scaling.
 
-    MXFP8 uses:
-    - FP8 E4M3 data (no packing)
-    - E8M0 block scales (pure power-of-2 exponents)
-    - Block size of 32
-
-    Auto-pads to 32x32 alignment for cuBLAS compatibility.
-
-    Note:
-        Requires SM >= 10.0 (Blackwell) for hardware-accelerated matmul.
-        Shape operations (view, reshape) are not supported.
+    FP8 E4M3 data (no packing), E8M0 block scales, block size 32. Auto-pads to
+    32x32 alignment for cuBLAS. Requires SM >= 10.0 (Blackwell) for
+    hardware-accelerated matmul; shape operations are not supported.
     """
 
     MIN_SM_VERSION = (10, 0)
@@ -45,11 +38,7 @@ class TensorCoreMXFP8Layout(QuantizedLayout):
 
     @dataclass(frozen=True)
     class Params(BaseLayoutParams):
-        """MXFP8 layout parameters.
-
-        Inherits scale, orig_dtype, orig_shape from BaseLayoutParams.
-        scale contains the E8M0 per-block scaling factors.
-        """
+        """MXFP8 layout parameters; scale holds the E8M0 per-block scales."""
         transposed: bool = False
 
         def _tensor_fields(self) -> list[str]:
@@ -163,13 +152,9 @@ def _handle_mxfp8_mm(qt, args, kwargs):
     if torch.version.hip is not None or a._qdata.dim() != 2:
         return torch.mm(*dequantize_args(args))
 
-    # Decline before dispatching, as the FP8 and NVFP4 handlers do: the native scaled
-    # GEMM does not exist on every part torch.cuda reports as "cuda" (see
-    # native_scaled_mm_usable), and a try/except does not survive torch.compile because
-    # the custom op is traced into the graph and the exception escapes at runtime. This
-    # handler used to reach the op unconditionally and rely on the except, which
-    # also could not have caught it: the refusal this hits is a ValueError about the
-    # block-scale element count, not a RuntimeError or TypeError.
+    # Decline before dispatching: the native scaled GEMM does not exist on every
+    # part torch.cuda reports as "cuda" (see native_scaled_mm_usable), and a
+    # caught exception does not survive torch.compile.
     if not native_scaled_mm_usable(a._qdata.device):
         logger.debug("MXFP8 mm: no native scaled GEMM here, falling back to dequantize")
         return torch.mm(*dequantize_args(args))
@@ -202,9 +187,7 @@ def _handle_mxfp8_addmm(qt, args, kwargs):
     if torch.version.hip is not None or mat1._qdata.dim() != 2:
         return torch.addmm(*dequantize_args((bias, mat1, mat2)))
 
-    # See _handle_mxfp8_mm: the native scaled GEMM is not available everywhere
-    # torch.cuda reports as "cuda", and a try/except fallback does not survive
-    # torch.compile because the custom op is traced into the graph.
+    # See _handle_mxfp8_mm: decline before dispatching for torch.compile.
     if not native_scaled_mm_usable(mat1._qdata.device):
         logger.debug("MXFP8 addmm: no native scaled GEMM here, falling back to dequantize")
         return torch.addmm(*dequantize_args((bias, mat1, mat2)))
@@ -240,9 +223,7 @@ def _handle_mxfp8_linear(qt, args, kwargs):
     if torch.version.hip is not None or input_tensor._qdata.dim() != 2:
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
 
-    # See _handle_mxfp8_mm: the native scaled GEMM is not available everywhere
-    # torch.cuda reports as "cuda", and a try/except fallback does not survive
-    # torch.compile because the custom op is traced into the graph.
+    # See _handle_mxfp8_mm: decline before dispatching for torch.compile.
     if not native_scaled_mm_usable(input_tensor._qdata.device):
         logger.debug("MXFP8 linear: no native scaled GEMM here, falling back to dequantize")
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))

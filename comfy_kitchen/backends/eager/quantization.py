@@ -760,14 +760,9 @@ def _is_gfx103x_index(device_index: int) -> bool:
 def _is_gfx103x(device: torch.device | int | None = None) -> bool:
     """True on RDNA2 (gfx103x), which has no matrix cores and no hipblasLt INT8 path.
 
-    Kept self-contained on purpose: ``backends/eager`` must import and work without
-    the HIP extension, so it cannot reach ``backends/hip``'s manifest loader. The
-    predicate matches the same RDNA2 set the rest of the tree uses -- the
-    ``elementwise_only`` group of ``backends/hip/architectures.json`` (gfx1030-1036),
-    ``hip.rdna2_is_available``, and the C++ ``comfy_is_gfx10()``. The gate is
-    the architecture class, not one part: every gfx103x device lacks matrix cores, so
-    every one of them needs this path. If that group is ever renamed or extended, this
-    predicate has to move with it.
+    Kept self-contained: ``backends/eager`` must work without the HIP extension.
+    Matches the gfx1030-1036 set in ``backends/hip/architectures.json``,
+    ``hip.rdna2_is_available`` and the C++ ``comfy_is_gfx10()``.
     """
     if not getattr(torch.version, "hip", None) or not torch.cuda.is_available():
         return False
@@ -785,22 +780,11 @@ def _is_gfx103x(device: torch.device | int | None = None) -> bool:
 def _exact_int8_mm(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
     """INT8 matmul by exact float accumulation, for devices without an INT8 GEMM.
 
-    The int8 products are exact integers; only the accumulation can lose them, and
-    only through the float format's integer range. fp32 represents integers exactly
-    only up to 2**24, and 128*128*K reaches that at K > 1024, which the test suite
-    does reach (K up to 2048). So promote to fp64 -- exact to 2**53, which no K
-    comes near -- when the fp32 bound would be exceeded. fp32 is kept for the common
-    small-K case because it is materially faster on a part with no int8 tensor cores.
-
-    The bound is over K, the reduction dimension (``lhs`` is [M, K]), and the product
-    is the largest an int8 pair can make: -128 * -128 is 16384, which 127 * 127 =
-    16129 does not reach, and int8 runs to -128 at both ends. Using M, the other
-    dimension of lhs, made the check pass on essentially every shape (the caller pads
-    M to at least 32) while saying nothing about K, so the deep-K rows this function
-    exists for ran in fp32 and came back with the wrong integers and no error.
-
-    Correct by construction: this path has not been run on RDNA2 hardware from
-    this tree, and is a reference/fallback, not a hot path.
+    The int8 products are exact integers; only the accumulation can lose them.
+    fp32 represents integers exactly only up to 2**24, which 128*128*K exceeds
+    for K > 1024, so larger K promotes to fp64 (exact to 2**53). The bound uses
+    K, the reduction dimension, and the largest int8 product (-128 * -128 =
+    16384).
     """
     if 128 * 128 * lhs.shape[-1] <= (1 << 24):
         return (lhs.float() @ rhs.float()).to(torch.int32)
@@ -813,14 +797,8 @@ def _int8_matmul_accumulate(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         if hasattr(torch, "int8_mm"):
             return torch.int8_mm(lhs, rhs)
         # RDNA2 (gfx103x) has no matrix cores, so hipblasLt offers no INT8 GEMM and
-        # torch._int_mm raises for shapes a WMMA part accepts. Gated: on every other
-        # architecture this is upstream's torch._int_mm and nothing else.
-        # torch._int_mm is exact once the padding below rounds M to >= 32 and N to
-        # _int8_mm_n_alignment, so the fallback catches only rejected shapes.
-        #
-        # An int16 matmul is not a substitute: ROCm has no int16 matmul, and its
-        # accumulation would overflow past K=2. _exact_int8_mm promotes to float
-        # instead.
+        # torch._int_mm raises for shapes a WMMA part accepts. The fallback catches
+        # only shapes _int_mm rejects after the padding below.
         if _is_gfx103x(lhs.device):
             try:
                 return torch._int_mm(lhs, rhs)
@@ -1023,11 +1001,9 @@ def dequantize_int8_embedding(
 ) -> torch.Tensor:
     """Gather rows from an INT8 embedding table ``[vocab, dim]`` and dequantize only those rows.
 
-    Indexes first, unlike ``dequantize_int8_convrot_weight*`` which materializes the whole table.
     ``scale`` is per-row ``[vocab, 1]`` or scalar. ``group_size <= 0`` means the table is not
-    ConvRot-rotated; if it is, the rows are un-rotated after the lookup (a Linear folds that into
-    its GEMM, a lookup has no GEMM). With ``tiled=True``, rows use the resident
-    INT8 GEMM layout. Returns ``[*indices.shape, dim]``.
+    ConvRot-rotated; if it is, the rows are un-rotated after the lookup. With ``tiled=True``,
+    rows use the resident INT8 GEMM layout. Returns ``[*indices.shape, dim]``.
     """
     if tiled:
         # Each logical row spans K/64 chunks in [N/256, K/64, 256, 64] storage.
@@ -1134,13 +1110,10 @@ def int8_linear(
     # Quantize input per-row
     x_8, x_scale = quantize_int8_rowwise(x_2d)
 
-    # Compute: x_8 @ weight.T using fast int8 matmul when shape constraints allow it.
-    # weight is [N, K], we need [K, N] for matmul so transpose
+    # weight is [N, K]; transpose for x_8 @ weight.T
     result = _int8_matmul_accumulate(x_8, weight.T.contiguous())
 
-    # Scale back efficiently: result * (weight_scale * x_scale)
-    # Process in chunks to avoid materializing large float32 tensor
-    # which causes OOM for large models
+    # Scale back in chunks to avoid materializing large float32 tensors
 
     m, n = result.shape
     chunk_size = max(1, min(m, 256 * 1024 * 1024 // (n * 4)))  # Estimate safe chunk size

@@ -5,7 +5,7 @@ import triton.language as tl
 from comfy_kitchen._rope_utils import check_rope_inplace, detect_rms_rope_bnhd
 from comfy_kitchen.backends.eager import rope as _eager_rope
 
-from .rope import _rot_pair, _ROCM
+from .rope import _exact_rounding, _rot_pair
 
 
 @triton.jit
@@ -161,7 +161,7 @@ def _rms_rope(
         norm_dtype=dtype_map.get(x.dtype, tl.float32),
         block_size=block_size,
         split_half=split_half,
-        exact=_ROCM,
+        exact=_exact_rounding(x.device),
     )
     return out
 

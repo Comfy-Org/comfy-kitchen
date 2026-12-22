@@ -49,18 +49,9 @@ typedef _Float16 v16h __attribute__((ext_vector_type(16)));
 
 constexpr int kWave = 32;
 
-// LDS row padding the tiled GEMM core must use for a given policy's fragment
-// reads, expressed as two base classes so every policy inherits one and only the
-// ones with a reason to differ say so.
-//
-// 8 spreads 16 rows across 16 distinct banks (stride 34 words: lane r lands on
-// bank 2r), and is what a 32-bit or 64-bit fragment read wants. 16 keeps every
-// row 16-byte aligned at the cost of a two-way bank conflict (stride 36 words:
-// lanes 0-7 of a 128-bit phase still cover all 32 banks), which a policy whose
-// fragment is a whole 128-bit K-step trades for four times the issue slots per
-// read. The int8 attention kernels reached that trade on gfx11 long ago
-// (sage_attention/int8_attn.hip's kLdsPad); the GEMM core did not, and its
-// fragment reads were the four-scalar form of that.
+// LDS row padding for a policy's fragment reads. 8 avoids bank conflicts for
+// 32/64-bit fragment reads; 16 keeps rows 16-byte aligned for a single 128-bit
+// K-step read at the cost of a two-way bank conflict.
 struct LdsPad8 {
     static constexpr int kLdsPad = 8;
     static constexpr bool kHoistEpi = false;
@@ -70,9 +61,7 @@ struct LdsPad16 {
     static constexpr bool kHoistEpi = false;
 };
 
-// The 16-byte pad is a schedule trade for the small-iGPU device pass (see
-// load_frag_b128_aligned), so only that pass takes it; every other gfx11 target
-// keeps upstream's 8-byte pad and the four-scalar fragment read.
+// The 16-byte pad is enabled only for the gfx1103 device pass.
 #if defined(COMFY_MMA_GFX1103)
 constexpr bool kInt8LdsPad16 = true;
 using MmaInt8Pad = LdsPad16;
@@ -81,19 +70,8 @@ constexpr bool kInt8LdsPad16 = false;
 using MmaInt8Pad = LdsPad8;
 #endif
 
-// 2^x for the softmax paths. Under -ffast-math clang lowers exp2f to a
-// range-reduction sequence (compare, two selects, add, v_exp_f32, ldexp): about
-// five VALU instructions per call, and every attention kernel here calls it once
-// per score element. On gfx11 the hardware instruction computes 2^x directly.
-// Attention is issue-bound with WMMA and VALU sharing one port, so the
-// substitution is a direct cut of the non-WMMA VALU work.
-//
-// Restricted to the gfx1103 device pass (COMFY_MMA_GFX1103 is generated from the
-// architecture manifest and defined only when the compiler targets gfx1103): the
-// substitution is verified there against the exp2f path, so every other target --
-// gfx1100/1102 dGPUs, gfx115x, gfx12 -- keeps upstream's exp2f. This is the same
-// arch gate the host-side comfy_small_igpu() applies, just resolved at compile
-// time because the choice sits in device code.
+// 2^x for the softmax paths. The gfx1103 pass uses the hardware exp2
+// instruction; all other targets keep exp2f.
 __device__ __forceinline__ float hw_exp2(float x) {
 #if defined(COMFY_MMA_GFX1103)
     return __builtin_amdgcn_exp2f(x);
@@ -170,13 +148,9 @@ __forceinline__ __device__ v4i load_frag_b128(const void* lds, int row, int kbyt
     return r;
 }
 
-// Same, for a row the caller guarantees is 16-byte aligned: one LDS instruction
-// instead of four. gfx11 hands every lane the whole 16-byte K-step, so this is
-// the difference between one ds_read_b128 and four ds_read_b32 on every single
-// fragment read of an inner loop -- in attention and in the tiled GEMM core
-// alike. The caller guarantees it by padding the LDS row stride to a multiple of
-// 16 (LdsPad16 below); at stride +8 a row is only 8-byte aligned, and four
-// separate ds_read_b32 is the only legal spelling.
+// Same, for a row the caller guarantees is 16-byte aligned: one ds_read_b128
+// instead of four ds_read_b32. Alignment requires padding the LDS row stride to
+// a multiple of 16 (LdsPad16 below); at stride +8 a row is only 8-byte aligned.
 __forceinline__ __device__ v4i load_frag_b128_aligned(const void* lds, int row, int kbyte,
                                                       int stride) {
     const char* p = static_cast<const char*>(lds) + row * stride + kbyte;
@@ -399,10 +373,6 @@ struct MmaInt8 : MmaInt8Pad {
     static constexpr bool kHoistEpi = kInt8LdsPad16;
     static __forceinline__ __device__ Frag load(const void* lds, int row, int kbyte, int stride,
                                                 int lane) {
-        // LdsPad16 makes every LDS row 16-byte aligned (BKB is already a multiple
-        // of 16, kbyte is a whole K-step), so this is one ds_read_b128. At the
-        // 8-byte pad the same address is only dword-aligned and the read has to
-        // split into four ds_read_b32.
         if constexpr (kInt8LdsPad16) {
             return load_frag_b128_aligned(lds, row, kbyte, stride);
         } else {

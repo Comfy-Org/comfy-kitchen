@@ -13,9 +13,7 @@
 #include <cstdint>
 #include <cstring>
 
-// True when the device is an APU rather than a discrete board. Part of the
-// small-iGPU gate so that a discrete board of the same architecture stays on
-// the upstream schedules.
+// True when the device is an APU rather than a discrete board.
 inline bool comfy_is_integrated(int device) {
     constexpr int kMaxDevices = 16;
     static std::atomic<int> cache[kMaxDevices] = {};
@@ -38,17 +36,7 @@ inline bool comfy_is_integrated() {
 }
 
 // True on the small RDNA3 integrated GPU (gfx1103) that carries the small-iGPU
-// kernel tuning. dGPUs keep the upstream defaults: several block-size and
-// dispatch choices tuned for a small integrated GPU are a regression on larger
-// discrete parts. Host-safe (no device intrinsics), so both the .hip kernels
-// and the dlpack bindings can consult it.
-//
-// Resolved for the given device ordinal and cached per ordinal, not once per
-// process against device 0 and not against the *current* device: a box with
-// both an iGPU and a dGPU sees two architectures, and the kernels run on the
-// stream of the tensor's device, so the gate must answer for that tensor's
-// device rather than whichever is current. The query stays off the hot path the
-// same way device_wgp_count keeps its own.
+// kernel tuning. dGPUs keep the upstream defaults. Cached per device ordinal.
 inline bool comfy_small_igpu(int device) {
     constexpr int kMaxDevices = 16;
     // 0 unknown, 1 yes, 2 no. Racing threads write the same value and nothing
@@ -70,28 +58,15 @@ inline bool comfy_small_igpu(int device) {
     return v == 1;
 }
 
-// Current-device overload for the kernel-TU envelopes (hadamard, GEMM, rope,
-// quant), which run on the device a launch stream was set current for. The
-// bindings that can name the operand's device call the explicit-ordinal form.
+// Current-device overload.
 inline bool comfy_small_igpu() {
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return false;
     return comfy_small_igpu(dev);
 }
 
-// True on RDNA3 (gfx11xx), as a FAMILY rather than one SKU.
-//
-// Same runtime query and the same per-ordinal cache as comfy_small_igpu above,
-// and for the same reason: CMAKE_HIP_ARCHITECTURES compiles every device pass, so
-// __gfx1100__ and friends exist only inside a device pass and a host launcher
-// cannot see them. A gate written as `#if defined(COMFY_MMA_GFX11)` around host
-// code therefore evaluates FALSE in the host pass on every architecture -- the
-// branch is dead and the #else is what ships.
-//
-// The family rather than one SKU because what a tile table reads off the
-// architecture is the WGP resource shape (SIMDs, VGPRs, LDS), which is a property
-// of RDNA3. Resolved for the launching device, because a box can hold an iGPU
-// and a dGPU at once.
+// True on RDNA3 (gfx11xx), cached per device ordinal. Host code cannot test
+// device-pass macros such as __gfx1100__.
 inline bool comfy_gfx11(int device) {
     constexpr int kMaxDevices = 16;
     static std::atomic<int> cache[kMaxDevices] = {};
@@ -111,7 +86,7 @@ inline bool comfy_gfx11(int device) {
     return v == 1;
 }
 
-// Current-device overload, for the launchers that only see the stream's device.
+// Current-device overload.
 inline bool comfy_gfx11() {
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return false;
@@ -119,10 +94,8 @@ inline bool comfy_gfx11() {
 }
 
 // True on RDNA2 (gfx103x), which has no matrix cores. The int8 and int4 GEMMs
-// use VALU v_dot4_i32_i8 / v_dot8_i32_i4 instead of WMMA on these devices; fp16
-// and bf16 have no VALU dot on RDNA2 and fall back to torch.
-// Runtime check: CMAKE_HIP_ARCHITECTURES compiles for all targets, so the
-// host code never sees __GFX10__; we must query the device at runtime.
+// use VALU dot products on these devices; fp16 and bf16 fall back to torch.
+// Runtime query because host code cannot see device-pass macros.
 inline bool comfy_is_gfx10(int device) {
     constexpr int kMaxDevices = 16;
     static std::atomic<int> cache[kMaxDevices] = {};
