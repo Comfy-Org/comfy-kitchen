@@ -42,4 +42,10 @@ inline bool use_nonduplicated_wmma_schedule() {
     return cached_device_query<select_nonduplicated_wmma>();
 }
 
+inline bool select_gfx12(int device) {
+    hipDeviceProp_t properties{};
+    return hipGetDeviceProperties(&properties, device) == hipSuccess &&
+        std::strncmp(properties.gcnArchName, "gfx12", 5) == 0;
+}
+
 }  // namespace comfy::hip_backend

@@ -306,7 +306,7 @@ __forceinline__ __device__ MmaBf16::Frag pack_prob_frag_bf16(const float p[8], i
 template <typename OutT>
 __forceinline__ __device__ void store_o_tile(OutT* __restrict__ row, int d_base,
                                              const float* vals, int lane) {
-#if defined(COMFY_MMA_GFX12)
+#if defined(COMFY_MMA_GFX12) || defined(COMFY_MMA_GFX117)
     // Aligned because the 16-byte store below reinterprets it.
     __attribute__((aligned(16))) OutT packed[8];
 #pragma unroll
@@ -325,7 +325,7 @@ __forceinline__ __device__ void store_o_tile(OutT* __restrict__ row, int d_base,
 template <typename InT>
 __forceinline__ __device__ void load_o_tile(const InT* __restrict__ row, int d_base, float* vals,
                                             int lane) {
-#if defined(COMFY_MMA_GFX12)
+#if defined(COMFY_MMA_GFX12) || defined(COMFY_MMA_GFX117)
     __attribute__((aligned(16))) InT packed[8];
     *reinterpret_cast<uint4*>(packed) =
         *reinterpret_cast<const uint4*>(row + d_base + 8 * (lane / 16));
