@@ -13,15 +13,34 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+
 import torch
 
 import triton
 import triton.language as tl
 from comfy_kitchen._rope_utils import check_rope_inplace
 
-# The AMD backend's bf16 arithmetic and Triton's FMA contraction both land a
-# full ulp off the reference here, so ROCm takes the strict rounding path.
-_ROCM = getattr(torch.version, "hip", None) is not None
+
+@functools.lru_cache(maxsize=None)
+def _exact_rounding_index(index: int) -> bool:
+    props = torch.cuda.get_device_properties(index)
+    arch = getattr(props, "gcnArchName", "").split(":")[0]
+    if arch.startswith("gfx103"):
+        return True
+    return arch == "gfx1103" and bool(getattr(props, "is_integrated", False))
+
+
+def _exact_rounding(device: torch.device) -> bool:
+    # RDNA2 and the small RDNA3 iGPU lose a full ulp to bf16 arithmetic and
+    # FMA contraction; other devices keep upstream's fused multiply-add.
+    if getattr(torch.version, "hip", None) is None or device.type != "cuda":
+        return False
+    try:
+        index = device.index if device.index is not None else torch.cuda.current_device()
+        return _exact_rounding_index(index)
+    except Exception:
+        return False
 
 
 @triton.jit
@@ -57,34 +76,29 @@ def apply_rope_kernel(
     split_half: tl.constexpr,
     exact: tl.constexpr,
 ):
-    """Triton kernel for RoPE (Rotary Position Embedding) with flexible layout.
+    """Triton kernel for RoPE with flexible layout.
 
     Args:
         xq_ptr: Query tensor pointer (batch, dim1, dim2, head_dim)
         xk_ptr: Key tensor pointer (batch, dim1, dim2, head_dim)
         freqs_ptr: Frequency tensor pointer (batch, dim1, dim2, head_dim//2, 2, 2)
-        xq_out_ptr: Output query tensor pointer
-        xk_out_ptr: Output key tensor pointer
-        batch, dim1, dim2, head_dim: Tensor dimensions (dim1/dim2 can be heads/seq in any order)
-        freqs_batch, freqs_dim1, freqs_dim2: Frequency tensor dimensions (1 for broadcasting)
-        stride_*: Stride information for memory access (enables layout flexibility)
-        compute_dtype: Data type for computation (from freqs_cis)
-        block_size: Number of elements to process per block
-        split_half: if True, pair k uses elements [k] and [k + n_pairs]; else uses [2k, 2k+1]
+        xq_out_ptr, xk_out_ptr: Output tensor pointers
+        batch, dim1, dim2, head_dim: Tensor dimensions (dim1/dim2 are heads/seq in either order)
+        freqs_batch, freqs_dim1, freqs_dim2: Frequency tensor dimensions (1 broadcasts)
+        stride_*: Strides for memory access
+        compute_dtype: Computation dtype (from freqs_cis)
+        block_size: Elements processed per block
+        split_half: True pairs [k] and [k + n_pairs]; False pairs [2k, 2k+1]
     """
-    # Get program ID - each program processes a chunk of the output
     pid = tl.program_id(0)
 
-    # Calculate total number of pairs to process
     n_pairs = head_dim // 2
     total_elements = batch * dim1 * dim2 * n_pairs
 
-    # Calculate the starting index for this program
     block_start = pid * block_size
     offsets = block_start + tl.arange(0, block_size)
     mask = offsets < total_elements
 
-    # Decompose linear index into (batch_idx, dim1_idx, dim2_idx, pair_idx)
     pair_idx = offsets % n_pairs
     temp = offsets // n_pairs
     dim2_idx = temp % dim2
@@ -92,17 +106,13 @@ def apply_rope_kernel(
     dim1_idx = temp % dim1
     batch_idx = temp // dim1
 
-    # Calculate indices for the two elements in each pair
     if split_half:
-        # pair k: first component at [k], second at [k + n_pairs]
         dim_idx_0 = pair_idx
         dim_idx_1 = pair_idx + n_pairs
     else:
-        # pair k: adjacent elements [2k, 2k+1]
         dim_idx_0 = pair_idx * 2
         dim_idx_1 = pair_idx * 2 + 1
 
-    # Calculate offsets for xq and xk using strides (layout-agnostic)
     x_offset_0 = (batch_idx * stride_x_batch +
                    dim1_idx * stride_x_dim1 +
                    dim2_idx * stride_x_dim2 +
@@ -120,12 +130,10 @@ def apply_rope_kernel(
                     dim2_idx * stride_out_dim2 +
                     dim_idx_1 * stride_out_dim)
 
-    # Handle broadcasting for freqs_cis (all spatial dimensions)
     freqs_batch_idx = tl.where(freqs_batch == 1, 0, batch_idx)
     freqs_dim1_idx = tl.where(freqs_dim1 == 1, 0, dim1_idx)
     freqs_dim2_idx = tl.where(freqs_dim2 == 1, 0, dim2_idx)
 
-    # Calculate offsets for freqs_cis using its strides
     freqs_base = (freqs_batch_idx * stride_freqs_batch +
                   freqs_dim1_idx * stride_freqs_dim1 +
                   freqs_dim2_idx * stride_freqs_dim2 +
@@ -168,7 +176,6 @@ def _apply_freq_tile(x_ptr, x_out_ptr, mask, freqs_00, freqs_01, freqs_10, freqs
         xq_out_0 = freqs_00 * x_0 + freqs_01 * x_1
         xq_out_1 = freqs_10 * x_0 + freqs_11 * x_1
 
-    # Store results
     tl.store(x_out_ptr + out_offset_0, xq_out_0, mask=mask)
     tl.store(x_out_ptr + out_offset_1, xq_out_1, mask=mask)
 
@@ -249,7 +256,7 @@ def _apply_rope(
         compute_dtype=dtype_map.get(freqs_cis.dtype, tl.float32),
         block_size=block_size,
         split_half=split_half,
-        exact=_ROCM,
+        exact=_exact_rounding(x1.device),
     )
     return x1_out, x2_out
 

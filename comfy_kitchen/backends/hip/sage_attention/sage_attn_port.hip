@@ -1,14 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Port of the SageAttention gfx110x direct (short-key, no int8 quantization)
-// attention kernel -- attn_gfx110x.cu's direct_attn_kernel_impl_t and the wpe
-// wrappers. QK runs on the f16/bf16 matrix core straight from the inputs, V on
-// f16 WMMA from the transposed buffer, skipping the int8 prepass entirely.
-//
-// Adapted to comfy_kitchen: HND layout only, no causal flag, and the output is
-// taken through explicit strides so the caller can hand back an NHD-packed
-// buffer. The int8 schedule lives in int8_attn.hip.
+// Direct (short-key, no int8 quantization) attention: QK runs on the
+// f16/bf16 matrix core straight from the inputs, V on f16 WMMA from the
+// transposed buffer. HND layout only, no causal flag; output uses explicit
+// strides. The int8 schedule lives in int8_attn.hip.
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -56,15 +52,8 @@ __device__ __forceinline__ unsigned permlanex16_u32(unsigned src) {
     return result;
 }
 
-// The wave32 WMMA builtins below are gfx11-only: gfx10 (no WMMA at all) and
-// gfx12 (its WMMA builtins carry a _gfx12 suffix) reject them at compile time,
-// which would break any multi-arch build that includes those targets. The
-// runtime dispatch only ever launches this kernel on the small iGPU
-// (comfy_small_igpu gates every path here), so the other targets get trap
-// stubs: they compile, they link, and -- reaching them at all -- fault loudly
-// instead of silently accumulating zeros. The host pass compiles the real body
-// regardless (device builtins are not target-checked there), keeping the
-// extern "C" launchers below defined for the binding.
+// Wave32 WMMA builtins are gfx11-only; other targets get trapping stubs so
+// multi-arch builds compile and link, while a direct call faults loudly.
 #if defined(COMFY_MMA_GFX11)
 __device__ __forceinline__ v8f wmma_f32_f16(v16h a, v16h b, v8f c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);

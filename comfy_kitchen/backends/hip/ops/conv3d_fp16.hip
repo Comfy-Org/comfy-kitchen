@@ -2,33 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // FP16 NDHWC conv3d as an implicit GEMM on the WMMA tile core, with bias and an
-// optional residual in the epilogue. Zero padding only: callers pre-pad
-// (group_norm_pad3d.hip). Row m of the implicit A operand is the input patch under
+// optional residual in the epilogue. Callers normally pre-pad
+// (group_norm_pad3d.hip), or request zero_border to read the border as zeros.
+// Row m of the implicit A operand is the input patch under
 // output position m, gathered 8 channels at a time straight from x, so no im2col
 // buffer exists; B is the weight in its channels_last_3d (K, T, R, S, C) layout and
 // the output is written NZPQK. Accumulation is fp32. x may be an NDHWC-ordered view of a
 // larger tensor, so a tiled convolution reads its tile in place.
-//
-// On the small iGPU this serves grouped conv3d shapes where MIOpen has no
-// optimized kernel. The gather is instruction-bound: the inner loop issues its
-// WMMA in a small fraction of the slots, and the staging path's six integer
-// divisions by launch-time constants are a large share of that path's
-// instructions (RDNA has no integer divider, so each one is a float-reciprocal
-// sequence of about twenty).
 #include "../epilogue.h"
 #include "../gemm_wmma.h"
 
 namespace comfy::hip_backend {
 
 // One 16-byte chunk (8 fp16 channels) of the patch row under output position `row`.
-//
-// zero_border makes the kernel read the border as zeros instead of requiring
-// the caller to pad: a VAE decoder's convolution wants a zero border, and
-// padding it means copying the whole activation into a padded buffer, which
-// is the slow direction here (the destination's inner dimension is the source's
-// outer one). The check is per chunk, not per element: a chunk is
-// eight channels of one spatial position, so it is inside or outside as a
-// whole. Templated so the default path compiles without the border test.
+// With ZERO_BORDER, out-of-bounds positions read as zero instead of requiring
+// a pre-padded input.
 template <bool ZERO_BORDER>
 struct ConvPatchSrc {
     const uint8_t* x;
@@ -101,16 +89,7 @@ extern "C" bool launch_fp16_conv3d_kernel(
     const bool served = depth > 16384 || (small_launch && depth > 8192)
                             ? small_launch && tiles(64, 64) >= 16
                             : !small_launch;
-    // The envelope sends a small launch to the framework's conv, which is the
-    // right call where the framework's conv is good. On the small iGPU MIOpen
-    // has no optimized kernel for the grouped case and falls back to a much
-    // slower one, so those shapes are served here instead. The VAE's own
-    // convolutions are the small ones this would drop.
-    //
-    // The tile choice is not this launcher's to make: the GEMM's own policy
-    // already takes the narrow tile for a launch this small (see the padding
-    // waste test in gemm_wmma.h), and the shapes that reach here keep the
-    // kernel's numbers.
+    // Small launches are served here on the small iGPU as well.
     if (!served && !comfy_small_igpu()) {
         return false;
     }
@@ -121,11 +100,7 @@ extern "C" bool launch_fp16_conv3d_kernel(
     const int64_t xd = packed ? static_cast<int64_t>(H) * W * C : xs_d;
     const int64_t xn = packed ? static_cast<int64_t>(D) * H * W * C : xs_n;
     EpiFp16 epi{static_cast<const __half*>(bias), nullptr, static_cast<const __half*>(resid), K};
-    // `kbytes` here is 2 * depth -- a **patch volume** (output positions times the
-    // filter extent), not a K -- so the heuristic's K bands, which were calibrated
-    // on the plain GEMMs, do not transfer to this caller's units. Declining
-    // kstep32 keeps that from silently re-banding a conv by a quantity it was
-    // never calibrated in. See GemmPolicy in gemm_wmma.h.
+    // kbytes is 2 * depth (a patch volume, not K), so decline the K-band policy.
     auto run = [&](auto zero_tag) {
         constexpr bool ZB = decltype(zero_tag)::value;
         const ConvPatchSrc<ZB> src{static_cast<const uint8_t*>(x), Z * P * Q, P * Q, Q, C, xw, xh,

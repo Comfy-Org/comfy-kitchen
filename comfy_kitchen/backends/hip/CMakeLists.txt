@@ -69,9 +69,8 @@ endfunction()
 
 _ck_make_arch_condition(COMFY_HIP_GFX11_CONDITION ${COMFY_HIP_WMMA_GFX11_ARCHS})
 _ck_make_arch_condition(COMFY_HIP_GFX12_CONDITION ${COMFY_HIP_WMMA_GFX12_ARCHS})
-# The small iGPU tuning is a gfx1103-only subset of wmma_gfx11, so it
-# gets its own manifest-generated device-pass macro rather than hardcoded
-# target checks scattered in the sources.
+# The small iGPU tuning (gfx1103, a subset of wmma_gfx11) gets its own
+# manifest-generated device-pass macro rather than hardcoded target checks.
 _ck_make_arch_condition(COMFY_HIP_GFX1103_CONDITION gfx1103)
 set(_CK_HIP_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${_CK_HIP_GENERATED_INCLUDE_DIR}")
@@ -262,15 +261,10 @@ target_include_directories(comfy_kitchen_hip_kernels PRIVATE
 )
 target_link_libraries(comfy_kitchen_hip_kernels PRIVATE hip::host)
 
-# The RDNA2 attention kernel gets its own object library because it is built with a
-# different flag set, not because it needs a different module. The kernels target
-# above adds -mno-wavefrontsize64 and compiles as gnu++20; this kernel requires
-# neither, and per-source options cannot remove a target's options. The flag list
-# below is the one the kernel shipped with, reproduced exactly.
-#
-# Its objects still land in _C through target_sources below, like the WMMA kernels',
-# so an RDNA2 build produces one extension and nothing here can affect what another
-# architecture's build emits.
+# The RDNA2 attention kernel gets its own object library for its different flag
+# set (no -mno-wavefrontsize64, no gnu++20; per-source options cannot remove
+# target options). Its objects still land in _C through target_sources below, so
+# an RDNA2 build produces one extension.
 add_library(comfy_kitchen_hip_kernels_gfx103x OBJECT
     sage_attention/sage_attn_gfx103x.hip
 )
@@ -294,9 +288,9 @@ target_include_directories(comfy_kitchen_hip_kernels_gfx103x PRIVATE
 )
 target_link_libraries(comfy_kitchen_hip_kernels_gfx103x PRIVATE hip::host)
 
-# Sol-Attn's head width is a compile-time constant (sol_common.h): its sources are built again for
-# every width other than 128. This list is the only one: the binding dispatches on it (SOL_WIDTHS) and
-# Python reads it back as _C.sol_attn_head_dims.
+# Sol-Attn's head width is a compile-time constant (sol_common.h): its sources
+# are rebuilt for every width other than 128. The binding dispatches on this list
+# (SOL_WIDTHS) and Python reads it back as _C.sol_attn_head_dims.
 set(SOL_ATTN_EXTRA_HEAD_DIMS 64 96 256)
 list(TRANSFORM SOL_ATTN_EXTRA_HEAD_DIMS REPLACE "(.+)" "X(\\1, name)" OUTPUT_VARIABLE SOL_WIDTHS)
 list(JOIN SOL_WIDTHS " " SOL_WIDTHS)

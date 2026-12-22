@@ -18,9 +18,7 @@ import setuptools
 from setuptools import Extension
 from setuptools.command.build_ext import build_ext
 
-# Parse command-line early to check for --no-cuda flag
-# This needs to happen before get_extensions() is called
-# Usage: python setup.py install --no-cuda
+# Parse --no-cuda before get_extensions() runs (e.g. python setup.py install --no-cuda).
 BUILD_NO_CUDA = False
 if "--no-cuda" in sys.argv:
     BUILD_NO_CUDA = True
@@ -76,7 +74,6 @@ class CMakeBuildExt(build_ext):
         ('lineinfo', None, 'Enable NVCC line information for profiling (adds -lineinfo flag)'),
     ]
 
-    # Default values for options
     # Native cubins cover every named GPU. Keep compute_89 as the generic PTX
     # fallback and the two Blackwell family PTX images for future family members.
     # Older generic PTX and compute_90a are redundant when their cubins are present.
@@ -85,11 +82,10 @@ class CMakeBuildExt(build_ext):
 
     def initialize_options(self):
         super().initialize_options()
-        # Set defaults - can be overridden by command-line arguments
-        self.cuda_archs = None  # Will use platform-specific default in finalize_options
+        self.cuda_archs = None  # Uses the platform default in finalize_options
         self.hip_archs = None  # None lets the HIP CMakeLists pick its default gfx list
-        self.debug_build = False  # Default: Release build
-        self.lineinfo = False  # Default: disabled
+        self.debug_build = False
+        self.lineinfo = False
 
     def finalize_options(self):
         super().finalize_options()
@@ -127,21 +123,17 @@ class CMakeBuildExt(build_ext):
         ext_dir = ext_fullpath.parent
         ext_dir.mkdir(parents=True, exist_ok=True)
 
-        # Each backend gets its own build directory: the CUDA and HIP extensions
-        # share self.build_temp, and CMake refuses to reuse a cache generated for a
-        # different source dir ("does not match the source ... used to generate
-        # cache"), so configuring the second one into the first one's directory fails.
+        # Each backend gets its own build dir: CUDA and HIP share self.build_temp,
+        # and CMake refuses to reuse a cache generated for another source dir.
         build_temp = pathlib.Path(self.build_temp).resolve() / ext.backend
         build_temp.mkdir(parents=True, exist_ok=True)
 
-        # All options have been set in finalize_options with proper defaults
         config = "Debug" if self.debug_build else "Release"
         cuda_archs = self.cuda_archs
         enable_lineinfo = self.lineinfo
 
-        # CMake itself does not read the ROCm root from an argument alone, so
-        # backends that pull in torch's Caffe2 LoadHIP.cmake are handed it through
-        # the environment as well. See the ROCM_PATH note below.
+        # CMake does not take ROCM_PATH from an argument alone; export it too for
+        # torch's Caffe2 LoadHIP.cmake.
         cmake_env = os.environ.copy()
 
         cmake_args = [
@@ -164,21 +156,16 @@ class CMakeBuildExt(build_ext):
                 )
             cmake_args.append(f"-DCMAKE_HIP_COMPILER={hip_compiler.as_posix()}")
 
-            # CMake refuses to mix a GNU-like clang with a CL-compatible C/C++
-            # compiler, and would otherwise pick MSVC for C/C++ while using clang
-            # for HIP. Pin all three languages to the ROCm driver. The C driver
-            # drops the ++ (clang++ -> clang, amdclang++ -> amdclang); hipcc
-            # compiles both.
+            # CMake refuses to mix a GNU-like clang with MSVC, so pin C/C++ to the
+            # ROCm driver too. The C driver drops the "++" suffix.
             c_name = hip_compiler.stem.removesuffix("++")
             c_compiler = hip_compiler.with_name(c_name + hip_compiler.suffix)
             if c_compiler.is_file():
                 cmake_args.append(f"-DCMAKE_C_COMPILER={c_compiler.as_posix()}")
             cmake_args.append(f"-DCMAKE_CXX_COMPILER={hip_compiler.as_posix()}")
 
-            # Enabling CXX pulls in the RC language, and CMake looks for the
-            # resource compiler on PATH alone. ROCm ships neither rc nor llvm-rc,
-            # so without this the configure dies in project() on any machine that
-            # is not a Visual Studio developer prompt. An explicit RC wins.
+            # Enabling CXX pulls in RC, which CMake looks for on PATH alone; ROCm
+            # ships no rc.exe, so pass the SDK's when not in a VS developer prompt.
             if os.name == "nt" and not os.environ.get("RC"):
                 rc_compiler = find_rc_compiler(hip_compiler)
                 if rc_compiler:
@@ -189,23 +176,13 @@ class CMakeBuildExt(build_ext):
                 cmake_args.append(f"-DCMAKE_PREFIX_PATH={rocm_posix}")
                 cmake_args.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm_posix}")
 
-                # torch's Caffe2 LoadHIP.cmake ignores both arguments above: it
-                # re-derives ROCM_PATH by running whichever `rocm-sdk` comes first
-                # on PATH, then overwrites CMAKE_HIP_COMPILER with that install's
-                # clang++. Two interpreters with rocm-sdk installed is enough to
-                # make it pick the other one. The overwrite lands after project()
-                # has already determined HIP, so CMake treats the compiler as
-                # changed, wipes the cache and re-configures -- and that re-run
-                # loses the CXX/RC compilers pinned above, dying in project() with
-                # "No CMAKE_CXX_COMPILER could be found". LoadHIP takes ROCM_PATH
-                # from the environment before probing anything, so pass the root
-                # that resolved the compiler here and the two agree.
+                # torch's LoadHIP.cmake re-derives ROCM_PATH from PATH and overwrites
+                # CMAKE_HIP_COMPILER with that install's clang++, causing a cache
+                # wipe and reconfigure. Export ROCM_PATH so it uses the compiler here.
                 cmake_env["ROCM_PATH"] = rocm_posix
 
-            # --hip-archs beats the environment, which beats what setup_hip_extension
-            # resolved from the visible devices. The CLI value is raw, so normalize it
-            # the way ext.hip_archs already was: CMake splits its arch list on ";", and
-            # an unnormalized "gfx1100,gfx1200" would reach it as a single bad target.
+            # --hip-archs beats the environment, which beats detected devices. The CLI
+            # value is raw, so normalize it: CMake splits its arch list on ";".
             cli_archs = ";".join(normalize_archs(self.hip_archs)) if self.hip_archs else ""
             hip_archs = cli_archs or ext.hip_archs
             if hip_archs:
@@ -222,9 +199,8 @@ class CMakeBuildExt(build_ext):
         else:
             cmake_args.append(f"-DCOMFY_CUDA_ARCHS={cuda_archs}")
 
-            # Let CMake manage its own configuration cache. Reconfiguring with the
-            # explicit arguments above updates changed settings without throwing
-            # away cached compiler checks and the generated build graph.
+            # Let CMake manage its own configuration cache so reconfigures keep
+            # cached compiler checks and the build graph.
             generator = os.environ.get("CMAKE_GENERATOR")
             if generator:
                 cmake_args.extend(["-G", generator])
@@ -249,10 +225,8 @@ class CMakeBuildExt(build_ext):
             cmake_args.append(f"-DCUDAToolkit_ROOT={cmake_path(cuda_home)}")
             cmake_args.append(f"-DCMAKE_CUDA_COMPILER={cmake_path(nvcc_bin)}")
 
-            # FindCUDAToolkit only learned the Windows ARM64 library layout in
-            # CMake 4.4. Help older CMake releases find cudart under lib/arm64;
-            # once CUDA_CUDART is known, the module uses its directory for the
-            # remaining CUDA imported targets as well.
+            # FindCUDAToolkit learned the Windows ARM64 layout only in CMake 4.4;
+            # pass cudart explicitly for older releases.
             if os.name == "nt" and platform.machine().lower() in {"arm64", "aarch64"}:
                 arm64_cudart = pathlib.Path(cuda_home) / "lib" / "arm64" / "cudart.lib"
                 if not arm64_cudart.is_file():
@@ -267,7 +241,6 @@ class CMakeBuildExt(build_ext):
         max_jobs = os.cpu_count() or 1
         build_args.extend(["--parallel", str(max_jobs)])
 
-        # Run CMake configure
         source_dir = cmake_path(ext.source_dir if ext.source_dir else os.path.dirname(os.path.abspath(__file__)))
 
         print(f"Configuring CMake for {ext.name}...")
@@ -289,7 +262,6 @@ class CMakeBuildExt(build_ext):
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"CMake configuration failed for {ext.name}") from e
 
-        # Run CMake build
         print(f"Building {ext.name} with CMake...")
         build_cmd = ["cmake", "--build", ".", *build_args]
         try:
@@ -469,8 +441,7 @@ def get_rocm_path() -> tuple[str | None, pathlib.Path | None]:
     ROCM_PATH, the SDK of the interpreter running the build, then a system
     install found through HIP_PATH, /opt/rocm or PATH.
     """
-    # An explicit ROCM_HOME/ROCM_PATH wins, but only while it still points at a
-    # directory, so a stale value does not shadow an installed toolchain.
+    # An explicit ROCM_HOME/ROCM_PATH wins unless it points at a stale path.
     rocm_home = None
     for var in ("ROCM_HOME", "ROCM_PATH"):
         value = os.getenv(var)
@@ -495,9 +466,8 @@ def get_rocm_path() -> tuple[str | None, pathlib.Path | None]:
             rocm_home = str(sdk)
 
     if rocm_home is None:
-        # The Windows HIP SDK installer sets HIP_PATH itself, so it is not the
-        # deliberate choice ROCM_HOME is and ranks below the SDK installed in the
-        # interpreter running the build.
+        # The Windows HIP SDK installer sets HIP_PATH itself, so it ranks below
+        # the SDK installed in the interpreter running the build.
         hip_path = os.getenv("HIP_PATH")
         if hip_path and pathlib.Path(hip_path).is_dir():
             rocm_home = hip_path
@@ -530,10 +500,8 @@ def get_rocm_path() -> tuple[str | None, pathlib.Path | None]:
                 break
 
     if compiler is None and os.name == "nt":
-        # A HIP SDK whose bin is on PATH without HIP_PATH set is reachable only
-        # through its plain clang++, a name unrelated LLVM installs answer to as
-        # well. Walk PATH rather than taking shutil.which's first hit, and keep
-        # the entry that has the SDK headers beside it.
+        # A HIP SDK on PATH without HIP_PATH is only reachable via its plain
+        # clang++; walk PATH and keep the entry with the SDK headers beside it.
         for entry in os.environ.get("PATH", "").split(os.pathsep):
             found = shutil.which("clang++", path=entry) if entry else None
             if found is None:
@@ -570,9 +538,8 @@ def setup_hip_extension() -> CMakeExtension | None:
     print(f"Found ROCm root: {rocm_home or 'auto'}")
     print(f"Found HIP compiler: {hip_compiler}")
 
-    # RDNA2 has no matrix cores, so it gets the elementwise kernels only; the GEMMs
-    # need the gfx11 or gfx12 WMMA intrinsics. Everything below RDNA2 (and CDNA,
-    # which uses MFMA rather than WMMA) has no path through these sources at all.
+    # RDNA2 has no matrix cores (elementwise kernels only); GEMMs need gfx11/gfx12
+    # WMMA. Older architectures and CDNA (MFMA) have no path through these sources.
     archs = get_hip_archs_override()
     if archs:
         unsupported = [arch for arch in archs if not hip_arch_supported(arch)]
@@ -622,9 +589,8 @@ def get_cuda_version() -> tuple[int, ...] | None:
         return None
 
     _cuda_home, nvcc_bin = cuda_paths
-    # A toolkit was found: absence is get_cuda_path()'s None above. A present but
-    # broken nvcc (unrunnable, or a failing -V) is a real error and must not be
-    # laundered into "no CUDA", which would silently ship a HIP-only wheel.
+    # A present but broken nvcc is a real error; do not turn it into "no CUDA",
+    # which would silently ship a HIP-only wheel.
     try:
         output = subprocess.run(
             [nvcc_bin, "-V"],
@@ -646,10 +612,8 @@ def get_cuda_version() -> tuple[int, ...] | None:
 class CudaToolkitNotFoundError(RuntimeError):
     """No CUDA toolkit on this machine.
 
-    The only CUDA failure a ROCm box is allowed to shrug off. Everything else (a
-    toolkit too old to use, a missing backend directory, a broken nanobind) means
-    a CUDA build was intended and went wrong, and must not silently degrade the
-    combined wheel to HIP-only.
+    The only CUDA failure a ROCm box may ignore; other CUDA build errors must
+    not silently degrade the combined wheel to HIP-only.
     """
 
 
@@ -697,7 +661,6 @@ def setup_cuda_extension() -> CMakeExtension | None:
 
     print("Building CUDA extension with CMake + nanobind: comfy_kitchen.backends.cuda._C")
 
-    # Create CMake extension pointing to the CUDA backend directory
     ext_module = CMakeExtension(
         name="comfy_kitchen.backends.cuda._C",
         source_dir=str(cuda_backend_dir),
@@ -710,13 +673,8 @@ def setup_cuda_extension() -> CMakeExtension | None:
 def get_extensions() -> list[setuptools.Extension]:
     extensions = []
 
-    # A ROCm PyTorch cannot load a CUDA extension, so when the interpreter itself
-    # is a ROCm build the CUDA backend is skipped even if a stray CUDA toolkit
-    # (nvcc on PATH) sits next to the ROCm one: that configure needs MSVC and
-    # cannot succeed here, and the module could never load anyway. A CUDA PyTorch
-    # still reports "cuda" and keeps the CUDA-only default, and an isolated build
-    # environment without torch reports None and keeps it too, so the wheel jobs
-    # are unaffected.
+    # A ROCm PyTorch cannot load a CUDA extension, so skip CUDA even if nvcc is
+    # present; an isolated build without torch reports None and keeps the default.
     if not BUILD_NO_CUDA and get_torch_gpu_runtime() != "hip":
         try:
             cuda_ext = setup_cuda_extension()
@@ -738,11 +696,8 @@ def get_extensions() -> list[setuptools.Extension]:
             print(f"\nNo CUDA toolkit ({e})")
             print("A ROCm toolchain was found, so building the HIP backend instead.\n")
 
-    # A CUDA source build stays CUDA-only unless HIP was explicitly requested.
-    # This prevents an incidental ROCm SDK from multiplying build time and failure
-    # surface on NVIDIA workstations. ROCm-only hosts still auto-select HIP after
-    # the missing-CUDA path above or the ROCm-PyTorch skip, and combined-wheel CI
-    # opts in explicitly.
+    # A CUDA source build stays CUDA-only unless HIP was requested; ROCm-only hosts
+    # auto-select HIP above, and combined wheels opt in via --hip/COMFY_KITCHEN_BUILD_HIP.
     build_hip_extension = BUILD_HIP or (not BUILD_NO_CUDA and not extensions)
     if build_hip_extension:
         hip_ext = setup_hip_extension()
@@ -770,10 +725,8 @@ def get_cmdclass(has_extensions):
         class ComfyBdistWheel(bdist_wheel):
             def finalize_options(self):
                 super().finalize_options()
-                # Stable ABI on 3.12+ only (nanobind's floor); 3.10/3.11 stay
-                # version-specific. Both CMakeLists build against the limited API
-                # there, so a wheel carrying either or both keeps the abi3 tag and
-                # the HIP backend does not multiply the wheel matrix.
+                # Stable ABI on 3.12+ only (nanobind's floor); both CMakeLists build
+                # against the limited API there, keeping the abi3 tag.
                 if has_extensions and sys.version_info >= (3, 12):
                     self.py_limited_api = "cp312"
 

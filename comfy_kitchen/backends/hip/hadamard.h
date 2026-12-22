@@ -13,6 +13,7 @@
 // even index), which is the layout the iu4 A-fragment consumes directly.
 #pragma once
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -54,9 +55,8 @@ inline size_t convrot_static_lds_bytes(int block_threads) {
 
 constexpr int kConvRotGroup256 = 256;
 
-// One float of padding after every 16 group elements removes the LDS bank
-// conflicts in the FHT stages. Applied only in the small-iGPU device pass; every
-// other architecture keeps upstream's unpadded scratch.
+// One float of padding after every 16 group elements removes LDS bank conflicts
+// in the FHT stages. Small-iGPU device pass only.
 constexpr int kConvRotGroup256DevicePad = kConvRotGroup256 + (kConvRotGroup256 / 16);
 #if defined(COMFY_MMA_GFX1103)
 constexpr int kConvRotGroup256Pad = kConvRotGroup256DevicePad;
@@ -64,11 +64,8 @@ constexpr int kConvRotGroup256Pad = kConvRotGroup256DevicePad;
 constexpr int kConvRotGroup256Pad = kConvRotGroup256;
 #endif
 
-// The pad the device pass uses, as a host-side query. The host pass cannot see
-// COMFY_MMA_GFX1103 and the launching device need not be the current one, so
-// LDS accounting always charges the padded upper bound: over-allocating a few
-// hundred bytes is harmless, while under-allocating would let the padded FHT
-// scratch run past the block's dynamic LDS.
+// Host-side query for the device pass's pad. Host code cannot see
+// COMFY_MMA_GFX1103, so LDS accounting always charges the padded upper bound.
 inline int convrot_group256_host_pad() {
     return kConvRotGroup256DevicePad;
 }
@@ -105,10 +102,8 @@ inline int convrot_max_k(int in_dtype, int block_threads = 256) {
     return static_cast<int>((static_cast<size_t>(lds) - static_lds) / element_size);
 }
 
-// Upstream's width table, kept as its own function so that the small-iGPU table
-// below can defer to it. The small-iGPU tuning changes the width the fused
-// quantizer launches at; it does not change which path a row takes, and that
-// decision is upstream's ladder (see convrot_pick_fused_block_threads).
+// Upstream's width table; the small-iGPU table below defers to it so path
+// selection stays upstream's ladder.
 inline int convrot_quant_fused_block_threads_upstream(int M, int K) {
     if (M == 1) {
         return 512;
@@ -133,30 +128,19 @@ inline int convrot_quant_fused_block_threads(int M, int K) {
     if (M == 1) {
         return 512;
     }
-    // The small RDNA3 iGPU: the quantity that decides this kernel's shape is how
-    // many 256-wide Hadamard groups the row has: BLOCK_THREADS/64 subgroups each
-    // own one group, so a block wider than the row's group count leaves threads
-    // idle.
-    //
-    // The split follows the LDS footprint: the rotated row is K * sizeof(RowT)
-    // and the transform scratch is BLOCK_THREADS/64 * 2 KB, so a wide block on a
-    // short row asks for tens of kilobytes of LDS to move a couple. This is the
-    // activation quantizer, a large share of every convrot=True int8_linear call.
+    // Small RDNA3 iGPU: block width follows the row's group count and LDS
+    // footprint (rotated row plus per-subgroup scratch), avoiding wide blocks on
+    // short rows.
     if (comfy_small_igpu()) {
         return (K / kConvRotGroup256) <= 10 ? 64 : 256;
     }
     if (comfy_is_gfx10() && comfy_is_integrated()) {
-        // The upstream ladder is tuned for discrete RDNA2 parts and does not fit
-        // the LDS budget of the integrated RDNA2 device pass. The width follows
-        // the row's group count: a 64-thread block is one subgroup and a
-        // 128-thread block is two, so the wider one pays only where the row has
-        // enough groups to keep the second subgroup busy.
+        // Integrated RDNA2: width follows group count; a 128-thread two-subgroup
+        // block pays only when the row has four groups.
         const int groups = K / kConvRotGroup256;
         if (K == 10240) {
             return 640;
         }
-        // Four groups is the one row where a two-subgroup block pays; at 1, 2,
-        // 3 or 5 groups the second subgroup idles while the scratch doubles.
         if (K == 1024) {
             return 128;
         }
@@ -201,9 +185,8 @@ inline bool convrot_fused_lds_fits(int K, int block_threads, int in_dtype) {
         return false;
     }
     const int groups_in_flight = block_threads / 64;
-    // The scratch term is kConvRotGroup256Pad, not kConvRotGroup256: the FHT stages
-    // address the padded buffers, so charging the dense size here would let a launch
-    // pick a block width whose dynamic LDS request the driver then refuses.
+    // Charge the padded scratch size: the FHT stages address padded buffers, so
+    // the dense size could let a launch request LDS the driver refuses.
     const size_t need =
         (static_cast<size_t>(block_threads / 32) + 1) * sizeof(float) +
         static_cast<size_t>(K) * row_element_size +
@@ -235,12 +218,8 @@ inline int convrot_pick_fused_block_threads_upstream(int M, int K, int in_dtype)
     return 0;
 }
 
-// Heuristic block first, then narrower blocks before global spill. Returns 0 to spill.
-//
-// The small-iGPU table picks the *width* the fused kernel launches at; upstream's
-// ladder picks the *path*. A row that upstream's own ladder cannot fit goes to
-// the cooperative two-pass schedule here too, so the table never changes which
-// schedule a row runs on -- only how wide a block the fused one gets.
+// Heuristic block first, then narrower blocks before global spill; returns 0 to spill.
+// The small-iGPU table changes block width only, not path selection.
 inline int convrot_pick_fused_block_threads(int M, int K, int in_dtype) {
     const int upstream_pick = convrot_pick_fused_block_threads_upstream(M, K, in_dtype);
     if (upstream_pick == 0) {
@@ -299,9 +278,8 @@ inline void dispatch_convrot_row_type(int in_dtype, Fn fn) {
     }
 }
 
-// Pick fused-kernel block width from convrot_quant_fused_block_threads().
-// Every width the selector returns has an instantiation below; other values fall
-// through to the default arm.
+// Pick fused-kernel block width. Every width the selector returns has an
+// instantiation below; other values use the default arm.
 template <typename Fn>
 inline void dispatch_convrot_fused_block_threads(int block_threads, Fn fn) {
     if (block_threads == 64) {
@@ -421,9 +399,8 @@ __forceinline__ __device__ void load_input_act4_bf16(
     o3 = static_cast<float>(elems[3]);
 }
 
-// Four consecutive row values in one vector load, 16 bytes for f32 and 8 for the
-// 16-bit types. Same values as four load_in() calls: the conversion is per
-// element either way.
+// Four consecutive row values in one vector load (16 bytes for f32, 8 for
+// 16-bit types).
 template <int CODE>
 __forceinline__ __device__ void load_row4(const void* x, int64_t in_row, int col, float* out) {
     if constexpr (CODE == 0) {
@@ -448,34 +425,10 @@ __forceinline__ __device__ void load_row4(const void* x, int64_t in_row, int col
     }
 }
 
-// The vectorized form of four load_input_act() calls, which is what the fused
-// kernel's butterfly needs.
-//
-// Only the bf16 case had one before, so every fp16 -- which is what both SDXL
-// and Anima run -- issued four separate 2-byte global loads per lane, a warp
-// asking for four 64 B runs where one 256 B run would do. The index is always a
-// multiple of four (group * 256 + lane * 4, over a whole-row stride), so the
-// wide form is legal whenever the tensor base is aligned, which is what every
-// allocation on this path is. gelu and swiglu are applied per element exactly
-// as the scalar path applies them, so the output is bit-identical.
-// Whether the fused kernel may read its four values per lane in one vector
-// load, and up to which block width.
-//
-// Gated to the RDNA2 and small-RDNA3 device passes: a schedule tuned for one
-// architecture is not assumed on another. On RDNA2 the vector load wins at narrow
-// blocks, where the block count keeps the memory system busy, and loses at the
-// widest block because the extra registers cost more than the requests saved. On
-// the small RDNA3 part it wins at every block width the production dispatch picks.
-// Output is bit-identical in every case. This is the activation quantizer, a large
-// share of every convrot=True int8_linear call.
-//
-// Every other architecture keeps the scalar loads.
-//
-// The answer is computed **on the host and passed in**, because
-// ``comfy_is_gfx10`` is a host function (it calls ``hipGetDeviceProperties``, which
-// has no device-side form) and the consumer is device code. That also keeps the
-// kernel's codegen identical for every architecture: one branch on a uniform
-// argument, not a different load sequence per target.
+// Whether the fused kernel reads four values per lane in one vector load.
+// Index is a multiple of four over a whole-row stride, so the load is legal
+// when the base is aligned; output matches scalar. Host-computed because
+// comfy_is_gfx10 is host-only; RDNA2 and small RDNA3 up to the block cap.
 constexpr int kConvrotVecLoadMaxBlock = 512;
 
 inline bool convrot_vec_load_enabled(int block_threads) {
@@ -494,9 +447,7 @@ __forceinline__ __device__ void load_input_act4(
         for (int i = 0; i < 4; ++i)
             out[i] = (gate[i] / (1.0f + expf(-gate[i]))) * up[i];
     } else if constexpr (ACT == kActSiTU) {
-        // Same two halves as load_input_act's SiTU branch, so the gated pair keeps
-        // one vector load per half instead of falling into the K-wide else below,
-        // which would read the wrong row.
+        // Same two halves as load_input_act's SiTU branch (two K-wide halves).
         float hidden[4], gate[4];
         load_row4<CODE>(x, in_row, col, hidden);
         load_row4<CODE>(x, in_row + K, col, gate);
@@ -514,9 +465,7 @@ __forceinline__ __device__ void load_input_act4(
     }
 }
 
-// The scalar spelling of the same four values, for the widest blocks. Kept
-// because it is what the original kernel compiled and what the narrow blocks
-// are compared against; the arithmetic is identical either way.
+// Scalar spelling of the same four values, for the widest blocks.
 template <int ACT>
 __forceinline__ __device__ void load_input_act4_scalar(
     const void* x, int64_t in_row, int col, int K, int in_dtype, float* out) {
@@ -606,10 +555,9 @@ __forceinline__ __device__ float block_reduce_sum(float v, float* warp_smem, flo
     return *block_smem;
 }
 
-// Maps a 0..255 slot of a FHT scratch buffer to its padded LDS address. Only the
-// scratch uses this; the caller's row_buf/output stays a dense array, so the
-// quantize pass keeps reading it contiguously. The padding is applied only in
-// the small-iGPU device pass, matching kConvRotGroup256Pad.
+// Maps a 0..255 FHT scratch slot to its padded LDS address. Only scratch uses
+// this; row_buf/output stay dense. Padding applies only in the small-iGPU
+// device pass, matching kConvRotGroup256Pad.
 __forceinline__ __device__ int convrot_fht_slot(int i) {
 #if defined(COMFY_MMA_GFX1103)
     return i + (i / 16);
@@ -852,21 +800,7 @@ void launch_convrot_quant_global_managed(
 
 // Fused single-kernel path: FHT in LDS, vectorized loads, warp-shuffle absmax.
 // One block per row; the rotated row stays in shared memory as RowT.
-//
-// **The LDS round-trip below is worth keeping. PR 183 removes it -- do not.**
-// The kernel runs at over 90% of the documented GEMM bandwidth ceiling on this
-// part (see gemm_wmma.h), so it is **HBM-bandwidth-bound**. Its LDS traffic is a
-// small fraction of the HBM traffic it must move, and a bandwidth-bound kernel does
-// not get faster by removing internal LDS traffic -- the bytes still have to cross
-// the memory bus.
-//
-// The size argument agrees: the rotation is only a few percent of the int8_linear
-// call, so even eliminating the whole rotation would move the GEMM's share by well
-// under a percent, and PR 183 removes only part of it.
-//
-// Same conclusion as PR 174 in gemm_wmma.h, reached the other way round: that one
-// lost by removing a compare from a K loop that had slack to spare; this one would
-// lose by trying to unblock a kernel that is already at the memory bus.
+// Keep the LDS round-trip: the kernel is HBM-bandwidth-bound.
 template <typename RowT, bool PACK_INT4, int BLOCK_THREADS, int ACT, bool TILED_QOUT = false>
 __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
     const void* __restrict__ x, int in_dtype, int8_t* __restrict__ qout,
@@ -896,10 +830,8 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
     float* buf0 = tmp + sub * (2 * kConvRotGroup256Pad);
     float* buf1 = buf0 + kConvRotGroup256Pad;
     float abs_max = 0.0f;
-    // The register butterfly that seeds each group has to land at the same padded
-    // slots convrot_fht_slot() hands the first FHT stage, so it writes through the
-    // map rather than at raw `lane * 4`. Loop invariant: it does not depend on the
-    // group, only on the lane.
+    // The register butterfly must write through convrot_fht_slot() to match the
+    // first FHT stage's padded slots.
     const int seed_base = convrot_fht_slot(lane * 4);
 
     // RmsNorm needs the row's mean square before the first group.
@@ -935,9 +867,7 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
                 xv2 = load_row_value(xr[col + 2]) * rstd * load_row_value(wr[col + 2]);
                 xv3 = load_row_value(xr[col + 3]) * rstd * load_row_value(wr[col + 3]);
             } else if (vec_load) {
-                // One vector load for the four the butterfly consumes; see
-                // load_input_act4 above for why the fp16 case used to be four,
-                // and convrot_vec_load_enabled for which architectures get it.
+                // One vector load for the four butterfly values.
                 float v[4];
                 if (in_dtype == 2) {
                     load_input_act4<2, ACT>(x, in_row_offset, col, K, v);
@@ -951,9 +881,7 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
                 xv2 = v[2];
                 xv3 = v[3];
             } else {
-                // Every other architecture, and blocks above the vector-load
-                // limit: the scalar loads, which is what this kernel always
-                // compiled.
+                // Scalar loads on other architectures and blocks above the cap.
                 float v[4];
                 load_input_act4_scalar<ACT>(x, in_row_offset, col, K, in_dtype, v);
                 xv0 = v[0];
@@ -990,10 +918,8 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
     }
 
     abs_max = block_reduce_max<kWarps>(abs_max, warp_smem, &block_smem);
-    // The int4 activation range is +-7, not +-127 (convrot_quant_kernel's kQMax).
-    // Symmetric, so the absmax/scale/inv algebra below is unchanged apart from the
-    // constant: rintf(v * inv) then clamped to +-kQMax is the same expression the
-    // legacy kernel evaluates, so packing nibbles costs no accuracy over it.
+    // int4 range is +-7 (int8 uses 127); same symmetric rounding expression as
+    // the legacy kernel, so packing nibbles costs no accuracy.
     constexpr float kQMax = PACK_INT4 ? 7.0f : 127.0f;
     const float rowmax = fmaxf(finite_absmax_for_quant<RowT>(abs_max), 1e-10f);
     const float scale = rowmax / kQMax;
@@ -1007,14 +933,12 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
         scaleout[row] = scale;
     }
 
-    // Quantize the rotated row out of LDS and write one int8 per element. PACK_INT4
-    // writes one byte per *two* elements, low nibble = even index, which is the
-    // layout convrot_quant_kernel emits and MmaInt4's loader expects.
+    // Quantize the rotated row out of LDS. PACK_INT4 packs two elements per byte,
+    // low nibble = even index, matching convrot_quant_kernel and MmaInt4.
     if constexpr (PACK_INT4) {
         const int Kp = K / 2;
-        // row*K is the *input* stride; a packed output row is K/2 bytes, so it needs
-        // its own base. Indexing with row_offset here would write K/2 bytes past the
-        // intended row and overrun the buffer on the last one.
+        // Packed output rows are K/2 bytes, so they need their own row base
+        // instead of the input row_offset.
         const int64_t out_row = static_cast<int64_t>(row) * Kp;
         for (int jb = tid; jb < Kp; jb += BLOCK_THREADS) {
             const float a = load_row_value(row_buf[2 * jb]);
@@ -1052,9 +976,15 @@ inline bool launch_convrot_quant_fused_impl(
     if (attr_err != hipSuccess) {
         return false;
     }
+    // Vector loads need natural alignment: a 16-byte float4 for fp32, an 8-byte
+    // uint2 for 16-bit types. Some callers pass a contiguous base with no
+    // alignment guarantee, so a base misaligned for its width falls back to
+    // scalar loads instead of faulting on the misaligned vector load.
+    const bool vec_load = convrot_vec_load_enabled(BLOCK_THREADS) &&
+                          (in_dtype == 0 ? reinterpret_cast<uintptr_t>(x) % 16 == 0
+                                         : reinterpret_cast<uintptr_t>(x) % 8 == 0);
     kernel<<<M, BLOCK_THREADS, shmem, stream>>>(x, in_dtype, qout, scaleout, M, K, act_weight,
-                                                act_eps,
-                                                convrot_vec_load_enabled(BLOCK_THREADS) ? 1 : 0);
+                                                act_eps, vec_load ? 1 : 0);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -1759,17 +1689,8 @@ inline void launch_convrot_quant(
     static_assert(!PACK_INT4 || !TILED_QOUT);
 
     // G=256: fused when (M, K) fits in LDS, else caller-owned global spill.
-    //
-    // PACK_INT4 takes this path too now. It used to be excluded by `!PACK_INT4`,
-    // which sent every W4A4 activation through the legacy kernel far below the
-    // copy ceiling. The two kernels agree bit for bit -- both round the rotated
-    // value through RowT, derive scale = rowmax/kQMax and inv = kQMax/rowmax, and
-    // evaluate the same rintf(v * inv) clamped to +-kQMax; the int4 tail differs
-    // only in packing two nibbles per byte.
-    //
-    // PACK_INT4 takes the fused path only on the two architectures whose fused
-    // block-width table exists in convrot_quant_fused_block_threads. The kernels
-    // are bit-identical, so restricting the routing can only cost speed.
+    // PACK_INT4 takes the fused path on the small iGPU and RDNA2; output is
+    // bit-identical to the legacy kernel.
     const bool pack4_takes_fused = comfy_small_igpu() || comfy_is_gfx10();
     if (group_size == 256 && (PACK_INT4 ? pack4_takes_fused : true)) {
         const int block_threads = convrot_pick_fused_block_threads(M, K, in_dtype);
@@ -1785,11 +1706,9 @@ inline void launch_convrot_quant(
             }
         }
         if constexpr (!PACK_INT4) {
-            // Only the int8 path has a global spill, and only the int8 path has
-            // callers that allocate its workspace (convrot_int8_needs_spill). An
-            // int4 row too big for LDS therefore falls through to the legacy
-            // kernel below, which has no LDS limit on the rotated row beyond the
-            // per-group block width.
+            // Only the int8 path has a global spill and workspace
+            // (convrot_int8_needs_spill); oversized int4 rows fall through to the
+            // legacy kernel below.
             if (spill_rotated == nullptr || spill_partials == nullptr) {
                 throw std::runtime_error(
                     "convrot global spill requires caller-provided workspace buffers");
@@ -1800,11 +1719,8 @@ inline void launch_convrot_quant(
         }
     }
 
-    // Legacy widths. Upstream picks 1024 threads for G=256 with K >= 512 and 256
-    // otherwise. The widths below are the small iGPU's own and stay off every other
-    // part: a 64-thread block leaves a large discrete GPU idle, so the G=64
-    // narrowing and the INT4 group-count split are small-iGPU-only. The block widths
-    // change no output bit, so the routing restriction can only cost speed.
+    // Legacy widths. Upstream uses 1024 threads for G=256 with K >= 512, 256
+    // otherwise; the narrower small-iGPU widths are gated to that device.
     int block_threads;
     if (comfy_small_igpu()) {
         if constexpr (!PACK_INT4) {

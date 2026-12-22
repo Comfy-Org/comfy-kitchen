@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// V quantize and transpose: the exact kernel's PV A operand needs consecutive KEYS
-// per channel, so V is stored [B*H][block][D][64] int8 (vt_at) through shared memory. The CUDA
-// source permutes the key axis per 64-block for its MMA layout; RDNA's WMMA reads
-// a contiguous K slice, so the key axis stays in natural order here.
+// V quantize and transpose: the exact kernel's PV A operand needs consecutive
+// keys per channel, so V is stored [B*H][block][D][64] int8 (vt_at) through
+// shared memory. Keys stay in natural order (RDNA WMMA reads a contiguous K
+// slice).
 #include <hip/hip_runtime.h>
 
 #include <cstdint>

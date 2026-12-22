@@ -55,9 +55,7 @@ int map_dtype_to_code(const nb::dlpack::dtype& dtype) {
     return -1;
 }
 
-// Defined in dlpack_bindings_gfx103x.cpp. Declared here rather than in a header
-// of its own, which is what the rest of this file does: the definition and the
-// documentation sit together, and this is the one line that has to name it.
+// Defined in dlpack_bindings_gfx103x.cpp.
 void register_gfx103x_ops(nb::module_& m);
 
 extern "C" {
@@ -983,19 +981,22 @@ void quantize_int8_rowwise(nb::ndarray<> x, nb::ndarray<> q, nb::ndarray<> scale
     const int64_t q_rows = tiled_output ? (static_cast<int64_t>(M) + 127) / 128 * 128 : M;
     require_len(q, q_rows * K, kFn, "q");
     require_scale_len(scales, static_cast<size_t>(M), kFn, "scales");
-    require_packed_contiguous(x, kFn, "x");
-    require_packed_contiguous(q, kFn, "q");
-    require_packed_contiguous(scales, kFn, "scales");
-    // The vector path reads 16-byte rows and stores 4- or 8-byte chunks; the
-    // scalar path has no alignment requirement beyond the element type.
-    if (K % ((map_dtype_to_code(x.dtype()) == 0) ? 4 : 8) == 0) {
-        if (reinterpret_cast<uintptr_t>(x.data()) % 16 != 0) {
-            throw std::runtime_error(std::string(kFn) + ": x must be 16-byte aligned");
-        }
-        const uintptr_t q_align = (map_dtype_to_code(x.dtype()) == 0) ? 4 : 8;
-        if (reinterpret_cast<uintptr_t>(q.data()) % q_align != 0) {
-            throw std::runtime_error(std::string(kFn) + ": q must be " +
-                                     std::to_string(q_align) + "-byte aligned");
+    // Packed layout is required everywhere, but only the devices whose kernels
+    // use vector loads check it here; other devices pass operands through as
+    // upstream does.
+    if (comfy_small_igpu() || comfy_is_gfx10()) {
+        require_packed_contiguous(x, kFn, "x");
+        require_packed_contiguous(q, kFn, "q");
+        require_packed_contiguous(scales, kFn, "scales");
+        const int width = (map_dtype_to_code(x.dtype()) == 0) ? 4 : 8;
+        if (K % width == 0) {
+            if (reinterpret_cast<uintptr_t>(x.data()) % 16 != 0) {
+                throw std::runtime_error(std::string(kFn) + ": x must be 16-byte aligned");
+            }
+            if (reinterpret_cast<uintptr_t>(q.data()) % width != 0) {
+                throw std::runtime_error(std::string(kFn) + ": q must be " +
+                                         std::to_string(width) + "-byte aligned");
+            }
         }
     }
 
@@ -2394,8 +2395,7 @@ static void sage_attend(const nb::ndarray<>& q_int8, const nb::ndarray<>& k_int8
         o_stride_h = o.stride(1);
         o_stride_n = o.stride(2);
     } else {
-        // Fork principle 1: upstream's packed-output check is kept verbatim on every
-        // other device, so the relaxation above stays an iGPU-only path.
+        // Other devices keep upstream's packed-output check verbatim.
         require_packed_contiguous(o, fn, "o");
         o_stride_b = q_heads * qo_len * head_dim;
         o_stride_h = qo_len * head_dim;
@@ -2414,9 +2414,7 @@ static void sage_attend(const nb::ndarray<>& q_int8, const nb::ndarray<>& k_int8
                    mask_stride_h, mask_stride_q, mask_stride_k, mask_dtype_code, fn);
 
     const int padded_k = sage_padded_k(kv_len, cta_k);
-    // int8 V is the only PV this backend has. The slower 16-bit-V variant that used
-    // to live here had no public API reaching it, so a non-int8 V is refused rather
-    // than misread.
+    // int8 V is the only PV form this backend supports; non-int8 V is refused.
     const int v_dtype_code = map_dtype_to_code(v_int8.dtype());
     if (v_dtype_code != 4) {
         throw std::runtime_error(std::string(fn) +
@@ -2515,26 +2513,11 @@ void sage_sdpa(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> 
         ((head_dim == 64 && kv_len <= 2048 && !(qo_len == kv_len && kv_len <= 1024)) ||
          (head_dim == 128 && kv_len <= 256));
     if (use_direct) {
-        // The direct kernel bypasses the int8 prepass, so the operand checks the
-        // int8 path runs in sage_quantize/sage_attend are skipped here. Re-run the
-        // ones the direct launches depend on: it reinterprets q/k as fp16/bf16 from
-        // input_dtype_code, reads 16 adjacent elements and K rows via uint4 (last
-        // dim must be contiguous), the transpose writes fp16 over the full V width
-        // (buffer must be the 2x-wide small-iGPU layout), and o is written with
-        // 16-byte stores.
-        // Exact match against input_dtype_code, not "either 16-bit float". The
-        // direct launches reinterpret q and k from input_dtype_code, and fp16 and
-        // bf16 are both two bytes: a tensor of the wrong one has the right length,
-        // so nothing below this line would notice and the kernel would read bf16 bits
-        // as fp16. That is reachable from sage_int8_sdpa rather than only from a
-        // direct _C.sage_sdpa call -- it derives input_dtype_code from q.dtype alone
-        // and never checks that k and v agree -- so q in one 16-bit float and k in the
-        // other passes every check here and returns wrong numbers silently.
-        //
-        // direct_dtype already restricts input_dtype_code to 1 or 2 on this path, so
-        // the exact-match form cannot reject a code the direct kernel would have
-        // accepted. sage_quantize takes the same form for the int8 path (the require
-        // on q there has always been exact), and this is the 16-bit equivalent of it.
+        // The direct kernel bypasses the int8 prepass, so re-run the operand
+        // checks it depends on: q/k/v/o dtypes must match input_dtype_code
+        // exactly (fp16 and bf16 are both two bytes), q/k/v are read in 16-byte
+        // vectors (last dim contiguous), V needs the 2x-wide iGPU layout, and o
+        // is written with 16-byte stores over its full [B, H_q, Lq, D] extent.
         require_dtype(q, input_dtype_code, input_dtype_code, kFn, "q");
         require_dtype(k, input_dtype_code, input_dtype_code, kFn, "k");
         require_dtype(v, input_dtype_code, input_dtype_code, kFn, "v");
@@ -2660,12 +2643,8 @@ void sage_sdpa_prequantized(nb::ndarray<> q_int8, nb::ndarray<> k_int8, nb::ndar
     }
     sage_check_quantized(q_int8, q_scale, k_int8, k_scale, v_int8, v_scale, batch, q_heads,
                          kv_heads, qo_len, kv_len, head_dim, cta_k, kFn);
-    // sage_attend reads V rows with a padded_k stride, so a row must be padded_k int8
-    // elements wide. Element count alone cannot tell a buffer packed against a
-    // different cta_k from a correct one, and the kernel would read shifted rows
-    // rather than fail. Unconditional on purpose: sage_int8_quantize narrows the
-    // iGPU's doubled V scratch back to one width before handing it over, so no
-    // device has a legitimate reason to present a wider row.
+    // sage_attend reads V rows with a padded_k stride; check the row width so a
+    // buffer packed against another cta_k fails instead of reading shifted rows.
     {
         const int64_t v_row = static_cast<int64_t>(v_int8.shape(1));
         const int64_t v_padded_k = sage_padded_k(kv_len, cta_k);

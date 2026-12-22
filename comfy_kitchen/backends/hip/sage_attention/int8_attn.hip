@@ -1,56 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Pure INT8 attention on RDNA matrix cores. The CUDA backend's sage_attention/
-// sources are the reference for what this computes; how it computes it differs,
-// because the RDNA fragment layout does.
+// Pure INT8 attention on RDNA matrix cores; the CUDA backend's
+// sage_attention/ sources are the reference for what it computes.
 //
-// The score matrix is evaluated TRANSPOSED, S^T = K @ Q^T, and the output with
-// it, O^T = V^T @ P^T. The WMMA accumulator hands a lane one column and eight
-// rows, so under S^T a lane owns one query and eight keys: the online softmax
-// becomes per-lane scalar work with a single shuffle to fold the half-waves, and
-// the query stays on the lane holding its denominator. On gfx12 the score
-// accumulator is then already the P operand of the second MMA, element for
-// element, so P never goes through LDS; gfx11 interleaves the accumulator rows
-// across half-waves and pays two shuffles and two byte permutes for it.
+// Scores are evaluated transposed (S^T = K @ Q^T, O^T = V^T @ P^T): the WMMA
+// accumulator gives a lane one column and eight rows, so under S^T a lane owns
+// one query and eight keys and softmax is per-lane scalar work. On gfx12 the
+// score accumulator is already the P operand of the second MMA; gfx11
+// interleaves accumulator rows across half-waves and shuffles/permutes P.
 //
-// Tiling: 16 queries per wave and 64 keys per iteration (32 for paged decode);
-// LDS holds only K and V.
-// Dense masks at D64/D128 use 256-query blocks to reuse each K/V tile across
-// more waves. Paged decode uses 64-query blocks; other paths retain the
-// 128-query schedule.
-//
-// WHY THE TUNING IS NOT WHERE THE TIME IS
-// ---------------------------------------------------------------------------
-// The generated code is the instrument. Counting the innermost key loop out of
-// `--cuda-device-only -S`, it is dominated by softmax work: the WMMA instructions
-// are a few percent of the loop, the softmax conversions and FMAs are most of it.
-//
-// **The kernel is softmax-bound, not matrix-bound.** The cost is per
-// *probability*, set by head_dim rather than by the key tile: a lane holds a
-// DT x 8 accumulator with DT = HD/16, so every key tile does 8 * DT conversions
-// and 8 * DT FMAs. CTA_K only divides how many times that happens, which is why
-// the wider key tile improves the instruction-per-WMMA ratio and still loses: its
-// LDS footprint drops resident blocks per CU from 3 to 1.
-//
-// **What that buys.** If the loop is issue-bound, removing an instruction from it
-// removes it everywhere, and the one removable block was the probability *sum*,
-// not the quantize: the tile's denominator accumulated eight float bytes per
-// step, a convert and an add each, where sad_u8 does two integer adds and one
-// convert at the end. Exact either way -- the bytes are integers in [0, 255]
-// and 255 * 8 = 2040 never leaves f32's range.
-//
-// The quantize next to it looks like the same kind of win and is not: prob_to_u8
-// already compiles to two instructions, because the compiler folds both float
-// clamps into the convert's saturation. See the note there -- the rint in that
-// expression is load-bearing, and taking it out is faster and wrong.
-//
-// The remaining gap is **algorithmic, not a tuning knob**: a blocked online
-// softmax that rescales on a schedule rather than every tile, or an accumulator
-// that needs no float rescale per tile. That redesign moves the numerics of a
-// kernel every model in the tree quantises attention through, so it wants its own
-// branch and its own error budget. The two levers here are key tile width and
-// LDS pad.
+// Tiling: 16 queries per wave, 64 keys per iteration (32 for paged decode),
+// 128-query blocks except 256-query dense masks (64 for paged decode).
+// The kernel is softmax-bound; see prob_to_u8 and the notes below.
 #include <hip/hip_runtime.h>
 
 #include <stdexcept>
@@ -309,35 +271,10 @@ __global__ void prepare_dense_bool_bits_kernel(
     }
 }
 
-// A prepared dense mask may hold -inf for a dropped key, but the score math must
-// stay finite: every score runs through fma and exp2 before anything tests it,
-// and the tile-maximum finiteness test is on a computed value, so
-// -ffinite-math-only folds it away. Read the exponent off the loaded bits, where
-// the compiler cannot conclude the value is finite, and clamp to a sentinel with
-// the original sign, so +inf still means "strongly attend". The sentinel is
-// base-two because that is the domain tile_m is compared against m_run's start in.
-//
-// Without this, a fully dropped tile makes tile_m -inf and exp2(score - tile_m)
-// is NaN; see the note at the top of this file. The kernel is built -ffast-math
-// for every AMD arch, and the sentinel form keeps every tile finite with one
-// select, so it is used on every arch rather than kept to one device pass.
-//
-// The sentinel is kDroppedBias rather than the base-two form of kMaskedScore, and
-// that single choice is what makes the rest of the dropped-key handling free: the bias is *added* to the
-// caller's Q*K rather than replacing it, so it only works as a floor if no score can
-// climb back out of it. A -50000 sentinel is climbed by any Q*K past a few hundred,
-// which is why per-element validity bits had to be carried beside the score and
-// selected on. At -1e30 nothing climbs out, so the reduced maximum cannot be raised by
-// a dropped key, exp2 already underflows to zero for it, and tile validity becomes one
-// compare of the maximum. See kDroppedBias in sage_common.h for the measurement that
-// bounds the margin.
-//
-// The shape below is deliberately the one-select form. An earlier version hoisted
-// `is_inf` and `negative` into two bools and nested the selects, which put a second
-// select on the mask-load -> score dependency chain. That is invisible on the fp32 and
-// bool paths, where the bitcast to float is free, but costs much more on the 16-bit
-// ones whose chain also carries the half -> float conversion. Keep this one select on
-// a precomputed `clamped`.
+// In-range mask entries may be -inf, which must not reach fma/exp2 under
+// -ffinite-math-only. Non-finite exponents clamp to +/-kDroppedBias (sign kept
+// so +inf still attends). Reading the raw bits keeps the check from folding;
+// a single select on `clamped` stays off the critical path.
 template <bool kBF16>
 __forceinline__ __device__ float dense16_mask_bias(uint16_t bits) {
     const uint16_t inf = kBF16 ? 0x7f80u : 0x7c00u;
@@ -347,11 +284,8 @@ __forceinline__ __device__ float dense16_mask_bias(uint16_t bits) {
     return (bits & inf) == inf ? clamped : finite;
 }
 
-// `bits` is the raw float32 pattern, never a float: -ffinite-math-only lets the
-// optimizer fold a non-finite test on a float-typed value to "finite", which
-// deleted this branch and let the prepared mask's -inf through to fma/exp2. The
-// caller therefore reads the packed buffer through a uint32_t view, the same
-// trick mask_keep and dense16_mask_bias use.
+// `bits` is the raw float32 pattern: a non-finite test on a float folds to
+// "finite" under -ffinite-math-only. See dense16_mask_bias.
 __forceinline__ __device__ float dense32_mask_bias(uint32_t bits) {
     const float clamped = (bits & 0x80000000u) != 0 ? kDroppedBias : -kDroppedBias;
     return (bits & 0x7f800000u) == 0x7f800000u ? clamped : __uint_as_float(bits);
@@ -412,34 +346,11 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
     constexpr bool kPrepared = kPreparedKey || kPreparedDense || kDirectKey;
     constexpr bool kDense = kPreparedDense;
     constexpr bool kCustomMask = kMask != MaskMode::kNone;
-    // Starting the integer MMA at kIntBias instead of zero lets its int32 result
-    // feed the FP32 FMA by bitcast, so the PV tile costs one FMA per output
-    // element instead of an FMA **and** an int32->fp32 conversion. On gfx11 that
-    // conversion was the dominant non-MMA cost: per key tile each thread does
-    // DT * KT MMAs (8 * 4 = 32 at HD=128) against DT * 8 conversions, so the
-    // conversions outnumbered the MMAs two to one.
-    //
-    // The bias is exact, not a rounding trick: adding 12582912 to an integer whose
-    // magnitude is bounded by the static_assert above yields the FP32 value
-    // 12582912 + x bit for bit, and the 12582912 * tile_scale each tile contributes
-    // is cancelled by o_bias every 8 tiles, which bounds how much of the mantissa
-    // small outputs can lose. gfx12 has had this; gfx11 keeps kBiasPV hard false,
-    // and only the small-iGPU gfx11 device pass turns it on -- the others keep
-    // upstream's false.
-    //
-    // The obvious "make it symmetric" edits are both wrong:
-    //
-    //   * Turning it ON for the unmasked HD=64 path (what SDXL spends most of its
-    //     attention time in) is slower: at HD=64 the tile is DT=4 x KT=4, so 16
-    //     conversions against 16 MMAs -- there is nothing to win, while the
-    //     o_bias cancellation is paid either way.
-    //   * Turning it OFF for HD=128 is also slower: there the tile is DT=8 x KT=4,
-    //     i.e. 64 conversions against 32 MMAs, so removing them costs more than the
-    //     bookkeeping adds.
-    //
-    // The HD=64 arm below covers the masked/paged modes only: the largest masked
-    // prefill wins and the unmasked path stays off. Output is unchanged either
-    // way, so these are performance choices and not correctness ones.
+    // Start the PV integer MMA at kIntBias (0x4b400000) so its int32 result is
+    // an exact fp32 value (12582912 + x) and feeds the FP32 FMA by bitcast, with
+    // no int32->fp32 conversion. o_bias cancels the 12582912 * tile_scale
+    // contribution every few tiles. gfx12 always enables it; on gfx11 only the
+    // small-iGPU pass does for the shapes where conversions outnumber MMAs.
 #if defined(COMFY_MMA_GFX12) || defined(COMFY_MMA_GFX1103)
     constexpr bool kBiasPV = (HD == 128 && (!kCustomMask || kPrepared)) ||
                              (HD == 64 && (kPreparedKey || kDirectKey || kPreparedDense16));
@@ -486,11 +397,7 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
     const int num_qo_heads = gridDim.y;
     const int kv_head = head / num_kv_groups;
     const float* key_mask = nullptr;
-    // Bit view of whichever float32 buffer supplies this mode's dense biases:
-    // the LDS copy kDirectKey stages, the packed key mask kPreparedKey reads,
-    // or the packed float32 mask kPreparedDense reads. dense32_mask_bias takes
-    // bits rather than a float so that -ffast-math cannot fold away its
-    // non-finite branch; see the comment on it.
+    // Bit view of the float32 bias buffer for this mode, for dense32_mask_bias.
     const uint32_t* dense_bias_mask = nullptr;
     const uint32_t* dense_bool_mask = nullptr;
     const uint16_t* dense_half_mask = nullptr;
@@ -805,13 +712,9 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
                             }
                             row_valid[fq] = row_valid[fq] || keep;
                         }
-                        // kDroppedBias rather than kMaskedScore: selected in, so it
-                        // cannot be climbed out of by the score, and softmax_exp2 of it is
-                        // exactly 0 whatever tile_m is -- which is the property the packed
-                        // probability below needs. kMaskedScore only underflowed because
-                        // local_tile_m was usually positive, which is not a property of the
-                        // mask. row_valid above already records validity per element on
-                        // this path, so nothing else has to know.
+                        // Dropped keys carry kDroppedBias: it cannot be beaten by
+                        // a score, and softmax_exp2 of it is exactly 0, which the
+                        // quantized probability packing relies on.
                         prob[fk][e] = keep ? score : kDroppedBias;
                     }
                 }
@@ -839,21 +742,9 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
             // tile_scale, which underflows to zero for a fully masked tile.
             tile_m = fmaxf(tile_m, swap_half_wave(tile_m));
             if constexpr (kDense) {
-                // Whether the tile kept anything. With kDroppedBias as the sentinel a
-                // fully dropped tile's reduced maximum *is* the sentinel -- nothing
-                // raises it, because nothing can climb out of -1e30 -- so this is one
-                // compare against the reduced maximum rather than a per-element
-                // reduction over validity bits. The exchange above is already folded in,
-                // so the partner half wave's keys are covered and no second
-                // swap_half_wave_b32 is needed; it also means no lane can be left
-                // inactive by a short-circuit for that helper to misread.
-                //
-                // A finiteness test on the maximum is not usable here: it is built from
-                // sentinels and finite values now, so -ffinite-math-only folds it to
-                // true for a fully dropped tile as well. Dropping it to kMaskedScore is
-                // what keeps the row off the zero-output path at the end; with kBiasPV
-                // the bias-cancellation residue would otherwise leak into a row that
-                // must be exactly zero.
+                // A fully dropped tile's reduced maximum is the kDroppedBiasTest
+                // sentinel (nothing raises it), so one compare detects it; a
+                // finiteness test would fold to true under -ffinite-math-only.
                 const bool tile_kept = tile_m > kDroppedBiasTest;
                 row_valid[fq] = row_valid[fq] || tile_kept;
                 tile_m = tile_kept ? tile_m : kMaskedScore;
@@ -927,19 +818,13 @@ __global__ __launch_bounds__((Shape<HD, kMask, Paged>::kThreads)) void int8_attn
 #if !defined(COMFY_MMA_GFX1103)
                     tile_sum += p;
 #endif
-                    // Normalize with the same quantized probabilities the PV matmul
-                    // consumes: summing the float p rounds the numerator to U8 but
-                    // not the denominator. The integer sum below is the exact form;
-                    // every other architecture keeps upstream's float sum, which is
-                    // a few 1e-4 low on a row whose values are all equal.
+                    // Sum the same U8 probabilities the PV matmul consumes: the
+                    // float sum rounds the numerator but not the denominator.
 #endif
                 }
 #if defined(COMFY_MMA_GFX1103)
-                // The same eight bytes pack_prob_frag assembles below, summed in
-                // integer rather than through float: a convert and an add per
-                // element become two integer adds and one convert per tile. Exact
-                // either way -- the bytes are integers in [0, 255], so the total
-                // never leaves f32's 24-bit range (255 * 8 = 2040).
+                // Integer sum of the same packed bytes via sad_u8: two adds and
+                // one convert per tile. Max 2040 stays exact in f32.
                 tile_sum_u8 = __builtin_amdgcn_sad_u8(
                     packed[4] | (packed[5] << 8) | (packed[6] << 16) |
                         (packed[7] << 24),

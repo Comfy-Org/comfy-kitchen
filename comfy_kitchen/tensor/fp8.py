@@ -24,17 +24,7 @@ logger = logging.getLogger(__name__)
 class TensorCoreFP8Layout(QuantizedLayout):
     """FP8 E4M3 quantization with per-tensor scaling.
 
-    Example:
-        >>> x = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
-        >>> qt = QuantizedTensor.from_float(x, TensorCoreFP8Layout)
-        >>> qt.shape
-        torch.Size([128, 256])
-        >>> dq = qt.dequantize()
-        >>> torch.allclose(dq, x, rtol=0.1)
-        True
-
-    Note:
-        Requires SM >= 8.9 (Ada Lovelace) for hardware-accelerated matmul.
+    Requires SM >= 8.9 (Ada Lovelace) for hardware-accelerated matmul.
     """
 
     MIN_SM_VERSION = (8, 9)
@@ -105,10 +95,10 @@ def _fp8_scaled_mm(
 
 
 def _make_fp8_shape_handler(aten_op):
-    """Factory for shape-changing operations (view, reshape, t, etc.).
+    """Factory for shape-changing operations (view, reshape, t).
 
-    These ops work directly on FP8 since it's not packed (1:1 element mapping).
-    The aten_op is applied to _qdata and the result is wrapped in a new QuantizedTensor.
+    FP8 is not packed (1:1 element mapping), so the op applies directly to
+    _qdata and the result is wrapped in a new QuantizedTensor.
     """
     def handler(qt, args, kwargs):
         input_tensor = args[0]
@@ -133,16 +123,17 @@ def _make_fp8_shape_handler(aten_op):
 
 @register_layout_op(torch.ops.aten.linear.default, TensorCoreFP8Layout)
 def _handle_fp8_linear(qt, args, kwargs):
-    """FP8 linear: output = input @ weight.T + bias
-
-    Uses torch._scaled_mm for hardware-accelerated FP8 matmul when both
-    input and weight are FP8 QuantizedTensors.
-    """
+    """FP8 linear: output = input @ weight.T + bias, via torch._scaled_mm."""
     input_tensor, weight = args[0], args[1]
     bias = args[2] if len(args) > 2 else None
 
     # Fast path: both operands are FP8 QuantizedTensors
     if not (isinstance(input_tensor, QuantizedTensor) and isinstance(weight, QuantizedTensor)):
+        return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
+
+    # See _handle_fp8_mm: the gate must be a Python decision dynamo can trace.
+    if not quantized_mm_has_fast_path(input_tensor._qdata.device):
+        logger.debug("FP8 linear: no native scaled GEMM here, falling back to dequantize")
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
 
     input_qdata, scale_a = TensorCoreFP8Layout.get_plain_tensors(input_tensor)
@@ -178,8 +169,7 @@ def _handle_fp8_mm(qt, args, kwargs):
     if not (isinstance(a, QuantizedTensor) and isinstance(b, QuantizedTensor)):
         return torch.mm(*dequantize_args(args))
 
-    # Decline before dispatching rather than let the try/except below catch it:
-    # under torch.compile the op is traced into the graph, so the exception would
+    # Decline before dispatching: under torch.compile a caught exception would
     # escape at runtime instead (see quantized_mm_has_fast_path).
     if not quantized_mm_has_fast_path(a._qdata.device):
         logger.debug("FP8 mm: no native scaled GEMM here, falling back to dequantize")
@@ -203,8 +193,7 @@ def _handle_fp8_addmm(qt, args, kwargs):
     if not (isinstance(input_tensor, QuantizedTensor) and isinstance(weight, QuantizedTensor)):
         return torch.addmm(*dequantize_args(args))
 
-    # See _handle_fp8_mm: the gate has to be a Python decision dynamo can trace,
-    # not a caught exception.
+    # See _handle_fp8_mm: the gate must be a Python decision dynamo can trace.
     if not quantized_mm_has_fast_path(input_tensor._qdata.device):
         logger.debug("FP8 addmm: no native scaled GEMM here, falling back to dequantize")
         return torch.addmm(*dequantize_args(args))

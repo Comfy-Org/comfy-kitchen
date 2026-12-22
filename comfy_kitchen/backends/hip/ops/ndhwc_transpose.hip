@@ -2,25 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // NDHWC -> NDCWH transpose: [B, T, P, C] (C innermost) into [B, C, T, P] (P
-// innermost).
-//
-// The destination's inner dimension is the source's outer one, so a plain copy
-// writes one element at a time into a 32-byte sector it cannot share with a
-// neighbour. A copy in this direction runs far below one the other way round: a
-// scattered write cannot be combined, a scattered read can still fill the sector
-// it pulled.
-//
-// The tile below stages the block's values in LDS and writes each channel's run
-// of pixels at once, so both sides of the copy are coalesced. The read is one
-// 16-byte chunk per lane, the write is two bytes per lane, and the tile's
-// padding puts the eight channels of a pixel on eight banks.
-//
-// A store that moves less than 16 bytes per lane leaves bandwidth on the table
-// even when it fills its sector, and one that strides past a sector loses an
-// order of magnitude. The kernels in this backend that write narrow (the
-// attention's V quantizer writes one byte per lane) sit at the low end; the ones
-// that write wide (the ConvRot quantizers, the Q and K quantizers at four bytes
-// per lane) get more.
+// innermost). Stages a tile in padded LDS so both sides coalesce.
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -30,8 +12,8 @@ namespace {
 constexpr int kTilePix = 64;
 constexpr int kTileChan = 32;
 constexpr int kThreads = 256;
-// 17 words per channel row: the eight channels of a pixel then land on eight
-// different banks, and the row base stays 8-byte aligned.
+// Pad the 64-pixel channel row to 68 elements so the eight channels of a pixel
+// land on eight different banks instead of colliding on one.
 constexpr int kTileStride = 68;
 
 template <typename T>

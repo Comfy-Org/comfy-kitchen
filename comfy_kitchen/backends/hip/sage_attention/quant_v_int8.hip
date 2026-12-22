@@ -23,26 +23,14 @@
 namespace comfy::hip_backend::sage {
 namespace {
 
-// Channels per thread, selected by architecture and problem size in the
-// launchers below:
-//  32 on the small iGPU, and only once the V has kWideTileMinElems elements.
-//    The read strides a whole row between consecutive keys, so the per-thread
-//    vector width sets the sector efficiency: 8 channels is half a 32-byte
-//    sector (wasted unless a neighbouring d-tile block catches it in L2), 32 is
-//    a full sector run. Pass 1 drops to 1x unrolling to keep the live temporary
-//    count down.
-//   8 everywhere else -- the upstream tile, whose 4x unrolling suits large
-//    parts, and also the right choice on the iGPU for the short-V shapes where
-//    4x the blocks is what fills the machine.
+// Channels per thread: 32 on the small iGPU once the V is large enough
+// (kWideTileMinElems), else 8 (the upstream tile). Strided reads make 32
+// channels a full 32-byte sector; its unrolling drops to 1 to limit registers.
 constexpr int kDTileIGpu = 32;
 constexpr int kDTileUpstream = 8;
 
-// The wide tile is not free: it gives B*H*(D/32) blocks instead of B*H*(D/8), so
-// it trades 4x the block count for 4x the work per block. That only pays once
-// there is enough work to keep the device busy. blocks32 * N is proportional to
-// B*H*N*D, so one element count separates both head dims without a per-D
-// constant -- and it scales the right way with batch and head count, since more
-// blocks is exactly what the narrow tile was buying.
+// The 32-channel tile gives 4x fewer blocks, each with 4x the work; it pays
+// only above this element count, which scales with batch and head count.
 constexpr int64_t kWideTileMinElems = 7000000;
 
 inline bool use_wide_tile(int B, int H, int N, int D) {
@@ -211,11 +199,9 @@ void launch_quant_arch(const void* v, void* out, void* scale, int B, int H, int 
                                         stride_n, stream);
 }
 
-// Transpose-only V: same [B*H*D, padded_N] output layout as the quantizer, but
-// in V's own dtype with no scale, so sage_sdpa's direct fp16 short-key kernel can
-// read its PV fragments straight from here. InT/OutT may differ for fp32 input:
-// the kernel is 16-bit throughout, so fp32 is downcast to bf16 here (the whole
-// path runs 16-bit for fp32 inputs, as the Python layer's output dtype already does).
+// Transpose-only V: same [B*H*D, padded_N] layout as the quantizer, in V's own
+// dtype without a scale, for direct fp16 short-key attention. The kernel is
+// 16-bit, so fp32 input is downcast to bf16 (as the Python output dtype is).
 template <typename InT, typename OutT, int DTILE, int Threads>
 __global__ __launch_bounds__(Threads) void transpose_v_kernel(
     const InT* __restrict__ v, OutT* __restrict__ out, int N, int padded_N, int H, int D,
