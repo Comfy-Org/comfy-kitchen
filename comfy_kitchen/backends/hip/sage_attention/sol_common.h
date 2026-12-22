@@ -118,30 +118,32 @@ __forceinline__ __device__ int8_t q8(float x, float inv) {
 }
 
 // Reductions over the block, one thread per channel; every thread gets the result and
-// `s` is free on return.
+// `s` is free on return. The max shuffles within each wave and leaves one partial per
+// wave in LDS: two barriers instead of log2(kHeadDim) + 2. A max does not depend on
+// the order, so the result is the tree's.
 __forceinline__ __device__ float block_max(float x, float* s) {
+    constexpr int kWaves = kHeadDim / 32;
     const int d = threadIdx.x;
-    s[d] = x;
-    __syncthreads();
-    for (int w = kHeadPow2 / 2; w; w >>= 1) {
-        if (d < w && d + w < kHeadDim) s[d] = fmaxf(s[d], s[d + w]);
-        __syncthreads();
-    }
-    const float r = s[0];
-    __syncthreads();
+    const float wmax = row_reduce_fmax<32>(x);
+    if ((d & 31) == 0) s[d >> 5] = wmax;
+    __barrier(__CLK_LOCAL_MEM_FENCE);
+    float r = s[0];
+#pragma unroll
+    for (int i = 1; i < kWaves; ++i) r = fmaxf(r, s[i]);
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     return r;
 }
 
 __forceinline__ __device__ float block_sum(float x, float* s) {
     const int d = threadIdx.x;
     s[d] = x;
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     for (int w = kHeadPow2 / 2; w; w >>= 1) {
         if (d < w && d + w < kHeadDim) s[d] += s[d + w];
-        __syncthreads();
+        __barrier(__CLK_LOCAL_MEM_FENCE);
     }
     const float r = s[0];
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     return r;
 }
 
@@ -155,7 +157,19 @@ enum SolElem : int { kSolBf16 = 0, kSolFp16 = 1 };
 template <typename T>
 __forceinline__ __device__ void stage_tile64(T* tile, const T* __restrict__ src,
                                              int64_t stride, int len) {
-    for (int idx = threadIdx.x; idx < kBlock * (kHeadDim / 8); idx += kHeadDim) {
+    constexpr int kUnits = kBlock * (kHeadDim / 8);
+    static_assert(kUnits % kHeadDim == 0);
+    if (len == kBlock) {
+#pragma unroll
+        for (int i = 0; i < kUnits / kHeadDim; ++i) {
+            const int idx = threadIdx.x + i * kHeadDim;
+            const int t = idx / (kHeadDim / 8), c8 = (idx % (kHeadDim / 8)) * 8;
+            *reinterpret_cast<uint4*>(tile + t * kLdTile + c8) =
+                *reinterpret_cast<const uint4*>(src + static_cast<int64_t>(t) * stride + c8);
+        }
+        return;
+    }
+    for (int idx = threadIdx.x; idx < kUnits; idx += kHeadDim) {
         const int t = idx / (kHeadDim / 8), c8 = (idx % (kHeadDim / 8)) * 8;
         uint4 val = make_uint4(0u, 0u, 0u, 0u);
         if (t < len) {
@@ -188,30 +202,75 @@ __forceinline__ __device__ void stage_tile64_rows(T* tile, const T* __restrict__
     }
 }
 
-// Per-token absmax scale and INT8 row, one thread per token. qi / qs point at
-// (this tile's first token, this head). Rows [len, nrows) exist in memory but are
-// dead (zero-padded tiles) and get zeros; rows past nrows do not exist.
+// Per-token absmax scale and INT8 row. qi / qs point at (this tile's first token,
+// this head). Rows [len, nrows) exist in memory but are dead (zero-padded tiles) and
+// get zeros; rows past nrows do not exist.
+//
+// The 128 build: two threads per token, so all 128 threads work, with the 16-byte LDS
+// loads held in registers across the absmax.
+template <typename T>
+__forceinline__ __device__ void quant_q_rows_pair(const T* tile, int len, int nrows,
+                                                  int8_t* __restrict__ qi, float* __restrict__ qs,
+                                                  int H) {
+    static_assert(sizeof(T) == 2 && kHeadDim == 128 && kBlock == 64);
+    const int t = threadIdx.x >> 1;
+    const int half = threadIdx.x & 1;
+    if (t >= nrows) return;
+    const int c0 = half * 64;
+    const T* row = tile + t * kLdTile + c0;  // zero-staged past len
+    const bool live = t < len;
+    uint4 raw[8];
+    float a = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        raw[i] = *reinterpret_cast<const uint4*>(row + i * 8);
+        const T* vals = reinterpret_cast<const T*>(&raw[i]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a = fmaxf(a, fabsf(static_cast<float>(vals[j])));
+    }
+    a = fmaxf(a, __shfl_xor(a, 1, 32));
+    const float sc = live ? fmaxf(a / 127.0f, 1e-8f) : 0.f;  // dead rows: deterministic zeros
+    if (half == 0) qs[static_cast<size_t>(t) * H] = sc;
+    const float inv = live ? 1.f / sc : 0.f;
+    int8_t* dst = qi + static_cast<size_t>(t) * H * kHeadDim + c0;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        __attribute__((aligned(16))) int8_t out[16];
+        const T* v0 = reinterpret_cast<const T*>(&raw[c * 2]);
+        const T* v1 = reinterpret_cast<const T*>(&raw[c * 2 + 1]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) out[j] = q8(static_cast<float>(v0[j]), inv);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) out[8 + j] = q8(static_cast<float>(v1[j]), inv);
+        *reinterpret_cast<uint4*>(dst + c * 16) = *reinterpret_cast<const uint4*>(out);
+    }
+}
+
 template <typename T>
 __forceinline__ __device__ void quant_q_rows(const T* tile, int len, int nrows,
                                              int8_t* __restrict__ qi, float* __restrict__ qs,
                                              int H) {
-    for (int t = threadIdx.x; t < nrows; t += kHeadDim) {
-        const T* row = tile + t * kLdTile;  // zero-staged past len
-        const bool live = t < len;
-        float a = 0.f;
+    if constexpr (kHeadDim == 128) {
+        quant_q_rows_pair(tile, len, nrows, qi, qs, H);
+    } else {  // one thread per token
+        for (int t = threadIdx.x; t < nrows; t += kHeadDim) {
+            const T* row = tile + t * kLdTile;  // zero-staged past len
+            const bool live = t < len;
+            float a = 0.f;
 #pragma unroll 8
-        for (int d = 0; d < kHeadDim; ++d) a = fmaxf(a, fabsf(static_cast<float>(row[d])));
-        const float sc = live ? fmaxf(a / 127.0f, 1e-8f) : 0.f;  // dead rows: deterministic zeros
-        qs[static_cast<size_t>(t) * H] = sc;
-        const float inv = live ? 1.f / sc : 0.f;
-        int8_t* dst = qi + static_cast<size_t>(t) * H * kHeadDim;
-        // 16 bytes at a time: a whole 128-byte row in registers spills to scratch.
+            for (int d = 0; d < kHeadDim; ++d) a = fmaxf(a, fabsf(static_cast<float>(row[d])));
+            const float sc = live ? fmaxf(a / 127.0f, 1e-8f) : 0.f;  // dead rows: deterministic zeros
+            qs[static_cast<size_t>(t) * H] = sc;
+            const float inv = live ? 1.f / sc : 0.f;
+            int8_t* dst = qi + static_cast<size_t>(t) * H * kHeadDim;
+            // 16 bytes at a time: a whole 128-byte row in registers spills to scratch.
 #pragma unroll
-        for (int c = 0; c < kHeadDim; c += 16) {
-            __attribute__((aligned(16))) int8_t out[16];
+            for (int c = 0; c < kHeadDim; c += 16) {
+                __attribute__((aligned(16))) int8_t out[16];
 #pragma unroll
-            for (int j = 0; j < 16; ++j) out[j] = q8(static_cast<float>(row[c + j]), inv);
-            *reinterpret_cast<uint4*>(dst + c) = *reinterpret_cast<const uint4*>(out);
+                for (int j = 0; j < 16; ++j) out[j] = q8(static_cast<float>(row[c + j]), inv);
+                *reinterpret_cast<uint4*>(dst + c) = *reinterpret_cast<const uint4*>(out);
+            }
         }
     }
 }
@@ -225,12 +284,17 @@ __forceinline__ __device__ float centroid_quant(const T* tile, int len, float* s
                                                 float* __restrict__ cens) {
     const int d = threadIdx.x;
     float c = 0.f;
-    for (int t = 0; t < len; ++t) c += static_cast<float>(tile[t * kLdTile + d]);
+    if (len == kBlock) {
+#pragma unroll 4
+        for (int t = 0; t < kBlock; ++t) c += static_cast<float>(tile[t * kLdTile + d]);
+    } else {
+        for (int t = 0; t < len; ++t) c += static_cast<float>(tile[t * kLdTile + d]);
+    }
     c /= static_cast<float>(len);
     const float csc = fmaxf(block_max(fabsf(c), sred) / 127.0f, 1e-8f);
     int8_t* s8 = reinterpret_cast<int8_t*>(sred);
     s8[d] = q8(c, 1.f / csc);
-    __syncthreads();
+    __barrier(__CLK_LOCAL_MEM_FENCE);
     if (d < kHeadDim / 16) {
         reinterpret_cast<uint4*>(cen8)[d] = reinterpret_cast<const uint4*>(s8)[d];
     }
@@ -241,33 +305,106 @@ __forceinline__ __device__ float centroid_quant(const T* tile, int len, float* s
 // Centred per-key scale and INT8 row. kbias (log2 units, or null) only the exact
 // branch reads, so biased blocks must be sink-routed. Dead rows get a zero scale,
 // a kNeg bias and zero bytes.
+//
+// The 128 build: two threads per key, so all 128 threads work.
+template <typename T>
+__forceinline__ __device__ void quant_k_rows_pair(const T* tile, int len,
+                                                  const float* __restrict__ kmean,
+                                                  const float* __restrict__ kbias,
+                                                  int8_t* __restrict__ ki, float2* __restrict__ ksb) {
+    static_assert(sizeof(T) == 2 && kHeadDim == 128 && kBlock == 64);
+    const int p = threadIdx.x >> 1;
+    const int half = threadIdx.x & 1;
+    const int c0 = half * 64;
+    if (p >= len) {
+        if (half == 0) ksb[p] = make_float2(0.f, kNeg);
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        int8_t* dst = ki + static_cast<size_t>(p) * kHeadDim + c0;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) *reinterpret_cast<uint4*>(dst + c * 16) = z;
+        return;
+    }
+    const T* row = tile + p * kLdTile + c0;
+    const float* km = kmean + c0;
+    uint4 raw[8];
+    float a = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        raw[i] = *reinterpret_cast<const uint4*>(row + i * 8);
+        const T* vals = reinterpret_cast<const T*>(&raw[i]);
+        const float4 km0 = *reinterpret_cast<const float4*>(km + i * 8);
+        const float4 km1 = *reinterpret_cast<const float4*>(km + i * 8 + 4);
+        a = fmaxf(a, fabsf(static_cast<float>(vals[0]) - km0.x));
+        a = fmaxf(a, fabsf(static_cast<float>(vals[1]) - km0.y));
+        a = fmaxf(a, fabsf(static_cast<float>(vals[2]) - km0.z));
+        a = fmaxf(a, fabsf(static_cast<float>(vals[3]) - km0.w));
+        a = fmaxf(a, fabsf(static_cast<float>(vals[4]) - km1.x));
+        a = fmaxf(a, fabsf(static_cast<float>(vals[5]) - km1.y));
+        a = fmaxf(a, fabsf(static_cast<float>(vals[6]) - km1.z));
+        a = fmaxf(a, fabsf(static_cast<float>(vals[7]) - km1.w));
+    }
+    a = fmaxf(a, __shfl_xor(a, 1, 32));
+    const float sc = fmaxf(a / 127.0f, 1e-8f);
+    if (half == 0) {
+        const float bias = kbias ? kbias[p] : 0.f;
+        ksb[p] = make_float2(sc, bias);
+    }
+    const float inv = 1.f / sc;
+    int8_t* dst = ki + static_cast<size_t>(p) * kHeadDim + c0;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        __attribute__((aligned(16))) int8_t out[16];
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int idx = c * 2 + sub;
+            const T* vals = reinterpret_cast<const T*>(&raw[idx]);
+            const float4 km0 = *reinterpret_cast<const float4*>(km + idx * 8);
+            const float4 km1 = *reinterpret_cast<const float4*>(km + idx * 8 + 4);
+            const int o = sub * 8;
+            out[o + 0] = q8(static_cast<float>(vals[0]) - km0.x, inv);
+            out[o + 1] = q8(static_cast<float>(vals[1]) - km0.y, inv);
+            out[o + 2] = q8(static_cast<float>(vals[2]) - km0.z, inv);
+            out[o + 3] = q8(static_cast<float>(vals[3]) - km0.w, inv);
+            out[o + 4] = q8(static_cast<float>(vals[4]) - km1.x, inv);
+            out[o + 5] = q8(static_cast<float>(vals[5]) - km1.y, inv);
+            out[o + 6] = q8(static_cast<float>(vals[6]) - km1.z, inv);
+            out[o + 7] = q8(static_cast<float>(vals[7]) - km1.w, inv);
+        }
+        *reinterpret_cast<uint4*>(dst + c * 16) = *reinterpret_cast<const uint4*>(out);
+    }
+}
+
 template <typename T>
 __forceinline__ __device__ void quant_k_rows(const T* tile, int len,
                                              const float* __restrict__ kmean,
                                              const float* __restrict__ kbias,
                                              int8_t* __restrict__ ki, float2* __restrict__ ksb) {
-    for (int p = threadIdx.x; p < kBlock; p += kHeadDim) {
-        const bool live = p < len;
-        const T* row = tile + p * kLdTile;
-        float a = 0.f;
+    if constexpr (kHeadDim == 128) {
+        quant_k_rows_pair(tile, len, kmean, kbias, ki, ksb);
+    } else {  // one thread per key
+        for (int p = threadIdx.x; p < kBlock; p += kHeadDim) {
+            const bool live = p < len;
+            const T* row = tile + p * kLdTile;
+            float a = 0.f;
 #pragma unroll 8
-        for (int d = 0; d < kHeadDim; ++d) {
-            a = fmaxf(a, fabsf(static_cast<float>(row[d]) - kmean[d]));
-        }
-        const float sc = fmaxf(a / 127.0f, 1e-8f);
-        const float bias = (kbias && live) ? kbias[p] : 0.f;
-        ksb[p] = make_float2(live ? sc : 0.f, live ? bias : kNeg);
-        const float inv = 1.f / sc;
-#pragma unroll
-        for (int c = 0; c < kHeadDim; c += 16) {
-            __attribute__((aligned(16))) int8_t out[16];
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                out[j] = live ? q8(static_cast<float>(row[c + j]) - kmean[c + j], inv)
-                              : static_cast<int8_t>(0);
+            for (int d = 0; d < kHeadDim; ++d) {
+                a = fmaxf(a, fabsf(static_cast<float>(row[d]) - kmean[d]));
             }
-            *reinterpret_cast<uint4*>(ki + static_cast<size_t>(p) * kHeadDim + c) =
-                *reinterpret_cast<const uint4*>(out);
+            const float sc = fmaxf(a / 127.0f, 1e-8f);
+            const float bias = (kbias && live) ? kbias[p] : 0.f;
+            ksb[p] = make_float2(live ? sc : 0.f, live ? bias : kNeg);
+            const float inv = 1.f / sc;
+#pragma unroll
+            for (int c = 0; c < kHeadDim; c += 16) {
+                __attribute__((aligned(16))) int8_t out[16];
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    out[j] = live ? q8(static_cast<float>(row[c + j]) - kmean[c + j], inv)
+                                  : static_cast<int8_t>(0);
+                }
+                *reinterpret_cast<uint4*>(ki + static_cast<size_t>(p) * kHeadDim + c) =
+                    *reinterpret_cast<const uint4*>(out);
+            }
         }
     }
 }
@@ -284,14 +421,30 @@ __forceinline__ __device__ void norm_rope_rows(__bf16* tile, int ld, int len,
     constexpr int CPL = kHeadDim / 32;  // channels per lane
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
     const int nw = static_cast<int>(blockDim.x >> 5), c0 = lane * CPL;
+    // CPL == 4 (the 128 build): a lane's channels are one 8-byte load and store
+    constexpr bool kVec4 = CPL == 4;
     float wreg[CPL];
+    if constexpr (kVec4) {
+        const uint2 wraw = *reinterpret_cast<const uint2*>(w + c0);
+        const __bf16* wp4 = reinterpret_cast<const __bf16*>(&wraw);
 #pragma unroll
-    for (int i = 0; i < CPL; ++i) wreg[i] = static_cast<float>(w[c0 + i]);
+        for (int i = 0; i < CPL; ++i) wreg[i] = static_cast<float>(wp4[i]);
+    } else {
+#pragma unroll
+        for (int i = 0; i < CPL; ++i) wreg[i] = static_cast<float>(w[c0 + i]);
+    }
     for (int t = wp; t < len; t += nw) {
         __bf16* row = tile + t * ld;
         float x[CPL];
+        if constexpr (kVec4) {
+            const uint2 xraw = *reinterpret_cast<const uint2*>(row + c0);
+            const __bf16* xp4 = reinterpret_cast<const __bf16*>(&xraw);
 #pragma unroll
-        for (int i = 0; i < CPL; ++i) x[i] = static_cast<float>(row[c0 + i]);
+            for (int i = 0; i < CPL; ++i) x[i] = static_cast<float>(xp4[i]);
+        } else {
+#pragma unroll
+            for (int i = 0; i < CPL; ++i) x[i] = static_cast<float>(row[c0 + i]);
+        }
         float ss = x[0] * x[0] + x[1] * x[1];
 #pragma unroll
         for (int i = 2; i < CPL; ++i) ss += x[i] * x[i];
@@ -318,17 +471,36 @@ __forceinline__ __device__ void norm_rope_rows(__bf16* tile, int ld, int len,
         float out[CPL];
         if (c0 < rot) {
             const float* fr = fab_t0 + static_cast<int64_t>(t) * (rot * 2) + c0 * 2;
+            if constexpr (kVec4) {
+                const float4 f01 = *reinterpret_cast<const float4*>(fr);
+                const float4 f23 = *reinterpret_cast<const float4*>(fr + 4);
+                out[0] = f01.x * n[0] + f01.y * p[0];
+                out[1] = f01.z * n[1] + f01.w * p[1];
+                out[2] = f23.x * n[2] + f23.y * p[2];
+                out[3] = f23.z * n[3] + f23.w * p[3];
+            } else {
 #pragma unroll
-            for (int i = 0; i < CPL; ++i) {
-                const float2 f = *reinterpret_cast<const float2*>(fr + i * 2);
-                out[i] = f.x * n[i] + f.y * p[i];
+                for (int i = 0; i < CPL; ++i) {
+                    const float2 f = *reinterpret_cast<const float2*>(fr + i * 2);
+                    out[i] = f.x * n[i] + f.y * p[i];
+                }
             }
         } else {
 #pragma unroll
             for (int i = 0; i < CPL; ++i) out[i] = n[i];
         }
+        uint2 oraw;
+        __bf16* op4 = reinterpret_cast<__bf16*>(&oraw);
+        if constexpr (kVec4) {
+            uint2 oraw;
+            __bf16* op4 = reinterpret_cast<__bf16*>(&oraw);
 #pragma unroll
-        for (int i = 0; i < CPL; ++i) row[c0 + i] = static_cast<__bf16>(out[i]);
+            for (int i = 0; i < CPL; ++i) op4[i] = static_cast<__bf16>(out[i]);
+            *reinterpret_cast<uint2*>(row + c0) = oraw;
+        } else {
+#pragma unroll
+            for (int i = 0; i < CPL; ++i) row[c0 + i] = static_cast<__bf16>(out[i]);
+        }
     }
 }
 
