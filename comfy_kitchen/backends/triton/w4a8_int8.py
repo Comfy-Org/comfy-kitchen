@@ -93,8 +93,11 @@ def _dequant_int4_grouped_to_int8_kernel(
         v_low = (low - (1 << (bits - 1))).to(tl.float32)    # uniform, zero point mid-range
         v_high = (high - (1 << (bits - 1))).to(tl.float32)
 
-    q_low = tl.clamp(libdevice.rint(v_low * s), -127.0, 127.0).to(tl.int8)
-    q_high = tl.clamp(libdevice.rint(v_high * s), -127.0, 127.0).to(tl.int8)
+    # nearbyint (round-half-to-even) replaces rint for ROCm compatibility: the
+    # HIP libdevice mapping covers nearbyint but not rint. Both share the
+    # default FP rounding mode, so results are identical.
+    q_low = tl.clamp(libdevice.nearbyint(v_low * s), -127.0, 127.0).to(tl.int8)
+    q_high = tl.clamp(libdevice.nearbyint(v_high * s), -127.0, 127.0).to(tl.int8)
 
     tl.store(out_ptr + rows[:, None] * stride_on + (2 * bcols)[None, :] * stride_ok, q_low, mask=m)
     tl.store(out_ptr + rows[:, None] * stride_on + (2 * bcols + 1)[None, :] * stride_ok, q_high, mask=m)
