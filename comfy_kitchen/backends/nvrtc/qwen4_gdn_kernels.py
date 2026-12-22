@@ -38,6 +38,7 @@ from .runtime import (
     assert_same_cuda_device,
     get_nvrtc_module,
     resolve_cuda_device_index,
+    resolve_prefetch_ring_ptr,
 )
 
 QWEN4_GDN_NVRTC_SRC = r"""
@@ -94,6 +95,26 @@ __device__ __forceinline__ float ck_qgdn_softplus(float x) {
 __device__ __forceinline__ float ck_qgdn_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
+static __device__ __forceinline__ void ck_prefetch_ring_consume_masked(
+    unsigned long long ring_ptr, unsigned int mask, unsigned long long bytes) {
+    if (ring_ptr != 0ull) {
+        asm volatile(
+            "{\n\t"
+            ".reg .s32 %%en;\n\t"
+            ".reg .u32 %%cr, %%m;\n\t"
+            ".reg .pred %%p1, %%p2;\n\t"
+            "ld.volatile.global.s32 %%en, [%0+12];\n\t"
+            "setp.ne.s32 %%p1, %%en, 0;\n\t"
+            "@!%%p1 bra done_%=;\n\t"
+            "ld.volatile.global.u32 %%cr, [%0+44];\n\t"
+            "and.b32 %%m, %%cr, %1;\n\t"
+            "setp.ne.u32 %%p2, %%m, 0;\n\t"
+            "@%%p2 red.global.add.u64 [%0+56], %2;\n\t"
+            "done_%=:\n\t"
+            "}\n\t"
+            :: "l"(ring_ptr), "r"(mask), "l"(bytes) : "memory");
+    }
+}
 
 // =========================================================================
 // 1. Exact FP32 Qwen4 GDN Single-Token Decode
@@ -113,7 +134,8 @@ extern "C" __global__ void __launch_bounds__(32, 16) ck_qwen4_gdn_decode_f32(
     void*        __restrict__ out,     // [B, H_v, D_v]
     int B, int H_k, int H_v, int D_k, int D_v,
     int qkv_mode, int ab_mode, int param_mode, int out_mode,
-    int reset_state, float eps
+    int reset_state, float eps,
+    unsigned long long ring_ptr
 ) {
     const int n_vtiles = (D_v + 31) >> 5;
     const int blk = (int)blockIdx.x;
@@ -167,45 +189,55 @@ extern "C" __global__ void __launch_bounds__(32, 16) ck_qwen4_gdn_decode_f32(
     beta_t = __shfl_sync(0xFFFFFFFFu, beta_t, 0);
     __syncwarp(0xFFFFFFFFu);
 
-    if (j >= D_v) return;
+    if (j < D_v) {
+        const int64_t v_idx = ((int64_t)b * H_v + vh) * (int64_t)D_v + j;
+        const float v_j = ck_qgdn_load(V, v_idx, qkv_mode);
+        float* st_col = state + (((int64_t)b * H_v + vh) * (int64_t)D_k) * (int64_t)D_v + j;
 
-    const int64_t v_idx = ((int64_t)b * H_v + vh) * (int64_t)D_v + j;
-    const float v_j = ck_qgdn_load(V, v_idx, qkv_mode);
-    float* st_col = state + (((int64_t)b * H_v + vh) * (int64_t)D_k) * (int64_t)D_v + j;
+        // Pass 1: decay state and project along k_t -> kv_mem_j
+        float kv_mem = 0.0f;
+        if (!reset_state) {
+            #pragma unroll 4
+            for (int i = 0; i < D_k; ++i) {
+                const float s_dec = st_col[(int64_t)i * D_v] * g_t;
+                kv_mem = fmaf(s_dec, sm_k[i], kv_mem);
+            }
+        }
 
-    // Pass 1: decay state and project along k_t -> kv_mem_j
-    float kv_mem = 0.0f;
-    if (!reset_state) {
-        #pragma unroll 4
-        for (int i = 0; i < D_k; ++i) {
-            const float s_dec = st_col[(int64_t)i * D_v] * g_t;
-            kv_mem = fmaf(s_dec, sm_k[i], kv_mem);
+        const float delta_j = (v_j - kv_mem) * beta_t;
+
+        // Pass 2: exact FP32 delta state writeback + query readout out_j
+        float out_j = 0.0f;
+        if (!reset_state) {
+            #pragma unroll 4
+            for (int i = 0; i < D_k; ++i) {
+                const int64_t off = (int64_t)i * D_v;
+                const float s_new = fmaf(sm_k[i], delta_j, st_col[off] * g_t);
+                st_col[off] = s_new;
+                out_j = fmaf(s_new, sm_q[i], out_j);
+            }
+        } else {
+            #pragma unroll 4
+            for (int i = 0; i < D_k; ++i) {
+                const int64_t off = (int64_t)i * D_v;
+                const float s_new = sm_k[i] * delta_j;
+                st_col[off] = s_new;
+                out_j = fmaf(s_new, sm_q[i], out_j);
+            }
+        }
+
+        ck_qgdn_store(out, v_idx, out_j, out_mode);
+    }
+    __syncwarp(0xFFFFFFFFu);
+    if (lane == 0) {
+        const int j0 = vtile << 5;
+        const int rem = D_v - j0;
+        const int cols_in_tile = (rem < 32) ? rem : 32;
+        if (cols_in_tile > 0) {
+            ck_prefetch_ring_consume_masked(
+                ring_ptr, 2u, (unsigned long long)D_k * (unsigned long long)cols_in_tile * 4ull);
         }
     }
-
-    const float delta_j = (v_j - kv_mem) * beta_t;
-
-    // Pass 2: exact FP32 delta state writeback + query readout out_j
-    float out_j = 0.0f;
-    if (!reset_state) {
-        #pragma unroll 4
-        for (int i = 0; i < D_k; ++i) {
-            const int64_t off = (int64_t)i * D_v;
-            const float s_new = fmaf(sm_k[i], delta_j, st_col[off] * g_t);
-            st_col[off] = s_new;
-            out_j = fmaf(s_new, sm_q[i], out_j);
-        }
-    } else {
-        #pragma unroll 4
-        for (int i = 0; i < D_k; ++i) {
-            const int64_t off = (int64_t)i * D_v;
-            const float s_new = sm_k[i] * delta_j;
-            st_col[off] = s_new;
-            out_j = fmaf(s_new, sm_q[i], out_j);
-        }
-    }
-
-    ck_qgdn_store(out, v_idx, out_j, out_mode);
 }
 
 // =========================================================================
@@ -226,7 +258,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_gdn_decode_f32_k12
     void*        __restrict__ out,     // [B, H_v, D_v]
     int B, int H_k, int H_v, int D_v,
     int qkv_mode, int ab_mode, int param_mode, int out_mode,
-    int reset_state, float eps
+    int reset_state, float eps,
+    unsigned long long ring_ptr
 ) {
     const int n_vtiles = D_v >> 4;
     const int blk = (int)blockIdx.x;
@@ -379,6 +412,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) ck_qwen4_gdn_decode_f32_k12
         }
         const int64_t v_idx = (int64_t)bh * st_stride + j;
         ck_qgdn_store(out, v_idx, out_j, out_mode);
+    }
+    if (tid == 0) {
+        ck_prefetch_ring_consume_masked(ring_ptr, 2u, 128ull * 16ull * 4ull);
     }
 }
 
@@ -563,7 +599,7 @@ _DTYPE_TO_MODE = {
 def _get_qwen4_gdn_runtime(device: torch.device | int | None = None) -> NvrtcModuleRuntime:
     dev_idx = resolve_cuda_device_index(device)
     return get_nvrtc_module(
-        "comfy_kitchen.nvrtc.qwen4_gdn.v3",
+        "comfy_kitchen.nvrtc.qwen4_gdn.v4",
         QWEN4_GDN_NVRTC_SRC,
         QWEN4_GDN_KERNELS,
         "qwen4_gdn_kernels.cu",
@@ -705,9 +741,10 @@ def qwen4_gdn_decode_f32_cpu(
     out: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
     stream_ptr: int | None = None,
+    ring_ptr: int | None = None,
 ) -> torch.Tensor:
     """Exact FP32 CPU reference matching Qwen4 GatedDeltaNet single-token decode."""
-    _ = stream_ptr
+    _ = (stream_ptr, ring_ptr)
     q_3, k_3, v_3, a_2, b_2, batch, h_k, h_v, d_k, d_v, squeeze_seq, eff_out_dtype = _normalize_gdn_inputs(
         q, k, v, a, b, a_log, dt_bias, state, out, out_dtype
     )
@@ -764,6 +801,7 @@ def qwen4_gdn_decode_f32_cuda(
     out: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
     stream_ptr: int | None = None,
+    ring_ptr: int | None = None,
 ) -> torch.Tensor:
     """Single-launch exact FP32 Qwen4 GDN single-token decode (updates ``state`` in-place, ``0 B`` spills)."""
     dev = assert_same_cuda_device(q, k, v, a, b, a_log, dt_bias, state, out)
@@ -784,6 +822,7 @@ def qwen4_gdn_decode_f32_cuda(
         al_c = a_log.contiguous()
         dt_c = dt_bias.contiguous()
 
+        eff_ring_ptr = resolve_prefetch_ring_ptr(dev, ring_ptr)
         rt = _get_qwen4_gdn_runtime(dev)
         if d_k == 128 and (d_v % 16) == 0:
             n_vtiles = d_v // 16
@@ -812,6 +851,7 @@ def qwen4_gdn_decode_f32_cuda(
                     ctypes.c_int32(_DTYPE_TO_MODE[eff_out_dtype]),
                     ctypes.c_int32(1 if reset_state else 0),
                     ctypes.c_float(float(eps)),
+                    ctypes.c_uint64(eff_ring_ptr),
                 ],
                 stream_ptr=eff_stream,
             )
@@ -843,6 +883,7 @@ def qwen4_gdn_decode_f32_cuda(
                     ctypes.c_int32(_DTYPE_TO_MODE[eff_out_dtype]),
                     ctypes.c_int32(1 if reset_state else 0),
                     ctypes.c_float(float(eps)),
+                    ctypes.c_uint64(eff_ring_ptr),
                 ],
                 stream_ptr=eff_stream,
             )

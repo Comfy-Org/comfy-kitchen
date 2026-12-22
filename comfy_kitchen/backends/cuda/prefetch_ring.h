@@ -54,6 +54,7 @@ struct PrefetchRingState {
 };
 
 static_assert(offsetof(PrefetchRingState, enabled) == 12, "PrefetchRingState::enabled offset");
+static_assert(offsetof(PrefetchRingState, credits) == 44, "PrefetchRingState::credits offset");
 static_assert(offsetof(PrefetchRingState, consumed) == 56, "PrefetchRingState::consumed offset");
 
 #ifdef __CUDACC__

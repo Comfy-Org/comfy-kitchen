@@ -45,6 +45,21 @@ def is_available(device: torch.device | int | None = None) -> bool:
     return bool(ext.prefetch_ring_available(device_index))
 
 
+def consumer_state_ptr(device: torch.device | int | None = None) -> int:
+    """Return the raw device address of `device`'s PrefetchRingState (or 0 if
+    unavailable or not yet initialized). Lock-free and CUDA-graph capture-safe;
+    call `is_available(device)` before graph capture so the returned pointer is
+    non-zero and baked into captured consumer kernels."""
+    cuda = _cuda()
+    ext = cuda._C if cuda._EXT_AVAILABLE else None
+    if ext is None or not hasattr(ext, "prefetch_ring_consumer_state_ptr"):
+        return 0
+    device_index = _resolve_device_index(device)
+    if device_index is None:
+        return 0
+    return int(ext.prefetch_ring_consumer_state_ptr(device_index))
+
+
 def configure(
     regions: torch.Tensor,
     count: int,

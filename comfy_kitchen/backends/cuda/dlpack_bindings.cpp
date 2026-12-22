@@ -108,8 +108,16 @@ static bool w4a8_pdl_enabled() {
     return true;
 }
 
+static_assert(offsetof(PrefetchRingState, enabled) == 12, "PrefetchRingState::enabled offset must match NVRTC inline PTX");
+static_assert(offsetof(PrefetchRingState, credits) == 44, "PrefetchRingState::credits offset must match NVRTC inline PTX");
+static_assert(offsetof(PrefetchRingState, consumed) == 56, "PrefetchRingState::consumed offset must match NVRTC inline PTX");
+
 bool prefetch_ring_available(int device) {
     return prefetch_ring_is_available(device);
+}
+
+uintptr_t prefetch_ring_consumer_state_ptr(int device) {
+    return reinterpret_cast<uintptr_t>(prefetch_ring_consumer_state(device));
 }
 
 void prefetch_ring_configure(
@@ -5576,6 +5584,7 @@ NB_MODULE(_C, m) {
     register_int8_decode(m);
 
     m.def("prefetch_ring_available", &prefetch_ring_available, nb::arg("device") = -1);
+    m.def("prefetch_ring_consumer_state_ptr", &prefetch_ring_consumer_state_ptr, nb::arg("device") = -1);
     m.def("prefetch_ring_configure", &prefetch_ring_configure,
           nb::arg("regions"), nb::arg("count"), nb::arg("lookahead_bytes"), nb::arg("min_lead_bytes"),
           nb::arg("chunk_bytes"), nb::arg("credits"), nb::arg("device"), nb::arg("stream_ptr"));

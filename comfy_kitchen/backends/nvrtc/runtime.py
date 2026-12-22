@@ -687,6 +687,18 @@ def get_nvrtc_module(
         return rt
 
 
+def resolve_prefetch_ring_ptr(
+    device: torch.device | int | None,
+    ring_ptr: int | None = None,
+) -> int:
+    """Resolve the device PrefetchRingState pointer (0 if unavailable or explicitly 0)."""
+    if ring_ptr is not None:
+        return int(ring_ptr)
+    from comfy_kitchen import prefetch_ring
+
+    return prefetch_ring.consumer_state_ptr(device)
+
+
 def assert_same_cuda_device(*tensors: torch.Tensor | None) -> torch.device:
     """Verify all non-None tensors reside on the same CUDA device and return it."""
     dev: torch.device | None = None
@@ -723,6 +735,7 @@ __all__ = [
     "parse_max_spill_bytes",
     "probe_nvrtc_available",
     "resolve_cuda_device_index",
+    "resolve_prefetch_ring_ptr",
     "safe_int",
     "static_audit_nvrtc_source",
     "verify_spill_log",

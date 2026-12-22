@@ -104,6 +104,7 @@ __all__ = [
     "scaled_mm_nvfp4",
     "scaled_mm_svdquant_w4a4",
     "stochastic_rounding_fp8",
+    "consumer_state_ptr",
 ]
 
 
@@ -5955,6 +5956,25 @@ def _build_constraints() -> dict:
         constraints["w4a8_int8_linear"] = replace(constraints["w4a8_int8_linear"], min_compute_capability=(7, 5))
     constraints["w4a8_packed_linear"] = with_w4a8_packed_storage(constraints["w4a8_int8_linear"])
     return constraints
+
+
+def consumer_state_ptr(device: torch.device | int | None = None) -> int:
+    """Return the raw device address of `device`'s PrefetchRingState (or 0 if
+    unavailable/uninitialized). Lock-free and CUDA-graph capture-safe."""
+    if not _EXT_AVAILABLE or not hasattr(_C, "prefetch_ring_consumer_state_ptr"):
+        return 0
+    if not torch.cuda.is_available():
+        return 0
+    if device is None:
+        device_index = torch.cuda.current_device()
+    elif isinstance(device, int):
+        device_index = device
+    else:
+        dev = torch.device(device)
+        if dev.type != "cuda":
+            return 0
+        device_index = torch.cuda.current_device() if dev.index is None else dev.index
+    return int(_C.prefetch_ring_consumer_state_ptr(device_index))
 
 
 def _register():
