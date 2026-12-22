@@ -1742,7 +1742,12 @@ def quantize_int8_rowwise_convrot64(
         >= _max_dynamic_shared_memory_per_block(weight_2d)
     ):
         if input_act not in (None, "none"):
-            weight_2d = _apply_input_act(weight_2d, input_act, input_act_weight, input_act_eps)
+            act_weight_arg = (
+                _act_weight_arg(input_act, input_act_weight, weight_2d.device, weight_2d.dtype)
+                if input_act == "rms_norm" and input_act_weight is not None
+                else None
+            )
+            weight_2d = _apply_input_act(weight_2d, input_act, act_weight_arg, input_act_eps)
         return quantize_int8_convrot_staged(
             weight_2d, group_size, stochastic_rounding=stochastic_rounding
         )

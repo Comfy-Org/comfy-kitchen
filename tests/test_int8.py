@@ -1421,6 +1421,52 @@ def test_wide_k_sm89_quantize_int8_rowwise_convrot64_dispatches_staged(monkeypat
     assert staged_calls == [((m, k), 256, 0)]
 
 
+def test_wide_k_sm89_quantize_int8_rowwise_convrot64_normalizes_rms_norm_weight(monkeypatch):
+    """Wide-K rms_norm fallback must normalize input_act_weight via _act_weight_arg like fused path."""
+    staged_calls, _ = _setup_sm89_cpu_dispatch_mocks(monkeypatch)
+    norm_calls = []
+    act_calls = []
+    orig_act_weight_arg = cuda._act_weight_arg
+    orig_apply_input_act = cuda._apply_input_act
+
+    def spy_act_weight_arg(input_act, input_act_weight, device, dtype):
+        out = orig_act_weight_arg(input_act, input_act_weight, device, dtype)
+        norm_calls.append((input_act, input_act_weight, device, dtype, out.dtype, out.device, out.is_contiguous()))
+        return out
+
+    def spy_apply_input_act(x, input_act, act_weight, act_eps):
+        if act_weight is not None:
+            act_calls.append((input_act, act_weight.dtype, act_weight.device, act_weight.is_contiguous(), act_eps))
+        return orig_apply_input_act(x, input_act, act_weight, act_eps)
+
+    monkeypatch.setattr(cuda, "_act_weight_arg", spy_act_weight_arg)
+    monkeypatch.setattr(cuda, "_apply_input_act", spy_apply_input_act)
+
+    m, k = 2, 25600
+    x = torch.randn((m, k), dtype=torch.bfloat16)
+    # Non-contiguous float32 weight exercises dtype casting and contiguity normalization.
+    raw_w = torch.randn((k, 2), dtype=torch.float32)[:, 0]
+    assert not raw_w.is_contiguous()
+    assert raw_w.dtype != x.dtype
+
+    q, s = cuda.quantize_int8_rowwise_convrot64(
+        x, 256, input_act="rms_norm", input_act_weight=raw_w, input_act_eps=1e-5
+    )
+    assert q.shape == (m, k)
+    assert s.shape == (m, 1)
+    assert staged_calls == [((m, k), 256, 0)]
+    assert len(norm_calls) == 1
+    assert norm_calls[0][0] == "rms_norm"
+    assert norm_calls[0][1] is raw_w
+    assert norm_calls[0][2:] == (x.device, x.dtype, x.dtype, x.device, True)
+    assert act_calls == [("rms_norm", x.dtype, x.device, True, 1e-5)]
+
+    with pytest.raises(ValueError, match="requires act_weight"):
+        cuda.quantize_int8_rowwise_convrot64(
+            x, 256, input_act="rms_norm", input_act_weight=None, input_act_eps=1e-5
+        )
+
+
 @pytest.mark.parametrize("s_rel_dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float8_e4m3fn])
 def test_dequant_int4_grouped_to_int8_casts_non_e4m3_s_rel_to_float32(monkeypatch, s_rel_dtype):
     """_C.dequant_int4_grouped_to_int8 requires float32 s_rel; fp16/bf16 scales must be cast."""
