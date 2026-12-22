@@ -351,6 +351,123 @@ def gated_delta_decode_fused(
     return out
 
 
+def rule_is_available(device: torch.device | int | None = None, key_head_dim: int = 128, value_head_dim: int = 128) -> bool:
+    """Return whether the native general-length GatedDeltaNet recurrent kernel can run here."""
+    if not torch.cuda.is_available():
+        return False
+    if device is not None and torch.device(device).type != "cuda":
+        return False
+    if _hip_backend is not None:
+        return _hip_backend.gated_delta_rule_is_available(key_head_dim, value_head_dim)
+    return False
+
+
+def _gated_delta_rule_torch(query, key, value, g, beta, initial_state=None, output_final_state=False):
+    initial_dtype = query.dtype
+    batch, seq, num_key_heads, key_dim = query.shape
+    num_value_heads, value_dim = value.shape[2], value.shape[3]
+    q = torch.nn.functional.normalize(query.float(), dim=-1) * (key_dim ** -0.5)
+    k = torch.nn.functional.normalize(key.float(), dim=-1)
+    if num_value_heads != num_key_heads:
+        rep = num_value_heads // num_key_heads
+        q = q.repeat_interleave(rep, dim=2)
+        k = k.repeat_interleave(rep, dim=2)
+    v = value.float()
+    decay = g.to(device=query.device, dtype=torch.float32).exp()
+    b = beta.to(device=query.device, dtype=torch.float32)
+    state = (
+        torch.zeros((batch, num_value_heads, key_dim, value_dim), dtype=torch.float32, device=query.device)
+        if initial_state is None
+        else initial_state.to(device=query.device, dtype=torch.float32)
+    )
+    out = torch.empty((batch, seq, num_value_heads, value_dim), dtype=initial_dtype, device=query.device)
+    for t in range(seq):
+        state = state * decay[:, t, :, None, None]
+        kv_mem = torch.einsum("bhk,bhkv->bhv", k[:, t], state)
+        delta = (v[:, t] - kv_mem) * b[:, t, :, None]
+        state = torch.addcmul(state, k[:, t].unsqueeze(-1), delta.unsqueeze(-2))
+        out[:, t] = torch.einsum("bhk,bhkv->bhv", q[:, t], state)
+    if seq == 0 and output_final_state and initial_state is not None:
+        state = state.clone()
+    return out, (state if output_final_state else None)
+
+
+def gated_delta_rule(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """General-length GatedDeltaNet recurrence over ``query/key [B, S, Hk, DK]``,
+    ``value [B, S, Hv, DV]``, ``g [B, S, Hv]`` (log decay) and ``beta [B, S, Hv]``.
+
+    Normalizes ``query`` and ``key`` along the head dimension (scaling ``query`` by
+    ``DK**-0.5``), updates the fp32 recurrent state ``[B, Hv, DK, DV]``, and returns
+    ``(out, final_state_or_None)`` with ``out`` in ``query.dtype``.
+    """
+    batch, seq, num_key_heads, key_dim = query.shape
+    num_value_heads, value_dim = value.shape[2], value.shape[3]
+    if key.shape != query.shape:
+        raise ValueError(f"key shape {tuple(key.shape)} must match query shape {tuple(query.shape)}")
+    if value.shape[:2] != query.shape[:2]:
+        raise ValueError(
+            f"value batch and sequence dimensions {tuple(value.shape[:2])} must match query {tuple(query.shape[:2])}"
+        )
+    gate_shape = value.shape[:3]
+    if g.shape != gate_shape:
+        raise ValueError(f"g shape {tuple(g.shape)} must match value batch, sequence, and heads {tuple(gate_shape)}")
+    if beta.shape != gate_shape:
+        raise ValueError(
+            f"beta shape {tuple(beta.shape)} must match value batch, sequence, and heads {tuple(gate_shape)}"
+        )
+    state_shape = (batch, num_value_heads, key_dim, value_dim)
+    if initial_state is not None and initial_state.shape != state_shape:
+        raise ValueError(f"initial_state shape {tuple(initial_state.shape)} must match {state_shape}")
+    if num_key_heads == 0 or num_value_heads % num_key_heads != 0:
+        raise ValueError(
+            f"num_value_heads ({num_value_heads}) must be a multiple of num_key_heads ({num_key_heads})"
+        )
+    if (
+        value.numel() == 0
+        or query.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+        or key.dtype != query.dtype
+        or value.dtype != query.dtype
+        or key.device != query.device
+        or value.device != query.device
+        or (
+            torch.is_grad_enabled()
+            and any(t.requires_grad for t in (query, key, value, g, beta, initial_state) if t is not None)
+        )
+        or not rule_is_available(query.device, key_dim, value_dim)
+    ):
+        return _gated_delta_rule_torch(query, key, value, g, beta, initial_state, output_final_state)
+
+    out = torch.empty((batch, seq, num_value_heads, value_dim), dtype=query.dtype, device=query.device)
+    init = None if initial_state is None else initial_state.to(device=query.device, dtype=torch.float32).contiguous()
+    final_state = (
+        torch.empty((batch, num_value_heads, key_dim, value_dim), dtype=torch.float32, device=query.device)
+        if output_final_state
+        else None
+    )
+    ok = _hip_backend.gated_delta_rule(
+        query.contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        g.to(device=query.device, dtype=torch.float32).contiguous(),
+        beta.to(device=query.device, dtype=torch.float32).contiguous(),
+        init,
+        out,
+        final_state,
+        key_dim ** -0.5,
+    )
+    if not ok:
+        return _gated_delta_rule_torch(query, key, value, g, beta, initial_state, output_final_state)
+    return out, final_state
+
+
 def deltanet_conv_step(
     proj: torch.Tensor,
     conv_state: torch.Tensor,

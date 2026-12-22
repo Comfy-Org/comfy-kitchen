@@ -115,6 +115,8 @@ __all__ = [
     "gated_delta_deferred_is_available",
     "gated_delta_decode_deferred",
     "deltanet_conv_deferred",
+    "gated_delta_rule_is_available",
+    "gated_delta_rule",
     "is_available",
     "sage_int8_attend",
     "sage_int8_quantize",
@@ -4299,6 +4301,60 @@ def flash_attention_decode_gqa_is_available() -> bool:
 _DELTA_MAX_STEPS = 8
 _DELTA_KEY_DIM = 128
 _DELTA_CONV_MAX_WINDOW = 16
+
+
+def gated_delta_rule_is_available(key_head_dim: int = 128, value_head_dim: int = 128) -> bool:
+    """Whether the general-length GatedDeltaNet recurrent kernel can run here."""
+    if not has_wmma() or not hasattr(_C, "gated_delta_rule"):
+        return False
+    return key_head_dim == _DELTA_KEY_DIM and value_head_dim > 0 and value_head_dim % 32 == 0
+
+
+def gated_delta_rule(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g_log: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    out: torch.Tensor,
+    final_state: torch.Tensor | None,
+    scale: float,
+) -> bool:
+    """General-length GatedDeltaNet recurrence into ``out`` and optional ``final_state``.
+
+    Callers must supply contiguous outputs that overlap neither one another nor the inputs.
+    """
+    dev = query.device
+    if dev.type != "cuda":
+        return False
+    for t in (key, value, g_log, beta, out):
+        if t.device != dev:
+            return False
+    if initial_state is not None and initial_state.device != dev:
+        return False
+    if final_state is not None and final_state.device != dev:
+        return False
+    batch, seq, num_key_heads, key_head_dim = query.shape
+    num_value_heads, value_head_dim = value.shape[2], value.shape[3]
+    return _C.gated_delta_rule(
+        _dl(query),
+        _dl(key),
+        _dl(value),
+        _dl(g_log),
+        _dl(beta),
+        None if initial_state is None else _dl(initial_state),
+        _dl(out),
+        None if final_state is None else _dl(final_state),
+        batch,
+        seq,
+        num_value_heads,
+        num_key_heads,
+        key_head_dim,
+        value_head_dim,
+        float(scale),
+        _stream(query),
+    )
 
 
 def gated_delta_decode_is_available(key_head_dim: int = 128, value_head_dim: int = 128) -> bool:
