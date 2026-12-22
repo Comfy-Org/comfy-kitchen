@@ -5839,7 +5839,7 @@ NB_MODULE(_C, m) {
           nb::arg("sm_scale"),
           nb::arg("output_dtype_code"),
           nb::arg("stream_ptr"),
-          nb::arg("attn_mask"));
+          nb::arg("attn_mask").none());
 
     m.def("sage_sdpa", &sage_sdpa,
           "Fused pure-INT8 SDPA: quant_qk + quant_v + attention in one call",
@@ -5858,7 +5858,7 @@ NB_MODULE(_C, m) {
           nb::arg("output_dtype_code"),
           nb::arg("stream_ptr"),
           nb::arg("anchor_indices_ptr"),
-          nb::arg("attn_mask"),
+          nb::arg("attn_mask").none(),
           nb::arg("cta_k"));
 
     m.attr("sage_sdpa_fp32_output") = true;
