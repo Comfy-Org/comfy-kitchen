@@ -17,6 +17,16 @@ from .conftest import (
     requires_cuda_backend,
 )
 
+# torch._int_mm (hipBLASLt) and Triton have no working gfx1010/gfx90c target
+# in the current ROCm nightlies, so the eager/Triton INT8 paths cannot run
+# there.
+_ON_RDNA1 = torch.cuda.is_available() and (
+    torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] in ("gfx1010", "gfx90c")
+)
+requires_int_mm = pytest.mark.skipif(
+    _ON_RDNA1, reason="torch._int_mm/Triton unsupported on gfx1010/gfx90c"
+)
+
 COMFYUI_NVIDIA_16_SERIES = (
     "1660",
     "1650",
@@ -526,7 +536,14 @@ class TestTensorWiseINT8Layout:
         assert out.shape == (4, 64)
         assert out.dtype == torch.float16
 
-    @pytest.mark.parametrize("backend", get_capable_backends("int8_linear", "cuda"))
+    @pytest.mark.parametrize(
+        "backend",
+        [
+            backend
+            for backend in get_capable_backends("int8_linear", "cuda")
+            if not (_ON_RDNA1 and backend in ("eager", "triton"))
+        ],
+    )
     def test_int8_linear_correctness(self, seed, backend):
         """Check int8_linear parity across all capable backends."""
         import comfy_kitchen as ck
@@ -841,6 +858,7 @@ class TestTensorWiseINT8Layout:
         assert out_addmm_rot.shape == (4, 64)
         assert out_addmm_rot.dtype == torch.bfloat16
 
+    @requires_int_mm
     def test_convrot_triton_fused_correctness(self, seed):
         """Verify that fused Triton ConvRot+Quantization matches the eager baseline."""
         import comfy_kitchen as ck
@@ -938,6 +956,7 @@ class TestTensorWisePublicAPI:
         assert out.shape == (4, 64)
         assert out.dtype == torch.bfloat16
 
+    @requires_int_mm
     def test_eager_int8_linear_single_row(self, seed, device):
         """Eager int8_linear supports single-row batches."""
         import torch
@@ -955,6 +974,7 @@ class TestTensorWisePublicAPI:
         assert out.shape == (1, 64)
         assert out.dtype == torch.bfloat16
 
+    @requires_int_mm
     def test_eager_int8_linear_pads_k_to_int8_mm_tile(self, seed, device):
         """Eager int8_linear pads K to int8 matmul's tile size."""
         import torch
@@ -972,6 +992,7 @@ class TestTensorWisePublicAPI:
         assert out.shape == (17, 64)
         assert out.dtype == torch.bfloat16
 
+    @requires_int_mm
     def test_eager_int8_linear_pads_n_to_int8_mm_tile(self, seed, device):
         """Eager int8_linear pads N to int8 matmul's tile size."""
         import torch

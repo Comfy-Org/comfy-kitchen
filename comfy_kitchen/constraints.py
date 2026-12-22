@@ -346,6 +346,15 @@ def sol_attn_common_call_rule(kwargs):
     return ValidationResult.ok()
 
 
+def sol_attn_same_length_call_rule(kwargs):
+    """For a ``sol_attn`` backend whose kernels take one sequence length (after
+    the common rule, which then leaves q_offset 0 only)."""
+    q, k = kwargs.get("q"), kwargs.get("k")
+    if q is not None and k is not None and tuple(k.shape) != tuple(q.shape):
+        return ValidationResult.fail("k", "this backend needs k and v as long as q")
+    return ValidationResult.ok()
+
+
 def sol_attn_head_dims_call_rule(head_dims):
     """A ``sol_attn`` call rule for a backend built for these head widths. A
     width no backend is built for has no capable backend: the eager reference

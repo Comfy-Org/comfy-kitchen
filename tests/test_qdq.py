@@ -19,6 +19,20 @@ from .conftest import (
     requires_hip_backend,
 )
 
+
+def _compiled_amd_backend():
+    """rdna1 on gfx1010/gfx90c, otherwise the HIP backend."""
+    backends = ck.list_backends()
+    for name in ("rdna1", "hip"):
+        if backends.get(name, {}).get("available", False):
+            return name
+    return None
+
+
+requires_compiled_amd = pytest.mark.skipif(
+    _compiled_amd_backend() is None, reason="compiled HIP or RDNA1 backend required"
+)
+
 # =============================================================================
 # FP8 Quantization Tests
 # =============================================================================
@@ -765,31 +779,33 @@ class TestINT8Linear:
             assert delta_hp < delta_hp_fake + 1e-1, f"Backend {backend_name} failed"
 
 
-@requires_hip_backend
+@requires_compiled_amd
 class TestDequantizeNVFP4HIP:
-    """HIP decodes NVFP4 with the CUDA backend's arithmetic: e2m1 * (fp32(block_scale) * global_scale)."""
+    """HIP and RDNA1 decode NVFP4 with the CUDA backend's arithmetic: e2m1 * (fp32(block_scale) * global_scale)."""
 
     @pytest.mark.parametrize("m,k", [(512, 4096), (3840, 15360), (129, 128)])
     @pytest.mark.parametrize("output_dtype", [torch.float32, torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("hi_first", [True, False])
     def test_matches_reference_bitwise(self, seed, m, k, output_dtype, hi_first):
+        backend = _compiled_amd_backend()
         x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 4
         scale = (torch.max(torch.abs(x)) / (F8_E4M3_MAX * F4_E2M1_MAX)).to(torch.float32)
         needs_padding = (m % 16 != 0) or (k % 16 != 0)
         with ck.use_backend("eager"):
             qx, sx = ck.quantize_nvfp4(x, scale, pad_16x=needs_padding, hi_first=hi_first)
-        with ck.use_backend("hip"):
+        with ck.use_backend(backend):
             result = ck.dequantize_nvfp4(qx, scale, sx, output_type=output_dtype, hi_first=hi_first)
         expected = _reference_dequantize_nvfp4(qx, scale, sx, output_dtype, hi_first)
         assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
 
     @pytest.mark.parametrize("output_dtype", [torch.float32, torch.float16, torch.bfloat16])
     def test_preserves_signed_zero(self, output_dtype):
+        backend = _compiled_amd_backend()
         qx = torch.full((16, 8), 0x28, device="cuda", dtype=torch.uint8)  # +1 and -0
         scale = torch.tensor(1.0, device="cuda")
         for block_scale in (0.0, -0.0, 1.0):
             sx = torch.full((128, 4), block_scale, device="cuda").to(torch.float8_e4m3fn)
-            with ck.use_backend("hip"):
+            with ck.use_backend(backend):
                 result = ck.dequantize_nvfp4(qx, scale, sx, output_type=output_dtype)
             expected = _reference_dequantize_nvfp4(qx, scale, sx, output_dtype)
             assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
@@ -799,10 +815,11 @@ class TestDequantizeNVFP4HIP:
     def test_flushes_subnormal_scales_with_sign(self, global_scale, block_scale, dtype):
         # A subnormal input or intermediate scale must stay zero even when the
         # next multiplication by 4 or 6 would otherwise produce a normal fp32.
+        backend = _compiled_amd_backend()
         qx = torch.full((16, 8), 0x7f, device="cuda", dtype=torch.uint8)  # +6, -6
         scale = torch.tensor(global_scale, device="cuda", dtype=torch.float32)
         sx = torch.full((128, 4), block_scale, device="cuda").to(torch.float8_e4m3fn)
-        with ck.use_backend("hip"):
+        with ck.use_backend(backend):
             out = ck.dequantize_nvfp4(qx, scale, sx, output_type=dtype, hi_first=True)
         assert torch.all(out == 0)
         assert not torch.any(out[:, ::2].signbit())
@@ -810,21 +827,23 @@ class TestDequantizeNVFP4HIP:
 
     def test_every_byte_value_unaligned_view(self):
         # All 256 packed bytes, starting at an odd byte offset of the allocation.
+        backend = _compiled_amd_backend()
         qx = torch.arange(257, device="cuda", dtype=torch.uint8)[1:].reshape(16, 16)
         scale = torch.tensor(0.5, device="cuda")
         with ck.use_backend("eager"):
             _, sx = ck.quantize_nvfp4(torch.ones(16, 32, device="cuda", dtype=torch.bfloat16), scale)
-        with ck.use_backend("hip"):
+        with ck.use_backend(backend):
             result = ck.dequantize_nvfp4(qx, scale, sx, output_type=torch.float32)
         expected = _reference_dequantize_nvfp4(qx, scale, sx, torch.float32)
         assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
 
     def test_strided_inputs_match_contiguous(self):
+        backend = _compiled_amd_backend()
         x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16) * 4
         scale = (torch.max(torch.abs(x)) / (F8_E4M3_MAX * F4_E2M1_MAX)).to(torch.float32)
         with ck.use_backend("eager"):
             qx, sx = ck.quantize_nvfp4(x, scale)
-        with ck.use_backend("hip"):
+        with ck.use_backend(backend):
             expected = ck.dequantize_nvfp4(qx, scale, sx, output_type=torch.float32)
             # Same values as qx and sx, stored with a stride of 2.
             qx_strided = torch.zeros(32, 64, device="cuda", dtype=torch.uint8)
@@ -840,10 +859,11 @@ class TestDequantizeNVFP4HIP:
 
     def test_rejects_block_scales_too_short_for_the_swizzled_layout(self):
         # 256 rows need two 128-row tiles of block scales; one tile would be read past its end.
+        backend = _compiled_amd_backend()
         qx = torch.zeros(256, 64, device="cuda", dtype=torch.uint8)
         scale = torch.tensor(1.0, device="cuda")
         block_scales = torch.zeros(128 * 8, device="cuda", dtype=torch.float8_e4m3fn)
-        with ck.use_backend("hip"), pytest.raises(RuntimeError, match="block_scales"):
+        with ck.use_backend(backend), pytest.raises(RuntimeError, match="block_scales"):
             ck.dequantize_nvfp4(qx, scale, block_scales)
 
 
@@ -858,17 +878,18 @@ def _assert_same_bits_or_nan(result, expected):
     assert torch.equal(result[~nan].view(torch.uint8), expected[~nan].view(torch.uint8))
 
 
-@requires_hip_backend
+@requires_compiled_amd
 class TestDequantizeMXFP8HIP:
-    """HIP decodes MXFP8 with the eager backend's arithmetic: fp32(e4m3) * e8m0_to_f32(block_scale)."""
+    """HIP and RDNA1 decode MXFP8 with the eager backend's arithmetic: fp32(e4m3) * e8m0_to_f32(block_scale)."""
 
     @pytest.mark.parametrize("m,k", [(512, 4096), (3840, 15360), (129, 96), (1, 32)])
     @pytest.mark.parametrize("output_dtype", [torch.float32, torch.float16, torch.bfloat16])
     def test_matches_eager_bitwise(self, seed, m, k, output_dtype):
+        backend = _compiled_amd_backend()
         x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 4
         with ck.use_backend("eager"):
             qx, sx = ck.quantize_mxfp8(x)
-        with ck.use_backend("hip"):
+        with ck.use_backend(backend):
             result = ck.dequantize_mxfp8(qx, sx, output_type=output_dtype)
         expected = _eager_dequantize_mxfp8(qx, sx, output_dtype)
         assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
@@ -876,6 +897,7 @@ class TestDequantizeMXFP8HIP:
     @pytest.mark.parametrize("output_dtype", [torch.float32, torch.float16, torch.bfloat16])
     def test_every_byte_and_scale_unaligned_view(self, output_dtype):
         # Every e4m3 byte under every e8m0 exponent, starting at an odd byte offset.
+        backend = _compiled_amd_backend()
         rows, cols = 256, 256
         qx = torch.arange(rows * cols + 1, device="cuda", dtype=torch.int64) % 256
         qx = qx.to(torch.uint8)[1:].reshape(rows, cols).view(torch.float8_e4m3fn)
@@ -883,15 +905,16 @@ class TestDequantizeMXFP8HIP:
         exps = torch.arange(rows, device="cuda", dtype=torch.uint8)[:, None].expand(rows, cols // 32)
         sx = to_blocked(exps.contiguous(), flatten=False)
         sx = sx.view(torch.float8_e8m0fnu)
-        with ck.use_backend("hip"):
+        with ck.use_backend(backend):
             result = ck.dequantize_mxfp8(qx, sx, output_type=output_dtype)
         _assert_same_bits_or_nan(result, _eager_dequantize_mxfp8(qx, sx, output_dtype))
 
     def test_strided_inputs_match_contiguous(self):
+        backend = _compiled_amd_backend()
         x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16) * 4
         with ck.use_backend("eager"):
             qx, sx = ck.quantize_mxfp8(x)
-        with ck.use_backend("hip"):
+        with ck.use_backend(backend):
             expected = ck.dequantize_mxfp8(qx, sx, output_type=torch.float32)
             qx_strided = torch.zeros(32, 128, device="cuda", dtype=torch.uint8)
             qx_strided[:, ::2] = qx.view(torch.uint8)
@@ -905,7 +928,8 @@ class TestDequantizeMXFP8HIP:
 
     def test_rejects_block_scales_too_short_for_the_swizzled_layout(self):
         # 256 rows need two 128-row tiles of block scales; one tile would be read past its end.
+        backend = _compiled_amd_backend()
         qx = torch.zeros(256, 128, device="cuda", dtype=torch.float8_e4m3fn)
         block_scales = torch.zeros(128 * 4, device="cuda", dtype=torch.float8_e8m0fnu)
-        with ck.use_backend("hip"), pytest.raises(RuntimeError, match="block_scales"):
+        with ck.use_backend(backend), pytest.raises(RuntimeError, match="block_scales"):
             ck.dequantize_mxfp8(qx, block_scales)
