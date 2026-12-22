@@ -1,10 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Shared numerics for the RDNA int8 attention port. Everything here has a
-// counterpart in the CUDA backend's sage_attention/ sources; where a constant is
-// duplicated rather than derived, the two must agree or the backends produce
-// different numbers for the same input.
+// Shared numerics for the RDNA int8 attention port. Duplicated constants must
+// agree with the CUDA backend's sage_attention/ sources.
 #pragma once
 
 #include <hip/hip_fp16.h>
@@ -20,23 +18,31 @@
 
 namespace comfy::hip_backend::sage {
 
-// Every kernel here indexes lanes with & 31, reduces with a width of 32 and packs
-// fragments per half wave. RDNA defaults to wave32, but -mwavefrontsize64 would
-// compile all of that into silently wrong scales rather than an error.
+// Kernels here assume wave32 (& 31 lane indexing, width-32 reductions,
+// half-wave fragment packing); -mwavefrontsize64 would silently break them.
 #if defined(__AMDGCN_WAVEFRONT_SIZE__)
 static_assert(__AMDGCN_WAVEFRONT_SIZE__ == 32,
               "the int8 attention kernels are wave32 only");
 #endif
 
-// Softmax probabilities are unsigned int8, so the online maximum is shifted far
-// enough that exp2 fills the whole range: exp2(7.9943534) rounds to 255. Mirrors
-// S_U8_OFFSET in the CUDA attn_utils.cuh.
+// Softmax probabilities are uint8, so the online max is shifted so exp2 fills
+// the range: exp2(7.9943534) rounds to 255. Mirrors S_U8_OFFSET in CUDA
+// attn_utils.cuh.
 constexpr float kProbU8Offset = 7.9943534f;
 constexpr float kLog2e = 1.44269504088896340736f;
 
 // Finite, not -inf: masked scores go through fma and exp2 before anything tests
 // them, and -ffast-math is on. See the fast-math note in the HIP backend README.
 constexpr float kMaskedScore = -50000.0f;
+
+// Sentinel added to Q*K for a dropped key: -1e30 cannot be raised by any real
+// score, so exp2(score - tile_m) underflows to 0 and the key adds nothing to
+// PV or tile_sum. Finite and far from overflow under -ffinite-math-only.
+constexpr float kDroppedBias = -1.0e30f;
+
+// Half of the above: the test for "did this tile keep anything", clear of
+// kDroppedBias without needing a strict compare.
+constexpr float kDroppedBiasTest = kDroppedBias * 0.5f;
 
 constexpr float kInt8Max = 127.0f;
 
@@ -51,7 +57,7 @@ __forceinline__ __device__ float to_float(T v) {
     }
 }
 
-// Four adjacent channels in one instruction: 16 bytes for fp32, 8 for the 16-bit
+// Four adjacent channels in one instruction: 16 bytes for fp32, 8 for 16-bit
 // types. The caller guarantees the group is in bounds.
 template <typename T>
 __forceinline__ __device__ void load4(const T* p, float* out) {
@@ -69,22 +75,21 @@ __forceinline__ __device__ void load4(const T* p, float* out) {
     }
 }
 
-// Round half to even and saturate, matching cvt.rni.sat.s8.f32, which is what
-// the CUDA backend's float_to_int8_rn compiles to.
+// Round half to even and saturate, matching cvt.rni.sat.s8.f32 (CUDA
+// float_to_int8_rn).
 __forceinline__ __device__ int8_t float_to_int8_rn(float v) {
     const float r = rintf(v);
     return static_cast<int8_t>(fminf(127.0f, fmaxf(-128.0f, r)));
 }
 
-// The caller hoists the reciprocal out of the per-channel loop, so the whole
-// row divides once. Mirrors quant_int8_rcp in the CUDA float_utils.cuh.
+// Caller hoists the reciprocal so the row divides once. Mirrors quant_int8_rcp
+// in CUDA float_utils.cuh.
 __forceinline__ __device__ int8_t quant_int8_rcp(float v, float inv_scale) {
     return float_to_int8_rn(v * inv_scale);
 }
 
-// p must be 4-byte aligned. Every row offset the quantizers form is a multiple
-// of four, so the requirement reduces to the base pointer, which the launcher
-// checks. Mirrors the note on store4_i8 in the CUDA float_utils.cuh.
+// p must be 4-byte aligned. Every row offset is a multiple of four, so the
+// launcher checks the base pointer.
 __forceinline__ __device__ void store4_i8(int8_t* p, int8_t a, int8_t b, int8_t c, int8_t d) {
     *reinterpret_cast<int32_t*>(p) =
         static_cast<uint32_t>(static_cast<uint8_t>(a)) |
@@ -93,24 +98,8 @@ __forceinline__ __device__ void store4_i8(int8_t* p, int8_t a, int8_t b, int8_t 
         (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
 }
 
-// XOR-16 exchange between the two halves of a wave.
-//
-// __shfl_xor lowers to a ds_bpermute plus the lane arithmetic and exec-mask guard
-// around it, and ds_bpermute runs on the LDS crossbar, so each exchange also
-// plants an s_wait_dscnt that orders against the K and V tile loads in flight.
-// v_permlanex16_b32 is one VALU instruction and touches no LDS state. The
-// selectors are the identity pick inside each half, which reduces it to a plain
-// half swap; verified lane by lane against __shfl_xor.
-//
-// gfx11 only. The attention kernel needs 228 of these there against gfx12's 52,
-// because gfx11 also assembles the P fragment through this exchange on every key
-// tile. On gfx12 the substitution measured as a wash, so that path keeps the
-// portable form rather than carry an unmeasurable change.
-//
-// Callers must be wave-uniform. __shfl_xor carries an exec-mask guard and this
-// does not, so a partner lane that is inactive reads back this lane's own value
-// instead. Every call site in the attention kernel is outside any lane-dependent
-// branch, which is what makes the two interchangeable.
+// Swap the two halves of a wave. Callers must be wave-uniform (no exec-mask
+// guard on the inline asm path).
 #if defined(COMFY_MMA_GFX11)
 __forceinline__ __device__ uint32_t swap_half_wave_b32(uint32_t v) {
     return static_cast<uint32_t>(__builtin_amdgcn_permlanex16(
@@ -127,7 +116,7 @@ __forceinline__ __device__ float swap_half_wave(float v) {
 }
 
 // Width is a template parameter because the D64 quantizers put two rows in one
-// wave and must not fold the other row's lanes in.
+// wave and must not fold in the other row's lanes.
 
 template <int Width>
 __forceinline__ __device__ float row_reduce_fmax(float v) {
@@ -139,10 +128,9 @@ __forceinline__ __device__ float row_reduce_fmax(float v) {
 }
 
 // Fused block-Hadamard rotation (convrot), mirroring convrot4/64/128 in the CUDA
-// quantizer. Orthogonal, so Q.K is unchanged; it only moves quantization outliers
-// off single channels. Q and K must use the same block size or the scores are
-// wrong. Each lane owns four adjacent channels of a 128-channel tile, so H4 is
-// local, H64 crosses a half-wave and H128 the whole wave.
+// quantizer. Orthogonal, so Q.K is unchanged; Q and K must use the same block
+// size. Each lane owns four adjacent channels of a 128-channel tile: H4 is
+// local, H64 crosses a half-wave, H128 the whole wave.
 
 __forceinline__ __device__ void convrot4(float* v) {
     const float x0 = v[0], x1 = v[1], x2 = v[2], x3 = v[3];
@@ -186,10 +174,9 @@ __forceinline__ __device__ void convrot128_plain(float* v) {
     for (int c = 0; c < 4; ++c) v[c] *= 0.1767766952966369f;
 }
 
-// A fixed per-channel sign flip ahead of H128. It is a diagonal +-1 matrix, so
-// applying it to Q and K alike leaves every dot product untouched; the literals
-// must stay bit-identical to apply_convrot_sign128 in the CUDA quantizer or the
-// two backends disagree. A set bit means keep the sign.
+// Fixed per-channel sign flip ahead of H128. Diagonal +-1, so applying it to Q
+// and K alike leaves dot products unchanged; literals must stay bit-identical to
+// apply_convrot_sign128 in the CUDA quantizer. A set bit keeps the sign.
 __forceinline__ __device__ void apply_convrot_sign128(float* v, int lane) {
     constexpr uint32_t signs_0 = 0x1035997bu;
     constexpr uint32_t signs_1 = 0x8087f5eeu;
@@ -209,13 +196,12 @@ __forceinline__ __device__ void convrot128(float* v) {
     convrot128_plain(v);
 }
 
-// 128 is the signed H128 the D128 path uses; 129 is the plain one padded D256
-// keeps. Both span the whole wave, so a lane's channel group must be its own.
+// 128 is the signed H128 for D128; 129 is the plain one for padded D256. Both
+// span the whole wave, so a lane's channel group must be its own.
 template <int Rotation>
 __forceinline__ __device__ void convrot(float* v) {
-    // No else below, so an unrecognized tag would leave the tile unrotated and
-    // silently change the scores rather than fail. rotate_row guards the call on
-    // Rotation != 0, so 0 never instantiates this.
+    // No else below, so an unrecognized tag would leave the tile unrotated;
+    // rotate_row guards the call on Rotation != 0, so 0 never instantiates this.
     static_assert(Rotation == 4 || Rotation == 64 || Rotation == 128 || Rotation == 129,
                   "convrot supports rotation tags 4, 64, 128 and 129 only");
     if constexpr (Rotation == 128) {
@@ -233,16 +219,17 @@ __forceinline__ __device__ void convrot(float* v) {
 // WMMA fragment plumbing shared by the int8 attention kernels
 // ---------------------------------------------------------------------------
 
-// Round to nearest even and saturate, matching cvt.rni.sat.u8.f32 in the CUDA
-// backend's pack_u8x4.
+// Round to nearest even and saturate to U8. Keep rintf: v_cvt_u32_f32
+// truncates toward zero, biasing probabilities down by up to 1/255; the clamps
+// fold into the convert's saturation.
 __forceinline__ __device__ uint32_t prob_to_u8(float p) {
     return static_cast<uint32_t>(fminf(255.0f, fmaxf(0.0f, rintf(p))));
 }
 
 // The eight probabilities a lane holds, packed into the P operand of the PV
-// matmul. gfx12 element e is key 8 * (lane / 16) + e, which is already the
-// fragment's K slice. gfx11 element e is key 2e + lane / 16, so a lane holds
-// every other key and trades with its partner to rebuild the whole 16-key step.
+// matmul. gfx12 element e is key 8 * (lane / 16) + e; gfx11 element e is key
+// 2e + lane / 16, so a lane trades with its half-wave partner to rebuild the
+// 16-key step.
 __forceinline__ __device__ MmaInt8::Frag pack_prob_frag(const uint32_t p[8], int lane) {
     const uint32_t lo = p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24);
     const uint32_t hi = p[4] | (p[5] << 8) | (p[6] << 16) | (p[7] << 24);
@@ -271,10 +258,8 @@ __forceinline__ __device__ MmaInt8::Frag pack_prob_frag(const uint32_t p[8], int
 #endif
 }
 
-// The same repack for a BF16 P operand, which the Sol-Attn routing kernel needs
-// for its pooled PV. gfx12's K slice is the accumulator order again; gfx11 rebuilds
-// the 16-key step from the two half-waves, exchanging four packed dwords instead of
-// eight floats.
+// Same repack for a BF16 P operand, needed by the Sol-Attn routing kernel's
+// pooled PV.
 __forceinline__ __device__ MmaBf16::Frag pack_prob_frag_bf16(const float p[8], int lane) {
     MmaBf16::Frag f;
 #if !defined(COMFY_MMA_GFX11)
@@ -301,8 +286,7 @@ __forceinline__ __device__ MmaBf16::Frag pack_prob_frag_bf16(const float p[8], i
 }
 
 // vals[e] belongs to channel d_base + acc_row(lane, e). gfx12 makes those eight
-// channels contiguous, so the row goes out in one 16-byte store; gfx11
-// interleaves them with the partner lane's and needs eight.
+// channels contiguous (one 16-byte store); gfx11 needs eight stores.
 template <typename OutT>
 __forceinline__ __device__ void store_o_tile(OutT* __restrict__ row, int d_base,
                                              const float* vals, int lane) {

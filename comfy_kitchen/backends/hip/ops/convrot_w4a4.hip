@@ -34,10 +34,18 @@ static void launch_w4a4(const uint8_t* A, const uint8_t* B, OutT* C, int M, int 
                         EpiRowwise epi, hipStream_t stream) {
     const int kbytes = K / 2;
     if (M >= 512 && N >= 128 && K > N) {
-        constexpr int BM = 256, BN = 128, BKB = 64;
-        dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
-        gemm_wmma_kernel<MmaInt4, EpiRowwise, OutT, BM, BN, BKB, 4, 2, 4, 4>
-            <<<grid, 256, 0, stream>>>(A, B, C, M, N, kbytes, N, epi);
+        // Small-iGPU deep-K tile: BKB=128 halves the K-loop trip count.
+        if (comfy_small_igpu() && kbytes >= 2048) {
+            constexpr int BM = 64, BN = 64, BKB = 128;
+            dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+            gemm_wmma_kernel<MmaInt4, EpiRowwise, OutT, BM, BN, BKB, 2, 2, 2, 2>
+                <<<grid, 128, 0, stream>>>(A, B, C, M, N, kbytes, N, epi);
+        } else {
+            constexpr int BM = 256, BN = 128, BKB = 64;
+            dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+            gemm_wmma_kernel<MmaInt4, EpiRowwise, OutT, BM, BN, BKB, 4, 2, 4, 4>
+                <<<grid, 256, 0, stream>>>(A, B, C, M, N, kbytes, N, epi);
+        }
     } else if (M >= 96 && N >= 96) {
         constexpr int BM = 128, BN = 128, BKB = 64;
         dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
@@ -76,6 +84,13 @@ extern "C" void launch_convrot_w4a4_gemm_kernel(
 
     const uint8_t* A = static_cast<const uint8_t*>(a);
     const uint8_t* B = static_cast<const uint8_t*>(b);
+
+    // RDNA2 has no matrix cores; use the VALU int4 tile instead.
+    if (comfy_is_gfx10()) {
+        launch_int4_gemm_kernel(a, b, c, x_scale, w_scale, 1, bias, bias_code,
+                                M, N, K, N /*ldc*/, out_code, stream);
+        return;
+    }
 
     if (out_code == kBF16) {
         launch_w4a4<__bf16>(A, B, static_cast<__bf16*>(c), M, N, K, epi, stream);

@@ -9,9 +9,9 @@ Fast kernel library for Diffusion inference with multiple compute backends.
 | `quantize_per_tensor_fp8`   | ✓     | ✓    | ✓      | ✓   |     |
 | `dequantize_per_tensor_fp8` | ✓     | ✓    | ✓      | ✓   |     |
 | `stochastic_rounding_fp8`   | ✓     | ✓    |        | ✓   |     |
-| `quantize_nvfp4`            | ✓     | ✓    | ✓      |     |     |
+| `quantize_nvfp4`            | ✓     | ✓    | ✓      | ✓   |     |
 | `dequantize_nvfp4`          | ✓     | ✓    | ✓      | ✓   |     |
-| `scaled_mm_nvfp4`           | ✓     | ✓    |        |     |     |
+| `scaled_mm_nvfp4`           | ✓     | ✓    |        | ✓   |     |
 | `quantize_mxfp8`            | ✓     | ✓    | ✓      |     |     |
 | `dequantize_mxfp8`          | ✓     |      |        | ✓   |     |
 | `scaled_mm_mxfp8`           | ✓     |      |        |     |     |
@@ -152,14 +152,19 @@ tensor's own device.
 
 A request outside a kernel's domain (swizzled operands, scaling other than
 tensor-wise, a K that is not a multiple of 16) falls back to torch or eager.
-RDNA has neither fp4 WMMA nor microscaling hardware, so NVFP4 and MXFP8 layouts
-dequantize in HIP kernels and run a regular matmul; their quantizers stay on
-eager. Set `COMFY_KITCHEN_DISABLE_HIP=1` to remove the backend from dispatch.
+RDNA has neither fp4 WMMA nor microscaling hardware, so MXFP8 layouts dequantize
+in a HIP kernel and run a regular matmul, and the MXFP8 quantizer stays on eager.
+NVFP4 quantizes and dequantizes in HIP kernels, and its GEMM runs on the same
+WMMA tiles (VALU tiles on RDNA2) as the other quantized matmuls. Set
+`COMFY_KITCHEN_DISABLE_HIP=1` to remove the backend from dispatch.
 
 ### Building
 
-On a ROCm-only host, the backend is selected automatically when CUDA's `nvcc`
-is absent. Both a system ROCm install and the pip `rocm-sdk` layout (which a
+On a host running a ROCm PyTorch build, the HIP backend is selected
+automatically even when a CUDA toolkit is installed alongside it; on any other
+host it is selected when CUDA's `nvcc` is absent, except on a CUDA PyTorch build,
+which refuses a HIP-only result and needs `--hip` to request the cross-build.
+Both a system ROCm install and the pip `rocm-sdk` layout (which a
 ROCm PyTorch build already pulls in) are detected, so on Linux and Windows alike
 the usual build is:
 
@@ -176,9 +181,11 @@ against them and CMake compiles a resource file with the SDK's `rc.exe`, which
 the build locates itself rather than expecting on `PATH`. Use the Visual Studio
 2022 v143 toolset; newer MSVC toolsets are not yet reliable with ROCm.
 
-When CUDA and ROCm toolchains are both installed, the source build defaults to
-CUDA only. This avoids compiling an unused multi-architecture HIP binary on an
-NVIDIA workstation. Request a combined build explicitly:
+When CUDA and ROCm toolchains are both installed, the source build follows the
+PyTorch runtime: a CUDA PyTorch builds CUDA only, which avoids compiling an
+unused multi-architecture HIP binary on an NVIDIA workstation, while a ROCm
+PyTorch builds HIP and skips CUDA even though `nvcc` is present. On a CUDA
+PyTorch, request a combined build explicitly:
 
 ```bash
 COMFY_KITCHEN_BUILD_HIP=1 pip install .

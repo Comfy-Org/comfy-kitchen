@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // FP16 or BF16 NDHWC conv3d as an implicit GEMM on the WMMA tile core, with bias and an
-// optional residual in the epilogue. Zero padding only: callers pre-pad
-// (group_norm_pad3d.hip). Row m of the implicit A operand is the input patch under
+// optional residual in the epilogue. Callers normally pre-pad
+// (group_norm_pad3d.hip), or request zero_border to read the border as zeros.
+// Row m of the implicit A operand is the input patch under
 // output position m, gathered 8 channels at a time straight from x, so no im2col
 // buffer exists; B is the weight in its channels_last_3d (K, T, R, S, C) layout and
 // the output is written NZPQK. Accumulation is fp32. x may be an NDHWC-ordered view of a
@@ -14,6 +15,9 @@
 namespace comfy::hip_backend {
 
 // One 16-byte chunk (8 channels) of the patch row under output position `row`.
+// With ZERO_BORDER, out-of-bounds positions read as zero instead of requiring
+// a pre-padded input.
+template <bool ZERO_BORDER>
 struct ConvPatchSrc {
     const uint8_t* x;
     int zpq, pq, q_out;
@@ -21,6 +25,8 @@ struct ConvPatchSrc {
     int64_t xw, xh, xd, xn;  // element strides
     int rs, s_taps;
     int sd, sh, sw;
+    int in_h, in_w;  // the input's spatial extents
+    int pad_h, pad_w;  // the zero border's size
 
     __forceinline__ __device__ uint4 chunk(int row, int kbyte) const {
         const int n = row / zpq;
@@ -37,28 +43,39 @@ struct ConvPatchSrc {
         const int r = (tap - t * rs) / s_taps;
         const int s = tap - t * rs - r * s_taps;
 
-        const int64_t idx = n * xn + (z * sd + t) * xd + (p * sh + r) * xh + (q * sw + s) * xw + c0;
+        const int py = p * sh + r - pad_h;
+        const int px = q * sw + s - pad_w;
+        if constexpr (ZERO_BORDER) {
+            if (py < 0 || py >= in_h || px < 0 || px >= in_w) {
+                return make_uint4(0, 0, 0, 0);
+            }
+        }
+        const int64_t idx = n * xn + (z * sd + t) * xd + py * xh + px * xw + c0;
         return *reinterpret_cast<const uint4*>(x + 2 * idx);
     }
 };
 
-template <typename Mma, typename T>
-void launch_conv3d(const ConvPatchSrc& src, const void* w, const void* bias, const void* resid,
-                   void* out, int M, int K, int kbytes, hipStream_t stream) {
+template <bool ZERO_BORDER, typename Mma, typename T>
+void launch_conv3d(const ConvPatchSrc<ZERO_BORDER>& src, const void* w, const void* bias,
+                   const void* resid, void* out, int M, int K, int kbytes, hipStream_t stream) {
     const Epi16<T> epi{static_cast<const T*>(bias), nullptr, static_cast<const T*>(resid), K};
-    launch_gemm_wmma<Mma, Epi16<T>, T, ConvPatchSrc>(src, static_cast<const uint8_t*>(w),
-                                                     static_cast<T*>(out), M, K, kbytes, K, epi,
-                                                     stream);
+    // kbytes is 2 * depth (a patch volume, not K), so decline the K-band policy.
+    launch_gemm_wmma<Mma, Epi16<T>, T, ConvPatchSrc<ZERO_BORDER>>(
+        src, static_cast<const uint8_t*>(w), static_cast<T*>(out), M, K, kbytes, K, epi, stream,
+        GemmPolicy{false, false});
 }
 
 }  // namespace comfy::hip_backend
 
 // resid is the full NZPQK output-shaped residual, or null. xs_* are the element strides of
-// x; xs_h == 0 means packed NDHWC.
+// x; xs_h == 0 means packed NDHWC. zero_border reads a border of zeros around x
+// instead of asking the caller to pad it; the border is (R-1)/2 and (S-1)/2, so
+// the output is the input's size.
 extern "C" bool launch_fp16_conv3d_kernel(
     const void* x, const void* w, const void* bias, const void* resid, void* out, int N, int D,
     int H, int W, int C, int K, int T, int R, int S, int Z, int P, int Q, int sd, int sh, int sw,
-    int xs_w, int xs_h, int xs_d, int xs_n, bool bf16, hipStream_t stream) {
+    int xs_w, int xs_h, int xs_d, int xs_n, bool zero_border, bool bf16,
+    hipStream_t stream) {
 
     using namespace comfy::hip_backend;
 
@@ -83,7 +100,8 @@ extern "C" bool launch_fp16_conv3d_kernel(
     const bool served = depth > 16384 || (small_launch && depth > 8192)
                             ? small_launch && tiles(64, 64) >= 16
                             : !small_launch;
-    if (!served) {
+    // Small launches are served here on the small iGPU as well.
+    if (!served && !comfy_small_igpu()) {
         return false;
     }
 
@@ -92,13 +110,22 @@ extern "C" bool launch_fp16_conv3d_kernel(
     const int64_t xh = packed ? static_cast<int64_t>(W) * C : xs_h;
     const int64_t xd = packed ? static_cast<int64_t>(H) * W * C : xs_d;
     const int64_t xn = packed ? static_cast<int64_t>(D) * H * W * C : xs_n;
-    const ConvPatchSrc src{static_cast<const uint8_t*>(x), Z * P * Q, P * Q, Q, C, xw, xh, xd, xn,
-                           R * S, S, sd, sh, sw};
-    const int kbytes = static_cast<int>(2 * depth);
-    if (bf16) {
-        launch_conv3d<MmaBf16, __bf16>(src, w, bias, resid, out, M, K, kbytes, stream);
+    auto run = [&](auto zero_tag) {
+        constexpr bool ZB = decltype(zero_tag)::value;
+        const ConvPatchSrc<ZB> src{static_cast<const uint8_t*>(x), Z * P * Q, P * Q, Q, C, xw, xh,
+                                   xd, xn, R * S, S, sd, sh, sw, H, W,
+                                   ZB ? (R - 1) / 2 : 0, ZB ? (S - 1) / 2 : 0};
+        const int kbytes = static_cast<int>(2 * depth);
+        if (bf16) {
+            launch_conv3d<ZB, MmaBf16, __bf16>(src, w, bias, resid, out, M, K, kbytes, stream);
+        } else {
+            launch_conv3d<ZB, MmaF16, __half>(src, w, bias, resid, out, M, K, kbytes, stream);
+        }
+    };
+    if (zero_border) {
+        run(std::true_type{});
     } else {
-        launch_conv3d<MmaF16, __half>(src, w, bias, resid, out, M, K, kbytes, stream);
+        run(std::false_type{});
     }
     return true;
 }

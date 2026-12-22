@@ -49,6 +49,37 @@ typedef _Float16 v16h __attribute__((ext_vector_type(16)));
 
 constexpr int kWave = 32;
 
+// LDS row padding for a policy's fragment reads. 8 avoids bank conflicts for
+// 32/64-bit fragment reads; 16 keeps rows 16-byte aligned for a single 128-bit
+// K-step read at the cost of a two-way bank conflict.
+struct LdsPad8 {
+    static constexpr int kLdsPad = 8;
+    static constexpr bool kHoistEpi = false;
+};
+struct LdsPad16 {
+    static constexpr int kLdsPad = 16;
+    static constexpr bool kHoistEpi = false;
+};
+
+// The 16-byte pad is enabled only for the gfx1103 device pass.
+#if defined(COMFY_MMA_GFX1103)
+constexpr bool kInt8LdsPad16 = true;
+using MmaInt8Pad = LdsPad16;
+#else
+constexpr bool kInt8LdsPad16 = false;
+using MmaInt8Pad = LdsPad8;
+#endif
+
+// 2^x for the softmax paths. The gfx1103 pass uses the hardware exp2
+// instruction; all other targets keep exp2f.
+__device__ __forceinline__ float hw_exp2(float x) {
+#if defined(COMFY_MMA_GFX1103)
+    return __builtin_amdgcn_exp2f(x);
+#else
+    return exp2f(x);
+#endif
+}
+
 // architecture_config.h is generated from architectures.json. __gfx*__ is
 // defined only in device passes; the host pass falls through to the stubs below.
 
@@ -117,10 +148,9 @@ __forceinline__ __device__ v4i load_frag_b128(const void* lds, int row, int kbyt
     return r;
 }
 
-// Same, for a row the caller guarantees is 16-byte aligned: one LDS instruction
-// instead of four. gfx11 hands every lane the whole 16-byte K-step, so this is
-// the difference between one ds_load_b128 and four ds_load_b32 on every single
-// fragment read in an attention inner loop.
+// Same, for a row the caller guarantees is 16-byte aligned: one ds_read_b128
+// instead of four ds_read_b32. Alignment requires padding the LDS row stride to
+// a multiple of 16 (LdsPad16 below); at stride +8 a row is only 8-byte aligned.
 __forceinline__ __device__ v4i load_frag_b128_aligned(const void* lds, int row, int kbyte,
                                                       int stride) {
     const char* p = static_cast<const char*>(lds) + row * stride + kbyte;
@@ -162,7 +192,7 @@ __forceinline__ __device__ typename Mma::Frag load_frag_16bit(const typename Mma
 
 #if defined(COMFY_MMA_GFX12) || defined(COMFY_MMA_GFX117)
 
-struct MmaFp8 {
+struct MmaFp8 : LdsPad8 {
     using Acc = v8f;
     using Frag = v2i;
     static constexpr int kStepBytes = 16;
@@ -177,7 +207,7 @@ struct MmaFp8 {
     static __forceinline__ __device__ float get(Acc c, int e) { return c[e]; }
 };
 
-struct MmaBf8 {
+struct MmaBf8 : LdsPad8 {
     using Acc = v8f;
     using Frag = v2i;
     static constexpr int kStepBytes = 16;
@@ -192,7 +222,7 @@ struct MmaBf8 {
     static __forceinline__ __device__ float get(Acc c, int e) { return c[e]; }
 };
 
-struct MmaInt8 {
+struct MmaInt8 : LdsPad8 {
     using Acc = v8i;
     using Frag = v2i;
     static constexpr int kStepBytes = 16;
@@ -220,7 +250,7 @@ struct MmaInt8 {
 };
 
 // The one type whose K-step differs: gfx12 does K=32 per MMA, gfx11 does K=16.
-struct MmaInt4 {
+struct MmaInt4 : LdsPad8 {
     using Acc = v8i;
     using Frag = v2i;
     static constexpr int kStepBytes = 16;
@@ -241,7 +271,7 @@ struct MmaInt4 {
 // 16-bit float MMA, used by the attention kernels rather than the GEMM core: they
 // build fragments from global memory and from LDS scratch, so the policy exposes
 // the element type and the half-wave's K slice instead of a byte-addressed load.
-struct MmaBf16 {
+struct MmaBf16 : LdsPad8 {
     using Acc = v8f;
     using Frag = v8bf;
     using Elem = __bf16;
@@ -261,7 +291,7 @@ struct MmaBf16 {
     static __forceinline__ __device__ float get(Acc c, int e) { return c[e]; }
 };
 
-struct MmaF16 {
+struct MmaF16 : LdsPad8 {
     using Acc = v8f;
     using Frag = v8h;
     using Elem = _Float16;
@@ -282,9 +312,30 @@ struct MmaF16 {
     static __forceinline__ __device__ float get(Acc c, int e) { return c[e]; }
 };
 
+// BF16 GEMM policy for gfx12, mirroring MmaF16's half-wave K split.
+struct MmaBf16G : LdsPad8 {
+    using Acc = v8f;
+    using Frag = v8bf;
+    using Elem = __bf16;
+    static constexpr int kFragElems = 8;
+    static constexpr int kStepBytes = 32;
+    static __forceinline__ __device__ int frag_base(int lane) { return 8 * (lane / 16); }
+    static __forceinline__ __device__ Frag load(const void* lds, int row, int kbyte, int stride,
+                                                int lane) {
+        return load_frag_16bit<MmaBf16G>(
+            reinterpret_cast<const __bf16*>(static_cast<const char*>(lds) + row * stride + kbyte),
+            lane);
+    }
+    static __forceinline__ __device__ Acc zero() { return Acc{0, 0, 0, 0, 0, 0, 0, 0}; }
+    static __forceinline__ __device__ Acc mma(Frag a, Frag b, Acc c) {
+        return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+    }
+    static __forceinline__ __device__ float get(Acc c, int e) { return c[e]; }
+};
+
 #elif defined(COMFY_MMA_GFX11)
 
-struct MmaFp8 {
+struct MmaFp8 : LdsPad8 {
     using Acc = v8f;
     using Frag = v16bf;
     static constexpr int kStepBytes = 16;  // 16 fp8 bytes == K-step of 16
@@ -299,7 +350,7 @@ struct MmaFp8 {
     static __forceinline__ __device__ float get(Acc c, int e) { return c[e]; }
 };
 
-struct MmaBf8 {
+struct MmaBf8 : LdsPad8 {
     using Acc = v8f;
     using Frag = v16bf;
     static constexpr int kStepBytes = 16;
@@ -314,13 +365,19 @@ struct MmaBf8 {
     static __forceinline__ __device__ float get(Acc c, int e) { return c[e]; }
 };
 
-struct MmaInt8 {
+struct MmaInt8 : MmaInt8Pad {
     using Acc = v8i;
     using Frag = v4i;  // whole K-step of 16 int8, duplicated across half-waves
     static constexpr int kStepBytes = 16;
+    // The hoisted epilogue is enabled on the small-iGPU device pass only.
+    static constexpr bool kHoistEpi = kInt8LdsPad16;
     static __forceinline__ __device__ Frag load(const void* lds, int row, int kbyte, int stride,
                                                 int lane) {
-        return load_frag_b128(lds, row, kbyte, stride);
+        if constexpr (kInt8LdsPad16) {
+            return load_frag_b128_aligned(lds, row, kbyte, stride);
+        } else {
+            return load_frag_b128(lds, row, kbyte, stride);
+        }
     }
     static __forceinline__ __device__ Acc zero() { return Acc{0, 0, 0, 0, 0, 0, 0, 0}; }
     static __forceinline__ __device__ Frag load_aligned(const void* lds, int row, int kbyte,
@@ -339,7 +396,7 @@ struct MmaInt8 {
     static __forceinline__ __device__ float get(Acc c, int e) { return static_cast<float>(c[e]); }
 };
 
-struct MmaInt4 {
+struct MmaInt4 : LdsPad8 {
     using Acc = v8i;
     using Frag = v2i;  // K=16 nibbles == 8 bytes, whole step, duplicated
     static constexpr int kStepBytes = 8;
@@ -359,7 +416,7 @@ struct MmaInt4 {
 
 
 // gfx11 hands every lane the whole 16-wide K-step, duplicated across half-waves.
-struct MmaBf16 {
+struct MmaBf16 : LdsPad8 {
     using Acc = v8f;
     using Frag = v16bf;
     using Elem = __bf16;
@@ -379,7 +436,29 @@ struct MmaBf16 {
     static __forceinline__ __device__ float get(Acc c, int e) { return c[e]; }
 };
 
-struct MmaF16 {
+// BF16 policy for the tiled GEMM core: unlike MmaBf16 (the fp8-widening path),
+// a bf16 GEMM consumes 32 bytes of a row per 16-element K-step, same as MmaF16.
+struct MmaBf16G : LdsPad8 {
+    using Acc = v8f;
+    using Frag = v16bf;
+    using Elem = __bf16;
+    static constexpr int kFragElems = 16;
+    static constexpr int kStepBytes = 32;
+    static __forceinline__ __device__ int frag_base(int) { return 0; }
+    static __forceinline__ __device__ Frag load(const void* lds, int row, int kbyte, int stride,
+                                                int lane) {
+        return load_frag_16bit<MmaBf16G>(
+            reinterpret_cast<const __bf16*>(static_cast<const char*>(lds) + row * stride + kbyte),
+            lane);
+    }
+    static __forceinline__ __device__ Acc zero() { return Acc{0, 0, 0, 0, 0, 0, 0, 0}; }
+    static __forceinline__ __device__ Acc mma(Frag a, Frag b, Acc c) {
+        return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+    }
+    static __forceinline__ __device__ float get(Acc c, int e) { return c[e]; }
+};
+
+struct MmaF16 : LdsPad8 {
     using Acc = v8f;
     using Frag = v16h;
     using Elem = _Float16;
@@ -409,7 +488,7 @@ struct MmaF16 {
     __builtin_trap();       \
     return c;
 
-struct MmaFp8 {
+struct MmaFp8 : LdsPad8 {
     using Acc = v8f;
     using Frag = v2i;
     static constexpr int kStepBytes = 16;
@@ -421,7 +500,7 @@ struct MmaFp8 {
 
 struct MmaBf8 : MmaFp8 {};
 
-struct MmaInt8 {
+struct MmaInt8 : LdsPad8 {
     using Acc = v8i;
     using Frag = v2i;
     static constexpr int kStepBytes = 16;
@@ -438,7 +517,7 @@ struct MmaInt8 {
 
 struct MmaInt4 : MmaInt8 {};
 
-struct MmaBf16 {
+struct MmaBf16 : LdsPad8 {
     using Acc = v8f;
     using Frag = v8bf;
     using Elem = __bf16;
@@ -451,7 +530,12 @@ struct MmaBf16 {
     static __forceinline__ __device__ float get(Acc c, int e) { return c[e]; }
 };
 
-struct MmaF16 {
+struct MmaBf16G : MmaBf16 {
+    static constexpr int kStepBytes = 32;
+    static __forceinline__ __device__ Frag load(const void*, int, int, int, int) { return Frag{}; }
+};
+
+struct MmaF16 : LdsPad8 {
     using Acc = v8f;
     using Frag = v8h;
     using Elem = _Float16;

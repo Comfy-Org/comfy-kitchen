@@ -14,6 +14,9 @@ from .backends import cuda as _cuda_backend
 from .backends.eager.quantization import DTYPE_TO_CODE
 
 if getattr(torch.version, "hip", None):
+    # One module holds both sage attention implementations: sage_int8_sdpa and
+    # friends for a GPU with matrix cores, rdna2_sageattn and friends for RDNA2,
+    # which has none. Which one runs is an arch test, not an import.
     from .backends import hip as _hip_backend
 else:
     _hip_backend = None
@@ -29,12 +32,10 @@ class PrequantizedInt8Attention:
     """Packed Q/K/V and immutable launch metadata for split INT8 attention.
 
     Instances own only the quantized tensors, their scales, and an optional
-    attention mask in its active layout: expanded 4D values or a prepared 3D
-    buffer containing key values and tile metadata, or a HIP 5D dense tile
-    buffer. Prepared masks replace the original mask. Instances never retain
-    the floating-point Q, K, or V inputs.
-    Create instances with :func:`prequantize_int8_attention` rather than
-    constructing them directly.
+    attention mask in its active layout (expanded 4D values, a prepared 3D key
+    buffer, or a HIP 5D dense tile buffer). Prepared masks replace the original
+    mask. The floating-point Q, K, and V inputs are never retained.
+    Create instances with :func:`prequantize_int8_attention`.
     """
 
     q: torch.Tensor
@@ -106,7 +107,6 @@ def _prepare_attn_mask(
     # biases use the base-two softmax domain. Boolean masks pack one bit per pair.
     # Its floating-score path also supports nonpositive scales.
     # CUDA's prepared layout is limited to broadcast masks and positive scales.
-    # Paired HIP measurements: benchmarks/hip_mask_overhead.py.
     if (
         attn_mask is None
         or attn_mask.shape[-1] <= (64 if _hip_backend is not None else 1024)
@@ -119,11 +119,12 @@ def _prepare_attn_mask(
     if _hip_backend is not None and attn_mask.stride(2) != 0 and attn_mask.shape[2] > 1:
         compact_mask = attn_mask[:mask_batch, :mask_heads]
         packed = _hip_backend._sage_dense_mask_buffer(attn_mask)
-        _hip_backend._C.sage_prepare_dense_mask(
-            _hip_backend._dl(compact_mask),
-            _hip_backend._dl(packed),
-            torch.cuda.current_stream(attn_mask.device).cuda_stream,
-        )
+        with _hip_backend._device_pin(attn_mask.device):
+            _hip_backend._C.sage_prepare_dense_mask(
+                _hip_backend._dl(compact_mask),
+                _hip_backend._dl(packed),
+                torch.cuda.current_stream(attn_mask.device).cuda_stream,
+            )
         return packed
     compact_mask = attn_mask[:mask_batch, :mask_heads, :1, :]
     # HIP retains its 64-key schedule and has its own prepared-mask layout.
@@ -138,11 +139,19 @@ def _prepare_attn_mask(
         dtype=torch.float32,
         device=attn_mask.device,
     )
-    backend._C.sage_prepare_key_mask(
-        wrap(compact_mask),
-        wrap(packed),
-        torch.cuda.current_stream(attn_mask.device).cuda_stream,
-    )
+    if _hip_backend is not None:
+        with _hip_backend._device_pin(attn_mask.device):
+            _hip_backend._C.sage_prepare_key_mask(
+                wrap(compact_mask),
+                wrap(packed),
+                torch.cuda.current_stream(attn_mask.device).cuda_stream,
+            )
+    else:
+        backend._C.sage_prepare_key_mask(
+            wrap(compact_mask),
+            wrap(packed),
+            torch.cuda.current_stream(attn_mask.device).cuda_stream,
+        )
     return packed
 
 
@@ -153,10 +162,11 @@ def is_available(device: torch.device | None = None) -> bool:
     if not torch.cuda.is_available():
         return False
     if _hip_backend is not None:
-        # torch.cuda is the ROCm API here, and get_device_capability reports
-        # something SM-shaped for a gfx part, so the compute capability test
-        # below would wave AMD hardware through to a CUDA extension that never
-        # loaded. Ask the HIP backend instead.
+        # torch.cuda is the ROCm API here and reports SM-shaped capabilities for
+        # gfx parts, so ask the HIP backend instead. RDNA2 (gfx103x) has no matrix
+        # cores and runs the ported rdna2 kernel, gated on the architecture.
+        if _hip_backend.rdna2_is_available(device):
+            return True
         return _hip_backend.int8_attention_is_available()
     capability = torch.cuda.get_device_capability(device)
     return capability >= _NATIVE_MINIMUM_CAPABILITY and _cuda_backend._EXT_AVAILABLE
@@ -230,6 +240,44 @@ def _int8_attention_cuda(
     attn_mask = _validate_inputs(q, k, v, attn_mask)
 
     original_head_dim = q.shape[-1]
+    attention_scale = original_head_dim**-0.5 if scale is None else float(scale)
+
+    if _hip_backend is not None and _hip_backend.rdna2_is_available(q.device):
+        # RDNA2 (gfx103x) has no matrix cores, so the WMMA path does not build or
+        # run there; it uses the ported SageAttention kernel (INT8 Q·K^T + FP16 P·V
+        # on VALU) instantiated for head_dim 64 and 128, which reads the same
+        # prepared-mask layouts. Check finiteness here since this branch returns early.
+        if not math.isfinite(attention_scale):
+            raise ValueError(f"scale must be finite, got {attention_scale}")
+        # Head dims outside 64/128 are padded up to the next supported tile: a
+        # zero-padded lane contributes nothing to the QK dot product.
+        if original_head_dim <= 64:
+            kernel_head_dim = 64
+        elif original_head_dim <= 128:
+            kernel_head_dim = 128
+        else:
+            raise NotImplementedError(
+                "INT8 attention requires head_dim <= 128 on RDNA2 (gfx103x); "
+                f"the ported kernel is instantiated for 64 and 128 only, got "
+                f"{original_head_dim}."
+            )
+        if kernel_head_dim != original_head_dim:
+            padding = (0, kernel_head_dim - original_head_dim)
+            q = functional.pad(q, padding)
+            k = functional.pad(k, padding)
+            v = functional.pad(v, padding)
+        output = _hip_backend.rdna2_sageattn(
+            q,
+            k,
+            v,
+            tensor_layout="HND",
+            is_causal=False,
+            sm_scale=attention_scale,
+            attn_mask=attn_mask,
+        )
+        output = output[..., :original_head_dim]
+        return output.float() if q.dtype == torch.float32 else output
+
     if original_head_dim <= 64:
         kernel_head_dim = 64
     elif original_head_dim <= 128:
@@ -242,7 +290,6 @@ def _int8_attention_cuda(
         k = functional.pad(k, padding)
         v = functional.pad(v, padding)
 
-    attention_scale = original_head_dim**-0.5 if scale is None else float(scale)
     if not math.isfinite(attention_scale):
         raise ValueError(f"scale must be finite, got {attention_scale}")
     if attention_scale < 0 and attn_mask is None and _hip_backend is None:
@@ -369,17 +416,12 @@ def prequantize_int8_attention(
 ) -> PrequantizedInt8Attention:
     """Quantize Q, K, and V without allocating the attention output.
 
-    The returned object does not retain the floating-point inputs, so model
-    code can delete those tensors before calling
-    :func:`int8_attention_from_prequantized`. Optimized key masks are prepared
-    as part of this snapshot; recreate it after changing the mask.
-    Quantization and consumption use
-    the current CUDA stream and preserve normal PyTorch stream ordering; no
-    host synchronization is introduced.
-
-    This is an inference and peak-memory API. The regular :func:`int8_attention`
-    remains the lower-overhead single-call path when early Q/K/V release is not
-    needed.
+    The returned object does not retain the floating-point inputs, so callers
+    can release them before :func:`int8_attention_from_prequantized`. Optimized
+    key masks are prepared here; recreate after changing the mask. Uses the
+    current CUDA stream with no host synchronization. The regular
+    :func:`int8_attention` is the lower-overhead single-call path when early
+    Q/K/V release is not needed.
     """
     attn_mask = _validate_inputs(q, k, v, attn_mask)
 
@@ -405,6 +447,23 @@ def prequantize_int8_attention(
         # Negate Q so the equivalent scale on the quantized scores is positive.
         q = -q
         attention_scale = -attention_scale
+
+    if _hip_backend is not None and _hip_backend.rdna2_is_available(q.device):
+        if kernel_head_dim == 256:
+            raise NotImplementedError(
+                "prequantize_int8_attention requires head_dim <= 128 on RDNA2 "
+                f"(gfx103x); the ported kernel is instantiated for 64 and 128 only, "
+                f"got {original_head_dim}."
+            )
+        return _hip_backend.rdna2_prequantize(
+            q,
+            k,
+            v,
+            original_head_dim=original_head_dim,
+            input_dtype=input_dtype,
+            attention_scale=attention_scale,
+            attn_mask=attn_mask,
+        )
 
     attn_mask = _prepare_attn_mask(attn_mask, attention_scale)
     if _hip_backend is not None:
@@ -532,6 +591,12 @@ def int8_attention_from_prequantized(
             "or the HIP extension on an AMD device with matrix cores (RDNA3 or newer)"
         )
 
+    if (
+        _hip_backend is not None
+        and _hip_backend.rdna2_is_available(quantized.q.device)
+    ):
+        return _hip_backend.rdna2_attend_prequantized(quantized)
+
     batch, q_heads, q_length, kernel_head_dim = quantized.q.shape
     output_dtype = (
         torch.bfloat16 if quantized.input_dtype == torch.float32 else quantized.input_dtype
@@ -653,18 +718,12 @@ def int8_attention(
     Inputs use ``[batch, heads, sequence, head_dim]`` layout. Grouped-query
     attention and unequal non-causal Q/K sequence lengths are supported. Head
     dimensions are padded to the kernel's 64-, 128-, or 256-wide tile and
-    sliced back on return; 64, 128, and 256 take the zero-copy dimension path.
-    Q and K receive the same fused block-Hadamard rotation before INT8
-    quantization, preserving their exact dot products while reducing
-    quantization outliers. K lengths up to 256 use low-overhead H4 blocks and
-    longer D64 attention uses H64. The common D128 path uses a fixed signed H128
-    transform, while padded D256 uses plain H128. The kernel samples K on the
-    GPU and subtracts a representative key only when doing so improves the
-    quantization range. This model-independent shift is exactly
-    softmax-invariant and uses one int32 of temporary storage per batch/KV-head.
-    Softmax score, maximum, exponential, denominator, reciprocal, and V-scale
-    arithmetic is FP32. This path does not allocate FP8 tensors or execute FP8
-    MMA instructions.
+    sliced back on return. Q and K receive the same fused block-Hadamard rotation
+    before INT8 quantization, preserving their dot products while reducing
+    quantization outliers. The kernel samples K on the GPU and subtracts a
+    representative key when that improves the quantization range; this
+    softmax-invariant shift uses one int32 per batch/KV-head. Softmax arithmetic
+    is FP32. No FP8 tensors or FP8 MMA instructions are used.
     """
     if attn_mask is None:
         return torch.ops.comfy_kitchen.int8_attention(

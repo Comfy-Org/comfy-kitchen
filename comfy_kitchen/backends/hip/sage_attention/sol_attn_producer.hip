@@ -1,14 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Sol-Attn chunked QKV producer: a token-major slice of the fused qkv projection
-// ([M, 3*H*HD] bf16, B=1) -> the workspace carriers for those tokens, with RMSNorm
-// and RoPE applied in-tile, so full bf16 Q/K/V never exist.
+// Sol-Attn chunked QKV producer: a token-major slice of the fused qkv
+// projection ([M, 3*H*HD] bf16, B=1) -> workspace carriers with RMSNorm and RoPE
+// applied in-tile, so full bf16 Q/K/V never exist.
 //
-// K centering and V scaling use LAST step's kmean / V scale (range optimisations
-// only: the per-token K scale absorbs any centering vector, the V scale carries a
-// clip margin). Next-step statistics come from the pooled K sums
-// (launch_sol_finish) and the vamax atomics here.
+// K centering and V scaling use last step's kmean / V scale (range optimisations
+// only). Next-step statistics come from pooled K sums (launch_sol_finish) and
+// the vamax atomics here.
 #include <hip/hip_runtime.h>
 
 #include <cstdint>

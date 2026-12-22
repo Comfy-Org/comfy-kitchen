@@ -6,6 +6,8 @@
 #   Copyright (c) Meta Platforms, Inc. and affiliates.
 #   Licensed under the BSD 3-Clause License (see NOTICE file for details)
 
+from functools import cache
+
 import torch
 
 from comfy_kitchen.backends._activations import apply_input_act as _apply_input_act
@@ -747,11 +749,61 @@ def _round_up(value: int, alignment: int) -> int:
     return ((value + alignment - 1) // alignment) * alignment
 
 
+@cache
+def _is_gfx103x_index(device_index: int) -> bool:
+    try:
+        return torch.cuda.get_device_properties(device_index).gcnArchName.startswith("gfx103")
+    except Exception:
+        return False
+
+
+def _is_gfx103x(device: torch.device | int | None = None) -> bool:
+    """True on RDNA2 (gfx103x), which has no matrix cores and no hipblasLt INT8 path.
+
+    Kept self-contained: ``backends/eager`` must work without the HIP extension.
+    Matches the gfx1030-1036 set in ``backends/hip/architectures.json``,
+    ``hip.rdna2_is_available`` and the C++ ``comfy_is_gfx10()``.
+    """
+    if not getattr(torch.version, "hip", None) or not torch.cuda.is_available():
+        return False
+    if device is None:
+        index = torch.cuda.current_device()
+    elif isinstance(device, int):
+        index = device
+    else:
+        index = device.index
+        if index is None:
+            index = torch.cuda.current_device()
+    return _is_gfx103x_index(index)
+
+
+def _exact_int8_mm(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    """INT8 matmul by exact float accumulation, for devices without an INT8 GEMM.
+
+    The int8 products are exact integers; only the accumulation can lose them.
+    fp32 represents integers exactly only up to 2**24, which 128*128*K exceeds
+    for K > 1024, so larger K promotes to fp64 (exact to 2**53). The bound uses
+    K, the reduction dimension, and the largest int8 product (-128 * -128 =
+    16384).
+    """
+    if 128 * 128 * lhs.shape[-1] <= (1 << 24):
+        return (lhs.float() @ rhs.float()).to(torch.int32)
+    return (lhs.double() @ rhs.double()).to(torch.int32)
+
+
 def _int8_matmul_accumulate(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Multiply INT8 matrices and return INT32 accumulators."""
     def fast_int8_mm(lhs: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
         if hasattr(torch, "int8_mm"):
             return torch.int8_mm(lhs, rhs)
+        # RDNA2 (gfx103x) has no matrix cores, so hipblasLt offers no INT8 GEMM and
+        # torch._int_mm raises for shapes a WMMA part accepts. The fallback catches
+        # only shapes _int_mm rejects after the padding below.
+        if _is_gfx103x(lhs.device):
+            try:
+                return torch._int_mm(lhs, rhs)
+            except RuntimeError:
+                return _exact_int8_mm(lhs, rhs)
         return torch._int_mm(lhs, rhs)
 
     orig_m = a.size(0)
@@ -949,11 +1001,9 @@ def dequantize_int8_embedding(
 ) -> torch.Tensor:
     """Gather rows from an INT8 embedding table ``[vocab, dim]`` and dequantize only those rows.
 
-    Indexes first, unlike ``dequantize_int8_convrot_weight*`` which materializes the whole table.
     ``scale`` is per-row ``[vocab, 1]`` or scalar. ``group_size <= 0`` means the table is not
-    ConvRot-rotated; if it is, the rows are un-rotated after the lookup (a Linear folds that into
-    its GEMM, a lookup has no GEMM). With ``tiled=True``, rows use the resident
-    INT8 GEMM layout. Returns ``[*indices.shape, dim]``.
+    ConvRot-rotated; if it is, the rows are un-rotated after the lookup. With ``tiled=True``,
+    rows use the resident INT8 GEMM layout. Returns ``[*indices.shape, dim]``.
     """
     if tiled:
         # Each logical row spans K/64 chunks in [N/256, K/64, 256, 64] storage.
@@ -1060,13 +1110,10 @@ def int8_linear(
     # Quantize input per-row
     x_8, x_scale = quantize_int8_rowwise(x_2d)
 
-    # Compute: x_8 @ weight.T using fast int8 matmul when shape constraints allow it.
-    # weight is [N, K], we need [K, N] for matmul so transpose
+    # weight is [N, K]; transpose for x_8 @ weight.T
     result = _int8_matmul_accumulate(x_8, weight.T.contiguous())
 
-    # Scale back efficiently: result * (weight_scale * x_scale)
-    # Process in chunks to avoid materializing large float32 tensor
-    # which causes OOM for large models
+    # Scale back in chunks to avoid materializing large float32 tensors
 
     m, n = result.shape
     chunk_size = max(1, min(m, 256 * 1024 * 1024 // (n * 4)))  # Estimate safe chunk size

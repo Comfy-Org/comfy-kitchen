@@ -17,6 +17,16 @@ from .exceptions import (
 logger = logging.getLogger("comfy_kitchen.dispatch")
 
 
+def _dispatch_log_enabled() -> bool:
+    """Silence dispatch logging while torch.compile traces on ROCm.
+
+    ``logger.debug`` is a call dynamo rejects, causing a graph break;
+    ``is_compiling()`` is constant-folded and leaves eager logging unchanged.
+    """
+    return (getattr(torch.version, "hip", None) is None
+            or not torch.compiler.is_compiling())
+
+
 class BackendRegistry:
     def __init__(self):
         self._backends = {}  # {name: backend_module}
@@ -168,7 +178,6 @@ class BackendRegistry:
         Returns:
             ValidationResult with success/failure details
         """
-        # Check backend is available
         if not self.is_available(backend_name):
             return ValidationResult.fail(
                 "__backend__",
@@ -208,7 +217,6 @@ class BackendRegistry:
         failures: dict[str, str] = {}
         validate = bool(kwargs)  # Skip validation if kwargs is empty/None
 
-        # Check for thread-local override first
         override = getattr(self._thread_local, "backend_override", None)
         if override:
             if not self.is_available(override):
@@ -218,14 +226,15 @@ class BackendRegistry:
             elif validate:
                 result = self.validate_backend_for_call(override, func_name, kwargs)
                 if result.success:
-                    logger.debug("Backend %s selected for %s (override)", override, func_name)
+                    if _dispatch_log_enabled():
+                        logger.debug("Backend %s selected for %s (override)", override, func_name)
                     return override
                 failures[override] = f"{result.failed_param}: {result.failure_reason}"
             else:
-                logger.debug("Backend %s selected for %s (override)", override, func_name)
+                if _dispatch_log_enabled():
+                    logger.debug("Backend %s selected for %s (override)", override, func_name)
                 return override
 
-        # Try backends in priority order
         for backend_name in self._priority:
             if not self.is_available(backend_name):
                 continue
@@ -238,7 +247,8 @@ class BackendRegistry:
                     failures[backend_name] = f"{result.failed_param}: {result.failure_reason}"
                     continue
 
-            logger.debug("Backend %s selected for %s", backend_name, func_name)
+            if _dispatch_log_enabled():
+                logger.debug("Backend %s selected for %s", backend_name, func_name)
             return backend_name
 
         raise NoCapableBackendError(func_name, failures)
@@ -291,7 +301,6 @@ class BackendRegistry:
             with registry.use_backend("eager"):
                 result = some_function()
         """
-        # Validate backend exists and is available
         if not self.is_available(backend_name):
             if backend_name in self._unavailable:
                 reason = self._unavailable[backend_name]
@@ -301,14 +310,13 @@ class BackendRegistry:
             else:
                 raise BackendNotFoundError(backend_name, "not registered")
 
-        # Store previous override (in case of nested contexts)
+        # Save previous override for nested contexts
         previous = getattr(self._thread_local, "backend_override", None)
         self._thread_local.backend_override = backend_name
 
         try:
             yield
         finally:
-            # Restore previous state
             if previous is None:
                 delattr(self._thread_local, "backend_override")
             else:

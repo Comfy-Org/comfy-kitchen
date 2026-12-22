@@ -22,13 +22,13 @@
 #include <type_traits>
 
 #include "device_arch.h"
+#include "launchers.h"  // comfy_small_igpu
 #include "mma.h"
 
 namespace comfy::hip_backend {
 
-// LDS row padding, in bytes. 8 spreads the 16 lanes of a fragment read across
-// distinct banks. 16 would preserve 128-bit LDS access but aliases rows
-// 0/4/8/... onto the same bank.
+// Default LDS row padding for a tile staged through TileStager. Policies may
+// override it with Mma::kLdsPad (see mma.h).
 constexpr int kLdsPad = 8;
 
 // Staging for one ROWS x BKB byte tile. load() issues only the global reads, so
@@ -37,16 +37,21 @@ constexpr int kLdsPad = 8;
 // kbytes is the source row length in bytes (K for 8-bit types, K/2 for int4) and
 // is a multiple of 16, so a 16-byte chunk starting inside a row also ends inside
 // it. Out-of-range rows and the K tail are zero-filled.
-template <int ROWS, int BKB, int THREADS, bool COALESCED_STAGING = false>
+//
+// PAD is the LDS row padding and must match the policy's fragment read
+// (Mma::kLdsPad).
+template <int ROWS, int BKB, int THREADS, int PAD = kLdsPad, bool COALESCED_STAGING = false>
 struct TileStager {
     static constexpr int kChunksPerRow = BKB / 16;
     static constexpr int kChunks = ROWS * kChunksPerRow;
     static constexpr int kPerThread = kChunks / THREADS;
-    static constexpr int kStride = BKB + kLdsPad;
+    static constexpr int kStride = BKB + PAD;
     // Both divisions truncate, and either remainder would leave part of the tile
     // unwritten in LDS for the math to then read as stale.
     static_assert(BKB % 16 == 0, "BKB must be a whole number of 16-byte chunks");
     static_assert(kChunks % THREADS == 0, "THREADS must divide the tile's 16-byte chunks");
+    static_assert(PAD % 16 == 0 || PAD % 16 == 8,
+                  "PAD must keep every chunk at least 8-byte aligned");
 
     uint4 regs[kPerThread];
 
@@ -110,9 +115,16 @@ struct TileStager {
             const int c = COALESCED_STAGING ? tid + i * THREADS
                                              : tid * kPerThread + i;
             uint8_t* dst = lds + (c / kChunksPerRow) * kStride + (c % kChunksPerRow) * 16;
-            // 8-byte stores: kLdsPad breaks 16-byte LDS alignment.
-            *reinterpret_cast<uint2*>(dst) = make_uint2(regs[i].x, regs[i].y);
-            *reinterpret_cast<uint2*>(dst + 8) = make_uint2(regs[i].z, regs[i].w);
+            if constexpr (PAD % 16 == 0) {
+                // Every row starts on a 16-byte boundary, so the whole 16-byte
+                // chunk goes out in one store instead of two.
+                *reinterpret_cast<uint4*>(dst) = regs[i];
+            } else {
+                // 8-byte stores: a PAD of 8 puts the row bases on a dword but not
+                // a 16-byte boundary.
+                *reinterpret_cast<uint2*>(dst) = make_uint2(regs[i].x, regs[i].y);
+                *reinterpret_cast<uint2*>(dst + 8) = make_uint2(regs[i].z, regs[i].w);
+            }
         }
     }
 };
@@ -138,7 +150,8 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
     int M, int N, int kbytes, int ldc, Epi epi) {
 
     constexpr int kThreads = WARPS_M * WARPS_N * kWave;
-    constexpr int kStride = BKB + kLdsPad;
+    constexpr int kPad = Mma::kLdsPad;
+    constexpr int kStride = BKB + kPad;
     constexpr int kStepBytes = Mma::kStepBytes;
     constexpr int kSteps = BKB / kStepBytes;
 
@@ -150,6 +163,16 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
     static_assert(BN == WARPS_N * TN * 16, "the N warp grid must tile BN exactly");
     // A partial K-step would read past the tile's bytes in LDS.
     static_assert(BKB % kStepBytes == 0, "BKB must be a whole number of MMA K-steps");
+    // A policy whose fragment is a whole 128-bit K-step declares a 16-byte pad
+    // precisely so the read below is one ds_read_b128; that is only legal if
+    // every row base is 16-byte aligned, which needs the stride to be too.
+    static_assert(kPad % 16 != 0 || kStride % 16 == 0,
+                  "a 16-byte LDS pad requires a 16-byte-aligned row stride");
+    // The kernel computes its own stride and hands the pad to TileStager, which
+    // computes one of its own. Nothing else ties the two together, and a drift
+    // between them writes the tile at one stride and reads it at another.
+    static_assert(TileStager<BM, BKB, kThreads, kPad>::kStride == kStride,
+                  "the staging stride and the read stride must be the same");
 
     // Byte arrays, but every access is a uint2/v2i/v4i reinterpret at a multiple
     // of 8 from the base, so the base itself has to be at least 8-byte aligned.
@@ -188,8 +211,8 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
 
     const int row = frag_row(lane);
 
-    TileStager<BM, BKB, kThreads, COALESCED_STAGING> sa;
-    TileStager<BN, BKB, kThreads, COALESCED_STAGING> sb;
+    TileStager<BM, BKB, kThreads, kPad, COALESCED_STAGING> sa;
+    TileStager<BN, BKB, kThreads, kPad, COALESCED_STAGING> sb;
 
     if constexpr (TILED_A) {
         const int64_t tile = static_cast<int64_t>(bm) * (kbytes / BKB);
@@ -267,18 +290,48 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
     // Row-major writeback: the TN column tiles of one accumulator row cover
     // TN*16 consecutive columns, keeping the stores of an iteration contiguous.
     const int col_lane = acc_col(lane);
-    #pragma unroll
-    for (int i = 0; i < TM; ++i) {
+    if constexpr (Mma::kHoistEpi) {
+        // int8: hoist the per-row and per-column operands. The stores
+        // go through OutT*, so without this the compiler must assume they alias
+        // the scale / bias pointers and re-issues every load per element.
+        float col_scale[TN], col_bias_v[TN];
         #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const int r = m0 + wm * (TM * 16) + i * 16 + acc_row(lane, e);
-            if (r >= M) continue;
-            OutT* crow = C + static_cast<int64_t>(r) * ldc;
+        for (int j = 0; j < TN; ++j) {
+            const int col = n0 + wn * (TN * 16) + j * 16 + col_lane;
+            col_scale[j] = (col < N) ? epi.col_scale(col) : 0.0f;
+            col_bias_v[j] = (col < N) ? epi.col_bias(col) : 0.0f;
+        }
+        #pragma unroll
+        for (int i = 0; i < TM; ++i) {
             #pragma unroll
-            for (int j = 0; j < TN; ++j) {
-                const int col = n0 + wn * (TN * 16) + j * 16 + col_lane;
-                if (col >= N) continue;
-                crow[col] = static_cast<OutT>(epi(r, col, Mma::get(acc[i][j], e)));
+            for (int e = 0; e < 8; ++e) {
+                const int r = m0 + wm * (TM * 16) + i * 16 + acc_row(lane, e);
+                if (r >= M) continue;
+                const float rs = epi.row_scale(r);
+                OutT* crow = C + static_cast<int64_t>(r) * ldc;
+                #pragma unroll
+                for (int j = 0; j < TN; ++j) {
+                    const int col = n0 + wn * (TN * 16) + j * 16 + col_lane;
+                    if (col >= N) continue;
+                    crow[col] = static_cast<OutT>(epi(r, col, Mma::get(acc[i][j], e), rs,
+                                                     col_scale[j], col_bias_v[j]));
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < TM; ++i) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int r = m0 + wm * (TM * 16) + i * 16 + acc_row(lane, e);
+                if (r >= M) continue;
+                OutT* crow = C + static_cast<int64_t>(r) * ldc;
+                #pragma unroll
+                for (int j = 0; j < TN; ++j) {
+                    const int col = n0 + wn * (TN * 16) + j * 16 + col_lane;
+                    if (col >= N) continue;
+                    crow[col] = static_cast<OutT>(epi(r, col, Mma::get(acc[i][j], e)));
+                }
             }
         }
     }
@@ -288,10 +341,19 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_wmma_kernel(
 // Tile selection, shared by the fp8 and int8 launchers.
 // ---------------------------------------------------------------------------
 
-// hipDeviceAttributeMultiprocessorCount reports WGPs on RDNA, not CUs (32 on a
-// 64-CU gfx1201), and a workgroup schedules onto a WGP, so WGPs are the unit the
-// grid-coverage test needs. Cached per ordinal to keep the query off the launch
-// path; the fallback only mis-sizes that test, never a result.
+// Launcher-known policy facts used by the tile heuristic. These cannot be read
+// from Mma in host code because the host pass compiles the no-WMMA stub.
+//   kstep32: 16-bit operands, so a K-step consumes 32 bytes.
+//   frag128: the fragment read is a whole 128-bit K-step (gfx11 int8).
+struct GemmPolicy {
+    bool kstep32 = false;
+    bool frag128 = false;
+};
+
+// hipDeviceAttributeMultiprocessorCount reports WGPs on RDNA, not CUs, and a
+// workgroup schedules onto a WGP, so WGPs are the unit the grid-coverage test
+// needs. Cached per ordinal to keep the query off the launch path; the fallback
+// only mis-sizes that test, never a result.
 inline int device_wgp_count() {
     constexpr int kMaxDevices = 16;
     // A GEMM can be launched from several host threads at once. Racing threads
@@ -340,16 +402,61 @@ inline int resident_blocks() {
 // an int4 caller passing K/2 fires at twice the K these read as.
 template <typename Mma, typename Epi, typename OutT, typename ASrc = const uint8_t*>
 void launch_gemm_wmma(ASrc A, const uint8_t* B, OutT* C, int M, int N, int kbytes,
-                      int ldc, Epi epi, hipStream_t stream) {
+                      int ldc, Epi epi, hipStream_t stream, GemmPolicy policy = {}) {
+    const int wgps = device_wgp_count();
     const int blocks_128 = ((M + 127) / 128) * ((N + 127) / 128);
 
-    const int wgps = device_wgp_count();
-
-    // Zero padding the block count cannot see: at M <= 64 the 128-row tile is at
+    // Zero padding the block count cannot see. At M <= 64 the 128-row tile is at
     // least half empty, and the finer 64x64 grid recovers the wasted MMAs.
-    const bool skinny = (M <= 64 || N <= 64);
+    // On the small iGPU also switch when 64x64 saves enough padded area.
+    bool padding_waste = false;
+    if (comfy_small_igpu()) {
+        const int64_t padded64 = static_cast<int64_t>((M + 63) / 64) * 64 *
+                                 ((N + 63) / 64) * 64;
+        const int64_t padded128 = static_cast<int64_t>((M + 127) / 128) * 128 *
+                                  ((N + 127) / 128) * 128;
+        padding_waste = padded64 * 115 < padded128 * 100;
+    }
+    const bool skinny = (M <= 64 || N <= 64) || padding_waste;
 
-    if (!skinny && blocks_128 >= wgps) {
+    // Small-iGPU tile schedule. Other architectures keep the upstream path.
+    if (!skinny && comfy_small_igpu()) {
+        if (policy.kstep32 && kbytes >= 2048) {
+            if (kbytes <= 4096) {
+                constexpr int BM = 64, BN = 64, BKB = 128;
+                dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+                gemm_wmma_kernel<Mma, Epi, OutT, BM, BN, BKB, 2, 2, 2, 2, ASrc>
+                    <<<grid, 128, 0, stream>>>(A, B, C, M, N, kbytes, ldc, epi);
+            } else {
+                constexpr int BM = 128, BN = 128, BKB = 128;
+                dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+                gemm_wmma_kernel<Mma, Epi, OutT, BM, BN, BKB, 4, 4, 2, 2, ASrc>
+                    <<<grid, 512, 0, stream>>>(A, B, C, M, N, kbytes, ldc, epi);
+            }
+        } else if (kbytes >= 4096) {
+            if (policy.frag128) {
+                constexpr int BM = 128, BN = 128, BKB = 128;
+                dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+                gemm_wmma_kernel<Mma, Epi, OutT, BM, BN, BKB, 2, 2, 4, 4, ASrc>
+                    <<<grid, 128, 0, stream>>>(A, B, C, M, N, kbytes, ldc, epi);
+            } else {
+                constexpr int BM = 128, BN = 128, BKB = 128;
+                dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+                gemm_wmma_kernel<Mma, Epi, OutT, BM, BN, BKB, 4, 4, 2, 2, ASrc>
+                    <<<grid, 512, 0, stream>>>(A, B, C, M, N, kbytes, ldc, epi);
+            }
+        } else if (blocks_128 >= wgps) {
+            constexpr int BM = 128, BN = 128, BKB = 64;
+            dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+            gemm_wmma_kernel<Mma, Epi, OutT, BM, BN, BKB, 4, 4, 2, 2, ASrc>
+                <<<grid, 512, 0, stream>>>(A, B, C, M, N, kbytes, ldc, epi);
+        } else {
+            constexpr int BM = 64, BN = 64, BKB = 64;
+            dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
+            gemm_wmma_kernel<Mma, Epi, OutT, BM, BN, BKB, 2, 2, 2, 2, ASrc>
+                <<<grid, 128, 0, stream>>>(A, B, C, M, N, kbytes, ldc, epi);
+        }
+    } else if (!skinny && blocks_128 >= wgps) {
         if (kbytes >= 4096) {
             constexpr int BM = 128, BN = 128, BKB = 128;
             dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);

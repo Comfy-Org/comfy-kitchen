@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "../hadamard.h"
+#include "../launchers.h"  // comfy_small_igpu, comfy_is_gfx10
 
 namespace comfy::hip_backend {
 
@@ -20,12 +21,21 @@ inline bool use_convrot_transposed_bf16(int in_code, int M, int K, int group_siz
     return use_nonduplicated_wmma_schedule() && convrot_512x2_supported(K);
 }
 
+// Small-iGPU transposed schedule: same path, restricted to wide rows.
+inline bool use_convrot_transposed_small_igpu(int in_code, int M, int K, int group_size) {
+    if (in_code != 2 || group_size != 256 || M < 1024 || K < 12288 || K > 16384) {
+        return false;
+    }
+    return comfy_small_igpu() && convrot_512x2_supported(K);
+}
+
 template <int ACT, bool TILED_QOUT>
 static void launch_convrot_quant_int8(
     const void* x, int in_code, int8_t* q, float* scales,
     int M, int K, int group_size, hipStream_t stream,
     void* spill_rotated, void* spill_partials) {
-    if (use_convrot_transposed_bf16(in_code, M, K, group_size)) {
+    if (use_convrot_transposed_bf16(in_code, M, K, group_size) ||
+        use_convrot_transposed_small_igpu(in_code, M, K, group_size)) {
         launch_convrot_quant_transposed_bf16<ACT, TILED_QOUT>(
             x, q, scales, M, K, stream);
     } else {
@@ -42,8 +52,206 @@ __forceinline__ __device__ int8_t quant_round(float v, float inv) {
     return static_cast<int8_t>(q);
 }
 
-// One block per row: block-reduce the row absmax, then quantize the row.
-template <bool TILED_QOUT>
+// 16-byte loads for the rowwise quantizer: 4 floats or 8 16-bit values per
+// thread per chunk.
+template <int CODE>
+__forceinline__ __device__ void load_vec16(const uint4 v, float* out) {
+    if constexpr (CODE == 0) {
+        const float* f = reinterpret_cast<const float*>(&v);
+        out[0] = f[0];
+        out[1] = f[1];
+        out[2] = f[2];
+        out[3] = f[3];
+    } else if constexpr (CODE == 1) {
+        const __half* h = reinterpret_cast<const __half*>(&v);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) out[i] = __half2float(h[i]);
+    } else {
+        const __bf16* b = reinterpret_cast<const __bf16*>(&v);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) out[i] = static_cast<float>(b[i]);
+    }
+}
+
+__forceinline__ __device__ void load_vec16_rt(const uint4 v, float* out, int code) {
+    if (code == 0)
+        load_vec16<0>(v, out);
+    else if (code == 1)
+        load_vec16<1>(v, out);
+    else
+        load_vec16<2>(v, out);
+}
+
+// Packs quantized values into one 4- or 8-byte store selected by width.
+__forceinline__ __device__ void quant_store_vec_rt(const float* vals, int8_t* q, float inv,
+                                                   int width) {
+    if (width == 4) {
+        int32_t p = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            p |= static_cast<int32_t>(static_cast<uint8_t>(quant_round(vals[i], inv))) << (8 * i);
+        *reinterpret_cast<int32_t*>(q) = p;
+    } else {
+        int64_t p = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            p |= static_cast<int64_t>(static_cast<uint8_t>(quant_round(vals[i], inv))) << (8 * i);
+        *reinterpret_cast<int64_t*>(q) = p;
+    }
+}
+
+// Small-iGPU rowwise quantizer: reads the row once when it fits the per-thread
+// register budget (K <= 12288) and falls back to a two-pass read for longer rows.
+// Vectorised rows use 16-byte loads; unaligned rows use the scalar path.
+constexpr int kQuantMaxStaged = 48;  // floats per thread, K / 256 <= 48
+
+__global__ __launch_bounds__(256) void quantize_int8_rowwise_kernel_staged(
+    const void* __restrict__ x, int in_code, int8_t* __restrict__ q,
+    float* __restrict__ scales, int M, int K) {
+
+    __shared__ float red[8];  // one slot per warp
+    const int row = blockIdx.x;
+    const int t = threadIdx.x;
+    const int w = t / 32;
+    const int lane = t % 32;
+    const int64_t base = static_cast<int64_t>(row) * K;
+
+    const bool staged = ((K + 255) / 256 <= kQuantMaxStaged);
+    const bool is_f32 = (in_code == 0);
+    const bool vec = is_f32 ? (K % 4 == 0) : (K % 8 == 0);
+    const bool packed = staged && vec;
+
+    float vals[kQuantMaxStaged];  // register-resident when staged
+    float lmax = 0.0f;
+
+    if (!vec) {
+        for (int j = t; j < K; j += 256)
+            lmax = fmaxf(lmax, fabsf(load_in(x, base + j, in_code)));
+    } else if (is_f32) {
+        // One 16-byte chunk (4 floats) per lane per 1024-element step. Keep c
+        // statically bounded so vals[] stays in registers; longer rows reduce
+        // every chunk with runtime c so the absmax spans the whole row.
+        if (staged) {
+            #pragma unroll
+            for (int c = 0; c < kQuantMaxStaged / 4; ++c) {
+                const int j = t * 4 + c * 1024;
+                if (j < K) {
+                    const uint4 v = *reinterpret_cast<const uint4*>(
+                        static_cast<const char*>(x) + (base + j) * 4);
+                    float tmp[4];
+                    load_vec16_rt(v, tmp, 0);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        lmax = fmaxf(lmax, fabsf(tmp[i]));
+                        vals[c * 4 + i] = tmp[i];
+                    }
+                }
+            }
+        } else {
+            for (int j = t * 4; j < K; j += 1024) {
+                const uint4 v = *reinterpret_cast<const uint4*>(
+                    static_cast<const char*>(x) + (base + j) * 4);
+                float tmp[4];
+                load_vec16_rt(v, tmp, 0);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) lmax = fmaxf(lmax, fabsf(tmp[i]));
+            }
+        }
+    } else {
+        if (staged) {
+            #pragma unroll
+            for (int c = 0; c < kQuantMaxStaged / 8; ++c) {
+                const int j = t * 8 + c * 2048;
+                if (j < K) {
+                    const uint4 v = *reinterpret_cast<const uint4*>(
+                        static_cast<const char*>(x) + (base + j) * 2);
+                    float tmp[8];
+                    load_vec16_rt(v, tmp, in_code);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        lmax = fmaxf(lmax, fabsf(tmp[i]));
+                        vals[c * 8 + i] = tmp[i];
+                    }
+                }
+            }
+        } else {
+            for (int j = t * 8; j < K; j += 2048) {
+                const uint4 v = *reinterpret_cast<const uint4*>(
+                    static_cast<const char*>(x) + (base + j) * 2);
+                float tmp[8];
+                load_vec16_rt(v, tmp, in_code);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) lmax = fmaxf(lmax, fabsf(tmp[i]));
+            }
+        }
+    }
+
+    // Warp-shuffle block reduction: two barriers instead of one per halving
+    // step of the full block.
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
+    if (lane == 0) red[w] = lmax;
+    __syncthreads();
+    if (w == 0) {
+        const float tmax = (lane < 8) ? red[lane] : 0.0f;
+        float v = tmax;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor(v, off, 32));
+        if (lane == 0) red[0] = v;
+    }
+    __syncthreads();
+
+    const float scale = fmaxf(red[0] / kInt8Max, 1e-30f);
+    if (t == 0) scales[row] = scale;
+    const float inv = 1.0f / scale;
+
+    // Packed (staged and vectorizable) rows write out of the staged registers.
+    // Short non-vectorizable rows (K not a whole chunk) leave vals unfilled, so
+    // they fall through to the scalar second pass below. packed implies staged,
+    // so c stays statically bounded and vals[] stays in registers.
+    if (packed) {
+        if (is_f32) {
+            #pragma unroll
+            for (int c = 0; c < kQuantMaxStaged / 4; ++c) {
+                const int j = t * 4 + c * 1024;
+                if (j < K) quant_store_vec_rt(vals + c * 4, q + base + j, inv, 4);
+            }
+        } else {
+            #pragma unroll
+            for (int c = 0; c < kQuantMaxStaged / 8; ++c) {
+                const int j = t * 8 + c * 2048;
+                if (j < K) quant_store_vec_rt(vals + c * 8, q + base + j, inv, 8);
+            }
+        }
+        return;
+    }
+
+    // Two-pass fallback for rows longer than the register budget.
+    if (!vec) {
+        for (int j = t; j < K; j += 256)
+            q[base + j] = quant_round(load_in(x, base + j, in_code), inv);
+    } else if (is_f32) {
+        for (int j = t * 4; j < K; j += 1024) {
+            const uint4 v = *reinterpret_cast<const uint4*>(
+                static_cast<const char*>(x) + (base + j) * 4);
+            float tmp[4];
+            load_vec16_rt(v, tmp, 0);
+            quant_store_vec_rt(tmp, q + base + j, inv, 4);
+        }
+    } else {
+        for (int j = t * 8; j < K; j += 2048) {
+            const uint4 v = *reinterpret_cast<const uint4*>(
+                static_cast<const char*>(x) + (base + j) * 2);
+            float tmp[8];
+            load_vec16_rt(v, tmp, in_code);
+            quant_store_vec_rt(tmp, q + base + j, inv, 8);
+        }
+    }
+}
+
+// Shared upstream rowwise quantizer. VECTORIZED selects the 16-byte load/store
+// path used on gfx10 and the small iGPU; all other targets use the scalar path.
+template <bool TILED_QOUT, bool VECTORIZED>
 __global__ __launch_bounds__(256) void quantize_int8_rowwise_kernel(
     const void* __restrict__ x, int in_code, int8_t* __restrict__ q,
     float* __restrict__ scales, int M, int K) {
@@ -53,8 +261,28 @@ __global__ __launch_bounds__(256) void quantize_int8_rowwise_kernel(
     const int t = threadIdx.x;
 
     float lmax = 0.0f;
-    for (int j = t; j < K; j += 256)
-        lmax = fmaxf(lmax, fabsf(load_in(x, static_cast<int64_t>(row) * K + j, in_code)));
+    if constexpr (VECTORIZED) {
+        const int64_t base = static_cast<int64_t>(row) * K;
+        const int width = (in_code == 0) ? 4 : 8;
+        const int nvec = (K % width == 0) ? K / width : 0;
+        if (nvec > 0) {
+            for (int j = t; j < nvec; j += 256) {
+                float tmp[8];
+                load_vec16_rt(*reinterpret_cast<const uint4*>(
+                                  static_cast<const char*>(x) + (base + j * width) *
+                                      (in_code == 0 ? 4 : 2)),
+                              tmp, in_code);
+                #pragma unroll
+                for (int i = 0; i < width; ++i) lmax = fmaxf(lmax, fabsf(tmp[i]));
+            }
+        } else {
+            for (int j = t; j < K; j += 256)
+                lmax = fmaxf(lmax, fabsf(load_in(x, base + j, in_code)));
+        }
+    } else {
+        for (int j = t; j < K; j += 256)
+            lmax = fmaxf(lmax, fabsf(load_in(x, static_cast<int64_t>(row) * K + j, in_code)));
+    }
 
     red[t] = lmax;
     __syncthreads();
@@ -67,9 +295,31 @@ __global__ __launch_bounds__(256) void quantize_int8_rowwise_kernel(
     if (t == 0) scales[row] = scale;
     const float inv = 1.0f / scale;
 
-    for (int j = t; j < K; j += 256) {
-        const float v = load_in(x, static_cast<int64_t>(row) * K + j, in_code);
-        q[int8_quant_index<TILED_QOUT>(row, j, K)] = quant_round(v, inv);
+    if constexpr (VECTORIZED) {
+        const int64_t base = static_cast<int64_t>(row) * K;
+        const int width = (in_code == 0) ? 4 : 8;
+        const int nvec = (K % width == 0) ? K / width : 0;
+        if (nvec > 0) {
+            for (int j = t; j < nvec; j += 256) {
+                float tmp[8];
+                load_vec16_rt(*reinterpret_cast<const uint4*>(
+                                  static_cast<const char*>(x) + (base + j * width) *
+                                      (in_code == 0 ? 4 : 2)),
+                              tmp, in_code);
+                quant_store_vec_rt(tmp, q + int8_quant_index<TILED_QOUT>(row, j * width, K),
+                                    inv, width);
+            }
+        } else {
+            for (int j = t; j < K; j += 256) {
+                const float v = load_in(x, base + j, in_code);
+                q[int8_quant_index<TILED_QOUT>(row, j, K)] = quant_round(v, inv);
+            }
+        }
+    } else {
+        for (int j = t; j < K; j += 256) {
+            const float v = load_in(x, static_cast<int64_t>(row) * K + j, in_code);
+            q[int8_quant_index<TILED_QOUT>(row, j, K)] = quant_round(v, inv);
+        }
     }
 }
 
@@ -278,11 +528,25 @@ extern "C" void launch_quantize_int8_rowwise_kernel(
     if (M == 0) {
         return;  // a zero-block launch is hipErrorInvalidConfiguration
     }
-    if (tiled_output) {
-        quantize_int8_rowwise_kernel<true><<<M, 256, 0, stream>>>(
+    // Architecture dispatch: the staged kernel is small-iGPU only; the vectorised
+    // shared kernel serves gfx10 and the small iGPU, and everything else runs the
+    // upstream scalar kernel.
+    if (comfy_small_igpu() && !tiled_output) {
+        quantize_int8_rowwise_kernel_staged<<<M, 256, 0, stream>>>(
+            x, in_code, static_cast<int8_t*>(q), static_cast<float*>(scales), M, K);
+    } else if (comfy_small_igpu() || comfy_is_gfx10()) {
+        if (tiled_output) {
+            quantize_int8_rowwise_kernel<true, true><<<M, 256, 0, stream>>>(
+                x, in_code, static_cast<int8_t*>(q), static_cast<float*>(scales), M, K);
+        } else {
+            quantize_int8_rowwise_kernel<false, true><<<M, 256, 0, stream>>>(
+                x, in_code, static_cast<int8_t*>(q), static_cast<float*>(scales), M, K);
+        }
+    } else if (tiled_output) {
+        quantize_int8_rowwise_kernel<true, false><<<M, 256, 0, stream>>>(
             x, in_code, static_cast<int8_t*>(q), static_cast<float*>(scales), M, K);
     } else {
-        quantize_int8_rowwise_kernel<false><<<M, 256, 0, stream>>>(
+        quantize_int8_rowwise_kernel<false, false><<<M, 256, 0, stream>>>(
             x, in_code, static_cast<int8_t*>(q), static_cast<float*>(scales), M, K);
     }
 }

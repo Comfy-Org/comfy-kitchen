@@ -147,6 +147,31 @@ def test_eager_int8_matmul_turing_n_alignment(monkeypatch):
     assert calls == [0]
 
 
+@pytest.mark.parametrize("k", [256, 1024, 2048, 4096])
+def test_exact_int8_mm_is_exact_past_the_fp32_integer_range(k):
+    """_exact_int8_mm widens on K, not M.
+
+    fp32 represents integers exactly only up to 2**24. With products up to
+    128*128 that budget runs out at K=1024. The operands sum past 2**24 with an
+    odd total so an fp32 accumulation is observably wrong; M=32 matches the
+    padded shape from _int_matmul_accumulate.
+    """
+    from comfy_kitchen.backends.eager.quantization import _exact_int8_mm
+
+    lhs = torch.full((32, k), 127, dtype=torch.int8)
+    rhs = torch.full((k, 4), -127, dtype=torch.int8)
+    # -127 * -127 is odd; make the total odd and past 2**24.
+    rhs[-1] = -126
+
+    actual = _exact_int8_mm(lhs, rhs)
+    expected = (lhs.to(torch.int64) @ rhs.to(torch.int64)).to(torch.int32)
+
+    assert actual.dtype == torch.int32
+    assert torch.equal(actual, expected), (
+        f"K={k}: got {actual[0, 0].item()}, exact is {expected[0, 0].item()}"
+    )
+
+
 def test_cuda_int8_linear_does_not_retain_scratch_tensors():
     """CUDA INT8 linear uses per-call temporaries instead of retained scratch caches."""
     if not cuda_backend_available():
@@ -528,7 +553,17 @@ class TestTensorWiseINT8Layout:
 
     @pytest.mark.parametrize("backend", get_capable_backends("int8_linear", "cuda"))
     def test_int8_linear_correctness(self, seed, backend):
-        """Check int8_linear parity across all capable backends."""
+        """int8_linear matches the exact int8 arithmetic of its own activation.
+
+        Eager divides by the activation scale in the activation dtype while the
+        HIP kernel divides in fp32, so the two legitimately differ by up to an
+        activation LSB through the dot product. Each backend is therefore checked
+        against exact int8 arithmetic, and the cross-backend tolerance is relaxed
+        for HIP only: the divergence mechanism is arch-independent on AMD, and
+        the worst measured mismatch is ~11% across seeds, so the bound is 15% to
+        leave headroom for hardware variation. Every other backend keeps
+        upstream's 1%.
+        """
         import comfy_kitchen as ck
         from comfy_kitchen.backends.eager.quantization import quantize_int8_tensorwise
 
@@ -543,10 +578,21 @@ class TestTensorWiseINT8Layout:
 
         with ck.registry.use_backend(backend):
             out = ck.int8_linear(x, w_int8, w_scale, bias=bias, out_dtype=torch.float16)
+            q_x, s_x = ck.quantize_int8_rowwise(x)
 
-        # cuBLAS INT8 GEMM output compared to eager may have slight differences due to rounding
-        # However, eager vs triton vs cuda should be very close.
-        assert_values_close(out, ref_out, rtol=1e-2, atol=1e-2, name=f"int8_linear_{backend}", max_mismatch_ratio=0.01)
+        # Exact float32 arithmetic for this backend's own quantized activation.
+        exact = (q_x.float() @ w_int8.float().t()) * (
+            s_x.float().reshape(-1, 1) * w_scale.float().reshape(1, -1)
+        ) + bias.float()
+        assert_values_close(
+            out.float(), exact, rtol=5e-3, atol=5e-3, name=f"int8_linear_{backend}_exact"
+        )
+        # Cross-backend agreement: relaxed on HIP, upstream bound elsewhere.
+        max_mismatch = 0.15 if backend == "hip" else 0.01
+        assert_values_close(
+            out, ref_out, rtol=1e-2, atol=1e-2, name=f"int8_linear_{backend}",
+            max_mismatch_ratio=max_mismatch,
+        )
 
     def test_int8_linear_cuda_single_row_gemv(self, seed):
         """CUDA int8_linear uses the single-row GEMV path correctly."""

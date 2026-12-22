@@ -35,6 +35,55 @@ def get_cuda_capability() -> tuple[int, int] | None:
     return torch.cuda.get_device_capability()
 
 
+def _capture_active() -> bool:
+    """Whether a CUDA graph capture is in progress right now."""
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+_native_scaled_mm_probe: dict[torch.device, bool] = {}
+
+
+def _resolve_device(device: torch.device | str) -> torch.device:
+    """Resolve an index-less CUDA device to the current device."""
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
+def native_scaled_mm_usable(device: torch.device | str) -> bool:
+    """Whether ``torch._scaled_mm`` actually runs on this device's backend.
+
+    On ROCm ``get_cuda_capability`` reports a gfx-shaped number, so a layout's
+    ``MIN_SM_VERSION`` check alone passes where PyTorch has no ``_scaled_mm``.
+    Probed once per device with FP8 16x16 operands (the only shape it accepts).
+    During CUDA graph capture the probe cannot run: returns False uncached, while
+    a previously cached answer is returned as is.
+    """
+    device = _resolve_device(device)
+    cached = _native_scaled_mm_probe.get(device)
+    if cached is not None:
+        return cached
+    if _capture_active():
+        return False
+    if device.type != "cuda" or not torch.cuda.is_available():
+        _native_scaled_mm_probe[device] = False
+        return False
+    try:
+        with torch.cuda.device(device):
+            a = torch.zeros((16, 16), device=device).to(torch.float8_e4m3fn)
+            b = torch.zeros((16, 16), device=device).to(torch.float8_e4m3fn)
+            scale = torch.ones((), device=device, dtype=torch.float32)
+            torch._scaled_mm(
+                a, b.t(), scale_a=scale, scale_b=scale, bias=None, out_dtype=torch.bfloat16
+            )
+    except Exception:
+        _native_scaled_mm_probe[device] = False
+        return False
+    _native_scaled_mm_probe[device] = True
+    return True
+
+
 # ==================== Base Params Dataclass ====================
 
 @dataclass(frozen=True)
@@ -67,10 +116,20 @@ class BaseLayoutParams:
         return type(self)(**kwargs)
 
     def clone(self) -> BaseLayoutParams:
-        """Clone all tensor fields."""
+        """Clone all tensor fields.
+
+        Clones under each field's own inference status: ``Tensor.clone`` does
+        not preserve it, so an ordinary params object rebuilt inside inference
+        mode would mix ordinary and inference tensors.
+        """
         kwargs = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
         for field in self._tensor_fields():
-            kwargs[field] = kwargs[field].clone()
+            src = kwargs[field]
+            if src.is_inference() != torch.is_inference_mode_enabled():
+                with torch.inference_mode(src.is_inference()):
+                    kwargs[field] = src.clone()
+            else:
+                kwargs[field] = src.clone()
         return type(self)(**kwargs)
 
     def copy_from(self, src: BaseLayoutParams, non_blocking: bool = False) -> None:
@@ -86,6 +145,52 @@ class BaseLayoutParams:
                 getattr(self, field.name).copy_(src_val, non_blocking=non_blocking)
             else:
                 object.__setattr__(self, field.name, src_val)
+
+
+def quantized_mm_has_fast_path(device: torch.device | str) -> bool:
+    """Whether a quantized matmul has anything faster than dequantize-and-matmul.
+
+    Served by PyTorch's scaled/IMMA GEMM or this fork's HIP backend kernels.
+    On ROCm the capability number is a gfx shape, so ``MIN_SM_VERSION`` alone
+    cannot decide; on a WMMA part ``has_wmma`` settles it without probing.
+    On a non-WMMA part during CUDA graph capture the probe cannot run, so the
+    answer is False (dequantize-and-matmul, the correct branch). On every other
+    backend the answer is True, preserving upstream's try-and-fallback behaviour.
+    """
+    device = _resolve_device(device)
+    if device.type == "cuda" and getattr(torch.version, "hip", None) is not None:
+        from ..backends.hip import has_wmma
+
+        if has_wmma():
+            return True
+        if _capture_active():
+            # No matrix cores, so _scaled_mm has no WMMA path to take and the
+            # probe cannot run inside a capture either; dequantize-and-matmul is
+            # the branch eager would have taken. See native_scaled_mm_usable.
+            return False
+        return native_scaled_mm_usable(device)
+    # Elsewhere upstream's behaviour is preserved: the handler attempts its own
+    # path and falls back on failure.
+    return True
+
+
+def nvfp4_mm_has_fast_path(device: torch.device | str) -> bool:
+    """Whether an NVFP4 matmul can stay fused on this device.
+
+    The HIP backend has a WMMA tile on matrix-core parts and a VALU GEMV/tile on
+    gfx103x, so ``has_wmma()`` or ``has_valu_gemm()`` is enough. CPU is excluded:
+    NVFP4's fallback views a CPU tensor as float4_e2m1fn_x2, which only CUDA
+    tensors support.
+    """
+    device = _resolve_device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    if getattr(torch.version, "hip", None) is not None:
+        from ..backends.hip import has_valu_gemm, has_wmma
+
+        if has_wmma() or has_valu_gemm():
+            return True
+    return quantized_mm_has_fast_path(device)
 
 
 class QuantizedLayout(ABC):
@@ -177,6 +282,19 @@ class QuantizedTensor(torch.Tensor):
         layout_cls: str,
         params: Any,
     ):
+        # Match the wrapper's inference status to the data it wraps.
+        # _make_wrapper_subclass allocates directly and gets no inference status
+        # from its inputs, so an alias op can fail with "Cannot set version_counter
+        # for inference tensor" when the two disagree. Pin it explicitly.
+        if qdata.is_inference() != torch.is_inference_mode_enabled():
+            with torch.inference_mode(qdata.is_inference()):
+                return torch.Tensor._make_wrapper_subclass(
+                    cls,
+                    params.orig_shape,
+                    device=qdata.device,
+                    dtype=params.orig_dtype,
+                    requires_grad=False,
+                )
         return torch.Tensor._make_wrapper_subclass(
             cls,
             params.orig_shape,
@@ -219,9 +337,8 @@ class QuantizedTensor(torch.Tensor):
     def nbytes(self) -> int:
         """Return the actual storage size in bytes.
 
-        Note: This returns the true memory footprint of the quantized data,
-        not the logical size based on orig_dtype. For example, an FP8 quantized
-        tensor with logical dtype bfloat16 returns the FP8 storage size.
+        This is the quantized storage's footprint, not the logical size implied
+        by orig_dtype.
         """
         return self._qdata.nbytes
 
@@ -315,11 +432,10 @@ class QuantizedTensor(torch.Tensor):
         )
 
     def dequantize(self) -> torch.Tensor:
-        # Ensure qdata is contiguous - backends may not handle non-contiguous views
-        # (e.g., after transpose/view operations)
+        # Backends may not handle non-contiguous views
         qdata = self._qdata.contiguous() if not self._qdata.is_contiguous() else self._qdata
 
-        # Check if this is a logically transposed tensor (e.g., NVFP4 with deferred transpose)
+        # Logically transposed tensor (e.g., NVFP4 with deferred transpose)
         is_transposed = getattr(self._params, "transposed", False)
 
         if is_transposed:

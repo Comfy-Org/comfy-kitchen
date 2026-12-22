@@ -14,14 +14,17 @@ AdaLN and RMS-AdaLN, the quantizers, stochastic rounding, the AWQ GEMV) and
 declines the GEMMs, which fall through to triton/eager.
 """
 import functools
+import importlib.machinery
 import importlib.util
 import json
 import logging
+import math
 import os
 import pathlib
 import sys
 import weakref
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import NamedTuple
 
 import torch
@@ -57,6 +60,7 @@ from comfy_kitchen.backends.eager.w4a8_int8 import (
     validate_w4a8_operands,
     validate_w4a8_weight_shape,
 )
+from comfy_kitchen.float_utils import roundup
 
 logger = logging.getLogger("comfy_kitchen.hip")
 
@@ -79,6 +83,8 @@ __all__ = [
     "rms_gated_residual",
     "group_norm_silu_pad3d",
     "group_norm_silu_pad3d_out",
+    "quantize_nvfp4",
+    "scaled_mm_nvfp4",
     "group_norm_stats3d",
     "quantize_svdquant_w4a4",
     "scaled_mm_svdquant_w4a4",
@@ -98,6 +104,7 @@ __all__ = [
     "dequantize_nvfp4",
     "dequantize_per_tensor_fp8",
     "dequantize_w4a8_int8_weight",
+    "has_valu_gemm",
     "has_wmma",
     "int8_linear",
     "int8_linear_tiled_weight",
@@ -147,11 +154,21 @@ _C = None
 _EXT_AVAILABLE = False
 _EXT_ERROR = None
 
+# Fast C entry points for _dl/_stream on the small iGPU, falling back to the
+# public Python ones. _to_dlpack records the tensor device's current stream, the
+# same stream the kernels launch on; the recorded form is the stricter one.
+# Other architectures keep the public calls.
+_dlpack = getattr(torch._C, "_to_dlpack", None)
+_current_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+
 try:
     _dir = os.path.dirname(__file__)
+    # Only consider suffixes this interpreter can load; ignore stale
+    # cross-platform artifacts from other builds.
+    _ext_suffixes = tuple(importlib.machinery.EXTENSION_SUFFIXES)
     _module_path = None
-    for _fn in os.listdir(_dir):
-        if _fn.startswith("_C.") and _fn.endswith((".so", ".pyd")):
+    for _fn in sorted(os.listdir(_dir)):
+        if _fn.startswith("_C.") and _fn.endswith(_ext_suffixes):
             _module_path = os.path.join(_dir, _fn)
             break
 
@@ -159,6 +176,8 @@ try:
         _EXT_ERROR = "HIP extension not built (no _C module in backends/hip)"
     else:
         _spec = importlib.util.spec_from_file_location("comfy_kitchen.backends.hip._C", _module_path)
+        if _spec is None or _spec.loader is None:
+            raise ImportError(f"no extension loader for {_module_path}")
         _C = importlib.util.module_from_spec(_spec)
         sys.modules["comfy_kitchen.backends.hip._C"] = _C
         _spec.loader.exec_module(_C)
@@ -183,13 +202,40 @@ def _gfx_arch(device: torch.device | int | None = None) -> str | None:
         return None
 
 
+def _is_small_igpu(device: torch.device | int | None = None) -> bool:
+    """True on the small RDNA3 integrated GPU (gfx1103) with small-iGPU tuning.
+
+    Discrete GPUs keep the upstream schedules. Resolved and cached per device
+    ordinal, matching C++ comfy_small_igpu().
+    """
+    if not torch.cuda.is_available() or not getattr(torch.version, "hip", None):
+        return False
+    if device is None:
+        index = torch.cuda.current_device()
+    elif isinstance(device, int):
+        index = device
+    else:
+        index = device.index
+        if index is None:
+            # torch.device("cuda") means the current device.
+            index = torch.cuda.current_device()
+    return _is_small_igpu_index(index)
+
+
+@functools.cache
+def _is_small_igpu_index(index: int) -> bool:
+    if _gfx_arch(index) != "gfx1103":
+        return False
+    # Keep a discrete gfx1103 board on the upstream schedules.
+    try:
+        return bool(torch.cuda.get_device_properties(index).is_integrated)
+    except Exception:
+        return False
+
+
 @functools.lru_cache(maxsize=1)
 def _visible_gfx_arches() -> tuple[str | None, ...]:
-    """One entry per visible device; None where the architecture could not be read.
-
-    Cached: the visible device set is fixed for the life of the process, and
-    scaled_mm_v2 consults has_wmma() on every candidate GEMM.
-    """
+    """One entry per visible device; None where the architecture could not be read."""
     if not torch.cuda.is_available() or not getattr(torch.version, "hip", None):
         return ()
 
@@ -197,6 +243,26 @@ def _visible_gfx_arches() -> tuple[str | None, ...]:
     torch.cuda.current_device()
 
     return tuple(_gfx_arch(i) for i in range(torch.cuda.device_count()))
+
+
+# Some launchers choose their architecture-dependent path from the current
+# device, while the stream they receive belongs to x.device. On a multi-device
+# box those can differ, so pin x.device around those calls. A single-device box
+# skips the pin because it is a no-op there.
+@functools.cache
+def _device_pin_can_matter() -> bool:
+    """Whether a caller's tensor can live on a device other than the current one."""
+    # torch.cuda.current_device() first, for ROCm lazy init: device_count() may
+    # return 0 until HIP is initialized. Same ordering as _visible_gfx_arches.
+    torch.cuda.current_device()
+    return torch.cuda.device_count() > 1
+
+
+def _device_pin(device: torch.device | int):
+    """Context manager pinning ``device`` as current, free when it cannot matter."""
+    if _device_pin_can_matter():
+        return torch.cuda.device(device)
+    return nullcontext()
 
 
 # RDNA2 has no matrix cores; RDNA3/3.5, gfx117x and RDNA4 do. This exact manifest
@@ -213,31 +279,39 @@ _ARCH_WMMA_GFX12 = frozenset(_ARCH_GROUPS["wmma_gfx12"])
 _ARCH_WMMA = _ARCH_WMMA_GFX11 | _ARCH_WMMA_GFX117 | _ARCH_WMMA_GFX12
 _ARCH_SUPPORTED = _ARCH_ELEMENTWISE_ONLY | _ARCH_WMMA
 
+# RDNA2 manifest group. Derived from architectures.json so it stays in lockstep
+# with _has_wmma.
+_ARCH_VALU_GEMM = _ARCH_ELEMENTWISE_ONLY
+
+# Registry-dispatched GEMMs with no RDNA2 VALU fallback. Dropped on RDNA2 by
+# _build_constraints; fp8 GEMMs are not here because they gate on has_wmma().
+# _VALU_GEMM_OPS lists the subset re-admitted where a VALU implementation exists.
+# int8_linear_modulated / int8_linear_rms_modulated stay registered: both fall
+# back to int8_linear, which has a VALU tile on gfx10.
+
 def _has_nonduplicated_wmma(device: torch.device | int | None = None) -> bool:
     """Whether WMMA operands use the gfx12 128-bit layout."""
     return _gfx_arch(device) in (_ARCH_WMMA_GFX12 | _ARCH_WMMA_GFX117)
 
 
-# The GEMMs, and only the GEMMs, need matrix cores. Everything else is elementwise
-# or a scalar reduction and runs on any supported architecture. This set names the
-# registry-dispatched GEMMs so _build_constraints can drop them on RDNA2; the fp8
-# GEMM is not among them because it is reached through scaled_mm_v2's _hip_fp8_gemm,
-# which gates on has_wmma() itself rather than through the registry.
 _WMMA_ONLY_OPS = frozenset({
     "fp16_conv3d",
     "fp16_conv3d_out",
-    "fp16_linear",
-    "int8_linear",
+    # Tiled-B kernels exist only on matrix-core parts.
     "int8_linear_tiled_weight",
-    "int8_linear_modulated",
-    "int8_linear_rms_modulated",
     "na3d",
     "window_attention",
     "sol_attn",
+    # VSA2 uses Sol-Attn's WMMA preprocessing and exact stages and raises rather
+    # than falling back.
     "vsa2_attn",
-    "convrot_w4a4_linear",
     "scaled_mm_svdquant_w4a4",
-    "w4a8_int8_linear",
+    "scaled_mm_nvfp4",
+})
+
+# Subset of _WMMA_ONLY_OPS with a VALU implementation on _ARCH_VALU_GEMM.
+_VALU_GEMM_OPS = frozenset({
+    "scaled_mm_nvfp4",
 })
 
 
@@ -267,18 +341,31 @@ def _has_wmma(arches: Sequence[str | None]) -> bool:
     return bool(arches) and all(a in _ARCH_WMMA for a in arches)
 
 
+def _has_valu_gemm(arches: Sequence[str | None]) -> bool:
+    """Whether every visible device is in the RDNA2 VALU GEMM group."""
+    return bool(arches) and all(a in _ARCH_VALU_GEMM for a in arches)
+
+
 def is_available() -> bool:
     return _EXT_AVAILABLE and _unsupported_arch_reason(_visible_gfx_arches()) is None
 
 
-def has_wmma() -> bool:
-    """Whether the GEMM kernels can run: every visible device has matrix cores.
+def has_valu_gemm() -> bool:
+    """Whether every visible device is gfx103x with VALU GEMM support.
 
-    is_available() is true on RDNA2 as well, where only the elementwise kernels
-    exist, so callers that reach a GEMM without going through the registry (see
-    scaled_mm_v2) have to test this instead. One arch snapshot per call: this sits
-    on the per-GEMM dispatch path.
+    Mirrors has_wmma(): per-process intersection over visible devices. Consumed
+    by nvfp4_mm_has_fast_path to enable the gfx103x NVFP4 VALU GEMM.
     """
+    arches = _visible_gfx_arches()
+    return (
+        _EXT_AVAILABLE
+        and _unsupported_arch_reason(arches) is None
+        and _has_valu_gemm(arches)
+    )
+
+
+def has_wmma() -> bool:
+    """Whether every visible device has matrix cores for the WMMA GEMMs."""
     arches = _visible_gfx_arches()
     return (
         _EXT_AVAILABLE
@@ -288,6 +375,11 @@ def has_wmma() -> bool:
 
 
 def _stream(t: torch.Tensor) -> int:
+    # On the small iGPU the C entry point returns the same pointer as
+    # current_stream() without the Python wrapper overhead; elsewhere keep
+    # upstream's public call so the stream semantics are unchanged.
+    if _current_stream is not None and _is_small_igpu(t.device):
+        return _current_stream(t.device.index)
     return torch.cuda.current_stream(t.device).cuda_stream
 
 
@@ -340,7 +432,11 @@ def _dl(t: torch.Tensor):
     # shares storage, so it costs nothing.
     if t.requires_grad:
         t = t.detach()
-    # stream=-1 tells PyTorch to skip synchronization (DLPack spec)
+    # C entry point: Tensor.__dlpack__ is a Python wrapper with optional args,
+    # called several times per decode. It records the tensor device's current
+    # stream (same as _stream); stream=-1 skips recording and neither blocks.
+    if _dlpack is not None and _is_small_igpu(t.device):
+        return _dlpack(t)
     return t.__dlpack__(stream=-1)
 
 
@@ -494,11 +590,13 @@ def scaled_mm_fp8(
         bias = _bias_operand(bias, n, a.device)
 
     out = torch.empty((m, n), dtype=out_dtype, device=a.device)
-    _C.scaled_mm_fp8(
-        _dl(a.view(torch.uint8)), _dl(b_nk.view(torch.uint8)), _dl(out),
-        _dl(scale_a), _dl(scale_b), None if bias is None else _dl(bias),
-        m, n, k, DTYPE_TO_CODE[out_dtype], _stream(a),
-    )
+    # launch_gemm_wmma reads the current device's small-iGPU flag.
+    with _device_pin(a.device):
+        _C.scaled_mm_fp8(
+            _dl(a.view(torch.uint8)), _dl(b_nk.view(torch.uint8)), _dl(out),
+            _dl(scale_a), _dl(scale_b), None if bias is None else _dl(bias),
+            m, n, k, DTYPE_TO_CODE[out_dtype], _stream(a),
+        )
     return out
 
 
@@ -523,6 +621,135 @@ def _op_scaled_mm_fp8_fake(a, b, scale_a, scale_b, bias, output_dtype_code):
 
 
 # ---------------------------------------------------------------------------
+# NVFP4 (E2M1 + per-16 e4m3 block scales)
+# ---------------------------------------------------------------------------
+
+# The blocked scale buffer's shape: one byte per 16 columns, in cuBLAS's "D block
+# scaling factors layout" over (RoundUp(rows, 128), RoundUp(cols/16, 4)). Mirrors
+# cuda/__init__.py:663-686 and the kernel's nvfp4_scale_offset, which is the exact
+# inverse of comfy_kitchen.float_utils.to_blocked.
+def _nvfp4_scale_shape(rows: int, cols: int) -> tuple[int, int]:
+    return (roundup(rows, 128), roundup(cols // 16, 4))
+
+
+def _nvfp4_scale_operand(block_scale: torch.Tensor, rows: int, cols: int,
+                         device: torch.device) -> torch.Tensor:
+    """``block_scale`` as the contiguous raw e4m3 bytes the kernels index.
+
+    The kernels address the scales through the blocked layout rather than as a 2D
+    grid, so what they need is the raw byte buffer with the right length. A
+    ``float8_e4m3fn`` tensor is already that storage; anything else has to be cast,
+    and the cast has to be a real copy because a same-itemcount reinterpret of a
+    differently shaped tensor would change which byte a logical cell lands on.
+    """
+    want = _nvfp4_scale_shape(rows, cols)
+    if block_scale.shape != want:
+        raise ValueError(
+            f"block_scale must have shape {want} for a ({rows}, {cols}) NVFP4 tensor, "
+            f"got {tuple(block_scale.shape)}"
+        )
+    # e4m3 crosses DLPack as uint8 (map_dtype_to_code has no name for codes 10/12).
+    return _operand(block_scale.view(torch.uint8), device, "block_scale", shape=want)
+
+
+def quantize_nvfp4(
+    x: torch.Tensor,
+    per_tensor_scale: torch.Tensor,
+    epsilon: float = 0.0,
+    pad_16x: bool = False,
+    hi_first: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """E2M1 block quantize: two nibbles per byte, one e4m3 scale per 16 columns.
+
+    ``epsilon`` is accepted and ignored, exactly as it is on the eager and triton
+    paths -- no reference implementation uses it either (see triton/quantization.py:395).
+    """
+    del epsilon  # unused by every implementation of this op; see above
+    x = x.contiguous()
+    if x.dim() != 2:
+        raise ValueError(f"quantize_nvfp4 expects a 2D tensor, got {x.dim()}D")
+    orig_rows, orig_cols = x.shape
+    # Width must be a whole number of 16-element blocks (of the padded width).
+    if not pad_16x and orig_cols % 16 != 0:
+        raise ValueError(
+            f"quantize_nvfp4 requires the column count divisible by 16 "
+            f"(or pad_16x=True), got {orig_cols}"
+        )
+    rows = roundup(orig_rows, 16) if pad_16x else orig_rows
+    cols = roundup(orig_cols, 16) if pad_16x else orig_cols
+
+    scale = _scale_operand(per_tensor_scale, x.device)
+    out = torch.empty((rows, cols // 2), dtype=torch.uint8, device=x.device)
+    # Zeroed, not empty: the blocked buffer pads both dimensions up, and the padding
+    # is part of the layout rather than a hole. cuda/__init__.py:662 says so too.
+    scales = torch.zeros(_nvfp4_scale_shape(rows, cols), dtype=torch.uint8, device=x.device)
+    _C.quantize_nvfp4(
+        _dl(x), _dl(scale), _dl(out), _dl(scales),
+        rows, cols, orig_rows, orig_cols, DTYPE_TO_CODE[x.dtype], hi_first, _stream(x),
+    )
+    return out, scales.view(torch.float8_e4m3fn)
+
+
+def scaled_mm_nvfp4(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    tensor_scale_a: torch.Tensor,
+    tensor_scale_b: torch.Tensor,
+    block_scale_a: torch.Tensor,
+    block_scale_b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+    alpha: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """out = (a @ b.T) * (tensor_scale_a * tensor_scale_b) + bias, on NVFP4 operands.
+
+    a is (M, K/2) and b is (N, K/2) uint8, two e2m1 values per byte. Both block
+    scales are in the blocked layout the kernels index; the per-tensor scales are
+    the global half of the decomposition and are applied once in the epilogue.
+
+    ``alpha`` is accepted for signature compatibility with the eager and CUDA paths
+    and ignored: it means the same thing ``tensor_scale_a * tensor_scale_b`` already
+    says, and cuda/__init__.py:1858-1859 defaults it to exactly that. Passing a
+    different alpha would silently disagree with the reference, so the kernels take
+    only the two scales.
+    """
+    del alpha  # equals tensor_scale_a * tensor_scale_b; see docstring
+    out_dtype = torch.bfloat16 if out_dtype is None else out_dtype
+    if a.dim() != 2 or b.dim() != 2:
+        raise ValueError("scaled_mm_nvfp4 expects two 2D operands")
+
+    a = _aligned(a.to(torch.uint8).contiguous())
+    # Scales and bias are placed on a.device and the kernel launches on a's
+    # stream, so b must be moved there as well (e.g. offloaded weights on CPU).
+    b = _aligned(b.to(device=a.device, dtype=torch.uint8).contiguous())
+    m, k_packed = a.shape
+    n, b_k_packed = b.shape
+    if b_k_packed != k_packed:
+        raise ValueError(f"inner dimension mismatch: a K={2 * k_packed}, b K={2 * b_k_packed}")
+    k = 2 * k_packed
+    # Both paths read a packed row a 16-byte chunk at a time, and one scale covers
+    # 16 elements, so K must be a whole number of blocks and of chunks.
+    if k % 32 != 0:
+        raise ValueError(f"scaled_mm_nvfp4 requires K divisible by 32, got {k}")
+
+    sa = _nvfp4_scale_operand(block_scale_a, m, k, a.device)
+    sb = _nvfp4_scale_operand(block_scale_b, n, k, a.device)
+    tsa = _scale_operand(tensor_scale_a, a.device)
+    tsb = _scale_operand(tensor_scale_b, a.device)
+    if bias is not None:
+        bias = _bias_operand(bias, n, a.device)
+
+    out = torch.empty((m, n), dtype=out_dtype, device=a.device)
+    with _device_pin(a.device):
+        _C.scaled_mm_nvfp4(
+            _dl(a), _dl(b), _dl(out), _dl(sa), _dl(sb), _dl(tsa), _dl(tsb),
+            None if bias is None else _dl(bias),
+            m, n, k, n, DTYPE_TO_CODE[out_dtype], _stream(a),
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
 # INT8 quantization + GEMM (v_wmma_i32_16x16x16_iu8)
 # ---------------------------------------------------------------------------
 
@@ -539,11 +766,14 @@ def quantize_int8_rowwise(
     if stochastic_rounding:
         return _eager.quantize_int8_rowwise(x, stochastic_rounding=stochastic_rounding)
 
-    x2d = x.reshape(-1, x.shape[-1]).contiguous()
+    x2d = _aligned(x.reshape(-1, x.shape[-1]).contiguous())
     m, k = x2d.shape
     q = torch.empty((m, k), dtype=torch.int8, device=x.device)
     scales = torch.empty((m,), dtype=torch.float32, device=x.device)
-    _C.quantize_int8_rowwise(_dl(x2d), _dl(q), _dl(scales), m, k, _stream(x))
+    with _device_pin(x.device):
+        _C.quantize_int8_rowwise(
+            _dl(x2d), _dl(q), _dl(scales), m, k, _stream(x)
+        )
     return q.reshape(x.shape), scales.reshape(*x.shape[:-1], 1)
 
 
@@ -646,7 +876,8 @@ def _convrot_int8_needs_spill(
     m: int, k: int, input_dtype_code: int, device: torch.device
 ) -> bool:
     """Query the ConvRot capability for the operand's device."""
-    with torch.cuda.device(device):
+    # _device_pin is free when the process has one device.
+    with _device_pin(device):
         return bool(_C.convrot_int8_needs_spill(m, k, input_dtype_code))
 
 
@@ -693,12 +924,11 @@ def _rotate_quant_int8(
     # swiglu and situ halve the row: the input is twice the quantized width.
     k = k_in // _input_act_width(input_act)
     q_rows = (m + 127) // 128 * 128 if tiled_output else m
-    q = torch.empty((q_rows, k), dtype=torch.int8, device=x2d.device)
-    scales = torch.empty((m,), dtype=torch.float32, device=x2d.device)
+    q = x2d.new_empty((q_rows, k), dtype=torch.int8)
+    scales = x2d.new_empty((m,), dtype=torch.float32)
     x_arg = _operand(x2d, x2d.device, "x2d")
-    # check_convrot_k queries the current device's LDS budget, so pin it to the
-    # operand's device rather than trusting the caller thread's current device.
-    with torch.cuda.device(x2d.device):
+    # check_convrot_k queries the current device's LDS budget; pin the operand's.
+    with _device_pin(x2d.device):
         if group_size != 256 or not _convrot_int8_needs_spill(
             m, k, DTYPE_TO_CODE[x2d.dtype], x2d.device
         ):
@@ -877,8 +1107,9 @@ def fp16_linear(
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """FP16 WMMA GEMM with bias and an optional ``residual + residual_scale * out``
-    fused into the epilogue; torch's linear where the kernel declines the shape."""
+    """FP16 GEMM (BF16 on the small iGPU) with bias and an optional
+    ``residual + residual_scale * out`` fused into the epilogue; torch's linear
+    where the kernel declines the shape."""
     if residual is not None and residual_scale is None:
         raise ValueError("fp16_linear: residual requires residual_scale")
 
@@ -888,8 +1119,8 @@ def fp16_linear(
     n, k = weight.shape
 
     supported = (
-        x.dtype == torch.float16
-        and weight.dtype == torch.float16
+        x.dtype in (torch.float16, torch.bfloat16 if _is_small_igpu(x.device) else torch.float16)
+        and weight.dtype == x.dtype
         and weight.device == x.device
         and x_2d.shape[1] == k
         # the tile stager issues 16-byte row loads; a misaligned view falls back, as on CUDA
@@ -903,28 +1134,47 @@ def fp16_linear(
         supported = weight.data_ptr() % 16 == 0
     if not supported:
         # the kernel path takes bias and residual from any device, so the fallback must too
-        bias = None if bias is None else bias.to(device=x.device)
+        # Only the small-iGPU bf16 envelope needs the bias cast; every other
+        # device keeps upstream's spelling (a no-op when dtypes already match).
+        bias = None if bias is None else bias.to(
+            device=x.device, dtype=x.dtype if _is_small_igpu(x.device) else bias.dtype)
         if residual is not None:
             residual = residual.to(device=x.device)
             residual_scale = residual_scale.to(device=x.device)
         out = torch.nn.functional.linear(x, weight, bias)
         return _apply_residual(out, residual, residual_scale)
 
-    out = torch.empty((m, n), dtype=torch.float16, device=x.device)
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
     bias_arg = None if bias is None else _vector_operand(bias, x.device, torch.float16)
     resid_arg = rscale_arg = None
     if residual is not None:
         resid_arg = residual.to(device=x.device).reshape(m, n).contiguous()
         rscale_arg = _vector_operand(residual_scale, x.device, torch.float16)
-    served = _C.fp16_gemm(
-        _dl(x_2d), _dl(weight), _dl(out),
-        None if bias_arg is None else _dl(bias_arg),
-        None if rscale_arg is None else _dl(rscale_arg),
-        None if resid_arg is None else _dl(resid_arg),
-        m, n, k, _stream(x),
-    )
+    # Launchers pick their architecture from the current device while the stream
+    # belongs to x.device; pin x.device so multi-device boxes agree.
+    with _device_pin(x.device):
+        if x.dtype == torch.float16:
+            served = _C.fp16_gemm(
+                _dl(x_2d), _dl(weight), _dl(out),
+                None if bias_arg is None else _dl(bias_arg),
+                None if rscale_arg is None else _dl(rscale_arg),
+                None if resid_arg is None else _dl(resid_arg),
+                m, n, k, _stream(x),
+            )
+        else:
+            served = _C.bf16_gemm(
+                _dl(x_2d), _dl(weight), _dl(out),
+                None if bias_arg is None else _dl(bias_arg),
+                None if rscale_arg is None else _dl(rscale_arg),
+                None if resid_arg is None else _dl(resid_arg),
+                m, n, k, _stream(x),
+            )
     if not served:
-        out = _apply_residual(torch.nn.functional.linear(x_2d, weight, bias_arg), resid_arg,
+        # The GEMM declined the shape; torch's linear needs the bias in the input
+        # dtype (addmm requires compatible operand dtypes), so cast the FP16 bias
+        # here while keeping it FP16 on the kernel path.
+        bias_fb = None if bias_arg is None else bias_arg.to(dtype=x.dtype)
+        out = _apply_residual(torch.nn.functional.linear(x_2d, weight, bias_fb), resid_arg,
                               rscale_arg)
     return out if len(orig_shape) == 2 else out.reshape(*orig_shape[:-1], n)
 
@@ -1001,8 +1251,18 @@ def int8_linear(
             f"Input and weight inner dimensions must match, got {k_act} and {weight.shape[-1]}"
         )
 
-    weight = _aligned(weight.to(device=x.device).contiguous())
-    weight_scale = weight_scale.to(device=x.device, dtype=torch.float32).reshape(-1)
+    # The weight and the scale are already where they belong in the common
+    # case, and each of these round trips is a dispatcher call on a path that
+    # makes one per layer per token.
+    if weight.device != x.device:
+        weight = weight.to(device=x.device)
+    weight = _aligned(weight.contiguous())
+    if weight_scale.dtype != torch.float32 or weight_scale.device != x.device:
+        weight_scale = weight_scale.to(device=x.device, dtype=torch.float32)
+    if weight_scale.dim() != 1:
+        weight_scale = weight_scale.reshape(-1)
+    if not weight_scale.is_contiguous():
+        weight_scale = weight_scale.contiguous()
     if weight_scale.numel() not in (1, weight.shape[0]):
         raise ValueError(
             f"INT8 weight scale must be scalar or per-output-channel, got {tuple(weight_scale.shape)}"
@@ -1040,27 +1300,36 @@ def int8_linear(
             x2d, convrot_groupsize, input_act, act_weight, input_act_eps,
             tiled_output=tiled)
     else:
-        x2d = _apply_input_act(x2d, input_act)
+        x2d = _aligned(_apply_input_act(x2d, input_act))
         q_rows = (m + 127) // 128 * 128 if tiled else m
-        q = torch.empty((q_rows, k), dtype=torch.int8, device=x.device)
-        x_scale = torch.empty((m,), dtype=torch.float32, device=x.device)
-        _C.quantize_int8_rowwise(_dl(x2d), _dl(q), _dl(x_scale), m, k, _stream(x), tiled)
+        # new_empty inherits the device and skips the device parsing that
+        # torch.empty does.
+        q = x2d.new_empty((q_rows, k), dtype=torch.int8)
+        x_scale = x2d.new_empty((m,), dtype=torch.float32)
+        with _device_pin(x.device):
+            _C.quantize_int8_rowwise(
+                _dl(x2d), _dl(q), _dl(x_scale), m, k, _stream(x), tiled
+            )
 
-    x_scale = x_scale.reshape(-1).contiguous()
+    if x_scale.dim() != 1:
+        x_scale = x_scale.reshape(-1)
     if bias is not None:
         bias = _bias_operand(bias, n, x.device)
 
-    out = torch.empty((m, n), dtype=out_dtype, device=x.device)
+    out = x2d.new_empty((m, n), dtype=out_dtype)
+    # launch_int8_gemm_kernel picks its tile family from the current device;
+    # pin x.device to match the stream.
     args = (
-        _dl(q), _dl(weight), _dl(out), _dl(x_scale), _dl(weight_scale),
-        0 if weight_scale.numel() == 1 else 1,
-        None if bias is None else _dl(bias), m, n, k,
-        DTYPE_TO_CODE[out_dtype], _stream(x),
+        _dl(q), _dl(weight), _dl(out),
+        _dl(x_scale), _dl(weight_scale), 0 if weight_scale.numel() == 1 else 1,
+        None if bias is None else _dl(bias),
+        m, n, k, DTYPE_TO_CODE[out_dtype], _stream(x),
     )
-    if tiled:
-        _C.int8_gemm_a_tiled128(*args, int(weight_tiled))
-    else:
-        _C.int8_gemm(*args)
+    with _device_pin(x.device):
+        if tiled:
+            _C.int8_gemm_a_tiled128(*args, int(weight_tiled))
+        else:
+            _C.int8_gemm(*args)
     # Unlike CUDA, the residual is not folded into the epilogue: the per-element
     # residual reads there cost more than a separate addcmul at the output widths
     # pre-norm blocks apply it to.
@@ -1168,6 +1437,8 @@ def int8_linear_modulated(
 
     weight = _aligned(weight.to(device=x.device).contiguous())
     weight_scale = weight_scale.to(device=x.device, dtype=torch.float32).reshape(-1)
+    if not weight_scale.is_contiguous():
+        weight_scale = weight_scale.contiguous()
     if weight_scale.numel() not in (1, n):
         raise ValueError(
             f"INT8 weight scale must be scalar or per-output-channel, got "
@@ -1182,12 +1453,13 @@ def int8_linear_modulated(
     )
     out = torch.empty((m, n), dtype=out_dtype, device=x.device)
     gemm = _C.int8_gemm_a_tiled128 if tiled else _C.int8_gemm
-    gemm(
-        _dl(q), _dl(weight), _dl(out), _dl(x_scale), _dl(weight_scale),
-        0 if weight_scale.numel() == 1 else 1,
-        None if bias is None else _dl(bias),
-        m, n, k, DTYPE_TO_CODE[out_dtype], _stream(x),
-    )
+    with _device_pin(x.device):
+        gemm(
+            _dl(q), _dl(weight), _dl(out), _dl(x_scale), _dl(weight_scale),
+            0 if weight_scale.numel() == 1 else 1,
+            None if bias is None else _dl(bias),
+            m, n, k, DTYPE_TO_CODE[out_dtype], _stream(x),
+        )
     return out.reshape(*orig_shape[:-1], n)
 
 
@@ -1244,6 +1516,8 @@ def int8_linear_rms_modulated(
     weight_scale = weight_scale.to(
         device=x.device, dtype=torch.float32
     ).reshape(-1)
+    if not weight_scale.is_contiguous():
+        weight_scale = weight_scale.contiguous()
     if weight_scale.numel() not in (1, n):
         raise ValueError(
             f"INT8 weight scale must be scalar or per-output-channel, got "
@@ -1259,12 +1533,13 @@ def int8_linear_rms_modulated(
     )
     out = torch.empty((m, n), dtype=out_dtype, device=x.device)
     gemm = _C.int8_gemm_a_tiled128 if tiled else _C.int8_gemm
-    gemm(
-        _dl(q), _dl(weight), _dl(out), _dl(x_scale), _dl(weight_scale),
-        0 if weight_scale.numel() == 1 else 1,
-        None if bias is None else _dl(bias),
-        m, n, k, DTYPE_TO_CODE[out_dtype], _stream(x),
-    )
+    with _device_pin(x.device):
+        gemm(
+            _dl(q), _dl(weight), _dl(out), _dl(x_scale), _dl(weight_scale),
+            0 if weight_scale.numel() == 1 else 1,
+            None if bias is None else _dl(bias),
+            m, n, k, DTYPE_TO_CODE[out_dtype], _stream(x),
+        )
     return out.reshape(*orig_shape[:-1], n)
 
 
@@ -1432,25 +1707,27 @@ def _w4a8_int8_linear_chunked(
     # An empty weight has no chunk to size; the loop then has nothing to walk.
     chunk_cols = max(1, _w4a8_chunk_cols(m, n, k, device))
     workspace = torch.empty((chunk_cols, k), dtype=torch.int8, device=device)
-    _C.w4a8_int8_gemm_chunked(
-        _dl(xq),
-        _dl(qdata_arg),
-        _dl(s_rel_arg),
-        scale_code,
-        None if codebook_arg is None else _dl(codebook_arg),
-        _dl(s_channel_arg),
-        _dl(xs_arg),
-        None if bias_arg is None else _dl(bias_arg),
-        _dl(workspace),
-        _dl(out),
-        m,
-        n,
-        k,
-        group_size,
-        chunk_cols,
-        DTYPE_TO_CODE[out_dtype],
-        _stream(x),
-    )
+    # Chunked path reaches launch_int8_gemm_kernel; pin x.device to match the stream.
+    with _device_pin(x.device):
+        _C.w4a8_int8_gemm_chunked(
+            _dl(xq),
+            _dl(qdata_arg),
+            _dl(s_rel_arg),
+            scale_code,
+            None if codebook_arg is None else _dl(codebook_arg),
+            _dl(s_channel_arg),
+            _dl(xs_arg),
+            None if bias is None else _dl(bias_arg),
+            _dl(workspace),
+            _dl(out),
+            m,
+            n,
+            k,
+            group_size,
+            chunk_cols,
+            DTYPE_TO_CODE[out_dtype],
+            _stream(x),
+        )
     return out.reshape(*orig_shape[:-1], n)
 
 
@@ -1866,11 +2143,14 @@ def convrot_w4a4_linear(
     qw = _operand(qweight, x.device, "qweight", shape=(n, k // 2))
 
     out = torch.empty((m, n), dtype=x.dtype, device=x.device)
-    _C.convrot_w4a4_gemm(
-        _dl(qact), _dl(qw), _dl(out),
-        _dl(x_scale), _dl(wscales), None if bias is None else _dl(bias),
-        m, n, k, DTYPE_TO_CODE[x.dtype], _stream(x),
-    )
+    # Launcher selects MmaInt4 or the RDNA2 VALU tile from the launching
+    # device's architecture; pin x.device so it matches the stream.
+    with _device_pin(x.device):
+        _C.convrot_w4a4_gemm(
+            _dl(qact), _dl(qw), _dl(out),
+            _dl(x_scale), _dl(wscales), None if bias is None else _dl(bias),
+            m, n, k, DTYPE_TO_CODE[x.dtype], _stream(x),
+        )
     return out.reshape(*orig_shape[:-1], n)
 
 
@@ -2537,19 +2817,31 @@ def _ndhwc_strides(t: torch.Tensor):
     return strides
 
 
-def _wmma_fp16_conv3d(x, weight, bias, residual, stride, out=None):
+def _wmma_fp16_conv3d(x, weight, bias, residual, stride, out=None, zero_border=False):
     """The fused kernel's result, or None when it does not apply to this call. x and out may
-    be NDHWC-ordered views of larger tensors, so a tiled convolution needs no per-tile copies."""
+    be NDHWC-ordered views of larger tensors, so a tiled convolution needs no per-tile copies.
+
+    zero_border reads a border of zeros around x instead of asking the caller to
+    pad it; the border is (R-1)/2 and (S-1)/2, so the output is x's size.
+    """
     n, c, d, h, w = x.shape
     k, _, t, r, s = weight.shape
     sd, sh, sw = stride
     if min(sd, sh, sw) < 1:
         return None  # torch's conv reports the bad stride
     z, p, q = (d - t) // sd + 1, (h - r) // sh + 1, (w - s) // sw + 1
+    if zero_border:
+        # the zero border covers the spatial dims; the depth is the caller's.
+        # The pads follow the kernel's: (R-1)//2 and (S-1)//2.
+        p = (h + 2 * ((r - 1) // 2) - r) // sh + 1
+        q = (w + 2 * ((s - 1) // 2) - s) // sw + 1
     supported = (
         x.dtype in (torch.float16, torch.bfloat16) and weight.dtype == x.dtype
         and weight.device == x.device and weight.shape[1] == c
         and (c % 8 == 0 or c < 8) and k % 8 == 0 and d >= t and h >= r and w >= s
+        # zero_border's border is (R-1)/2, which is the kernel's own radius only
+        # for an odd R and S; an even kernel is left to torch.
+        and (not zero_border or (r % 2 == 1 and s % 2 == 1))
         and (bias is None or (bias.dtype == x.dtype and bias.shape == (k,)))
         and (residual is None or (residual.dtype == x.dtype
                                   and residual.shape == (n, k, z, p, q)))
@@ -2587,11 +2879,13 @@ def _wmma_fp16_conv3d(x, weight, bias, residual, stride, out=None):
     # the tile stager issues 16-byte loads from x and the weight
     if x.data_ptr() % 16 or weight.data_ptr() % 16 or out.data_ptr() % 16:
         return None
-    served = _C.fp16_conv3d(
-        _dl(x), _dl(weight), None if bias is None else _dl(bias),
-        None if residual is None else _dl(residual), _dl(out),
-        n, d, h, w, c, k, t, r, s, sd, sh, sw, _stream(x), *xs,
-    )
+    # launch_fp16_conv3d_kernel branches on the current device's small-iGPU flag.
+    with _device_pin(x.device):
+        served = _C.fp16_conv3d(
+            _dl(x), _dl(weight), None if bias is None else _dl(bias),
+            None if residual is None else _dl(residual), _dl(out),
+            n, d, h, w, c, k, t, r, s, sd, sh, sw, _stream(x), *xs, zero_border,
+        )
     return out if served else None
 
 
@@ -2601,18 +2895,23 @@ def fp16_conv3d(
     bias: torch.Tensor | None,
     residual: torch.Tensor | None,
     stride: list[int],
+    zero_border: bool = False,
 ) -> torch.Tensor:
     """FP16 or BF16 conv3d with fused bias/residual, channels_last_3d in and out; torch's
     conv when the kernel declines the shape."""
+    # the kernel path takes bias and residual from any device, so the fallback must too
     bias = None if bias is None else bias.to(device=x.device)
     residual = None if residual is None else residual.to(device=x.device)
     if weight.shape[2:] == (1, 1, 1) and tuple(stride) == (1, 1, 1):
         out = torch.nn.functional.linear(
             x.movedim(1, -1), weight.flatten(1), bias).movedim(-1, 1)
         return out if residual is None else out.add_(residual)
-    out = _wmma_fp16_conv3d(x, weight, bias, residual, stride)
+    out = _wmma_fp16_conv3d(x, weight, bias, residual, stride, zero_border=zero_border)
     if out is not None:
         return out
+    if zero_border:
+        _, _, _, r, s = weight.shape
+        x = torch.nn.functional.pad(x, ((s - 1) // 2, (s - 1) // 2, (r - 1) // 2, (r - 1) // 2, 0, 0))
     out = torch.nn.functional.conv3d(x, weight, bias, stride=stride).contiguous(
         memory_format=torch.channels_last_3d)
     return out if residual is None else out + residual
@@ -2630,7 +2929,48 @@ def fp16_conv3d_out(
     if (not (weight.shape[2:] == (1, 1, 1) and tuple(stride) == (1, 1, 1))
             and _wmma_fp16_conv3d(x, weight, bias, residual, stride, out=out) is not None):
         return
-    out.copy_(fp16_conv3d(x, weight, bias, residual, stride))
+    res = fp16_conv3d(x, weight, bias, residual, stride)
+    if (_wants_nchw_transpose(out) and out.shape == res.shape
+            and out.dtype == res.dtype
+            and res.is_contiguous(memory_format=torch.channels_last_3d)):
+        _C.ndhwc_to_nchw(_dl(res), _dl(out), _stream(x))
+        return
+    out.copy_(res)
+
+
+def _wants_nchw_transpose(out: torch.Tensor) -> bool:
+    """Whether filling an NCDHW ``out`` from a channels_last result wants the transpose kernel.
+
+    The kernels here write channels_last. A caller who wants an NCDHW ``out``
+    has it copied, and that copy is the slow direction: the destination's inner
+    dimension is the source's outer one, so every element lands in a 32-byte
+    sector it cannot share with a neighbour. The transpose kernel does it in two
+    coalesced passes.
+    """
+    return (out.is_cuda
+            and _is_small_igpu(out.device)
+            and out.is_contiguous()
+            and not out.is_contiguous(memory_format=torch.channels_last_3d)
+            and out.dtype in (torch.float16, torch.bfloat16)
+            and out.dim() == 5
+            and out.shape[1] % 8 == 0
+            and out.data_ptr() % 16 == 0)
+
+
+def ndhwc_to_nchw(src: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    """Transpose a channels_last_3d tensor into an NCDHW-contiguous one.
+
+    The destination's inner dimension is the source's outer one, so a plain
+    copy writes one element at a time into a 32-byte sector it cannot share
+    with a neighbour. The kernel does it in two coalesced passes.
+
+    The source must be channels_last_3d and 16-bit with a channel count that
+    is a multiple of 8; anything else is left to the caller.
+    """
+    if out is None:
+        out = torch.empty(src.shape, dtype=src.dtype, device=src.device)
+    _C.ndhwc_to_nchw(_dl(src), _dl(out), _stream(src))
+    return out
 
 
 def group_norm_silu_pad3d(
@@ -2680,6 +3020,8 @@ def group_norm_silu_pad3d(
         res = _eager.group_norm_silu_pad3d(x, weight, bias, num_groups, eps, pad, silu, zero_pad, stats)
         if out is None:
             return res
+        # The eager result keeps the channel axis between the time and the
+        # height, so its copy into out is not the scattered direction.
         out.copy_(res)
         return out
 
@@ -2687,6 +3029,9 @@ def group_norm_silu_pad3d(
     dst = (out if out is not None and _writes_packed_ndhwc(out) and out.data_ptr() % 16 == 0
            and not any(t is not None and _tensors_overlap(out, t) for t in (x, weight, bias))
            else None)
+    # The kernel writes channels_last; its own transpose handles an NCDHW out
+    # in two coalesced passes instead of a scattered elementwise copy.
+    ncdhw_out = (out is not None and dst is None and _wants_nchw_transpose(out))
     if dst is None:
         dst = torch.empty(oshape, dtype=x.dtype, device=x.device,
                           memory_format=torch.channels_last_3d)
@@ -2707,6 +3052,9 @@ def group_norm_silu_pad3d(
     )
     if out is None or dst is out:
         return dst
+    if ncdhw_out:
+        _C.ndhwc_to_nchw(_dl(dst), _dl(out), _stream(x))
+        return out
     out.copy_(dst)
     return out
 
@@ -3693,7 +4041,7 @@ def vsa2_attn(
 # Registration
 # ---------------------------------------------------------------------------
 
-def _build_constraints(has_wmma: bool = True) -> dict:
+def _build_constraints(has_wmma: bool = True, has_valu_gemm: bool = False) -> dict:
     from comfy_kitchen.constraints import (
         DivisibleBy,
         ExactDims,
@@ -3741,6 +4089,16 @@ def _build_constraints(has_wmma: bool = True) -> dict:
         kh = kwargs.get("kh")
         if kh is not None and len(kh) > 8:
             return ValidationResult.fail("kh", "at most 8 distinct per-plane windows")
+        return ValidationResult.ok()
+
+    def _fp16_linear_call_rule(kwargs):
+        # bf16 x/weight uses the small-iGPU bf16 GEMM path; other devices fall
+        # back to torch. Decide per call from x.device, not at registration.
+        x = kwargs.get("x")
+        if (isinstance(x, torch.Tensor) and x.dtype == torch.bfloat16
+                and not _is_small_igpu(x.device)):
+            return ValidationResult.fail(
+                "x", f"bf16 needs the small iGPU; {x.device} would fall back to torch")
         return ValidationResult.ok()
 
     bf16_param = ParamConstraint(dtypes=frozenset({torch.bfloat16}))
@@ -3794,6 +4152,27 @@ def _build_constraints(has_wmma: bool = True) -> dict:
             },
             default_devices=dev,
             call_rules=(_na3d_call_rule,),
+        ),
+        # NVFP4 codec ops plus the fused GEMM. K divisibility is checked by the
+        # wrappers and bindings because packed operands hide K from shape rules.
+        "quantize_nvfp4": FunctionConstraints(
+            params={
+                "x": ParamConstraint(dtypes=floats, shape_rules=(ExactDims(2),)),
+                "per_tensor_scale": ParamConstraint(dtypes=frozenset({torch.float32})),
+            },
+            default_devices=dev,
+        ),
+        "scaled_mm_nvfp4": FunctionConstraints(
+            params={
+                "a": ParamConstraint(dtypes=frozenset({torch.uint8}), shape_rules=(ExactDims(2),)),
+                "b": ParamConstraint(dtypes=frozenset({torch.uint8}), shape_rules=(ExactDims(2),)),
+                "tensor_scale_a": ParamConstraint(dtypes=frozenset({torch.float32})),
+                "tensor_scale_b": ParamConstraint(dtypes=frozenset({torch.float32})),
+                "block_scale_a": ParamConstraint(dtypes=frozenset({torch.float8_e4m3fn})),
+                "block_scale_b": ParamConstraint(dtypes=frozenset({torch.float8_e4m3fn})),
+                "out_dtype": ParamConstraint(dtypes=out_floats),
+            },
+            default_devices=dev,
         ),
         "window_attention": FunctionConstraints(
             params={
@@ -4087,15 +4466,16 @@ def _build_constraints(has_wmma: bool = True) -> dict:
         ),
         "fp16_linear": FunctionConstraints(
             params={
-                "x": ParamConstraint(dtypes=frozenset({torch.float16}), shape_rules=(MinDims(2),)),
-                "weight": ParamConstraint(
-                    dtypes=frozenset({torch.float16}), shape_rules=(ExactDims(2),)
-                ),
+                # bf16 is admitted for x and weight only; _fp16_linear_call_rule
+                # decides it per call. Auxiliary operands stay FP16.
+                "x": ParamConstraint(dtypes=half_floats, shape_rules=(MinDims(2),)),
+                "weight": ParamConstraint(dtypes=half_floats, shape_rules=(ExactDims(2),)),
                 "bias": ParamConstraint(dtypes=frozenset({torch.float16})),
                 "residual": ParamConstraint(dtypes=frozenset({torch.float16})),
                 "residual_scale": ParamConstraint(dtypes=frozenset({torch.float16})),
             },
             default_devices=dev,
+            call_rules=(_fp16_linear_call_rule,),
         ),
         "fp16_conv3d": FunctionConstraints(
             params={
@@ -4219,10 +4599,12 @@ def _build_constraints(has_wmma: bool = True) -> dict:
         constraints[inplace_name] = constraints[functional_name]
 
     if not has_wmma:
-        # RDNA2: the GEMM kernels are compiled but trap, so they must not be
-        # advertised. Dropping them here routes those ops to triton/eager while the
-        # elementwise kernels below still dispatch to HIP.
+        # RDNA2: WMMA kernels trap, so drop them from the registry and route to
+        # triton/eager. Re-admit ops that have a gfx10 VALU implementation.
+        valu_gemm = {k: v for k, v in constraints.items() if k in _VALU_GEMM_OPS}
         constraints = {k: v for k, v in constraints.items() if k not in _WMMA_ONLY_OPS}
+        if has_valu_gemm:
+            constraints.update(valu_gemm)
 
     for name in ("fp16_conv3d", "group_norm_silu_pad3d"):
         if name in constraints:
@@ -4242,7 +4624,6 @@ def _build_constraints(has_wmma: bool = True) -> dict:
 # Must match kCtaQ and the key tiles in sage_attention/int8_attn.hip.
 _SAGE_CTA_Q = 128
 _SAGE_CTA_K = 64
-_SAGE_LARGE_CTA_K = 128
 _SAGE_KEY_GROUP = 16
 _SAGE_HEAD_DIMS = (64, 128, 256)
 
@@ -4574,9 +4955,13 @@ def _sage_buffers(q: torch.Tensor, k: torch.Tensor, cta_k: int):
         "k_scale": torch.empty(
             batch, kv_heads, padded_k // _SAGE_KEY_GROUP, dtype=torch.float32, device=device
         ),
-        # V is stored transposed, [B * H * D, padded_K], with the tail zero filled.
+        # V is stored transposed, [B * H * D, padded_K], with the tail zero
+        # filled. The direct path has its own allocator and uses fp16 V there.
         "v_int8": torch.empty(
-            batch * kv_heads * head_dim, padded_k, dtype=torch.int8, device=device
+            batch * kv_heads * head_dim,
+            padded_k,
+            dtype=torch.int8,
+            device=device,
         ),
         "v_scale": torch.empty(batch * kv_heads * head_dim, dtype=torch.float32, device=device),
     }
@@ -4585,6 +4970,43 @@ def _sage_buffers(q: torch.Tensor, k: torch.Tensor, cta_k: int):
     # and read by the K quantizer. It is scratch, not part of the packed form, so
     # it stays out of the buffers the split API hands back.
     anchor_indices = torch.empty(batch, kv_heads, dtype=torch.int32, device=device)
+    return buffers, anchor_indices
+
+
+def _sage_buffers_direct(q: torch.Tensor, k: torch.Tensor, cta_k: int):
+    """Allocate only the V scratch the short-key direct path reads.
+
+    sage_sdpa's use_direct branch runs launch_sage_transpose_v into v_int8 and
+    then launch_sage_direct_attn straight from q, k and v: the int8 prepass never
+    runs, so q_int8, k_int8, the three scales and anchor_indices are written by
+    nothing and require_len only looks at v_int8. The binding still demands a
+    tensor per argument, so the six unfilled slots share one 16-byte stub instead
+    of six real allocations (six torch.empty calls per attention).
+    """
+    batch, _, _, head_dim = q.shape
+    _, kv_heads, kv_length, _ = k.shape
+    if head_dim not in _SAGE_HEAD_DIMS:
+        raise ValueError(f"int8 attention head_dim must be one of {_SAGE_HEAD_DIMS}")
+
+    padded_k = -(-kv_length // cta_k) * cta_k
+    device = q.device
+    stub = torch.empty(16, dtype=torch.int8, device=device)
+    buffers = {
+        "q_int8": stub,
+        "k_int8": stub,
+        "q_scale": stub,
+        "k_scale": stub,
+        "v_scale": stub,
+        # Doubled width: the small-iGPU direct path stores transposed fp16 V
+        # requiring 2 * padded_k bytes per row.
+        "v_int8": torch.empty(
+            batch * kv_heads * head_dim,
+            padded_k * 2,
+            dtype=torch.int8,
+            device=device,
+        ),
+    }
+    anchor_indices = torch.empty(16, dtype=torch.int32, device=device)
     return buffers, anchor_indices
 
 
@@ -4613,6 +5035,37 @@ def _sage_dense_mask_buffer(attn_mask: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _sage_use_direct(
+    q: torch.Tensor, k: torch.Tensor, attn_mask: torch.Tensor | None
+) -> bool:
+    """Whether sage_int8_sdpa takes the iGPU direct-V branch.
+
+    Mirrors sage_sdpa's use_direct in dlpack_bindings.cpp exactly; keep the two in
+    step. The C++ decides which kernel runs, so the Python gate must agree or the
+    buffers will not match: qo=1024 kv=4096 would allocate the direct stubs while
+    the int8 kernel demands full q_int8/k_int8 and throw.
+
+    Its own function rather than an inline expression in sage_int8_sdpa because
+    the gate is a contract with two implementations on either side of it, and
+    test_use_direct_gate_matches_the_direct_buffer_contract has to be able to ask
+    this one. A test that re-derives the rule compares two copies of it and
+    passes when only one of them drifts, which is exactly the drift it exists to
+    catch.
+    """
+    _, _, q_length, head_dim = q.shape
+    _, _, kv_length, _ = k.shape
+    output_dtype = torch.bfloat16 if q.dtype == torch.float32 else q.dtype
+    d64_short_keys = head_dim == 64 and kv_length <= 2048 and not (
+        q_length == kv_length and kv_length <= 1024
+    )
+    return (
+        _is_small_igpu(q.device)
+        and attn_mask is None
+        and q.dtype == output_dtype
+        and (d64_short_keys or (head_dim == 128 and kv_length <= 256))
+    )
+
+
 def sage_int8_sdpa(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -4622,39 +5075,61 @@ def sage_int8_sdpa(
     attn_mask: torch.Tensor | None,
 ) -> torch.Tensor:
     """Quantize and attend in one call. q, k and v are already padded to a
-    supported head dimension; the output keeps that width."""
-    batch, q_heads, q_length, head_dim = q.shape
-    output_dtype = torch.bfloat16 if q.dtype == torch.float32 else q.dtype
-    output = torch.empty(
-        batch, q_heads, q_length, head_dim, dtype=output_dtype, device=q.device
-    )
+    supported head dimension; the output keeps that width.
 
-    cta_k = _sage_cta_k(head_dim, k.shape[2], attn_mask is not None)
-    buffers, anchor_indices = _sage_buffers(q, k, cta_k)
+    Operands are [B, H, L, D], the kernels' native packing.
+    """
+    batch, q_heads, q_length, head_dim = q.shape
+    _, _, kv_length, _ = k.shape
+    output_dtype = torch.bfloat16 if q.dtype == torch.float32 else q.dtype
+    cta_k = _sage_cta_k(head_dim, kv_length, attn_mask is not None)
+    use_direct = _sage_use_direct(q, k, attn_mask)
+
+    # On the small iGPU store the output as NHD viewed as [B, H, S, D] so
+    # ComfyUI's out.transpose(1, 2).reshape(...) is a view instead of a full copy.
+    # Other architectures keep upstream's HND packing.
+    if _is_small_igpu(q.device):
+        out_nhd = torch.empty(
+            batch, q_length, q_heads, head_dim, dtype=output_dtype, device=q.device
+        )
+        output = out_nhd.as_strided(
+            (batch, q_heads, q_length, head_dim),
+            (q_length * q_heads * head_dim, head_dim, q_heads * head_dim, 1),
+        )
+    else:
+        output = torch.empty(
+            batch, q_heads, q_length, head_dim, dtype=output_dtype, device=q.device
+        )
+
+    buffers, anchor_indices = (
+        _sage_buffers_direct(q, k, cta_k) if use_direct else _sage_buffers(q, k, cta_k)
+    )
     raw_dense_mask = None
     if head_dim <= 128 and _sage_can_fuse_dense_mask(attn_mask):
         raw_dense_mask = attn_mask
         attn_mask = _sage_dense_mask_buffer(raw_dense_mask)
-    _C.sage_sdpa(
-        _dl(q),
-        _dl(k),
-        _dl(v),
-        _dl(output),
-        _dl(buffers["q_int8"]),
-        _dl(buffers["q_scale"]),
-        _dl(buffers["k_int8"]),
-        _dl(buffers["k_scale"]),
-        _dl(buffers["v_int8"]),
-        _dl(buffers["v_scale"]),
-        _dl(anchor_indices),
-        float(attention_scale),
-        cta_k,
-        DTYPE_TO_CODE[q.dtype],
-        DTYPE_TO_CODE[output_dtype],
-        _stream(q),
-        None if attn_mask is None else _dl(attn_mask),
-        None if raw_dense_mask is None else _dl(raw_dense_mask),
-    )
+    # launch_sage_quant_v_int8 reads the current device's small-iGPU flag.
+    with _device_pin(q.device):
+        _C.sage_sdpa(
+            _dl(q),
+            _dl(k),
+            _dl(v),
+            _dl(output),
+            _dl(buffers["q_int8"]),
+            _dl(buffers["q_scale"]),
+            _dl(buffers["k_int8"]),
+            _dl(buffers["k_scale"]),
+            _dl(buffers["v_int8"]),
+            _dl(buffers["v_scale"]),
+            _dl(anchor_indices),
+            float(attention_scale),
+            cta_k,
+            DTYPE_TO_CODE[q.dtype],
+            DTYPE_TO_CODE[output_dtype],
+            _stream(q),
+            None if attn_mask is None else _dl(attn_mask),
+            None if raw_dense_mask is None else _dl(raw_dense_mask),
+        )
     return output
 
 
@@ -4663,25 +5138,45 @@ def sage_int8_quantize(
     k: torch.Tensor,
     v: torch.Tensor,
     *,
-    cta_k: int = _SAGE_CTA_K,
+    cta_k: int | None = None,
 ) -> dict:
-    """Quantize q, k and v without allocating the attention output."""
+    """Quantize q, k and v without allocating the attention output.
+
+    **``cta_k`` here and in :func:`sage_int8_attend` must be the same number.**
+    This half pads the k-scale buffer and the V scratch to a multiple of it; the
+    attend half tells the kernel the tile width and the kernel then reads a scale
+    for every lane of its last tile. A buffer sized for 64 read by a 128-wide
+    kernel walks off the end -- four floats at Krea2's 1024x1536 sequence. That
+    was harmless while the kernel discarded the argument outright; it is not now
+    that the tile is really selected.
+
+    So both halves default to ``None``: this one asks :func:`_sage_cta_k`, and
+    :func:`sage_int8_attend` reads the width back out of the buffer this one built.
+    A caller passing two *different* explicit values is the remaining hazard, so
+    that is what the note above is for. The returned dict stays a dict of tensors;
+    it is the prequantised-buffer contract and must not gain a metadata key.
+    """
+    _, _, _, head_dim = q.shape
+    if cta_k is None:
+        cta_k = _sage_cta_k(head_dim, k.shape[2], False)
     buffers, anchor_indices = _sage_buffers(q, k, cta_k)
-    _C.sage_sdpa_quantize(
-        _dl(q),
-        _dl(k),
-        _dl(v),
-        _dl(buffers["q_int8"]),
-        _dl(buffers["q_scale"]),
-        _dl(buffers["k_int8"]),
-        _dl(buffers["k_scale"]),
-        _dl(buffers["v_int8"]),
-        _dl(buffers["v_scale"]),
-        _dl(anchor_indices),
-        cta_k,
-        DTYPE_TO_CODE[q.dtype],
-        _stream(q),
-    )
+    # launch_sage_quant_v_int8 reads the current device's small-iGPU flag.
+    with _device_pin(q.device):
+        _C.sage_sdpa_quantize(
+            _dl(q),
+            _dl(k),
+            _dl(v),
+            _dl(buffers["q_int8"]),
+            _dl(buffers["q_scale"]),
+            _dl(buffers["k_int8"]),
+            _dl(buffers["k_scale"]),
+            _dl(buffers["v_int8"]),
+            _dl(buffers["v_scale"]),
+            _dl(anchor_indices),
+            cta_k,
+            DTYPE_TO_CODE[q.dtype],
+            _stream(q),
+        )
     return buffers
 
 
@@ -4696,10 +5191,26 @@ def sage_int8_attend(
     attention_scale: float,
     attn_mask: torch.Tensor | None,
     output_dtype: torch.dtype,
-    cta_k: int = _SAGE_CTA_K,
+    cta_k: int | None = None,
 ) -> torch.Tensor:
-    """Attend over the packed layouts sage_int8_quantize produced."""
+    """Attend over the packed layouts sage_int8_quantize produced.
+
+    ``cta_k`` must equal what the quantise half used. Left at ``None`` it is read
+    back out of ``v_int8``'s row width rather than asked a second time, because
+    the quantise half runs before the caller has a mask and the C++ side checks
+    the row against ``sage_padded_k(kv_len, cta_k)`` by equality, so guessing
+    wrong there is a hard error rather than a slow path. Deriving it makes the
+    buffer the single source of truth and every combination agree.
+    """
     batch, q_heads, q_length, head_dim = q_int8.shape
+    if cta_k is None:
+        kv_len = k_int8.shape[2]
+        row = v_int8.shape[-1]
+        cta_k = _SAGE_CTA_K
+        if row != -(-kv_len // _SAGE_CTA_K) * _SAGE_CTA_K:
+            raise ValueError(
+                f"packed V row width {row} does not match the {_SAGE_CTA_K}-key tile"
+            )
     output = torch.empty(
         batch, q_heads, q_length, head_dim, dtype=output_dtype, device=q_int8.device
     )
@@ -4744,16 +5255,604 @@ def _register():
         return
 
     has_wmma = _has_wmma(arches)
+    has_valu_gemm = _has_valu_gemm(arches)
     registry.register(
         name="hip",
         module=sys.modules[__name__],
-        capabilities=_build_constraints(has_wmma),
+        capabilities=_build_constraints(has_wmma, has_valu_gemm),
     )
     logger.debug(
         "registered HIP backend for %s (%s)",
         ", ".join(sorted({a for a in arches if a})),
-        "with WMMA" if has_wmma else "elementwise only, no matrix cores",
+        "with WMMA"
+        if has_wmma
+        else ("no matrix cores, VALU GEMMs" if has_valu_gemm else "elementwise only"),
     )
 
+
+# ---------------------------------------------------------------------------
+# RDNA2 (gfx103x) SageAttention: INT8 QK^T + FP16 P*V on VALU
+# ---------------------------------------------------------------------------
+# RDNA2 has no matrix cores, so the WMMA sage_attention sources do not build
+# for gfx103x. These ported kernels expose the same call shape as the external
+# SageAttention package. Kernels in sage_attention/sage_attn_gfx103x.hip, tile
+# in mma_gfx103x.h, entry points on _C as gfx103x_quant_qk_int8 and
+# gfx103x_qk_int8_sv_attn. Outside __GFX10__ the tile body is empty, so
+# rdna2_is_available's per-device gfx1030-1036 gate keeps them off other devices.
+_RDNA2_SUPPORTED_HEAD_DIMS = (64, 128)
+
+_rdna2_module = None
+_rdna2_import_error: Exception | None = None
+
+
+def _rdna2_arch(device: torch.device | int | None = None) -> str | None:
+    """Return the RDNA2 (gfx103x) architecture name of ``device``, or None.
+
+    Covers the whole RDNA2 family (gfx1030-1036): every gfx103x device lacks matrix
+    cores, so all of them need this port and all of them are accepted by the
+    extension's CMake target.
+    """
+    arch = _gfx_arch(device)
+    return arch if isinstance(arch, str) and arch.startswith("gfx103") else None
+
+
+def _load_rdna2_module() -> None:
+    """Import the compiled extension; caches success and the first failure."""
+    global _rdna2_module, _rdna2_import_error
+    if _rdna2_module is not None or _rdna2_import_error is not None:
+        return
+
+    # Entry points live on _C; architecture support is gated per device in
+    # rdna2_is_available, so no current-device check is cached here (a mixed
+    # RDNA2 + dGPU box would otherwise cache "unavailable" from the dGPU).
+    if not _EXT_AVAILABLE or _C is None:
+        _rdna2_import_error = RuntimeError(_EXT_ERROR or "HIP extension not built")
+        return
+
+    _rdna2_module = _C
+
+
+def rdna2_is_available(device: torch.device | int | None = None) -> bool:
+    """Whether the RDNA2 SageAttention path can run for this device."""
+    if not torch.cuda.is_available() or not getattr(torch.version, "hip", None):
+        return False
+    if _rdna2_arch(device) is None:
+        return False
+    _load_rdna2_module()
+    return _rdna2_module is not None
+
+
+def rdna2_import_error() -> str | None:
+    """Why the extension is unavailable, for error messages."""
+    _load_rdna2_module()
+    if _rdna2_module is not None:
+        return None
+    if _rdna2_import_error is not None:
+        return str(_rdna2_import_error)
+    # Extension loaded but the device failed rdna2_is_available's architecture
+    # gate, not the loader.
+    return "the requested device is not RDNA2 (gfx103x)"
+
+
+def _rdna2_ext():
+    """The shared extension module, checked for availability."""
+    if _rdna2_module is None:
+        _load_rdna2_module()
+    if _rdna2_module is None:
+        raise RuntimeError(f"RDNA2 sage attention unavailable: {_rdna2_import_error}")
+    return _rdna2_module
+
+
+# Scale granularity of the Q/K quantizer, matching sageattn_gfx103x::
+# kQuantGroupQ / kQuantGroupK.
+_RDNA2_QUANT_GROUP_Q = 32
+_RDNA2_QUANT_GROUP_K = 16
+
+
+def _rdna2_key_mean(k: torch.Tensor, seq_dim: int) -> torch.Tensor:
+    """Per-(batch, head, channel) mean of K over ``seq_dim``, in K's dtype.
+
+    Centring K keeps a large shared key component out of the INT8 range; the
+    omitted q·mean term is constant per query row, so softmax is unchanged. Both
+    the fused and snapshot paths use this so they quantize identical values.
+    """
+    return k.mean(dim=seq_dim, dtype=torch.float32).to(k.dtype).contiguous()
+
+# Mask representations, mirroring sageattn_gfx10::MaskMode in mma_gfx103x.h and
+# the WMMA backend's. RDNA2 reads buffers produced by the main HIP backend's
+# sage_prepare_* kernels.
+_RDNA2_MASK_NONE = 0
+_RDNA2_MASK_RAW = 2
+_RDNA2_MASK_PREPARED_KEY = 4
+_RDNA2_MASK_PREPARED_DENSE = 5
+_RDNA2_MASK_PREPARED_DENSE_BOOL = 7
+_RDNA2_MASK_PREPARED_DENSE_BF16 = 8
+_RDNA2_MASK_PREPARED_DENSE_F16 = 9
+
+# Dtype codes, matching the main HIP backend's mask helpers: 0 fp32, 1 fp16,
+# 2 bf16, 3 bool.
+_RDNA2_MASK_DTYPE_CODE = {
+    torch.float32: 0,
+    torch.float16: 1,
+    torch.bfloat16: 2,
+    torch.bool: 3,
+}
+
+# The producer's key tile, which is the WMMA backend's, not this kernel's: one
+# 64-key tile contributes 64 biases plus one "kept anything" descriptor.
+_RDNA2_MASK_TILE_K = 64
+
+
+def _rdna2_prepared_mask_width(kv_length: int) -> int:
+    """Element width of the 3D key-mask buffer for ``kv_length`` keys.
+
+    Each 64-key tile contributes 64 biases plus one descriptor saying whether
+    the tile kept anything at all, and the row is padded so the producer's
+    vector loads stay aligned. Mirrors sage_attention.py's allocation.
+    """
+    tiles = (kv_length + _RDNA2_MASK_TILE_K - 1) // _RDNA2_MASK_TILE_K
+    return ((tiles * (_RDNA2_MASK_TILE_K + 1) + 3) // 4) * 4
+
+
+def _rdna2_vector_readable(t: torch.Tensor) -> bool:
+    """Whether a 16-byte vector load can address every element of ``t``.
+
+    Kernels read rows with 16-byte loads at stride-derived offsets, so inner
+    strides must be multiples of 8 halfs and the base 16-byte aligned. A strided
+    Q meeting this is read in place instead of copied.
+    """
+    if t.data_ptr() % 16 != 0:
+        return False
+    return all(stride % 8 == 0 for stride in t.stride()[:-1])
+
+
+def _rdna2_prepare_key_mask(mask: torch.Tensor) -> torch.Tensor:
+    """Pack a key-broadcast mask into the 3D fp32 layout the kernel reads.
+
+    Delegates to the main HIP backend's producer so the layout has one
+    definition. The producer sizes its output from the mask's batch and head
+    strides, so the query axis is compacted to one row first.
+    """
+    mask_batch = 1 if mask.stride(0) == 0 else mask.shape[0]
+    mask_heads = 1 if mask.stride(1) == 0 else mask.shape[1]
+    packed = torch.empty(
+        (mask_batch, mask_heads, _rdna2_prepared_mask_width(mask.shape[-1])),
+        dtype=torch.float32,
+        device=mask.device,
+    )
+    key_only = mask[:mask_batch, :mask_heads, :1, :]
+    if key_only.stride(2) == 0:
+        # Still a broadcast on the query axis: materialise the row so the
+        # producer sees a real address rather than a zero stride it rejects.
+        key_only = key_only.contiguous()
+    with _device_pin(mask.device):
+        _C.sage_prepare_key_mask(_dl(key_only), _dl(packed), _stream(mask))
+    return packed
+
+
+def _rdna2_prepare_attn_mask(
+    mask: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    kv_length: int | None = None,
+) -> tuple[int, int, torch.Tensor]:
+    """Turn a caller-supplied mask into a (mode, dtype code, buffer) triple.
+
+    A query-varying mask is read raw with the caller's strides, avoiding a
+    packing pass. A key-only mask longer than one tile is packed, which is less
+    work and gives bit-identical results to the raw read.
+    """
+    if mask.dtype not in _RDNA2_MASK_DTYPE_CODE:
+        raise TypeError(
+            f"attn_mask must be bool, float16, bfloat16 or float32, got {mask.dtype}"
+        )
+    if mask.device != q.device:
+        raise ValueError("attn_mask must be on the same device as q, k and v")
+    # Key length comes from the layout axis: k.shape[2] for HND [B,H,S,D],
+    # k.shape[1] for NHD [B,S,H,D] where shape[2] is the head count.
+    if kv_length is None:
+        kv_length = k.shape[2]
+    if mask.shape[-1] not in (kv_length, 1):
+        raise ValueError(
+            f"attn_mask's last extent must be {kv_length} or 1, got {mask.shape[-1]}"
+        )
+    # Widen a one-wide key axis to a stride-0 view before reading strides:
+    # the kernel indexes keys with the mask's strides.
+    if mask.shape[-1] == 1 and kv_length > 1:
+        mask = mask.expand(*mask.shape[:-1], kv_length)
+
+    # Key-only mask: no per-query structure (single row or stride-0 query axis).
+    key_only = mask.ndim == 4 and (mask.shape[2] == 1 or mask.stride(2) == 0)
+    if key_only and kv_length > _RDNA2_MASK_TILE_K:
+        return (
+            _RDNA2_MASK_PREPARED_KEY,
+            _RDNA2_MASK_DTYPE_CODE[mask.dtype],
+            _rdna2_prepare_key_mask(mask),
+        )
+    # Narrower than one mask tile: there is nothing a packed tile would save,
+    # and the kernel already treats the keys past the end as dropped.
+    return _RDNA2_MASK_RAW, _RDNA2_MASK_DTYPE_CODE[mask.dtype], mask
+
+
+def rdna2_pack_attn_mask(
+    mask: torch.Tensor,
+    attention_scale: float,
+) -> torch.Tensor:
+    """Pack ``mask`` into the snapshot form a prequantized call stores.
+
+    The result is a 3D fp32 buffer in the key layout, or a 5D dense buffer whose
+    trailing width says which of the dense forms it is. Callers pass it back with
+    ``prequantized=True``, and the rank plus trailing width are what the consumer
+    reads to decide how.
+    """
+    from comfy_kitchen.sage_attention import _prepare_attn_mask as _shared_prepare
+    # sage_attention's mask packer, not the local helper above.
+    return _shared_prepare(mask, attention_scale)
+
+
+def _rdna2_unpack_prepared_mask(
+    packed: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    kv_length: int | None = None,
+) -> tuple[int, int, torch.Tensor]:
+    """Recognise a packed mask buffer and return the mode to read it with.
+
+    Packed forms are self-describing: 3D is the key layout, 5D is dense with the
+    last extent selecting keep bits or 16-bit values, 4D is a raw mask.
+    """
+    if packed.device != q.device:
+        raise ValueError("a prepared attn_mask must be on the same device as q, k and v")
+    if packed.dim() == 4:
+        # Same one-wide-key broadcast as _rdna2_prepare_attn_mask.
+        if kv_length is None:
+            kv_length = k.shape[2]
+        if packed.shape[-1] == 1 and kv_length > 1:
+            packed = packed.expand(*packed.shape[:-1], kv_length)
+        dtype_code = _RDNA2_MASK_DTYPE_CODE.get(packed.dtype)
+        if dtype_code is None:
+            raise TypeError(
+                f"a raw attn_mask must be bool, float16, bfloat16 or float32, got {packed.dtype}"
+            )
+        return _RDNA2_MASK_RAW, dtype_code, packed
+    if packed.dim() == 3:
+        # Key length uses the layout axis, matching _rdna2_prepare_attn_mask.
+        if kv_length is None:
+            kv_length = k.shape[2]
+        expected = _rdna2_prepared_mask_width(kv_length)
+        if packed.shape[-1] != expected:
+            raise ValueError(
+                f"prepared key mask must be {expected} wide for kv_length "
+                f"{kv_length}, got {packed.shape[-1]}"
+            )
+        if packed.dtype != torch.float32:
+            raise ValueError("prepared key mask must be float32")
+        return _RDNA2_MASK_PREPARED_KEY, 0, packed
+    if packed.dim() == 5:
+        if packed.shape[-1] == 32:
+            if packed.dtype != torch.int32:
+                raise ValueError("a bit-packed dense mask must be int32")
+            return _RDNA2_MASK_PREPARED_DENSE_BOOL, 3, packed
+        if packed.shape[-1] != 1024:
+            raise ValueError(
+                f"prepared dense mask must be 32 (bit-packed) or 1024 wide, "
+                f"got {packed.shape[-1]}"
+            )
+        if packed.dtype == torch.bfloat16:
+            return _RDNA2_MASK_PREPARED_DENSE_BF16, 2, packed
+        if packed.dtype == torch.float16:
+            return _RDNA2_MASK_PREPARED_DENSE_F16, 1, packed
+        if packed.dtype == torch.float32:
+            return _RDNA2_MASK_PREPARED_DENSE, 0, packed
+        raise ValueError(
+            f"prepared dense mask must be float32, float16 or bfloat16, got {packed.dtype}"
+        )
+    raise ValueError(
+        "a prepared attn_mask must be 3D (key layout) or 5D (dense layout), got "
+        f"{packed.dim()}D"
+    )
+
+
+def rdna2_sageattn(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    tensor_layout: str = "HND",
+    is_causal: bool = False,
+    sm_scale: float | None = None,
+    attn_mask: torch.Tensor | None = None,
+    prequantized: bool = False,
+) -> torch.Tensor:
+    """SDPA with INT8 Q·K^T and FP16 P·V on RDNA2.
+
+    Shapes and layout semantics match SageAttention's ``rdna2_sageattn``:
+    ``tensor_layout="HND"`` takes ``[batch, heads, seq, head_dim]`` and
+    ``"NHD"`` takes ``[batch, seq, heads, head_dim]``. Only head_dim 64 and 128
+    are supported, matching the ported kernels.
+
+    ``attn_mask`` takes the same mask ComfyUI hands to the other backends: bool
+    or a float mask broadcastable to ``[batch, heads, q_len, kv_len]``, where a
+    False or non-finite entry drops the key. ``prequantized=True`` says the mask
+    is already a packed buffer produced by :func:`rdna2_pack_attn_mask` and is read as
+    such; that is how :func:`comfy_kitchen.sage_attention.int8_attention_from_prequantized`
+    consumes a snapshot without rebuilding it.
+    """
+    if not rdna2_is_available(q.device):
+        raise RuntimeError(
+            f"RDNA2 sage attention is unavailable: {rdna2_import_error()}"
+        )
+
+    if tensor_layout not in ("HND", "NHD"):
+        raise ValueError(
+            f"tensor_layout must be 'HND' or 'NHD', got {tensor_layout!r}"
+        )
+
+    dtype = q.dtype
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise TypeError(f"inputs must be fp16, bf16 or fp32, got {dtype}")
+    if not (q.dtype == k.dtype == v.dtype):
+        raise TypeError("q, k, v must share one dtype")
+    if not (q.device == k.device == v.device):
+        raise ValueError("q, k, v must be on the same device")
+    if not q.is_cuda:
+        raise ValueError("q, k, v must be on a CUDA/HIP device")
+
+    head_dim = q.size(-1)
+    if head_dim not in _RDNA2_SUPPORTED_HEAD_DIMS:
+        raise ValueError(f"head_dim must be 64 or 128, got {head_dim}")
+    for name, tensor in (("q", q), ("k", k), ("v", v)):
+        if tensor.stride(-1) != 1:
+            raise ValueError(f"{name} must be contiguous along head_dim")
+
+    # Resolve the mask to (mode, dtype code, buffer) once, so the raw and packed
+    # forms are the same object to the kernel.
+    mask_mode = _RDNA2_MASK_NONE
+    mask_dtype = 0
+    mask_buffer = torch.empty(0, device=q.device, dtype=q.dtype)
+    # True when this call built the mask itself, and so owns a temporary the
+    # pending kernel still reads.
+    owns_mask_buffer = False
+    # Key length from the layout axis: k.size(2) for HND, k.size(1) for NHD.
+    kv_len = k.size(2) if tensor_layout == "HND" else k.size(1)
+    if attn_mask is not None:
+        if prequantized:
+            mask_mode, mask_dtype, mask_buffer = _rdna2_unpack_prepared_mask(
+                attn_mask, q, k, kv_len
+            )
+        else:
+            mask_mode, mask_dtype, mask_buffer = _rdna2_prepare_attn_mask(
+                attn_mask, q, k, kv_len
+            )
+            owns_mask_buffer = True
+
+    input_dtype = dtype
+    if dtype == torch.float32:
+        q, k, v = (t.half() for t in (q, k, v))
+        dtype = torch.float16
+
+    ops = _rdna2_ext()
+    layout_code = 1 if tensor_layout == "HND" else 0
+
+    if sm_scale is None:
+        sm_scale = head_dim ** -0.5
+    elif not math.isfinite(sm_scale):
+        raise ValueError(f"sm_scale must be finite, got {sm_scale}")
+
+    # The prepass quantizer and the V staging read their operands with 16-byte
+    # vector loads, so K and V have to be laid out for that.
+    if not k.is_contiguous():
+        k = k.contiguous()
+    if not v.is_contiguous():
+        v = v.contiguous()
+
+    # Allocate output NHD and view it as [B, H, S, D]: ComfyUI finishes with
+    # out.transpose(1, 2).reshape(...), which is a free view on NHD storage.
+    batch = q.size(0)
+    q_heads = q.size(1) if tensor_layout == "HND" else q.size(2)
+    qo_len = q.size(2) if tensor_layout == "HND" else q.size(1)
+    out = torch.empty(
+        batch, qo_len, q_heads, head_dim,
+        dtype=dtype if input_dtype != torch.float32 else torch.float16,
+        device=q.device,
+    )
+    o = out.transpose(1, 2) if tensor_layout == "HND" else out
+
+    # gfx103x reads native [B,H,N,D] V directly; v_scale is unused by the
+    # kernel. The kernel is fp16-only, so bf16 V is cast here.
+    if tensor_layout == "NHD":
+        v16 = v if v.dtype == torch.float16 else v.half()
+        if v16.is_contiguous():
+            b_, n_, h_, d_ = v16.shape
+            v_for_attn = v16.as_strided(
+                (b_, h_, n_, d_), (n_ * h_ * d_, d_, h_ * d_, 1)
+            )
+        else:
+            v_for_attn = v16.permute(0, 2, 1, 3).contiguous()
+    else:
+        v_for_attn = v if v.dtype == torch.float16 else v.half()
+    # Centre K before quantizing; see _rdna2_key_mean.
+    k_mean = _rdna2_key_mean(k, 2 if tensor_layout == "HND" else 1)
+
+    if not _rdna2_vector_readable(q):
+        # Repack Q only if 16-byte vector loads cannot address it.
+        q = q.contiguous()
+
+    # Quantizer always writes packed [B, H, S, D], even on the NHD path.
+    kv_heads = k.size(1) if tensor_layout == "HND" else k.size(2)
+    q_int8 = torch.empty(batch, q_heads, qo_len, head_dim,
+                         device=q.device, dtype=torch.int8)
+    q_scale = torch.empty(batch, q_heads,
+                          (qo_len + _RDNA2_QUANT_GROUP_Q - 1) // _RDNA2_QUANT_GROUP_Q,
+                          device=q.device, dtype=torch.float32)
+    k_int8 = torch.empty(batch, kv_heads, kv_len, head_dim,
+                         device=q.device, dtype=torch.int8)
+    k_scale = torch.empty(batch, kv_heads,
+                          (kv_len + _RDNA2_QUANT_GROUP_K - 1) // _RDNA2_QUANT_GROUP_K,
+                          device=q.device, dtype=torch.float32)
+
+    with _device_pin(q.device):
+        ops.gfx103x_quant_qk_int8(
+            q, k, k_mean, q_int8, q_scale, k_int8, k_scale,
+            layout_code, float(sm_scale), 0, _stream(q),
+        )
+        ops.gfx103x_qk_int8_sv_attn(
+            q_int8, k_int8, v_for_attn, o,
+            q_scale, k_scale,
+            layout_code, int(is_causal), float(sm_scale),
+            torch.empty(0, device=q.device, dtype=q.dtype),
+            mask_mode, mask_dtype, mask_buffer, _stream(q),
+        )
+
+    if input_dtype == torch.float32:
+        o = o.to(torch.float32)
+    if owns_mask_buffer:
+        # Keep the temporary mask alive while the enqueued kernel may still read
+        # it, so the caching allocator cannot reuse the block early.
+        o._rdna2_mask = mask_buffer
+    return o
+
+
+def rdna2_prequantize(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    original_head_dim: int,
+    input_dtype: torch.dtype,
+    attention_scale: float,
+    attn_mask: torch.Tensor | None,
+):
+    """Quantize Q/K and snapshot the mask, without running attention.
+
+    V stays fp16 (the kernel reads it directly in P·V) and ``v_scale`` stays
+    empty. Q/K use the same quantizer as the fused path so snapshot and fused
+    results agree exactly.
+    """
+    from comfy_kitchen.sage_attention import PrequantizedInt8Attention
+
+    if not rdna2_is_available(q.device):
+        raise RuntimeError(f"RDNA2 sage attention is unavailable: {rdna2_import_error()}")
+
+    if q.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise TypeError(f"inputs must be fp16, bf16 or fp32, got {q.dtype}")
+    if not (q.dtype == k.dtype == v.dtype):
+        raise TypeError("q, k, v must share one dtype")
+    if not (q.device == k.device == v.device):
+        raise ValueError("q, k, v must be on the same device")
+    if not (q.ndim == 4 and k.ndim == 4 and v.ndim == 4):
+        raise ValueError("q, k and v must have shape [batch, heads, sequence, head_dim]")
+    if attn_mask is not None and attn_mask.device != q.device:
+        raise ValueError("attn_mask must be on the same device as q, k and v")
+
+    head_dim = q.size(-1)
+    if head_dim not in _RDNA2_SUPPORTED_HEAD_DIMS:
+        raise NotImplementedError(
+            "prequantize_int8_attention on RDNA2 (gfx103x) requires head_dim 64 or "
+            f"128, got {head_dim}."
+        )
+
+    mask_snapshot: torch.Tensor | None = None
+    if attn_mask is not None:
+        mask_snapshot = rdna2_pack_attn_mask(attn_mask, attention_scale)
+
+    work_q = q if q.dtype != torch.float32 else q.half()
+    work_k = k if k.dtype != torch.float32 else k.half()
+    if not work_q.is_contiguous():
+        work_q = work_q.contiguous()
+    if not work_k.is_contiguous():
+        work_k = work_k.contiguous()
+
+    ops = _rdna2_ext()
+    # skip_q=0 packs Q now. The snapshot is always HND, matching the quantizer's
+    # packed [B, H, S, D] output.
+    batch, q_heads, q_len, head_dim = work_q.shape
+    k_batch, kv_heads, kv_len, _ = work_k.shape
+    # Centre K the same way the fused path does; the snapshot must match it.
+    k_mean = _rdna2_key_mean(work_k, 2)
+    q_int8 = torch.empty(batch, q_heads, q_len, head_dim,
+                         device=q.device, dtype=torch.int8)
+    q_scale = torch.empty(batch, q_heads,
+                          (q_len + _RDNA2_QUANT_GROUP_Q - 1) // _RDNA2_QUANT_GROUP_Q,
+                          device=q.device, dtype=torch.float32)
+    k_int8 = torch.empty(k_batch, kv_heads, kv_len, head_dim,
+                         device=q.device, dtype=torch.int8)
+    k_scale = torch.empty(k_batch, kv_heads,
+                          (kv_len + _RDNA2_QUANT_GROUP_K - 1) // _RDNA2_QUANT_GROUP_K,
+                          device=q.device, dtype=torch.float32)
+    with _device_pin(work_q.device):
+        ops.gfx103x_quant_qk_int8(
+            work_q, work_k, k_mean, q_int8, q_scale, k_int8, k_scale,
+            1, float(attention_scale), 0, _stream(work_q),
+        )
+    v_fp16 = v if v.dtype == torch.float16 else v.half()
+    if not v_fp16.is_contiguous():
+        v_fp16 = v_fp16.contiguous()
+
+    return PrequantizedInt8Attention(
+        q=q_int8,
+        k=k_int8,
+        v=v_fp16,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        v_scale=torch.empty(0, device=q.device, dtype=torch.float32),
+        original_head_dim=original_head_dim,
+        input_dtype=input_dtype,
+        attention_scale=attention_scale,
+        # cta_k is a WMMA scheduling parameter; RDNA2 fixes its own tile.
+        cta_k=64,
+        attn_mask=mask_snapshot,
+    )
+
+
+def rdna2_attend_prequantized(quantized) -> torch.Tensor:
+    """Attend over a snapshot taken by :func:`rdna2_prequantize`.
+
+    The packed Q/K go back through the same op the fused path uses, with the
+    snapshot's mask handed over already packed, so no part of the result depends
+    on the float inputs still being alive.
+    """
+    if not rdna2_is_available(quantized.q.device):
+        raise RuntimeError(f"RDNA2 sage attention is unavailable: {rdna2_import_error()}")
+
+    if quantized.q.dtype != torch.int8:
+        raise ValueError(
+            "a prequantized INT8 attention snapshot on RDNA2 must carry packed "
+            f"int8 Q, got {quantized.q.dtype}"
+        )
+    if not (quantized.q.ndim == 4 and quantized.k.ndim == 4):
+        raise ValueError("a prequantized snapshot must carry 4D packed Q and K")
+
+    mask_mode = _RDNA2_MASK_NONE
+    mask_dtype = 0
+    mask_buffer = torch.empty(0, device=quantized.q.device, dtype=quantized.q.dtype)
+    if quantized.attn_mask is not None:
+        mask_mode, mask_dtype, mask_buffer = _rdna2_unpack_prepared_mask(
+            quantized.attn_mask, quantized.q, quantized.k
+        )
+
+    q = quantized.q
+    if not q.is_contiguous():
+        q = q.contiguous()
+    k = quantized.k
+    if not k.is_contiguous():
+        k = k.contiguous()
+
+    batch, q_heads, q_length, head_dim = q.shape
+    # The kernel is fp16-only: fp32 inputs write fp16 and widen on return,
+    # matching rdna2_sageattn().
+    output_dtype = torch.float16 if quantized.input_dtype == torch.float32 \
+        else quantized.input_dtype
+    o = torch.empty(batch, q_heads, q_length, head_dim, dtype=output_dtype, device=q.device)
+    # The empty fp16 argument is how the op is told Q is already packed int8.
+    with _device_pin(q.device):
+        _rdna2_ext().gfx103x_qk_int8_sv_attn(
+            q, k, quantized.v, o,
+            quantized.q_scale, quantized.k_scale,
+            1, 0, float(quantized.attention_scale),
+            torch.empty(0, device=q.device, dtype=torch.float16),
+            mask_mode, mask_dtype, mask_buffer, _stream(q),
+        )
+    o = o[..., : quantized.original_head_dim]
+    return o.to(torch.float32) if quantized.input_dtype == torch.float32 else o
 
 _register()

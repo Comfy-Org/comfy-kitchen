@@ -27,6 +27,41 @@ from comfy_kitchen.float_utils import (
 from comfy_kitchen.tensor.int8_utils import _build_hadamard, _rotate_activation
 from triton.language.extra import libdevice
 
+# SM100 (Blackwell) PTX conversions are unsupported by Triton's AMDGPU backend:
+# the inline asm becomes a silent no-op. The arithmetic path below is bit-identical
+# to the PTX on every target, so non-NVIDIA builds use it instead.
+_NVFP4_INLINE_PTX = not getattr(torch.version, "hip", None)
+
+
+@triton.jit
+def _e2m1_code_to_f32(code):
+    """Decode one 4-bit e2m1 code (sign, 2 exponent, 1 mantissa) to float32.
+
+    Portable equivalent of ``cvt.rn.f16x2.e2m1x2``: assembles the float32 bit
+    pattern directly, with exponent 0 as the subnormal 0.5*m.
+    """
+    sign = (code & 0x8) << 28  # e2m1 bit 3 -> float32 bit 31
+    m = code & 0x1
+    e = (code >> 1) & 0x3
+    subnormal = m * 0x3F000000  # 0.5 when m == 1
+    normal = ((126 + e) << 23) | (m << 22)
+    return (tl.where(e == 0, subnormal, normal) | sign).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _f32_to_e2m1_code(x):
+    """Round float32 to an e2m1 code, round-to-nearest-even and saturating.
+
+    Portable equivalent of ``cvt.rn.satfinite.e2m1x2.f32``. Midpoint thresholds
+    are strict where ties must round to an even mantissa or saturate at 4.0;
+    matches ``float_utils._f32_to_floatx_unpacked(x, 2, 1)`` bit for bit.
+    """
+    a = tl.abs(x)
+    sign = (x.to(tl.int32, bitcast=True) >> 28) & 0x8
+    code = (a > 0.25).to(tl.int32) + (a >= 0.75).to(tl.int32) + (a > 1.25).to(tl.int32)
+    code += (a >= 1.75).to(tl.int32) + (a > 2.5).to(tl.int32) + (a >= 3.5).to(tl.int32)
+    return code + (a > 5.0).to(tl.int32) + sign
+
 
 @triton.jit
 def quantize_fp8_kernel_tl(
@@ -42,7 +77,6 @@ def quantize_fp8_kernel_tl(
     offsets = block_start + tl.arange(0, block_size)
     mask = offsets < n_elements
 
-    # Load scale value from device tensor
     scale = tl.load(scale_ptr)
 
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
@@ -112,7 +146,6 @@ def dequantize_fp8_kernel_tl(
     offsets = block_start + tl.arange(0, block_size)
     mask = offsets < n_elements
 
-    # Load scale value from device tensor
     scale = tl.load(scale_ptr)
 
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
@@ -164,30 +197,25 @@ def _compute_swizzled_scale_offset(
     n_col_blocks,
     padded_scale_cols,
 ):
-    """Compute the swizzled offset for a scale at logical position (in_row, in_col).
+    """Swizzled offset for a scale at logical position (in_row, in_col).
 
-    This implements the cuBLAS blocked layout transformation (to_blocked).
-    Used by both quantize (write) and dequantize (read) kernels.
+    Implements the cuBLAS blocked layout transformation (to_blocked); used by
+    both quantize (write) and dequantize (read) kernels.
     """
-    # Compute which 128x4 block this element belongs to
     row_block = in_row // 128
     col_block = in_col // 4
 
-    # Position within the 128x4 block
     in_block_row = in_row % 128
     in_block_col = in_col % 4
 
-    # Map through the swizzle transformations
     sub_block = in_block_row // 32
     fine_row = in_block_row % 32
 
     combined_block = row_block * n_col_blocks + col_block
     intermediate_col = sub_block * 4 + in_block_col
 
-    # Flatten intermediate and compute linear index
     linear_idx = combined_block * 512 + fine_row * 16 + intermediate_col
 
-    # Convert to final 2D position and compute offset
     out_row = linear_idx // padded_scale_cols
     out_col = linear_idx % padded_scale_cols
     return out_row * padded_scale_cols + out_col
@@ -209,70 +237,52 @@ def quantize_nvfp4_kernel_tl(
     block_size: tl.constexpr,
     blocks_per_program: tl.constexpr,
     hi_first: tl.constexpr,
+    use_ptx: tl.constexpr,
 ):
-    """Single Triton kernel for NVFP4 quantization with packing and scale swizzling.
-
-    Performs all operations in one kernel:
-    1. Computes block-wise scales
-    2. Quantizes and packs data to FP4
-    3. Applies to_blocked swizzle pattern to scales
-
-    Optimized with:
-    - Vectorized processing of multiple blocks per thread
-    - Efficient packing using interleave operations
-    - Coalesced memory accesses
+    """NVFP4 quantize with packing and cuBLAS scale swizzling in one kernel.
 
     Args:
-        x_ptr: Input tensor pointer (m x n)
-        packed_output_ptr: Output packed FP4 data (m x n//2)
-        swizzled_scales_ptr: Output swizzled FP8 block scales (padded_scale_rows x padded_scale_cols)
-        per_tensor_scale_ptr: Pointer to global scaling factor tensor
-        m: Number of rows in input
-        n: Number of columns in input (must be divisible by block_size)
-        num_blocks: Number of blocks per row (n // block_size)
+        x_ptr: Input tensor (m x n)
+        packed_output_ptr: Packed FP4 output (m x n//2)
+        swizzled_scales_ptr: Swizzled FP8 block scales (padded_scale_rows x padded_scale_cols)
+        per_tensor_scale_ptr: Global scaling factor tensor
+        m: Number of rows
+        n: Number of columns (must be divisible by block_size)
+        num_blocks: Blocks per row (n // block_size)
         scale_rows: Unpadded scale rows (m)
         scale_cols: Unpadded scale cols (num_blocks)
         padded_scale_rows: Padded scale rows for swizzle
         padded_scale_cols: Padded scale cols for swizzle
-        block_size: Size of each quantization block (typically 16)
-        blocks_per_program: Number of blocks to process per program
+        block_size: Quantization block size (typically 16)
+        blocks_per_program: Blocks processed per program
+        use_ptx: Use SM100 cvt.rn.satfinite.e2m1x2.f32 instead of the portable
+            conversion; NVIDIA builds only.
     """
-    # Get program IDs - each program processes blocks_per_program blocks
     pid_m = tl.program_id(axis=0)
     pid_n_base = tl.program_id(axis=1) * blocks_per_program
 
-    # Load per-tensor scale value from device tensor
     per_tensor_scale = tl.load(per_tensor_scale_ptr)
 
-    # Process multiple blocks per program
     for block_offset in range(blocks_per_program):
         pid_n = pid_n_base + block_offset
 
-        # Skip if beyond num_blocks
         if pid_n < num_blocks:
-            # Calculate offsets for the input data block
             offs_n = pid_n * block_size + tl.arange(0, block_size)
             mask = offs_n < n
             x_offs = pid_m * n + offs_n
 
-            # Load input data block
             x = tl.load(x_ptr + x_offs, mask=mask, other=0.0).to(tl.float32)
 
-            # Compute block-wise absolute maximum
             x_abs = tl.abs(x)
             max_abs = tl.max(x_abs, axis=0)
 
-            # Calculate block scale: block_scale = max_abs / F4_E2M1_MAX (6.0)
             block_scale = max_abs / 6.0
 
-            # Scale block scale to FP8
             scaled_block_scale = block_scale / per_tensor_scale
             scaled_block_scale = tl.minimum(scaled_block_scale, 448.0)
 
-            # Round to FP8 precision
             scaled_block_scale_fp8 = scaled_block_scale.to(tl.float8e4nv)
 
-            # Compute swizzled position and store scale
             n_col_blocks = tl.cdiv(scale_cols, 4)
             swizzled_offs = _compute_swizzled_scale_offset(
                 pid_m, pid_n, n_col_blocks, padded_scale_cols
@@ -280,50 +290,54 @@ def quantize_nvfp4_kernel_tl(
             if pid_m < scale_rows and pid_n < scale_cols:
                 tl.store(swizzled_scales_ptr + swizzled_offs, scaled_block_scale_fp8)
 
-            # Calculate total scale for data quantization
             scaled_block_scale_fp32 = scaled_block_scale_fp8.to(tl.float32)
             total_scale = per_tensor_scale * scaled_block_scale_fp32
             zero_scale_mask = total_scale < 1e-10
             total_scale = tl.where(zero_scale_mask, 1.0, total_scale)
 
-            # Scale data (satfinite modifier in PTX will handle clamping)
+            # Satfinite in PTX handles clamping.
             data_scaled = x / total_scale
             data_scaled = tl.where(zero_scale_mask, 0.0, data_scaled)
 
-            # We want to pack: (v0,v1), (v2,v3), ..., (v14,v15)
+            # Pack pairs (v0,v1), (v2,v3), ..., (v14,v15).
             pair_idx = tl.arange(0, block_size // 2)
             even_idx = pair_idx * 2
             odd_idx = pair_idx * 2 + 1
 
-            # Extract even and odd elements using one-hot selection
             indices = tl.arange(0, block_size)
             f32_even = tl.sum(tl.where(indices == even_idx[:, None], data_scaled, 0), axis=1)
             f32_odd = tl.sum(tl.where(indices == odd_idx[:, None], data_scaled, 0), axis=1)
 
-            # cvt.rn.satfinite.e2m1x2.f32 packs $1 into the high nibble, $2 into the low nibble.
+            # High nibble holds the first element of the pair, low nibble the second.
             if hi_first:
                 asm_arg_hi, asm_arg_lo = f32_even, f32_odd
             else:
                 asm_arg_hi, asm_arg_lo = f32_odd, f32_even
 
-            packed_bytes_u16 = tl.inline_asm_elementwise(
-                asm="""
-                {
-                    .reg .b8 fp4_byte;
-                    .reg .b16 result;
-                    cvt.rn.satfinite.e2m1x2.f32 fp4_byte, $1, $2;
-                    mov.b16 result, {fp4_byte, 0};
-                    mov.u16 $0, result;
-                }
-                """,
-                constraints="=h,f,f",
-                args=[asm_arg_hi, asm_arg_lo],
-                dtype=tl.uint16,
-                is_pure=True,
-                pack=1,
-            )
-            # Extract the low byte
-            packed_bytes = (packed_bytes_u16 & 0xFF).to(tl.uint8)
+            if use_ptx:
+                packed_bytes_u16 = tl.inline_asm_elementwise(
+                    asm="""
+                    {
+                        .reg .b8 fp4_byte;
+                        .reg .b16 result;
+                        cvt.rn.satfinite.e2m1x2.f32 fp4_byte, $1, $2;
+                        mov.b16 result, {fp4_byte, 0};
+                        mov.u16 $0, result;
+                    }
+                    """,
+                    constraints="=h,f,f",
+                    args=[asm_arg_hi, asm_arg_lo],
+                    dtype=tl.uint16,
+                    is_pure=True,
+                    pack=1,
+                )
+                # Extract the low byte
+                packed_bytes = (packed_bytes_u16 & 0xFF).to(tl.uint8)
+            else:
+                packed_bytes = (
+                    (_f32_to_e2m1_code(asm_arg_hi) << 4)
+                    | _f32_to_e2m1_code(asm_arg_lo)
+                ).to(tl.uint8)
 
             # Store packed bytes
             out_offs = pid_m * (n // 2) + pid_n * (block_size // 2) + pair_idx
@@ -338,31 +352,25 @@ def quantize_nvfp4(
     pad_16x: bool = False,
     hi_first: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # Note: epsilon is accepted for API compatibility but not currently used
+    # epsilon is accepted for API compatibility but not currently used
     orig_shape = x.shape
 
-    # Handle padding
     if pad_16x:
         rows, cols = x.shape
         pad_rows = (rows + 15) // 16 * 16 - rows
         pad_cols = (cols + 15) // 16 * 16 - cols
         if pad_rows > 0 or pad_cols > 0:
             x = torch.nn.functional.pad(x, (0, pad_cols, 0, pad_rows))
-            # Note: We update orig_shape because the output tensor logic below assumes x.shape matches
-            # what we want to produce. If we pad here, we want the padded output.
             orig_shape = x.shape
 
     block_size = 16
 
-    # Reshape for block processing
     x = x.reshape(orig_shape[0], -1, block_size)
     m, num_blocks, _ = x.shape
     n = num_blocks * block_size
 
-    # Flatten to 2D for kernel processing
     x_2d = x.reshape(m, n).contiguous()
 
-    # Calculate swizzled scale dimensions
     scale_rows = m
     scale_cols = num_blocks
     n_row_blocks = ceil_div(scale_rows, 128)
@@ -370,16 +378,14 @@ def quantize_nvfp4(
     padded_scale_rows = n_row_blocks * 128
     padded_scale_cols = n_col_blocks * 4
 
-    # Allocate output tensors
     packed_output = torch.empty((m, n // 2), dtype=torch.uint8, device=x.device)
-    # Use zeros for scales to avoid garbage in padded regions
+    # Zeros avoid garbage in padded scale regions.
     swizzled_scales = torch.zeros(
         (padded_scale_rows, padded_scale_cols),
         dtype=torch.float8_e4m3fn,
         device=x.device
     )
 
-    # Determine blocks per program based on tensor size for better occupancy
     total_blocks = m * num_blocks
     if total_blocks < 1024:
         blocks_per_program = 1
@@ -388,7 +394,6 @@ def quantize_nvfp4(
     else:
         blocks_per_program = 4
 
-    # Launch single kernel that does everything
     grid = (m, triton.cdiv(num_blocks, blocks_per_program))
 
     quantize_nvfp4_kernel_tl[grid](
@@ -406,6 +411,7 @@ def quantize_nvfp4(
         block_size=block_size,
         blocks_per_program=blocks_per_program,
         hi_first=hi_first,
+        use_ptx=_NVFP4_INLINE_PTX,
     )
 
     # Reshape packed output to original shape (with last dim halved)
@@ -423,83 +429,85 @@ def dequantize_nvfp4_kernel_tl(
     global_scale_ptr,
     output_ptr,
     n,
+    total_packed,
     scale_cols,
     n_col_blocks,
     padded_scale_cols,
     block_size: tl.constexpr,
     tile_size: tl.constexpr,
     hi_first: tl.constexpr,
+    use_ptx: tl.constexpr,
 ):
-    """Dequantizes FP4 packed data using per-block scaling factors.
+    """Dequantize packed FP4 data using per-block scales.
 
     Args:
-        packed_ptr (tl.pointer): Pointer to packed uint8 tensor (m x n//2)
-        scale_ptr (tl.pointer): Pointer to swizzled per-block scale tensor
-        output_ptr (tl.pointer): Pointer to output tensor (m x n)
-        global_scale_ptr (tl.pointer): Pointer to global scale tensor
-        n (int): Number of columns in unpacked tensor
-        scale_cols (int): Number of scale columns (n // block_size)
-        n_col_blocks (int): Number of 4-column blocks in scales
-        padded_scale_cols (int): Padded scale columns (n_col_blocks * 4)
-        block_size (tl.constexpr): Size of each FP4 quantization block
-        tile_size (tl.constexpr): Size of the processing tile (in packed elements)
+        packed_ptr: Packed uint8 tensor (m x n//2)
+        scale_ptr: Swizzled per-block scale tensor
+        output_ptr: Output tensor (m x n)
+        global_scale_ptr: Global scale tensor
+        n: Columns in unpacked tensor
+        total_packed: Total packed elements, m * (n // 2)
+        scale_cols: Scale columns (n // block_size)
+        n_col_blocks: Number of 4-column blocks in scales
+        padded_scale_cols: Padded scale columns (n_col_blocks * 4)
+        block_size: FP4 quantization block size
+        tile_size: Processing tile size (in packed elements)
+        use_ptx: Use SM100 cvt.rn.f16x2.e2m1x2 instead of the portable
+            conversion; NVIDIA builds only.
     """
-    # Get program ID for processing packed elements
     pid = tl.program_id(0)
 
-    # Calculate packed element offsets (each packed element contains 2 FP4 values)
     packed_start = pid * tile_size
     packed_offs = packed_start + tl.arange(0, tile_size)
 
-    # Calculate 2D coordinates for packed data
     packed_row_idx = packed_offs // (n // 2)
     packed_col_idx = packed_offs % (n // 2)
 
-    # Create mask for packed data bounds checking
-    packed_mask = packed_col_idx < (n // 2)
+    # The last tile may run past total_packed; bounding the full index range
+    # prevents out-of-range rows from becoming out-of-bounds stores.
+    packed_mask = packed_offs < total_packed
 
-    # Load global scale
     global_scale = tl.load(global_scale_ptr)
-
-    # Load packed data
     packed_data = tl.load(packed_ptr + packed_offs, mask=packed_mask, other=0)
 
-    # Unpack packed FP4 values (uint8) to float16x2
-    x_f16x2_packed = tl.inline_asm_elementwise(
-        asm="""
-        {
-            .reg .b8 byte0, byte1, byte2, byte3;
-            mov.b32 {byte0, byte1, byte2, byte3}, $4;
-            cvt.rn.f16x2.e2m1x2 $0, byte0;
-            cvt.rn.f16x2.e2m1x2 $1, byte1;
-            cvt.rn.f16x2.e2m1x2 $2, byte2;
-            cvt.rn.f16x2.e2m1x2 $3, byte3;
-        }
-        """,
-        constraints="=r,=r,=r,=r,r",
-        args=[packed_data],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=4,
-    )
-    val_low = (
-        (x_f16x2_packed & 0xFFFF).cast(tl.uint16).cast(tl.float16, bitcast=True).cast(tl.float32)
-    )
-    val_high = (
-        (x_f16x2_packed >> 16).cast(tl.uint16).cast(tl.float16, bitcast=True).cast(tl.float32)
-    )
+    if use_ptx:
+        x_f16x2_packed = tl.inline_asm_elementwise(
+            asm="""
+            {
+                .reg .b8 byte0, byte1, byte2, byte3;
+                mov.b32 {byte0, byte1, byte2, byte3}, $4;
+                cvt.rn.f16x2.e2m1x2 $0, byte0;
+                cvt.rn.f16x2.e2m1x2 $1, byte1;
+                cvt.rn.f16x2.e2m1x2 $2, byte2;
+                cvt.rn.f16x2.e2m1x2 $3, byte3;
+            }
+            """,
+            constraints="=r,=r,=r,=r,r",
+            args=[packed_data],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=4,
+        )
+        val_low = (
+            (x_f16x2_packed & 0xFFFF).cast(tl.uint16).cast(tl.float16, bitcast=True).cast(tl.float32)
+        )
+        val_high = (
+            (x_f16x2_packed >> 16).cast(tl.uint16).cast(tl.float16, bitcast=True).cast(tl.float32)
+        )
+    else:
+        # Low nibble holds the even element, high nibble the odd one.
+        byte = (packed_data & 0xFF).to(tl.int32)
+        val_low = _e2m1_code_to_f32(byte & 0x0F)
+        val_high = _e2m1_code_to_f32((byte >> 4) & 0x0F)
 
-    # Calculate output positions for both values
     out_col_low = packed_col_idx * 2
     out_col_high = packed_col_idx * 2 + 1
     out_offs_low = packed_row_idx * n + out_col_low
     out_offs_high = packed_row_idx * n + out_col_high
 
-    # Calculate block indices for scaling (logical positions in scale tensor)
     block_col_low = out_col_low // block_size
     block_col_high = out_col_high // block_size
 
-    # Compute swizzled offsets for scale lookups
     scale_offs_low = _compute_swizzled_scale_offset(
         packed_row_idx, block_col_low, n_col_blocks, padded_scale_cols
     )
@@ -507,7 +515,6 @@ def dequantize_nvfp4_kernel_tl(
         packed_row_idx, block_col_high, n_col_blocks, padded_scale_cols
     )
 
-    # Load scaling factors from swizzled positions
     scale_low = tl.load(
         scale_ptr + scale_offs_low,
         mask=packed_mask & (block_col_low < scale_cols),
@@ -519,10 +526,8 @@ def dequantize_nvfp4_kernel_tl(
         other=1.0,
     )
 
-    # Apply scaling
-    # PTX cvt.rn.f16x2.e2m1x2 unpacks: high nibble -> val_high, low nibble -> val_low.
-    # hi_first=True: high nibble = even-indexed element, low nibble = odd-indexed element.
-    # hi_first=False: high nibble = odd-indexed element, low nibble = even-indexed element.
+    # PTX unpack: high nibble -> val_high, low nibble -> val_low. With hi_first,
+    # the high nibble is the even-indexed element and the low nibble the odd one.
     if hi_first:
         result_even = val_high * scale_low.to(tl.float32) * global_scale
         result_odd = val_low * scale_high.to(tl.float32) * global_scale
@@ -530,7 +535,6 @@ def dequantize_nvfp4_kernel_tl(
         result_even = val_low * scale_low.to(tl.float32) * global_scale
         result_odd = val_high * scale_high.to(tl.float32) * global_scale
 
-    # Store results
     out_mask_low = packed_mask & (out_col_low < n)
     out_mask_high = packed_mask & (out_col_high < n)
 
@@ -545,7 +549,7 @@ def dequantize_nvfp4(
     output_type: torch.dtype = torch.bfloat16,
     hi_first: bool = True,
 ) -> torch.Tensor:
-    # Triton backend: fused kernel with inline SM100 cvt.rn.f16x2.e2m1x2 instruction
+    # Fused kernel: SM100 PTX on NVIDIA builds, portable conversion otherwise.
     block_size = 16
     tile_size = 128
 
@@ -553,18 +557,17 @@ def dequantize_nvfp4(
     n = packed_n * 2
     scale_cols = n // block_size
 
-    # Compute swizzle layout parameters
     n_col_blocks = ceil_div(scale_cols, 4)
     padded_scale_cols = n_col_blocks * 4
 
-    # Create output tensor with proper shape handling
     output_shape = list(qx.shape)
     output_shape[-1] = n
     output = torch.empty(output_shape, dtype=output_type, device=qx.device)
 
-    # Calculate total number of elements and grid size
+    total_packed = qx.numel()
+
     def grid(meta):
-        return (triton.cdiv(qx.numel(), meta["tile_size"]),)
+        return (triton.cdiv(total_packed, meta["tile_size"]),)
 
     dequantize_nvfp4_kernel_tl[grid](
         qx,
@@ -572,12 +575,14 @@ def dequantize_nvfp4(
         per_tensor_scale,
         output,
         n,
+        total_packed,
         scale_cols,
         n_col_blocks,
         padded_scale_cols,
         block_size=block_size,
         tile_size=tile_size,
         hi_first=hi_first,
+        use_ptx=_NVFP4_INLINE_PTX,
     )
 
     return output
@@ -596,90 +601,67 @@ def quantize_mxfp8_kernel_tl(
     block_size: tl.constexpr,
     blocks_per_program: tl.constexpr,
 ):
-    """Single Triton kernel for MXFP8 quantization with E8M0 scale swizzling.
-
-    Performs:
-    1. Computes block-wise max and converts to E8M0 (power-of-2) scales
-    2. Quantizes data to FP8 E4M3
-    3. Applies to_blocked swizzle pattern to E8M0 scales
+    """MXFP8 quantize with E8M0 scale swizzling in one kernel.
 
     Args:
-        x_ptr: Input tensor pointer (m x n)
-        output_ptr: Output FP8 data (m x n)
-        swizzled_scales_ptr: Output swizzled E8M0 block scales
-        m: Number of rows in input
-        n: Number of columns in input (must be divisible by block_size)
-        num_blocks: Number of blocks per row (n // block_size)
+        x_ptr: Input tensor (m x n)
+        output_ptr: FP8 output (m x n)
+        swizzled_scales_ptr: Swizzled E8M0 block scales
+        m: Number of rows
+        n: Number of columns (must be divisible by block_size)
+        num_blocks: Blocks per row (n // block_size)
         scale_rows: Unpadded scale rows (m)
         scale_cols: Unpadded scale cols (num_blocks)
         padded_scale_cols: Padded scale cols for swizzle
-        block_size: Size of each quantization block (32 for MXFP8)
-        blocks_per_program: Number of blocks to process per program
+        block_size: Quantization block size (32 for MXFP8)
+        blocks_per_program: Blocks processed per program
     """
-    # Get program IDs
     pid_m = tl.program_id(axis=0)
     pid_n_base = tl.program_id(axis=1) * blocks_per_program
 
-    # FP8 E4M3 max value
     fp8_max: tl.constexpr = 448.0
 
-    # Process multiple blocks per program
     for block_offset in range(blocks_per_program):
         pid_n = pid_n_base + block_offset
 
         if pid_n < num_blocks:
-            # Calculate offsets for the input data block
             offs_n = pid_n * block_size + tl.arange(0, block_size)
             mask = offs_n < n
             x_offs = pid_m * n + offs_n
 
-            # Load input data block
             x = tl.load(x_ptr + x_offs, mask=mask, other=0.0).to(tl.float32)
 
-            # Compute block-wise absolute maximum
             x_abs = tl.abs(x)
             max_abs = tl.max(x_abs, axis=0)
 
-            # Compute E8M0 scale: find power-of-2 that covers max_abs
-            # E8M0 has bias 127, so scale = 2^(exp - 127)
-            # We want 2^exp >= max_abs / fp8_max, so exp = ceil(log2(max_abs / fp8_max)) + 127
-            # Using floor(log2(x)) + 1 for ceiling
+            # E8M0 scale: 2^ceil(log2(max_abs / fp8_max)), biased by 127.
             scale_ratio = max_abs / fp8_max
-            # Clamp to avoid log2(0) and ensure valid E8M0 range
-            scale_ratio = tl.maximum(scale_ratio, 2.0 ** (-127))  # min E8M0 value
-            scale_ratio = tl.minimum(scale_ratio, 2.0 ** 127)     # max E8M0 value
+            scale_ratio = tl.maximum(scale_ratio, 2.0 ** (-127))
+            scale_ratio = tl.minimum(scale_ratio, 2.0 ** 127)
 
-            # Compute exponent: round up to next power of 2
             log2_ratio = tl.log2(scale_ratio)
             exp_unbiased = tl.ceil(log2_ratio).to(tl.int32)
-            exp_biased = exp_unbiased + 127  # E8M0 bias
+            exp_biased = exp_unbiased + 127
 
-            # Clamp to valid E8M0 range [0, 254] (255 is NaN)
+            # Valid E8M0 range is [0, 254]; 255 is NaN.
             exp_biased = tl.maximum(exp_biased, 0)
             exp_biased = tl.minimum(exp_biased, 254)
 
-            # Compute actual scale value for quantization
             block_scale = tl.exp2((exp_biased - 127).to(tl.float32))
 
-            # Store E8M0 scale in swizzled layout
             n_col_blocks = tl.cdiv(scale_cols, 4)
             swizzled_offs = _compute_swizzled_scale_offset(
                 pid_m, pid_n, n_col_blocks, padded_scale_cols
             )
             if pid_m < scale_rows and pid_n < scale_cols:
-                # Store as uint8 (E8M0 is just an 8-bit exponent)
                 tl.store(swizzled_scales_ptr + swizzled_offs, exp_biased.to(tl.uint8))
 
-            # Quantize data to FP8
-            # Handle zero scale to avoid division by zero
             safe_scale = tl.where(block_scale < 1e-30, 1.0, block_scale)
             data_scaled = x / safe_scale
             data_scaled = tl.where(block_scale < 1e-30, 0.0, data_scaled)
 
-            # Clamp to FP8 range and convert
             data_clamped = tl.maximum(tl.minimum(data_scaled, fp8_max), -fp8_max)
 
-            # Store as FP8 E4M3
             out_offs = pid_m * n + offs_n
             tl.store(output_ptr + out_offs, data_clamped.to(tl.float8e4nv), mask=mask)
 
@@ -701,7 +683,6 @@ def quantize_mxfp8(
     """
     block_size = 32
 
-    # Handle padding
     if pad_32x:
         rows, cols = x.shape
         pad_rows = (rows + 31) // 32 * 32 - rows
@@ -712,10 +693,8 @@ def quantize_mxfp8(
     m, n = x.shape
     num_blocks = n // block_size
 
-    # Ensure contiguous
     x = x.contiguous()
 
-    # Calculate swizzled scale dimensions
     scale_rows = m
     scale_cols = num_blocks
     n_row_blocks = ceil_div(scale_rows, 128)
@@ -723,16 +702,14 @@ def quantize_mxfp8(
     padded_scale_rows = n_row_blocks * 128
     padded_scale_cols = n_col_blocks * 4
 
-    # Allocate output tensors
     output = torch.empty((m, n), dtype=torch.float8_e4m3fn, device=x.device)
-    # Use zeros for scales to avoid garbage in padded regions
+    # Zeros avoid garbage in padded scale regions.
     swizzled_scales = torch.zeros(
         (padded_scale_rows, padded_scale_cols),
         dtype=torch.uint8,  # E8M0 stored as uint8
         device=x.device
     )
 
-    # Determine blocks per program
     total_blocks = m * num_blocks
     if total_blocks < 1024:
         blocks_per_program = 1
@@ -741,7 +718,6 @@ def quantize_mxfp8(
     else:
         blocks_per_program = 4
 
-    # Launch kernel
     grid = (m, triton.cdiv(num_blocks, blocks_per_program))
 
     quantize_mxfp8_kernel_tl[grid](
@@ -762,11 +738,8 @@ def quantize_mxfp8(
     swizzled_scales = swizzled_scales.view(torch.float8_e8m0fnu)
 
     return output, swizzled_scales
-# =============================================================================
-# INT8 Tensor-wise Quantization (from dxqb/OneTrainer & ComfyUI-Flux2-INT8)
-# =============================================================================
-# Single scale per tensor + per-row activation scaling.
-# Fuses dequantization and bias addition.
+# INT8 tensor-wise quantization (from dxqb/OneTrainer & ComfyUI-Flux2-INT8):
+# single scale per tensor plus per-row activation scaling; fuses dequant and bias.
 
 @triton.jit
 def _quantize_rowwise_kernel(
@@ -777,30 +750,20 @@ def _quantize_rowwise_kernel(
     block_size: tl.constexpr,
     input_dtype_code: tl.constexpr,
 ):
-    # Row index we are processing
     row_idx = tl.program_id(0)
 
-    # Pointers to the start of the row
     x_row_ptr = x_ptr + row_idx * n_elements
     y_row_ptr = y_ptr + row_idx * n_elements
 
-    # 1. Compute Max Abs Value for the row
     offsets = tl.arange(0, block_size)
     mask = offsets < n_elements
 
-    # Load data
     x = tl.load(x_row_ptr + offsets, mask=mask, other=0.0)
-
-    # Absolute value
     abs_x = tl.abs(x)
-
-    # Reduction to find max
     max_val = tl.max(abs_x, axis=0)
 
-    # 2. Compute Scale
     scale = tl.maximum(max_val / 127.0, 1e-30)
 
-    # 3. Quantize
     if input_dtype_code == 1:
         q_f = (x / scale.to(tl.float16)).to(tl.float16)
     elif input_dtype_code == 2:
@@ -808,10 +771,8 @@ def _quantize_rowwise_kernel(
     else:
         q_f = x / scale
 
-    # Round and Clamp
     q_i = tl.clamp(libdevice.rint(q_f.to(tl.float32)), -128.0, 127.0).to(tl.int32)
 
-    # 4. Store
     tl.store(y_row_ptr + offsets, q_i.to(tl.int8), mask=mask)
     tl.store(s_ptr + row_idx, scale.to(tl.float32))
 
@@ -888,7 +849,7 @@ def _int8_matmul_dequant_kernel(
     """
     Computes: C = ((A * B) * (scale_a * scale_b)) + bias
     A: [m, k] int8
-    B: [n, k] int8 (Transposed physically or logically via strides)
+    B: [n, k] int8 (transposed physically or logically via strides)
     """
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(m, block_m)
@@ -900,7 +861,7 @@ def _int8_matmul_dequant_kernel(
     pid_m = first_pid_m + (pid % actual_group_size_m)
     pid_n = (pid % num_pid_in_group) // actual_group_size_m
 
-    # 1. Prepare Pointers for A and B
+    # Prepare pointers for A and B
     offs_am = (pid_m * block_m + tl.arange(0, block_m)) % m
     offs_bn = (pid_n * block_n + tl.arange(0, block_n)) % n
     offs_k = tl.arange(0, block_k)
@@ -908,22 +869,18 @@ def _int8_matmul_dequant_kernel(
     a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
     b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
 
-    # 2. Main Loop (Accumulate in Int32)
     accumulator = tl.zeros((block_m, block_n), dtype=tl.int32)
 
     for k_idx in range(0, tl.cdiv(k, block_k)):
-        # Load chunks
         a = tl.load(a_ptrs, mask=offs_k[None, :] < k - k_idx * block_k, other=0)
         b = tl.load(b_ptrs, mask=offs_k[:, None] < k - k_idx * block_k, other=0)
 
-        # Matrix Multiply
         accumulator += tl.dot(a, b)
 
-        # Advance pointers
         a_ptrs += block_k * stride_ak
         b_ptrs += block_k * stride_bk
 
-    # 3. Fused Epilogue (Dequantize & Bias)
+    # Fused epilogue: dequantize and add bias
     scale_a = tl.load(a_scale_ptr + offs_am) # Vector [BLOCK_M]
     scale_b = tl.load(b_scale_ptr)
 
@@ -935,7 +892,6 @@ def _int8_matmul_dequant_kernel(
         bias = tl.load(bias_ptr + offs_bn) # Vector [BLOCK_N]
         c = c + bias[None, :]
 
-    # 4. Store Result
     c_ptrs = c_ptr + stride_cm * offs_am[:, None] + stride_cn * offs_bn[None, :]
     c_mask = (offs_am[:, None] < m) & (offs_bn[None, :] < n)
     tl.store(c_ptrs, c, mask=c_mask)
@@ -982,7 +938,7 @@ def _int8_matmul_dequant_per_row_kernel(
     pid_m = first_pid_m + (pid % actual_group_size_m)
     pid_n = (pid % num_pid_in_group) // actual_group_size_m
 
-    # 1. Prepare Pointers for A and B
+    # Prepare pointers for A and B
     offs_am = (pid_m * block_m + tl.arange(0, block_m)) % m
     offs_bn = (pid_n * block_n + tl.arange(0, block_n)) % n
     offs_k = tl.arange(0, block_k)
@@ -990,7 +946,6 @@ def _int8_matmul_dequant_per_row_kernel(
     a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
     b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
 
-    # 2. Main Loop (Accumulate in Int32)
     accumulator = tl.zeros((block_m, block_n), dtype=tl.int32)
 
     for k_idx in range(0, tl.cdiv(k, block_k)):
@@ -1000,7 +955,7 @@ def _int8_matmul_dequant_per_row_kernel(
         a_ptrs += block_k * stride_ak
         b_ptrs += block_k * stride_bk
 
-    # 3. Fused Epilogue (Dequantize & Bias)
+    # Fused epilogue: dequantize and add bias
     scale_a = tl.load(a_scale_ptr + offs_am)  # Vector [BLOCK_M]
     scale_b = tl.load(b_scale_ptr + offs_bn)  # Vector [BLOCK_N]
 
@@ -1012,7 +967,6 @@ def _int8_matmul_dequant_per_row_kernel(
         bias = tl.load(bias_ptr + offs_bn)
         c = c + bias[None, :]
 
-    # 4. Store Result
     c_ptrs = c_ptr + stride_cm * offs_am[:, None] + stride_cn * offs_bn[None, :]
     c_mask = (offs_am[:, None] < m) & (offs_bn[None, :] < n)
     tl.store(c_ptrs, c, mask=c_mask)
