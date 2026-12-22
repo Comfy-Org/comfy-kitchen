@@ -486,10 +486,7 @@ def _max_dynamic_shared_memory_per_block(x: torch.Tensor) -> int:
     if cached is not None:
         return cached
     props = torch.cuda.get_device_properties(device_index)
-    if _cuda_device_is_turing(device_index):
-        limit = props.shared_memory_per_block
-    else:
-        limit = getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block)
+    limit = getattr(props, "shared_memory_per_block_optin", props.shared_memory_per_block)
     _max_shared_memory_cache[device_index] = limit
     return limit
 
