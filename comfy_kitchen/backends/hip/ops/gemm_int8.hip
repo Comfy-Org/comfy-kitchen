@@ -418,28 +418,26 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
         : B + static_cast<int64_t>(min(n0 + sr, N - 1)) * K + skc * 16;
     const int s_off = sr * BK + ((skc ^ ((sr >> 2) & 3)) << 4);
     const uint32_t lds_lo = (sr >> 1) & 1 ? 8u : 0u, lds_hi = 8u - lds_lo;
-    uint4 ra, rb;
-    // The loads are inline asm so the compiler cannot wait for them early; the
-    // store consumes their registers inside the same asm as the s_wait_loadcnt.
-    auto gload = [](const uint8_t* p) {
-        uint4 v;
-        asm volatile("global_load_b128 %0, %1, off" : "=v"(v) : "v"(p) : "memory");
-        return v;
-    };
-    auto issue_a = [&](int kb) { ra = gload(a_src + (kb / 128) * (128 * 128) + (kb % 128)); };
-    auto issue_b = [&](int kb) { rb = gload(b_src + (BT ? kb * BN : kb)); };
-    // CNT = number of younger loads that may still be in flight.
-    auto gstore = [lds_lo, lds_hi](auto cnt, uint8_t* dst, const uint4& v) {
+    using StageRegs = unsigned int __attribute__((ext_vector_type(4)));
+    StageRegs ra, rb;
+    // Keep loads compiler-visible so waits precede any register copies.
+    // Inline-asm loads raced at loop/branch edges on gfx1201 with clang 24
+    // (ROCm 10.3 nightly 20261201).
+    auto gload = [](StageRegs& v, const uint8_t* p) { v = *reinterpret_cast<const StageRegs*>(p); };
+    auto issue_a = [&](int kb) { gload(ra, a_src + (kb / 128) * (128 * 128) + (kb % 128)); };
+    auto issue_b = [&](int kb) { gload(rb, b_src + (BT ? kb * BN : kb)); };
+    auto gstore = [lds_lo, lds_hi](uint8_t* dst, const StageRegs& v) {
+        using HalfRegs = unsigned int __attribute__((ext_vector_type(2)));
         const uint32_t base = static_cast<uint32_t>(reinterpret_cast<size_t>(dst));
         const uint32_t a_lo = base + lds_lo, a_hi = base + lds_hi;
-        const uint2 lo = make_uint2(v.x, v.y), hi = make_uint2(v.z, v.w);
-        asm volatile("s_wait_loadcnt %4\n\tds_store_b64 %0, %2\n\tds_store_b64 %1, %3"
+        const HalfRegs lo = v.xy, hi = v.zw;
+        asm volatile("ds_store_b64 %0, %2\n\tds_store_b64 %1, %3"
                      :
-                     : "v"(a_lo), "v"(a_hi), "v"(lo), "v"(hi), "i"(decltype(cnt)::value)
+                     : "v"(a_lo), "v"(a_hi), "v"(lo), "v"(hi)
                      : "memory");
     };
-    auto store_a = [&](auto cnt, int buf) { gstore(cnt, As(buf) + s_off, ra); };
-    auto store_b = [&](auto cnt, int buf) { gstore(cnt, Bs(buf) + s_off, rb); };
+    auto store_a = [&](int buf) { gstore(As(buf) + s_off, ra); };
+    auto store_b = [&](int buf) { gstore(Bs(buf) + s_off, rb); };
     auto lds_barrier = [] {
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
         __builtin_amdgcn_s_barrier();
@@ -478,7 +476,7 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
     const int rot = !BT && K % 4096 == 0 ? (bid % 16) * (256 / BK) % nk : 0;
     auto kb_at = [&](int t) { const int s = t + rot; return (s < nk ? s : s - nk) * BK; };
     issue_a(kb_at(0)); issue_b(kb_at(0));
-    store_a(IC<1>{}, 0); store_b(IC<0>{}, 0);
+    store_a(0); store_b(0);
     issue_a(kb_at(1)); issue_b(kb_at(1));
     lds_barrier();
     if (live) {
@@ -497,9 +495,9 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
         // The scheduler would otherwise drift WMMAs across the barrier and the
         // loads; pin the step structure.
         __builtin_amdgcn_sched_barrier(0);
-        store_a(IC<1>{}, buf ^ 1);  // tile t + 1; its B load is the one younger load
+        store_a(buf ^ 1);  // tile t + 1
         issue_a(kb_issue);
-        store_b(IC<1>{}, buf ^ 1);  // ... and now the A just issued is
+        store_b(buf ^ 1);
         issue_b(kb_issue);
         if constexpr (compute) { load_step(bufc, IC<3>{}); mma_step(0); }
         __builtin_amdgcn_sched_barrier(0);
@@ -522,10 +520,6 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
     asm volatile("s_wait_loadcnt 0x0" ::"v"(ra.x), "v"(ra.y), "v"(ra.z), "v"(ra.w),
                  "v"(rb.x), "v"(rb.y), "v"(rb.z), "v"(rb.w) : "memory");
     if (live) kloop(std::true_type{}); else kloop(std::false_type{});
-    // The stale tail refills are still in flight and the compiler believes their
-    // registers are free: drain them while they are pinned as asm inputs.
-    asm volatile("s_wait_loadcnt 0x0" ::"v"(ra.x), "v"(ra.y), "v"(ra.z), "v"(ra.w),
-                 "v"(rb.x), "v"(rb.y), "v"(rb.z), "v"(rb.w) : "memory");
 
     float col_scale[TN], col_bias[TN];
     const int col_lane = acc_col(lane);
