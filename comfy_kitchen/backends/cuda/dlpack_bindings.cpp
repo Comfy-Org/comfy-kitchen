@@ -208,7 +208,8 @@ extern "C" {
         int64_t k_st_bz, int k_st_n, int64_t k_st_h,
         int64_t v_st_bz, int64_t v_st_h, int v_st_d,
         int64_t o_st_bz, int o_st_n, int64_t o_st_h,
-        float sm_scale, int output_dtype_code, cudaStream_t stream, const float *mask_tile_bias = nullptr, float *expanded_output = nullptr);
+        float sm_scale, int output_dtype_code, cudaStream_t stream, const float *mask_tile_bias = nullptr,
+        float *expanded_output = nullptr, float *lse = nullptr);
 
     void launch_sage_prepare_key_mask(
         const void *mask, float *packed, int batch, int heads, int length,
@@ -1487,7 +1488,8 @@ static void launch_sage_sdpa(
     uintptr_t stream_ptr,
     uintptr_t anchor_indices_ptr,
     std::optional<nb::ndarray<nb::device::cuda>> attn_mask,
-    int cta_k, void* staging = nullptr)
+    int cta_k,
+    std::optional<nb::ndarray<nb::device::cuda>> lse, void* staging = nullptr)
 {
     if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || o.ndim() != 4) {
         throw std::runtime_error("sage_sdpa: q, k, v, o must be 4D [B,H,L,D]");
@@ -1513,6 +1515,28 @@ static void launch_sage_sdpa(
     if (!anchor_indices_ptr) {
         throw std::runtime_error(
             "sage_sdpa: anchor_indices scratch is required");
+    }
+    // Optional base-2 LSE of the anchor-shifted logits: contiguous FP32
+    // [B, H_q, Lq], unmasked launches only.
+    float *lse_ptr = nullptr;
+    if (lse.has_value()) {
+        // Match the Python LSE scale contract, including direct binding calls.
+        if (!(sm_scale >= 1e-12f && sm_scale <= 1e38f)) {
+            throw std::runtime_error("sage_sdpa: LSE scale must be in [1e-12, 1e38]");
+        }
+        const auto &out = lse.value();
+        if (attn_mask.has_value()) {
+            throw std::runtime_error("sage_sdpa: LSE output requires an unmasked launch");
+        }
+        if (out.ndim() != 3 || out.shape(0) != q.shape(0) || out.shape(1) != q.shape(1) ||
+            out.shape(2) != q.shape(2) || out.dtype() != nb::dtype<float>() ||
+            out.stride(2) != 1 || out.stride(1) != static_cast<int64_t>(Lq) ||
+            out.stride(0) != static_cast<int64_t>(H_q) * Lq ||
+            out.device_id() != q.device_id()) {
+            throw std::runtime_error(
+                "sage_sdpa: lse must be a contiguous float32 [B,H_q,Lq] tensor on the input device");
+        }
+        lse_ptr = static_cast<float *>(out.data());
     }
     constexpr int BLKQ = 128;
     const int WARPQ = D == 256 ? 16 : 32;
@@ -1563,7 +1587,7 @@ static void launch_sage_sdpa(
         ki_st_bz, ki_st_n, ki_st_h,
         v_st_bz, v_st_h, v_st_d,
         o_st_bz, o_st_n, o_st_h,
-        sm_scale, output_dtype_code, stream, mask.tile_bias, expanded);
+        sm_scale, output_dtype_code, stream, mask.tile_bias, expanded, lse_ptr);
     if (expanded && !wrote_expanded)
         launch_sage_expand_bf16(staging, expanded, o.size(), stream);
 
@@ -1591,12 +1615,13 @@ void sage_sdpa(
     uintptr_t stream_ptr,
     uintptr_t anchor_indices_ptr,
     std::optional<nb::ndarray<nb::device::cuda>> attn_mask,
-    int cta_k)
+    int cta_k,
+    std::optional<nb::ndarray<nb::device::cuda>> lse)
 {
     launch_sage_sdpa(q, k, v, o, q_int8.data(), q_scale.data(), k_int8.data(),
                      k_scale.data(), v_int8.data(), v_scale.data(), sm_scale,
                      input_dtype_code, output_dtype_code, stream_ptr,
-                     anchor_indices_ptr, attn_mask, cta_k);
+                     anchor_indices_ptr, attn_mask, cta_k, lse);
 }
 
 static void sage_sdpa_workspace(
@@ -1604,7 +1629,8 @@ static void sage_sdpa_workspace(
     nb::ndarray<nb::device::cuda> v, nb::ndarray<nb::device::cuda, nb::c_contig> o,
     nb::ndarray<uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cuda> scratch,
     float scale, int input_code, int output_code, uintptr_t stream,
-    std::optional<nb::ndarray<nb::device::cuda>> mask, int cta_k)
+    std::optional<nb::ndarray<nb::device::cuda>> mask, int cta_k,
+    std::optional<nb::ndarray<nb::device::cuda>> lse)
 {
     if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || o.ndim() != 4 ||
         (cta_k != 64 && cta_k != 128) || scratch.device_id() != q.device_id()) {
@@ -1639,9 +1665,10 @@ static void sage_sdpa_workspace(
     auto *qs = take(sizeof(float) * b * hq * ((nq + 127) / 128) * (d == 256 ? 64 : 32));
     auto *ks = take(sizeof(float) * b * hk * key_tiles * 4);
     auto *vs = take(sizeof(float) * b * hk * d);
+    // Keep anchors last. The LSE correction reads this suffix as int32[B, H_kv].
     auto *anchors = take(sizeof(int32_t) * b * hk);
     launch_sage_sdpa(q, k, v, nb::ndarray<nb::device::cuda>(o), qi, qs, ki, ks, vi, vs, scale, input_code,
-                     staging ? 2 : output_code, stream, reinterpret_cast<uintptr_t>(anchors), mask, cta_k, staging);
+                     staging ? 2 : output_code, stream, reinterpret_cast<uintptr_t>(anchors), mask, cta_k, lse, staging);
 }
 
 // ---------------------------------------------------------------------------
@@ -5859,14 +5886,16 @@ NB_MODULE(_C, m) {
           nb::arg("stream_ptr"),
           nb::arg("anchor_indices_ptr"),
           nb::arg("attn_mask"),
-          nb::arg("cta_k"));
+          nb::arg("cta_k"),
+          nb::arg("lse") = nb::none());
 
     m.attr("sage_sdpa_fp32_output") = true;
     m.def("sage_sdpa_workspace", &sage_sdpa_workspace,
           "Run INT8 attention with a single allocator-owned byte workspace",
           nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("o"), nb::arg("scratch"),
           nb::arg("scale"), nb::arg("input_code"), nb::arg("output_code"),
-          nb::arg("stream"), nb::arg("mask"), nb::arg("cta_k"));
+          nb::arg("stream"), nb::arg("mask"), nb::arg("cta_k"),
+          nb::arg("lse") = nb::none());
 
     m.def("svdquant_quantize_w4a4", &svdquant_quantize_w4a4,
           "SVDQuant W4A4: smooth + int4 quantize (LoRA-down is external). "
