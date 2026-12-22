@@ -999,17 +999,18 @@ def test_fp16_linear_offset_vectors_and_scale_requirement(hip):
         hip.fp16_linear(x, w, b, residual=r)
 
 
-def _conv_inputs(c, k, d, h, w, ksize, with_bias=True, with_residual=False, stride=(1, 1, 1)):
+def _conv_inputs(c, k, d, h, w, ksize, with_bias=True, with_residual=False, stride=(1, 1, 1),
+                 dtype=torch.float16):
     cl = torch.channels_last_3d
-    x = torch.randn(1, c, d, h, w, dtype=torch.float16, device=DEV).contiguous(memory_format=cl)
-    weight = (torch.randn(k, c, *ksize, dtype=torch.float16, device=DEV) * 0.02).contiguous(
+    x = torch.randn(1, c, d, h, w, dtype=dtype, device=DEV).contiguous(memory_format=cl)
+    weight = (torch.randn(k, c, *ksize, dtype=dtype, device=DEV) * 0.02).contiguous(
         memory_format=cl)
-    bias = torch.randn(k, dtype=torch.float16, device=DEV) if with_bias else None
+    bias = torch.randn(k, dtype=dtype, device=DEV) if with_bias else None
     residual = None
     if with_residual:
         oshape = (1, k, (d - ksize[0]) // stride[0] + 1, (h - ksize[1]) // stride[1] + 1,
                   (w - ksize[2]) // stride[2] + 1)
-        residual = torch.randn(oshape, dtype=torch.float16, device=DEV).contiguous(memory_format=cl)
+        residual = torch.randn(oshape, dtype=dtype, device=DEV).contiguous(memory_format=cl)
     return x, weight, bias, residual
 
 
@@ -1034,10 +1035,12 @@ def _conv_ref(x, weight, bias, residual, stride):
     ],
 )
 @pytest.mark.parametrize(("with_bias", "with_residual"), [(True, False), (False, False), (True, True)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_fp16_conv3d_matches_fp32_reference(hip, c, k, d, h, w, ksize, stride, with_bias,
-                                            with_residual):
+                                            with_residual, dtype):
     torch.manual_seed(0)
-    x, weight, bias, residual = _conv_inputs(c, k, d, h, w, ksize, with_bias, with_residual, stride)
+    x, weight, bias, residual = _conv_inputs(c, k, d, h, w, ksize, with_bias, with_residual, stride,
+                                             dtype)
     got = hip._wmma_fp16_conv3d(x, weight, bias, residual, list(stride))
     assert got is not None, "the kernel declined a shape it should serve"
     assert got.is_contiguous(memory_format=torch.channels_last_3d)
@@ -1084,7 +1087,18 @@ def test_fp16_conv3d_zero_border_default_off(hip):
 
 
 @needs_wmma
-def test_fp16_conv3d_falls_back_when_envelope_declines(hip):
+def test_fp16_conv3d_rejects_mixed_dtypes(hip):
+    x, weight, bias, residual = _conv_inputs(128, 128, 5, 130, 130, (3, 3, 3), with_residual=True,
+                                             dtype=torch.bfloat16)
+    assert hip._wmma_fp16_conv3d(x, weight.half(), bias, residual, [1, 1, 1]) is None
+    assert hip._wmma_fp16_conv3d(x, weight, bias.half(), residual, [1, 1, 1]) is None
+    assert hip._wmma_fp16_conv3d(x, weight, bias, residual.half(), [1, 1, 1]) is None
+    with pytest.raises(ValueError, match="x's dtype"):
+        hip._wmma_fp16_conv3d(x, weight, bias, residual, [1, 1, 1], out=residual.half())
+
+
+@needs_wmma
+def test_fp16_conv3d_declines_like_cuda(hip):
     torch.manual_seed(0)
     # a token launch, and a deep (C*T*R*S > 16384) launch large enough to fill the device
     for shape in [(64, 64, 3, 6, 6), (640, 640, 5, 66, 66)]:

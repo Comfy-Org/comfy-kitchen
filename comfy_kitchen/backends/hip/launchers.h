@@ -327,8 +327,14 @@ void sol_attn_reorder(void* workspace, const void* staging, const void* order, c
 void sol_group_features(const void* staging, const void* dir8, const void* dsc, const void* doff,
                         void* feat, int batch, int seq_len, int num_heads, int b0, int nblocks,
                         hipStream_t stream);
-void sol_group_leaves(const void* feat, void* perm, int bh, int n, int size, int total,
-                      hipStream_t stream);
+// Its row-order planner - see sage_attention/sol_key_order.hip.
+void sol_key_basis(const void* q8, int64_t q_head, int64_t q_row, int nq, const void* k8,
+                   int64_t k_head, int64_t k_row, int nk, const void* kmean, int bh, int head_dim,
+                   void* scratch, void* dir8, void* dsc, void* doff, hipStream_t stream);
+void sol_group_top(const void* feat, const void* src, void* dst, void* scratch, int bh, int n,
+                   int size, int total, int levels, hipStream_t stream);
+void sol_group_leaves(const void* feat, const void* perm, void* order, int bh, int n, int size,
+                      int total, int T, int start, hipStream_t stream);
 void launch_sol_attn_core(void* workspace, void* out, const void* vscale, void* kmean_next,
                           void* vamax_out, const void* blen, int tail, int batch, int seq_len,
                           int num_heads, float tau, float scale, int sink_start, int sink_end,

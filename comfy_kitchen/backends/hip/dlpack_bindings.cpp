@@ -79,7 +79,7 @@ bool launch_fp16_gemm_kernel(const void*, const void*, void*, const void*, const
                              const void*, int, int, int, hipStream_t);
 bool launch_fp16_conv3d_kernel(const void*, const void*, const void*, const void*, void*, int, int,
                                int, int, int, int, int, int, int, int, int, int, int, int, int,
-                               int, int, int, int, bool, hipStream_t);
+                               int, int, int, int, bool, bool, hipStream_t);
 
 void launch_quantize_int8_rowwise_kernel(const void*, int, void*, void*, int, int, bool, hipStream_t);
 void launch_quantize_int8_convrot_kernel(const void*, int, void*, void*, void*, void*, int, int,
@@ -889,8 +889,9 @@ bool bf16_gemm(nb::ndarray<> a, nb::ndarray<> b, nb::ndarray<> d, OptArray bias,
     return served;
 }
 
-// NDHWC conv3d, zero padding, x [N, D, H, W, C] and w [K, T, R, S, C] fp16 in that
-// memory order; out and resid are [N, Z, P, Q, K]. false means the caller serves it.
+// NDHWC conv3d, zero padding, x [N, D, H, W, C] and w [K, T, R, S, C] in that
+// memory order; out and resid are [N, Z, P, Q, K]. All operands are fp16 or all are bf16.
+// false means the caller serves it.
 bool fp16_conv3d(nb::ndarray<> x, nb::ndarray<> w, OptArray bias, OptArray resid,
                  nb::ndarray<> out, int N, int D, int H, int W, int C, int K, int T, int R, int S,
                  int sd, int sh, int sw, uintptr_t stream_ptr, int64_t xs_w, int64_t xs_h,
@@ -920,24 +921,30 @@ bool fp16_conv3d(nb::ndarray<> x, nb::ndarray<> w, OptArray bias, OptArray resid
     const int Po = zero_border ? (H + 2 * ((R - 1) / 2) - R) / sh + 1 : P;
     const int Qo = zero_border ? (W + 2 * ((S - 1) / 2) - S) / sw + 1 : Q;
     const int64_t outs = static_cast<int64_t>(N) * Zo * Po * Qo * K;
-    require_fp16(x, kFn, "x");
-    require_fp16(w, kFn, "w");
-    require_fp16(out, kFn, "out");
+    const int dtype = map_dtype_to_code(x.dtype());
+    require_code(dtype, 1, 2, kFn, "x dtype");
+    auto require_dtype = [&](const nb::ndarray<>& t, const char* name) {
+        if (map_dtype_to_code(t.dtype()) != dtype) {
+            throw std::runtime_error(std::string(kFn) + ": " + name + " must have x's dtype");
+        }
+    };
+    require_dtype(w, "w");
+    require_dtype(out, "out");
     require_len(x, static_cast<int64_t>(N) * D * H * W * C, kFn, "x");
     require_len(w, static_cast<int64_t>(K) * T * R * S * C, kFn, "w");
     require_len(out, outs, kFn, "out");
     if (bias.has_value()) {
-        require_fp16(*bias, kFn, "bias");
+        require_dtype(*bias, "bias");
         require_len(*bias, K, kFn, "bias");
     }
     if (resid.has_value()) {
-        require_fp16(*resid, kFn, "resid");
+        require_dtype(*resid, "resid");
         require_len(*resid, outs, kFn, "resid");
     }
     const bool served = launch_fp16_conv3d_kernel(
         x.data(), w.data(), opt_data(bias), opt_data(resid), out.data(), N, D, H, W, C, K, T, R, S,
         Zo, Po, Qo, sd, sh, sw, static_cast<int>(xs_w), static_cast<int>(xs_h),
-        static_cast<int>(xs_d), static_cast<int>(xs_n), zero_border,
+        static_cast<int>(xs_d), static_cast<int>(xs_n), zero_border, dtype == 2,
         reinterpret_cast<hipStream_t>(stream_ptr));
     check_hip_launch();
     return served;
@@ -3342,7 +3349,7 @@ void sol_group_features_py(nb::ndarray<> staging, nb::ndarray<> dir8, nb::ndarra
     sol_need_elems(dir8, bh * 16 * head_dim, 4, kFn, "dir8");
     sol_need_elems(dsc, bh * 16, 0, kFn, "dsc");
     sol_need_elems(doff, bh * 16, 0, kFn, "doff");
-    sol_need_elems(feat, bh * (nblocks * 64 + 1) * 16, 2, kFn, "feat");
+    sol_need_elems(feat, bh * (nblocks * 64 + 1) * 16, 4, kFn, "feat");
     SOL_FN(sol_group_features)(staging.data(), dir8.data(), dsc.data(), doff.data(), feat.data(),
                        static_cast<int>(batch), static_cast<int>(seq_len),
                        static_cast<int>(num_heads), static_cast<int>(b0),
@@ -3350,22 +3357,94 @@ void sol_group_features_py(nb::ndarray<> staging, nb::ndarray<> dir8, nb::ndarra
     check_hip_launch();
 }
 
-void sol_group_leaves_py(nb::ndarray<> feat, nb::ndarray<> perm, int64_t bh, int64_t n,
+static void sol_need_int32(const nb::ndarray<>& a, const char* fn, const char* what) {
+    if (a.dtype().code != static_cast<uint8_t>(nb::dlpack::dtype_code::Int) || a.dtype().bits != 32) {
+        throw std::runtime_error(std::string(fn) + ": " + what + " must be int32");
+    }
+    sol_need_contiguous(a, fn, what);
+}
+
+void sol_key_basis_py(nb::ndarray<> q8, nb::ndarray<> k8, nb::ndarray<> kmean,
+                      nb::ndarray<> scratch, nb::ndarray<> dir8, nb::ndarray<> dsc,
+                      nb::ndarray<> doff, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sol_key_basis";
+    for (const auto* x : {&q8, &k8}) {
+        if (x->ndim() != 3 || map_dtype_to_code(x->dtype()) != 4 || x->stride(2) != 1 ||
+            x->shape(1) < 1 || x->shape(0) != q8.shape(0) || x->shape(2) != q8.shape(2) ||
+            x->shape(2) % 32 || x->shape(2) < 32 || x->shape(2) > 256) {
+            throw std::runtime_error(std::string(kFn) + ": q8 and k8 must be int8 [B*H, rows, D], "
+                                                        "D a multiple of 32, at most 256");
+        }
+        // rows are read 16 bytes at a time
+        if (reinterpret_cast<uintptr_t>(x->data()) % 16 || x->stride(0) % 16 || x->stride(1) % 16) {
+            throw std::runtime_error(std::string(kFn) + ": q8 and k8 rows must be 16-byte aligned");
+        }
+    }
+    const int64_t bh = q8.shape(0), d = q8.shape(2);
+    sol_need_elems(kmean, bh * d, 0, kFn, "kmean");
+    sol_need_int32(scratch, kFn, "scratch");
+    if (static_cast<int64_t>(scratch.size()) != bh * 6 * (d + 1) * d) {
+        throw std::runtime_error(std::string(kFn) + ": scratch must be [B*H, 6, D + 1, D]");
+    }
+    sol_need_elems(dir8, bh * 16 * d, 4, kFn, "dir8");
+    sol_need_elems(dsc, bh * 16, 0, kFn, "dsc");
+    sol_need_elems(doff, bh * 16, 0, kFn, "doff");
+    sol_key_basis(q8.data(), q8.stride(0), q8.stride(1), static_cast<int>(q8.shape(1)), k8.data(),
+                  k8.stride(0), k8.stride(1), static_cast<int>(k8.shape(1)), kmean.data(),
+                  static_cast<int>(bh), static_cast<int>(d), scratch.data(), dir8.data(),
+                  dsc.data(), doff.data(), reinterpret_cast<hipStream_t>(stream_ptr));
+    check_hip_launch();
+}
+
+// feat [BH, n + 1, 16] int8 and a row order [BH, nodes * size] int32; returns the slots per head
+static int64_t sol_need_tree(const nb::ndarray<>& feat, const nb::ndarray<>& perm, int64_t size,
+                             const char* fn) {
+    if (feat.ndim() != 3 || map_dtype_to_code(feat.dtype()) != 4 || feat.shape(1) < 2 ||
+        feat.shape(2) != 16 || perm.ndim() != 2 || perm.shape(0) != feat.shape(0) || size <= 0 ||
+        perm.shape(1) % size || perm.shape(1) + 1 < feat.shape(1)) {
+        throw std::runtime_error(std::string(fn) + ": feat must be int8 [BH, n + 1, 16], the row "
+                                                   "orders int32 [BH, nodes * size]");
+    }
+    sol_need_contiguous(feat, fn, "feat");
+    sol_need_int32(perm, fn, "the row order");
+    return static_cast<int64_t>(perm.shape(1));
+}
+
+void sol_group_top_py(nb::ndarray<> feat, OptArray src, nb::ndarray<> dst, nb::ndarray<> scratch,
+                      int64_t size, int64_t levels, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "sol_group_top";
+    const int64_t total = sol_need_tree(feat, dst, size, kFn), bh = feat.shape(0);
+    if (src && sol_need_tree(feat, *src, size, kFn) != total) {
+        throw std::runtime_error(std::string(kFn) + ": src and dst must have one shape");
+    }
+    if (levels < 1 || levels > 5 || size % (64 << levels)) {
+        throw std::runtime_error(std::string(kFn) +
+                                 ": 1 to 5 levels, down to nodes of whole 64-slot blocks");
+    }
+    sol_need_int32(scratch, kFn, "scratch");
+    if (static_cast<int64_t>(scratch.size()) != bh * total) {
+        throw std::runtime_error(std::string(kFn) + ": scratch must hold a word per slot");
+    }
+    sol_group_top(feat.data(), opt_data(src), dst.data(), scratch.data(), static_cast<int>(bh),
+                  static_cast<int>(feat.shape(1)) - 1, static_cast<int>(size),
+                  static_cast<int>(total), static_cast<int>(levels),
+                  reinterpret_cast<hipStream_t>(stream_ptr));
+    check_hip_launch();
+}
+
+void sol_group_leaves_py(nb::ndarray<> feat, OptArray perm, nb::ndarray<> order, int64_t start,
                          int64_t size, uintptr_t stream_ptr) {
     constexpr const char* kFn = "sol_group_leaves";
-    const int64_t total = bh > 0 ? static_cast<int64_t>(perm.size()) / bh : 0;
-    if (bh <= 0 || size <= 0 || size > 1024 || total < n || total % size ||
-        static_cast<int64_t>(perm.size()) != bh * total ||
-        perm.dtype().code != static_cast<uint8_t>(nb::dlpack::dtype_code::Int) ||
-        perm.dtype().bits != 32) {
+    sol_need_tree(feat, order, 1, kFn);
+    const int64_t bh = feat.shape(0), n = feat.shape(1) - 1, t = order.shape(1);
+    const int64_t total = perm ? sol_need_tree(feat, *perm, size, kFn) : size;
+    if (start < 0 || start + n > t || total < n) {
         throw std::runtime_error(std::string(kFn) +
-                                 ": feat bfloat16 [B*H, n + 1, 16], perm int32 [B*H, nodes * size], "
-                                 "size <= 1024");
+                                 ": the rows must fit order from start on, and the nodes");
     }
-    sol_need_elems(feat, bh * (n + 1) * 16, 2, kFn, "feat");
-    sol_need_contiguous(perm, kFn, "perm");
-    sol_group_leaves(feat.data(), perm.data(), static_cast<int>(bh), static_cast<int>(n),
-                     static_cast<int>(size), static_cast<int>(total),
+    sol_group_leaves(feat.data(), opt_data(perm), order.data(), static_cast<int>(bh),
+                     static_cast<int>(n), static_cast<int>(size), static_cast<int>(total),
+                     static_cast<int>(t), static_cast<int>(start),
                      reinterpret_cast<hipStream_t>(stream_ptr));
     check_hip_launch();
 }
@@ -4076,9 +4155,17 @@ NB_MODULE(_C, m) {
           nb::arg("staging"), nb::arg("dir8"), nb::arg("dsc"), nb::arg("doff"), nb::arg("feat"),
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("b0"),
           nb::arg("nblocks"), nb::arg("stream_ptr"), nb::arg("head_dim") = 128);
+    m.def("sol_key_basis", &sol_key_basis_py,
+          "Sol-Attn row-order planner: the map from keys to grouping features, from int8 queries and keys",
+          nb::arg("q8"), nb::arg("k8"), nb::arg("kmean"), nb::arg("scratch"), nb::arg("dir8"),
+          nb::arg("dsc"), nb::arg("doff"), nb::arg("stream_ptr"));
+    m.def("sol_group_top", &sol_group_top_py,
+          "Sol-Attn row-order planner: up to five levels of the grouping tree, src (None: the identity) -> dst",
+          nb::arg("feat"), nb::arg("src").none(), nb::arg("dst"), nb::arg("scratch"), nb::arg("size"),
+          nb::arg("levels"), nb::arg("stream_ptr"));
     m.def("sol_group_leaves", &sol_group_leaves_py,
-          "Sol-Attn row-order planner: the last levels of the grouping tree, in place on perm",
-          nb::arg("feat"), nb::arg("perm"), nb::arg("bh"), nb::arg("n"), nb::arg("size"),
+          "Sol-Attn row-order planner: the last levels of the grouping tree, perm (None: the identity) -> order",
+          nb::arg("feat"), nb::arg("perm").none(), nb::arg("order"), nb::arg("start"), nb::arg("size"),
           nb::arg("stream_ptr"));
     m.def("sol_attn_reorder", &sol_attn_reorder_py,
           "Sol-Attn producer path: regroup the staged raster carriers into a per-head row order",

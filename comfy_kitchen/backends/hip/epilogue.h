@@ -127,31 +127,35 @@ struct EpiRowwiseNoBias {
     }
 };
 
-// Unscaled fp16 operands: out = acc + bias[col], or with resid set
+__forceinline__ __device__ float to_float(__half v) { return __half2float(v); }
+__forceinline__ __device__ float to_float(__bf16 v) { return static_cast<float>(v); }
+
+// Unscaled fp16 or bf16 operands: out = acc + bias[col], or with resid set
 // out = resid[row * resid_stride + col] + rscale[col] * (acc + bias[col]).
-// resid_stride 0 broadcasts a single [N] residual row. All operands are fp16.
-struct EpiFp16 {
-    const __half* bias;
-    const __half* rscale;
-    const __half* resid;
+// resid_stride 0 broadcasts a single [N] residual row. All operands are T.
+template <typename T>
+struct Epi16 {
+    const T* bias;
+    const T* rscale;
+    const T* resid;
     int resid_stride;
 
     __forceinline__ __device__ void init() {}
 
     __forceinline__ __device__ float row_scale(int) const { return 1.0f; }
     __forceinline__ __device__ float col_scale(int col) const {
-        return rscale ? __half2float(rscale[col]) : 1.0f;
+        return rscale ? to_float(rscale[col]) : 1.0f;
     }
     __forceinline__ __device__ float col_bias(int col) const {
-        return bias ? __half2float(bias[col]) : 0.0f;
+        return bias ? to_float(bias[col]) : 0.0f;
     }
 
     __forceinline__ __device__ float operator()(int row, int col, float acc) const {
         float v = acc;
-        if (bias) v += __half2float(bias[col]);
+        if (bias) v += to_float(bias[col]);
         if (resid) {
-            v = __half2float(resid[static_cast<int64_t>(row) * resid_stride + col]) +
-                (rscale ? __half2float(rscale[col]) * v : v);
+            v = to_float(resid[static_cast<int64_t>(row) * resid_stride + col]) +
+                (rscale ? to_float(rscale[col]) * v : v);
         }
         return v;
     }
@@ -161,11 +165,13 @@ struct EpiFp16 {
         float v = acc * rs;
         if (bias) v += cb;
         if (resid) {
-            v = __half2float(resid[static_cast<int64_t>(row) * resid_stride + col]) +
+            v = to_float(resid[static_cast<int64_t>(row) * resid_stride + col]) +
                 (rscale ? cs * v : v);
         }
         return v;
     }
 };
+
+using EpiFp16 = Epi16<__half>;
 
 }  // namespace comfy::hip_backend

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// FP16 NDHWC conv3d as an implicit GEMM on the WMMA tile core, with bias and an
+// FP16 or BF16 NDHWC conv3d as an implicit GEMM on the WMMA tile core, with bias and an
 // optional residual in the epilogue. Zero padding only: callers pre-pad
 // (group_norm_pad3d.hip). Row m of the implicit A operand is the input patch under
 // output position m, gathered 8 channels at a time straight from x, so no im2col
@@ -20,7 +20,7 @@
 
 namespace comfy::hip_backend {
 
-// One 16-byte chunk (8 fp16 channels) of the patch row under output position `row`.
+// One 16-byte chunk (8 channels) of the patch row under output position `row`.
 //
 // zero_border makes the kernel read the border as zeros instead of requiring
 // the caller to pad: a VAE decoder's convolution wants a zero border, and
@@ -67,6 +67,20 @@ struct ConvPatchSrc {
     }
 };
 
+template <bool ZERO_BORDER, typename Mma, typename T>
+void launch_conv3d(const ConvPatchSrc<ZERO_BORDER>& src, const void* w, const void* bias,
+                   const void* resid, void* out, int M, int K, int kbytes, hipStream_t stream) {
+    const Epi16<T> epi{static_cast<const T*>(bias), nullptr, static_cast<const T*>(resid), K};
+    // `kbytes` here is 2 * depth -- a **patch volume** (output positions times the
+    // filter extent), not a K -- so the heuristic's K bands, which were calibrated
+    // on the plain GEMMs, do not transfer to this caller's units. Declining
+    // kstep32 keeps that from silently re-banding a conv by a quantity it was
+    // never calibrated in. See GemmPolicy in gemm_wmma.h.
+    launch_gemm_wmma<Mma, Epi16<T>, T, ConvPatchSrc<ZERO_BORDER>>(
+        src, static_cast<const uint8_t*>(w), static_cast<T*>(out), M, K, kbytes, K, epi, stream,
+        GemmPolicy{false, false});
+}
+
 }  // namespace comfy::hip_backend
 
 // resid is the full NZPQK output-shaped residual, or null. xs_* are the element strides of
@@ -76,7 +90,8 @@ struct ConvPatchSrc {
 extern "C" bool launch_fp16_conv3d_kernel(
     const void* x, const void* w, const void* bias, const void* resid, void* out, int N, int D,
     int H, int W, int C, int K, int T, int R, int S, int Z, int P, int Q, int sd, int sh, int sw,
-    int xs_w, int xs_h, int xs_d, int xs_n, bool zero_border, hipStream_t stream) {
+    int xs_w, int xs_h, int xs_d, int xs_n, bool zero_border, bool bf16,
+    hipStream_t stream) {
 
     using namespace comfy::hip_backend;
 
@@ -120,20 +135,17 @@ extern "C" bool launch_fp16_conv3d_kernel(
     const int64_t xh = packed ? static_cast<int64_t>(W) * C : xs_h;
     const int64_t xd = packed ? static_cast<int64_t>(H) * W * C : xs_d;
     const int64_t xn = packed ? static_cast<int64_t>(D) * H * W * C : xs_n;
-    EpiFp16 epi{static_cast<const __half*>(bias), nullptr, static_cast<const __half*>(resid), K};
-    // `kbytes` here is 2 * depth -- a **patch volume** (output positions times the
-    // filter extent), not a K -- so the heuristic's K bands, which were calibrated
-    // on the plain GEMMs, do not transfer to this caller's units. Declining
-    // kstep32 keeps that from silently re-banding a conv by a quantity it was
-    // never calibrated in. See GemmPolicy in gemm_wmma.h.
     auto run = [&](auto zero_tag) {
         constexpr bool ZB = decltype(zero_tag)::value;
         const ConvPatchSrc<ZB> src{static_cast<const uint8_t*>(x), Z * P * Q, P * Q, Q, C, xw, xh,
                                    xd, xn, R * S, S, sd, sh, sw, H, W,
                                    ZB ? (R - 1) / 2 : 0, ZB ? (S - 1) / 2 : 0};
-        launch_gemm_wmma<MmaF16, EpiFp16, __half, ConvPatchSrc<ZB>>(
-            src, static_cast<const uint8_t*>(w), static_cast<__half*>(out), M, K,
-            static_cast<int>(2 * depth), K, epi, stream, GemmPolicy{false, false});
+        const int kbytes = static_cast<int>(2 * depth);
+        if (bf16) {
+            launch_conv3d<ZB, MmaBf16, __bf16>(src, w, bias, resid, out, M, K, kbytes, stream);
+        } else {
+            launch_conv3d<ZB, MmaF16, __half>(src, w, bias, resid, out, M, K, kbytes, stream);
+        }
     };
     if (zero_border) {
         run(std::true_type{});
