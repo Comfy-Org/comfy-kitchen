@@ -13,7 +13,6 @@ from dataclasses import dataclass
 
 import torch
 
-import comfy_kitchen as ck
 from comfy_kitchen.exceptions import NoCapableBackendError
 from comfy_kitchen.registry import registry
 
@@ -324,11 +323,12 @@ class TensorWiseINT8Layout(QuantizedLayout):
         params = weight._params
         if params.transposed:
             return NotImplemented
-        return ck.int8_linear(
-            x, weight._qdata, params.scale, bias, x.dtype,
-            convrot=params.convrot, convrot_groupsize=params.convrot_groupsize,
-            input_act=input_act, input_act_weight=input_act_weight, input_act_eps=input_act_eps,
-            residual=residual, residual_scale=residual_scale, weight_tiled=params.tiled,
+        # Through the custom op, as linear does: torch.compile cannot trace the raw kernels.
+        return torch.ops.comfy_kitchen.int8_linear(
+            x, weight._qdata, params.scale, bias, _dtype_code(x.dtype),
+            params.convrot, params.convrot_groupsize,
+            input_act, input_act_weight, float(input_act_eps),
+            residual, residual_scale, weight_tiled=params.tiled,
         )
 
     @classmethod
