@@ -2013,6 +2013,28 @@ def test_w4a8_staged_quantize_is_graph_capturable(hip, dtype, k, stochastic_roun
     _assert_same_packed(captured, expected)
 
 
+@pytest.mark.parametrize("eager_after_capture", [False, True])
+def test_convrot_quant_graph_survives_a_narrower_call(hip, eager_after_capture):
+    """The quantizer's dynamic-LDS cap is checked when a captured graph launches, so a
+    later call with a narrower row must not lower it under a captured wider one."""
+    torch.manual_seed(0)
+    wide = torch.randn(1, 2048, device=DEV, dtype=torch.bfloat16)
+    narrow = torch.randn(1, 1536, device=DEV, dtype=torch.bfloat16)
+    expected = hip._rotate_quant_int8(wide, 256)
+    hip._rotate_quant_int8(narrow, 256)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = hip._rotate_quant_int8(wide, 256)
+        hip._rotate_quant_int8(narrow, 256)
+    if eager_after_capture:
+        hip._rotate_quant_int8(narrow, 256)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured[0], expected[0])
+    assert torch.equal(captured[1], expected[1])
+
+
 def test_wxa8_fused_quantize_realigns_an_offset_weight(hip):
     """The rotation reads 16-byte vectors, so a weight that starts off that alignment
     has to be realigned rather than read misaligned."""
