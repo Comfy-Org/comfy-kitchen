@@ -43,6 +43,57 @@ def test_wide_linear_integer_reference(m, packed, monkeypatch):
     torch.testing.assert_close(got, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "k,bits,group_size,convrot_groupsize",
+    [
+        (25600, 4, 16, 256),
+        (25600, 3, 16, 256),
+        (25600, 4, 256, 256),
+        (25600, 4, 16, 64),
+        (33280, 4, 16, 256),
+        (33280, 3, 16, 256),
+    ],
+)
+@pytest.mark.parametrize("m", [1, 8, 16])
+@pytest.mark.parametrize("non_chunked", [False, True])
+def test_wide_k_sm89_w4a8_int8_linear_parity(
+    k, bits, group_size, convrot_groupsize, m, non_chunked, monkeypatch
+):
+    """Live CUDA parity test for sm_89 101 KB SMEM cap across wide-K W4A8/W3A8 shapes."""
+    torch.manual_seed(k + bits * 10 + m)
+    n = 128
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02
+    qdata, s_rel, s_channel, correction, cb = eager_w4a8.quantize_w4a8_int8_weight(
+        w, group_size=group_size, convrot_groupsize=convrot_groupsize, bits=bits,
+    )
+    assert correction is None
+    if non_chunked:
+        # Exercise w4a8_int8_linear's non-chunked branch (fp16 scales skip chunked GEMM).
+        s_rel = s_rel.to(torch.float16)
+    limit = cuda_backend._max_dynamic_shared_memory_per_block(qdata)
+    monkeypatch.setattr(cuda_backend, "_max_dynamic_shared_memory_per_block", lambda x: min(limit, 101_376))
+
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    got = cuda_backend.w4a8_int8_linear(
+        x, qdata, s_rel, s_channel, codebook=cb,
+        group_size=group_size, convrot_groupsize=convrot_groupsize,
+    )
+    xq, xs = cuda_backend.quantize_int8_convrot_staged(x, convrot_groupsize)
+    wi = cuda_backend._dequant_int4_grouped_to_int8(qdata, s_rel, cb, group_size)
+    padded = torch.nn.functional.pad(xq, (0, 0, 0, max(0, 32 - m)))
+    expected = (torch._int_mm(padded, wi.t())[:m].float() * xs * s_channel).to(torch.bfloat16)
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+    # Direct quantizer helpers must also route cleanly to staged at wide K on sm_89.
+    xq_direct, xs_direct = cuda_backend.quantize_int8_rowwise_convrot(x, convrot_groupsize)
+    assert torch.equal(xq_direct, xq)
+    assert torch.equal(xs_direct, xs)
+    if convrot_groupsize == 256:
+        xq_64, xs_64 = cuda_backend.quantize_int8_rowwise_convrot64(x, 256)
+        assert torch.equal(xq_64, xq)
+        assert torch.equal(xs_64, xs)
+
+
 def _packed_weight(n, k, seed=0, bits=4):
     torch.manual_seed(seed)
     w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02

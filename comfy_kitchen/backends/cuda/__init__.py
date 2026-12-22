@@ -1483,8 +1483,19 @@ def quantize_int8_rowwise_convrot(
     """Fused online ConvRot rotation + per-row INT8 quantization (single kernel).
 
     Avoids materializing the rotated bf16 activation in global memory. Expects a
-    contiguous 2D [M, K] input with K divisible by group_size (256 only).
+    contiguous 2D [M, K] input with K divisible by group_size (64 or 256).
+    Falls back to the staged kernel when the row exceeds the device's dynamic
+    shared-memory limit.
     """
+    stochastic = stochastic_rounding is not None and stochastic_rounding > 0
+    if (
+        group_size in (64, 256)
+        and x_2d.shape[-1] % group_size == 0
+        and not _w4a8_fused_quant_fits(x_2d, x_2d.shape[-1], group_size, stochastic=stochastic)
+    ):
+        return quantize_int8_convrot_staged(
+            x_2d, group_size, stochastic_rounding=stochastic_rounding
+        )
     q_2d = torch.empty_like(x_2d, dtype=torch.int8)
     scales_2d = torch.empty((x_2d.shape[0], 1), dtype=torch.float32, device=x_2d.device)
     stream_ptr = torch.cuda.current_stream(x_2d.device).cuda_stream
@@ -1494,7 +1505,7 @@ def quantize_int8_rowwise_convrot(
         _wrap_for_dlpack(q_2d),
         _wrap_for_dlpack(scales_2d),
         group_size,
-        stochastic_rounding is not None and stochastic_rounding > 0,
+        stochastic,
         int(stochastic_rounding or 0),
         stream_ptr,
     )
@@ -1723,8 +1734,20 @@ def quantize_int8_rowwise_convrot64(
     rows are half as wide as the input rows. "rms_norm" normalizes each row with input_act_weight
     (K elements) and input_act_eps before rotating.
     """
+    k_out = weight_2d.shape[1] // _input_act_width(input_act)
+    if (
+        group_size == 256
+        and k_out % 256 == 0
+        and _convrot_int8_fused_shared_memory_bytes(weight_2d.shape[0], k_out)
+        >= _max_dynamic_shared_memory_per_block(weight_2d)
+    ):
+        if input_act not in (None, "none"):
+            weight_2d = _apply_input_act(weight_2d, input_act, input_act_weight, input_act_eps)
+        return quantize_int8_convrot_staged(
+            weight_2d, group_size, stochastic_rounding=stochastic_rounding
+        )
     q_2d = torch.empty(
-        (weight_2d.shape[0], weight_2d.shape[1] // _input_act_width(input_act)),
+        (weight_2d.shape[0], k_out),
         dtype=torch.int8, device=weight_2d.device)
     scales_2d = torch.empty((weight_2d.shape[0], 1), dtype=torch.float32, device=weight_2d.device)
     stream_ptr = torch.cuda.current_stream(weight_2d.device).cuda_stream
@@ -2541,6 +2564,8 @@ def _dequant_int4_grouped_to_int8(
             stream_ptr,
         )
     else:
+        if s_rel.dtype != torch.float32:
+            s_rel = s_rel.to(torch.float32)
         _C.dequant_int4_grouped_to_int8(
             _wrap_for_dlpack(qdata),
             _wrap_for_dlpack(s_rel),
@@ -2760,7 +2785,7 @@ def w4a8_int8_linear(
     # On Turing, combine ConvRot, weight decode and GEMM in one native call
     # for short prefill. Large GTX projections use the faster cuBLASLt path.
     if (turing and 8 < m <= 128 and _W4A8_CHUNKED and s_rel.dtype == torch.float8_e4m3fn
-            and n % 16 == 0 and k % 256 == 0 and _w4a8_fused_quant_fits(x_2d, k)
+            and n % 16 == 0 and k % 256 == 0 and _w4a8_fused_quant_fits(x_2d, k, convrot_groupsize)
             and _prefer_turing_fused_int8(m, n, k, wxa8=True)
             and (_cuda_device_should_use_turing_kernels(x.get_device()) or n * k <= 1024 * 1024)):
         xq = torch.empty((m, k), dtype=torch.int8, device=x.device)
@@ -2795,7 +2820,7 @@ def w4a8_int8_linear(
         )
         if used:
             return out.reshape(*x.shape[:-1], n)
-    else:
+    elif _w4a8_fused_quant_fits(x_2d, k, convrot_groupsize):
         _C.quantize_int8_rowwise_convrot(
             _wrap_for_dlpack(x_2d),
             _wrap_for_dlpack(xq),
@@ -2805,6 +2830,8 @@ def w4a8_int8_linear(
             0,
             stream_ptr,
         )
+    else:
+        xq, xs = quantize_int8_convrot_staged(x_2d, convrot_groupsize)
 
     int8_weight = _dequant_int4_grouped_to_int8(qdata, s_rel, codebook, group_size)
 
@@ -3022,8 +3049,8 @@ def _w4a8_chunked_act_fusable(x: torch.Tensor, input_act: str | None, convrot_gr
     return _w4a8_fast_act_ok(x, x.numel() // x.shape[-1], x.shape[-1] // _input_act_width(input_act), convrot_groupsize)
 
 
-def _w4a8_fused_quant_fits(x, k, group_size=256):
-    if group_size == 256 and x.shape[0] <= 8 and k <= 24576:
+def _w4a8_fused_quant_fits(x, k, group_size=256, *, stochastic=False):
+    if not stochastic and group_size == 256 and x.shape[0] <= 8 and k <= 24576:
         return True
     shared_bytes = (k + (2048 if k > 5120 else 512)) * 4
     return shared_bytes < _max_dynamic_shared_memory_per_block(x)
