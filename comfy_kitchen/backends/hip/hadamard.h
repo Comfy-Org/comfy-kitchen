@@ -13,6 +13,8 @@
 // even index), which is the layout the iu4 A-fragment consumes directly.
 #pragma once
 
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -753,6 +755,26 @@ __global__ __launch_bounds__(BLOCK_THREADS) void convrot_quant_fused_kernel(
     }
 }
 
+// Kernel's dynamic-LDS cap, only ever raised: HIP checks it when a captured graph
+// launches, so lowering it breaks graphs that hold an earlier, wider launch.
+template <auto Kernel>
+inline bool raise_dynamic_shmem_cap(size_t shmem) {
+    static std::mutex mutex;
+    static std::map<int, size_t> caps;  // per device ordinal
+    int device = 0;
+    if (hipGetDevice(&device) != hipSuccess) return false;
+    const std::lock_guard<std::mutex> lock(mutex);
+    size_t& cap = caps[device];
+    if (shmem <= cap) return true;
+    if (hipFuncSetAttribute(reinterpret_cast<const void*>(Kernel),
+                            hipFuncAttributeMaxDynamicSharedMemorySize,
+                            static_cast<int>(shmem)) != hipSuccess) {
+        return false;
+    }
+    cap = shmem;
+    return true;
+}
+
 template <typename RowT, int ACT, int BLOCK_THREADS, bool TILED_QOUT>
 inline bool launch_convrot_quant_fused_impl(
     const void* x, int in_dtype, int8_t* qout, float* scaleout, int M, int K,
@@ -761,11 +783,8 @@ inline bool launch_convrot_quant_fused_impl(
     const size_t shmem =
         static_cast<size_t>(K) * sizeof(RowT) +
         static_cast<size_t>(groups_in_flight) * 2 * kConvRotGroup256 * sizeof(float);
-    auto kernel = convrot_quant_fused_kernel<RowT, BLOCK_THREADS, ACT, TILED_QOUT>;
-    const hipError_t attr_err = hipFuncSetAttribute(
-        reinterpret_cast<const void*>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(shmem));
-    if (attr_err != hipSuccess) {
+    constexpr auto kernel = convrot_quant_fused_kernel<RowT, BLOCK_THREADS, ACT, TILED_QOUT>;
+    if (!raise_dynamic_shmem_cap<kernel>(shmem)) {
         return false;
     }
     kernel<<<M, BLOCK_THREADS, shmem, stream>>>(x, in_dtype, qout, scaleout, M, K, act_weight,
