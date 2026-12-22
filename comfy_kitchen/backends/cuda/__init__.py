@@ -584,7 +584,8 @@ def _empty_cuda_tensor(device: torch.device, dtype: torch.dtype) -> torch.Tensor
     key = (device.type, device.index, dtype)
     empty = _empty_cuda_tensors.get(key)
     if empty is None:
-        empty = torch.empty(0, dtype=dtype, device=device)
+        with allocation_context():
+            empty = torch.empty(0, dtype=dtype, device=device)
         _empty_cuda_tensors[key] = empty
     return empty
 
@@ -4163,7 +4164,9 @@ def _zero_vector(n: int, device: torch.device, dtype: torch.dtype = torch.float1
     key = (n, device.type, device.index, dtype)
     vec = _ZERO_VECTORS.get(key)
     if vec is None:
-        vec = _ZERO_VECTORS[key] = torch.zeros(n, dtype=dtype, device=device)
+        with allocation_context():
+            vec = torch.zeros(n, dtype=dtype, device=device)
+        _ZERO_VECTORS[key] = vec
     return vec
 
 
