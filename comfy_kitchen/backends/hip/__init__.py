@@ -5083,6 +5083,7 @@ def flash_decode_gqa(
     output_accum: torch.Tensor,
     num_splits: int,
     causal: bool,
+    window: int = 0,
 ) -> None:
     """Head-first GQA decode attention into ``output``. See ops/flash_decode.hip."""
     _C.flash_attention_decode_gqa(
@@ -5097,6 +5098,7 @@ def flash_decode_gqa(
         num_splits,
         causal,
         _stream(q),
+        window,
     )
 
 
