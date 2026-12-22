@@ -867,7 +867,7 @@ def triton_quantize_and_rotate_rowwise(x: torch.Tensor, h: torch.Tensor, group_s
         triton.Config({'block_m': 64,  'block_n': 128, 'block_k': 32, 'group_size_m': 8}, num_stages=4, num_warps=4),
         triton.Config({'block_m': 128, 'block_n': 32,  'block_k': 32, 'group_size_m': 8}, num_stages=4, num_warps=4),
     ],
-    key=['m', 'n', 'k'],
+    key=["m", "n", "k", "use_int64"],
 )
 @triton.jit
 def _int8_matmul_dequant_kernel(
@@ -883,7 +883,8 @@ def _int8_matmul_dequant_kernel(
     # Meta-parameters
     block_m: tl.constexpr, block_n: tl.constexpr, block_k: tl.constexpr,
     group_size_m: tl.constexpr,
-    has_bias: tl.constexpr
+    has_bias: tl.constexpr,
+    use_int64: tl.constexpr = False,
 ):
     """
     Computes: C = ((A * B) * (scale_a * scale_b)) + bias
@@ -905,8 +906,21 @@ def _int8_matmul_dequant_kernel(
     offs_bn = (pid_n * block_n + tl.arange(0, block_n)) % n
     offs_k = tl.arange(0, block_k)
 
-    a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
-    b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+    if use_int64:
+        offs_am_ptr = offs_am.to(tl.int64)
+        offs_bn_ptr = offs_bn.to(tl.int64)
+        offs_k_ptr = offs_k.to(tl.int64)
+        step_ak = tl.full((), block_k, tl.int64) * stride_ak
+        step_bk = tl.full((), block_k, tl.int64) * stride_bk
+    else:
+        offs_am_ptr = offs_am
+        offs_bn_ptr = offs_bn
+        offs_k_ptr = offs_k
+        step_ak = block_k * stride_ak
+        step_bk = block_k * stride_bk
+
+    a_ptrs = a_ptr + (offs_am_ptr[:, None] * stride_am + offs_k_ptr[None, :] * stride_ak)
+    b_ptrs = b_ptr + (offs_k_ptr[:, None] * stride_bk + offs_bn_ptr[None, :] * stride_bn)
 
     # 2. Main Loop (Accumulate in Int32)
     accumulator = tl.zeros((block_m, block_n), dtype=tl.int32)
@@ -920,11 +934,11 @@ def _int8_matmul_dequant_kernel(
         accumulator += tl.dot(a, b)
 
         # Advance pointers
-        a_ptrs += block_k * stride_ak
-        b_ptrs += block_k * stride_bk
+        a_ptrs += step_ak
+        b_ptrs += step_bk
 
     # 3. Fused Epilogue (Dequantize & Bias)
-    scale_a = tl.load(a_scale_ptr + offs_am) # Vector [BLOCK_M]
+    scale_a = tl.load(a_scale_ptr + offs_am_ptr) # Vector [BLOCK_M]
     scale_b = tl.load(b_scale_ptr)
 
     c = accumulator.to(tl.float32)
@@ -932,11 +946,11 @@ def _int8_matmul_dequant_kernel(
     c = c * total_scale
 
     if has_bias:
-        bias = tl.load(bias_ptr + offs_bn) # Vector [BLOCK_N]
+        bias = tl.load(bias_ptr + offs_bn_ptr) # Vector [BLOCK_N]
         c = c + bias[None, :]
 
     # 4. Store Result
-    c_ptrs = c_ptr + stride_cm * offs_am[:, None] + stride_cn * offs_bn[None, :]
+    c_ptrs = c_ptr + stride_cm * offs_am_ptr[:, None] + stride_cn * offs_bn_ptr[None, :]
     c_mask = (offs_am[:, None] < m) & (offs_bn[None, :] < n)
     tl.store(c_ptrs, c, mask=c_mask)
 
@@ -949,7 +963,7 @@ def _int8_matmul_dequant_kernel(
         triton.Config({'block_m': 64,  'block_n': 128, 'block_k': 32, 'group_size_m': 8}, num_stages=4, num_warps=4),
         triton.Config({'block_m': 128, 'block_n': 32,  'block_k': 32, 'group_size_m': 8}, num_stages=4, num_warps=4),
     ],
-    key=['m', 'n', 'k'],
+    key=["m", "n", "k", "use_int64"],
 )
 @triton.jit
 def _int8_matmul_dequant_per_row_kernel(
@@ -965,7 +979,8 @@ def _int8_matmul_dequant_per_row_kernel(
     # Meta-parameters
     block_m: tl.constexpr, block_n: tl.constexpr, block_k: tl.constexpr,
     group_size_m: tl.constexpr,
-    has_bias: tl.constexpr
+    has_bias: tl.constexpr,
+    use_int64: tl.constexpr = False,
 ):
     """
     Computes: C = ((A * B) * (scale_a[:, None] * scale_b[None, :])) + bias
@@ -987,8 +1002,21 @@ def _int8_matmul_dequant_per_row_kernel(
     offs_bn = (pid_n * block_n + tl.arange(0, block_n)) % n
     offs_k = tl.arange(0, block_k)
 
-    a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
-    b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+    if use_int64:
+        offs_am_ptr = offs_am.to(tl.int64)
+        offs_bn_ptr = offs_bn.to(tl.int64)
+        offs_k_ptr = offs_k.to(tl.int64)
+        step_ak = tl.full((), block_k, tl.int64) * stride_ak
+        step_bk = tl.full((), block_k, tl.int64) * stride_bk
+    else:
+        offs_am_ptr = offs_am
+        offs_bn_ptr = offs_bn
+        offs_k_ptr = offs_k
+        step_ak = block_k * stride_ak
+        step_bk = block_k * stride_bk
+
+    a_ptrs = a_ptr + (offs_am_ptr[:, None] * stride_am + offs_k_ptr[None, :] * stride_ak)
+    b_ptrs = b_ptr + (offs_k_ptr[:, None] * stride_bk + offs_bn_ptr[None, :] * stride_bn)
 
     # 2. Main Loop (Accumulate in Int32)
     accumulator = tl.zeros((block_m, block_n), dtype=tl.int32)
@@ -997,25 +1025,49 @@ def _int8_matmul_dequant_per_row_kernel(
         a = tl.load(a_ptrs, mask=offs_k[None, :] < k - k_idx * block_k, other=0)
         b = tl.load(b_ptrs, mask=offs_k[:, None] < k - k_idx * block_k, other=0)
         accumulator += tl.dot(a, b)
-        a_ptrs += block_k * stride_ak
-        b_ptrs += block_k * stride_bk
+        a_ptrs += step_ak
+        b_ptrs += step_bk
 
     # 3. Fused Epilogue (Dequantize & Bias)
-    scale_a = tl.load(a_scale_ptr + offs_am)  # Vector [BLOCK_M]
-    scale_b = tl.load(b_scale_ptr + offs_bn)  # Vector [BLOCK_N]
+    scale_a = tl.load(a_scale_ptr + offs_am_ptr)  # Vector [BLOCK_M]
+    scale_b = tl.load(b_scale_ptr + offs_bn_ptr)  # Vector [BLOCK_N]
 
     c = accumulator.to(tl.float32)
     total_scale = scale_a[:, None] * scale_b[None, :]
     c = c * total_scale
 
     if has_bias:
-        bias = tl.load(bias_ptr + offs_bn)
+        bias = tl.load(bias_ptr + offs_bn_ptr)
         c = c + bias[None, :]
 
     # 4. Store Result
-    c_ptrs = c_ptr + stride_cm * offs_am[:, None] + stride_cn * offs_bn[None, :]
+    c_ptrs = c_ptr + stride_cm * offs_am_ptr[:, None] + stride_cn * offs_bn_ptr[None, :]
     c_mask = (offs_am[:, None] < m) & (offs_bn[None, :] < n)
     tl.store(c_ptrs, c, mask=c_mask)
+
+
+def _int8_matmul_needs_int64(
+    m: int,
+    n: int,
+    k: int,
+    stride_am: int,
+    stride_ak: int,
+    stride_bk: int,
+    stride_bn: int,
+    stride_cm: int,
+    stride_cn: int,
+    max_block_k: int = 64,
+) -> bool:
+    if m <= 0 or n <= 0 or k <= 0:
+        return False
+    int32_max = (1 << 31) - 1
+    return (
+        (m - 1) * abs(stride_am) + (k - 1) * abs(stride_ak) > int32_max
+        or (k - 1) * abs(stride_bk) + (n - 1) * abs(stride_bn) > int32_max
+        or (m - 1) * abs(stride_cm) + (n - 1) * abs(stride_cn) > int32_max
+        or max_block_k * abs(stride_ak) > int32_max
+        or max_block_k * abs(stride_bk) > int32_max
+    )
 
 def int8_linear(
     x: torch.Tensor,
@@ -1085,6 +1137,16 @@ def int8_linear(
     def grid(meta):
         return (triton.cdiv(m, meta["block_m"]) * triton.cdiv(n, meta["block_n"]),)
 
+    stride_am, stride_ak = x_int8.stride(0), x_int8.stride(1)
+    stride_bk, stride_bn = weight.stride(1), weight.stride(0)
+    stride_cm, stride_cn = output.stride(0), output.stride(1)
+    use_int64 = _int8_matmul_needs_int64(
+        m, n, k,
+        stride_am, stride_ak,
+        stride_bk, stride_bn,
+        stride_cm, stride_cn,
+    )
+
     if is_per_channel:
         _int8_matmul_dequant_per_row_kernel[grid](
             a_ptr=x_int8,
@@ -1094,10 +1156,11 @@ def int8_linear(
             b_scale_ptr=weight_scale,
             bias_ptr=bias_ptr,
             m=m, n=n, k=k,
-            stride_am=x_int8.stride(0), stride_ak=x_int8.stride(1),
-            stride_bk=weight.stride(1), stride_bn=weight.stride(0),
-            stride_cm=output.stride(0), stride_cn=output.stride(1),
-            has_bias=has_bias
+            stride_am=stride_am, stride_ak=stride_ak,
+            stride_bk=stride_bk, stride_bn=stride_bn,
+            stride_cm=stride_cm, stride_cn=stride_cn,
+            has_bias=has_bias,
+            use_int64=use_int64,
         )
     else:
         _int8_matmul_dequant_kernel[grid](
@@ -1108,10 +1171,11 @@ def int8_linear(
             b_scale_ptr=weight_scale,
             bias_ptr=bias_ptr,
             m=m, n=n, k=k,
-            stride_am=x_int8.stride(0), stride_ak=x_int8.stride(1),
-            stride_bk=weight.stride(1), stride_bn=weight.stride(0),
-            stride_cm=output.stride(0), stride_cn=output.stride(1),
-            has_bias=has_bias
+            stride_am=stride_am, stride_ak=stride_ak,
+            stride_bk=stride_bk, stride_bn=stride_bn,
+            stride_cm=stride_cm, stride_cn=stride_cn,
+            has_bias=has_bias,
+            use_int64=use_int64,
         )
 
     return _apply_residual(output.reshape(*orig_shape[:-1], n), residual, residual_scale)
