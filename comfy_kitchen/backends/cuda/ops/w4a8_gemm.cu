@@ -22,6 +22,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 #include <limits>
 #include <stdexcept>
@@ -1544,7 +1545,10 @@ __global__ void w4a8_codebook_gemv_kernel(
     const int8_t* __restrict__ wrow = qw + static_cast<int64_t>(n) * (static_cast<int64_t>(K) * BITS / 8);
     const uint8_t* __restrict__ srow = s_rel + static_cast<int64_t>(n) * nG;
 
-    // one weight pass shared across all M rows (M <= kGemvMaxM)
+    // One weight pass shared across all M rows (M <= kGemvMaxM).
+    // Unroll both row loops to keep acc[] indices compile-time constant.
+    // This works around an illegal memory access observed with nvcc 12.9
+    // targeting sm_120f when using runtime-bounded accumulator loops.
     int acc[kGemvMaxM] = {};
     for (int v = lane; v < nvec; v += 32) {
         unsigned hi;
@@ -1554,24 +1558,38 @@ __global__ void w4a8_codebook_gemv_kernel(
         char4 w4[4];
         dequant16_to_int8<BITS>(pk, hi, cb, s, s, s, s, G, w4);
         const int kw = k0 >> 2;
-        for (int m = 0; m < M; ++m) {
-            const int* __restrict__ x4 = reinterpret_cast<const int*>(xq + static_cast<int64_t>(m) * K);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                acc[m] = __dp4a(x4[kw + j], *reinterpret_cast<const int*>(&w4[j]), acc[m]);
+        int w0, w1, w2, w3;
+        memcpy(&w0, &w4[0], sizeof(int));
+        memcpy(&w1, &w4[1], sizeof(int));
+        memcpy(&w2, &w4[2], sizeof(int));
+        memcpy(&w3, &w4[3], sizeof(int));
+        #pragma unroll
+        for (int m = 0; m < kGemvMaxM; ++m) {
+            if (m < M) {
+                const int* __restrict__ x4 = reinterpret_cast<const int*>(xq + static_cast<int64_t>(m) * K);
+                acc[m] = __dp4a(x4[kw + 0], w0, acc[m]);
+                acc[m] = __dp4a(x4[kw + 1], w1, acc[m]);
+                acc[m] = __dp4a(x4[kw + 2], w2, acc[m]);
+                acc[m] = __dp4a(x4[kw + 3], w3, acc[m]);
+            }
         }
     }
 
-    for (int m = 0; m < M; ++m) {
-        int a = acc[m];
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1)
-            a += __shfl_down_sync(0xffffffffu, a, offset);
-        if (lane == 0) {
-            float value = static_cast<float>(a) * xs[m] * s_channel[n];
-            if (bias)
-                value += static_cast<float>(bias[n]);
-            out[static_cast<int64_t>(m) * N + n] = comfy::from_float<OutT>(value);
+    const float sc = (lane == 0) ? s_channel[n] : 0.0f;
+    const float bval = (lane == 0 && bias) ? static_cast<float>(bias[n]) : 0.0f;
+    #pragma unroll
+    for (int m = 0; m < kGemvMaxM; ++m) {
+        if (m < M) {
+            int a = acc[m];
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                a += __shfl_down_sync(0xffffffffu, a, offset);
+            if (lane == 0) {
+                float value = static_cast<float>(a) * xs[m] * sc;
+                if (bias)
+                    value += bval;
+                out[static_cast<int64_t>(m) * N + n] = comfy::from_float<OutT>(value);
+            }
         }
     }
 }
