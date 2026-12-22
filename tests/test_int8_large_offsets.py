@@ -5,6 +5,8 @@
 import pytest
 import torch
 
+pytest.importorskip("triton")
+
 from comfy_kitchen.backends.triton.quantization import (
     _int8_matmul_dequant_kernel,
     _int8_matmul_dequant_per_row_kernel,
