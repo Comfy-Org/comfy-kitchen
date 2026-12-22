@@ -372,8 +372,11 @@ def test_key_bias_wrong_device_rejected():
 def test_direct_backend_validates_like_the_public_path():
     """The backend-direct entry runs the same shared rule as the registry."""
     q, k, v = _qkv(1, 512, 4)
-    with pytest.raises(ValueError, match="bfloat16"):
-        backend.sol_attn(q.float(), k.float(), v.float(), tau=1.4)
+    if backend is cuda_backend and torch.cuda.get_device_capability(q.device) in ((7, 5), (8, 0)):
+        assert backend.sol_attn(q.float(), k.float(), v.float(), tau=1.4).dtype == torch.float32
+    else:
+        with pytest.raises(ValueError, match="bfloat16"):
+            backend.sol_attn(q.float(), k.float(), v.float(), tau=1.4)
     with pytest.raises(ValueError, match="shape"):
         backend.sol_attn(q, k[:, :256].contiguous(), v, tau=1.4)
 
@@ -394,8 +397,8 @@ def test_incapable_device_rejected_at_the_wrapper(monkeypatch):
         monkeypatch.setattr(backend, "has_wmma", lambda: False)
         match = "WMMA"
     else:
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (7, 5))
-        match = "sm_80"
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (7, 0))
+        match = "sm_75"
     with pytest.raises(RuntimeError, match=match):
         backend.sol_attn(q, k, v, tau=1.4)
     # The chunked entry runs the same check, ahead of planning a workspace or
@@ -558,6 +561,8 @@ def test_is_available_tracks_the_device(monkeypatch):
     if backend is not cuda_backend:
         pytest.skip("the compute-capability floor belongs to the CUDA backend")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 5))
+    assert ck.sol_attn_is_available()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 0))
     assert not ck.sol_attn_is_available()
 
 
@@ -565,11 +570,11 @@ def _rel(a, b):
     return ((a.float() - b.float()).norm() / b.float().norm()).item()
 
 
-def _token_routing_case(t=4096 + 5, h=8, seed=7):
+def _token_routing_case(t=4096 + 5, h=8, seed=7, d=HD):
     """Queries share a direction per run of 4 blocks; a few keys aligned with it are
     scattered over every block. Block routing misses them, token routing finds them."""
     g = torch.Generator(device="cuda").manual_seed(seed)
-    d, nb = HD, (t + 63) // 64
+    nb = (t + 63) // 64
     bases = torch.randn(8, h, d, device="cuda", generator=g)
     bases = 4.0 * bases / bases.norm(dim=-1, keepdim=True)
     base_of_block = (torch.arange(nb, device="cuda") // 4) % 8
@@ -1226,11 +1231,12 @@ def _clustered_keys(t, h, clusters, noise, gen, d=HD):
     return tuple(x.unsqueeze(0).bfloat16().cuda() for x in (q, k, v)), member.cuda()
 
 
-def test_key_order_groups_similar_keys():
+@pytest.mark.parametrize("blocks, pure", [(70, 0.65), (1030, 0.2)])   # one and three passes of the tree's upper levels
+def test_key_order_groups_similar_keys(blocks, pure):
     """sol_key_order: a reproducible per-head permutation that leaves the prefix alone and packs a
     key cluster's rows into the same blocks (clusters are ~2 blocks long, so some blocks straddle)."""
     g = torch.Generator().manual_seed(11)
-    t, h, start, clusters = 64 * 70 + 30, 3, 128, 32
+    t, h, start, clusters = 64 * blocks + 30, 3, 128, blocks // 2
     (q, k, _), member = _clustered_keys(t, h, clusters, 0.5, g)
     order = backend.sol_key_order(q, k, start)
     assert order.dtype == torch.int32 and tuple(order.shape) == (1, h, t)
@@ -1243,7 +1249,7 @@ def test_key_order_groups_similar_keys():
     purity = (lab.unsqueeze(-1) == lab.mode(-1).values[..., None, None]).float().mean().item()
     raster = member[:, start:start + full].view(h, -1, 64)
     raster_purity = (raster.unsqueeze(-1) == raster.mode(-1).values[..., None, None]).float().mean().item()
-    assert purity > 0.6 and raster_purity < 0.2, (purity, raster_purity)
+    assert purity > pure and raster_purity < 0.3 * pure, (purity, raster_purity)
 
 
 def test_key_order_lowers_topk_error():
@@ -1274,6 +1280,56 @@ def test_public_key_order_from():
         ck.sol_attn(*(x[:, :256].cpu() for x in (q, k, v)), key_order_from=0, **kw)
 
 
+@pytest.mark.skipif(
+    backend is not cuda_backend or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((7, 5), (8, 0)),
+    reason="native FP32 Sol attention requires SM75 or SM80",
+)
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_native_fp32_sol_and_spark(d):
+    if d not in cuda_backend.SOL_ATTN_HEAD_DIMS:
+        pytest.skip("head width was omitted from this build")
+    rng = torch.Generator(device="cuda").manual_seed(47)
+    q, k, v = (torch.randn(1, 513, 2, d, device="cuda", generator=rng) for _ in range(3))
+    q *= 131072
+    k /= 131072
+    dense = _dense(q, k, v)
+    full = ck.sol_attn(q, k, v, tau=-1e9)
+    assert full.dtype == torch.float32
+    assert _rel(full, dense) < 0.04
+
+    order = cuda_backend.sol_key_order(q, k, 0)
+    spark = ck.sol_attn(q, k, v, topk_ratio=0.25, key_order_from=0)
+    expected = cuda_backend.sol_attn(q, k, v, topk_ratio=0.25, order=order)
+    assert spark.dtype == torch.float32
+    assert torch.isfinite(spark).all()
+    assert torch.equal(spark, expected)
+
+
+def test_fp32_topk_routes_with_threshold_scores():
+    if backend is not cuda_backend or torch.cuda.get_device_capability() not in ((7, 5), (8, 0)):
+        pytest.skip("native FP32 Sol attention requires SM75 or SM80")
+    q = torch.zeros(1, 512, 1, 128, device="cuda")
+    k, v = torch.zeros_like(q), torch.zeros_like(q)
+    q[..., 0], q[..., 1] = 1, 0.001
+    k[:, :384, :, 1], k[:, 384:, :, 1] = -1000, 3000
+    v[:, 384:] = 1
+    # The second query channel rounds to zero on the INT8 grid. Only the
+    # precise ranking selects the final two blocks in addition to the diagonal.
+    out = ck.sol_attn(q, k, v, topk_ratio=0.25, tail=False)
+    assert out[0, 0, 0, 0] > 0.4
+
+
+def test_turing_hd256_token_aug():
+    if backend is not cuda_backend or torch.cuda.get_device_capability() != (7, 5) or 256 not in WIDTHS:
+        pytest.skip("requires Turing with HD256")
+    q, k, v = (x.half() for x in _token_routing_case(t=1024, h=1, d=256))
+    reference = _dense(q, k, v)
+    plain = ck.sol_attn(q, k, v, topk_ratio=0.1)
+    augmented = ck.sol_attn(q, k, v, topk_ratio=0.1, token_aug=64)
+    assert _rel(augmented, reference) < _rel(plain, reference)
+
+
 def test_key_order_rejects_bad_start():
     q = torch.randn(1, 512, 2, HD).bfloat16().cuda()
     for bad in (-64, 100, 512):
@@ -1291,8 +1347,8 @@ def test_key_order_batched_fp16():
 
 
 def test_key_order_with_constant_queries():
-    """A head whose queries are all equal has no query covariance: the planner falls back to the plain
-    key metric instead of failing to factorise it, on the direct and on the producer path."""
+    """A head whose queries are all equal has no query covariance to compare keys in: its rows tie at every
+    split, still a valid order on the direct path and a finite output on the producer path."""
     g = torch.Generator().manual_seed(17)
     t, h, rot = 64 * 40, 2, 64
     q, k, v = (torch.randn(1, t, h, HD, generator=g).bfloat16().cuda() for _ in range(3))
@@ -1305,6 +1361,76 @@ def test_key_order_with_constant_queries():
     out = backend.sol_attn_chunked(list(qkv.split(1024)), t, h, freqs, norm, topk_ratio=0.1,
                                         sink_blocks=[0, 1], sink_q=[0, 1], key_order_from=64)[0]
     assert torch.isfinite(out.float()).all()
+
+
+@pytest.mark.parametrize("d", [64, 96, 128, 256])
+def test_key_basis_spans_the_leading_subspace(d):
+    """W of the basis kernel against the top eigenvectors of M S, M the queries' covariance and S the keys' second
+    moment: W^T S W has their eigenvalues only if W spans them and is orthonormal in M^-1. Heads: plain, a large mean
+    query, queries of 3 directions, constant queries."""
+    g = torch.Generator(device="cuda").manual_seed(19)
+    rand = lambda *shape: torch.randn(*shape, device="cuda", generator=g)   # noqa: E731
+    decay = 0.85 ** torch.arange(d, device="cuda")   # little beyond 16 directions
+    q = torch.stack([rand(3000, d) * decay @ rand(d, d) for _ in range(4)])
+    q[1] += 3 * q[1].std() * rand(d)
+    q[2] = rand(3000, 3) @ rand(3, d)
+    q[3] = q[3, :1]
+    k = torch.stack([rand(1500, d) * decay @ rand(d, d) for _ in range(4)])
+    q8, k8 = ((x / x.abs().amax(-1, keepdim=True) * 127).round().to(torch.int8) for x in (q, k))
+    kmean = rand(4, d).contiguous()
+    strided = torch.zeros(3000, 5, d, dtype=torch.int8, device="cuda")   # queries come as [rows, heads, D]
+    strided[:, :4] = q8.transpose(0, 1)
+    dir8, dsc, doff = backend._key_basis(strided[:, :4].transpose(0, 1), k8, kmean)
+    again = backend._key_basis(strided[:, :4].transpose(0, 1), k8, kmean)
+    assert all(torch.equal(a, b) for a, b in zip((dir8, dsc, doff), again, strict=True))
+    w = (dir8.double() * dsc.double().unsqueeze(-1)).mT
+    assert torch.isfinite(w).all() and (w[3] == 0).all()   # no query varies: no features, rows stay in sequence
+    x, y = q8[:3].double() / 127, k8[:3].double() / 127
+    m, s = torch.stack([c.T.cov(correction=0) for c in x]), y.mT @ y / y.shape[1]
+    vals, vecs = torch.linalg.eigh(m)
+    root = vecs * vals.clamp_min(0).sqrt()[:, None] @ vecs.mT
+    best = torch.linalg.eigvalsh(root @ s @ root)[:, -16:]
+    kept = torch.linalg.eigvalsh(w[:3].mT @ s @ w[:3])
+    assert (kept.sum(-1) > 0.98 * best.sum(-1)).all(), (kept, best)
+    assert ((kept - best).abs() < 0.02 * best[:, -1:]).all(), (kept, best)
+    stored = kmean[:3].double()
+    if backend is cuda_backend:   # the carriers store channel c at perm_d(c), the mean key comes in logical order
+        stored = stored.view(3, -1, 2, 4, 4).transpose(2, 3).reshape(3, d)
+    assert _rel(doff[:3], torch.einsum("bd,bdr->br", stored, w[:3])) < 0.02
+
+
+def _block_spread(rows):
+    """Variance within the 64-row blocks of _group_rows' order, as a share of the rows' variance; rows [heads, n, 16]."""
+    h, n, _ = rows.shape
+    feat = torch.nn.functional.pad(rows / rows.norm(dim=-1, keepdim=True), (0, 0, 0, 1))   # row n: zero
+    feat = (feat * 127).round().to(torch.int8)
+    order = torch.arange(n, device="cuda", dtype=torch.int32).expand(h, n).contiguous()
+    backend._group_rows(feat, order, 0)
+    assert torch.equal(order.long().sort(-1).values, torch.arange(n, device="cuda").expand_as(order))
+    rows = feat.float().gather(1, order.long()[..., None].expand(-1, -1, 16))
+    blocks = rows.unflatten(1, (-1, 64))
+    return (blocks.var(2, correction=0).sum(-1).mean(-1) / rows.var(1, correction=0).sum(-1)).mean().item()
+
+
+def test_grouping_sees_the_whole_sequence():
+    """Rows of two scenes with a cut at a block are grouped as well as the same rows shuffled."""
+    g = torch.Generator(device="cuda").manual_seed(23)
+    rand = lambda *shape: torch.randn(*shape, device="cuda", generator=g)   # noqa: E731
+    decay = 0.7 ** torch.arange(16, device="cuda")
+    n, cut, mean = 64 * 62, 64 * 32, 3 * rand(16, 1, 16)
+    rows = rand(16, n, 16)
+    rows[:, :cut] = rows[:, :cut] @ (rand(16, 16, 16) * decay).mT + mean
+    rows[:, cut:] = rows[:, cut:] @ (rand(16, 16, 16) * decay).mT - mean
+    in_sequence, shuffled = _block_spread(rows), _block_spread(rows[:, torch.randperm(n, device="cuda", generator=g)])
+    assert in_sequence < 1.1 * shuffled, (in_sequence, shuffled)
+
+
+def test_grouping_along_a_direction_of_zero_sum():
+    """Two opposite kinds of rows end up apart, also when the entries of the line between them cancel."""
+    rows = torch.zeros(1, 64 * 62, 16, device="cuda")
+    side = torch.randn(64 * 62, device="cuda", generator=torch.Generator(device="cuda").manual_seed(24)).sign()
+    rows[0, :, 0], rows[0, :, 1] = side, -side
+    assert _block_spread(rows) < 0.1
 
 
 def test_chunked_order_matches_direct():
@@ -1330,7 +1456,7 @@ def test_chunked_order_matches_direct():
 def test_chunked_key_order_from(d):
     """key_order_from: the producer path plans its own order from the staged carriers, as good as
     the direct path's sol_key_order on clustered keys in shuffled rows, at every head width."""
-    t, h, rot = 64 * 60 + 20, 3, d // 2
+    t, h, rot = 64 * 60 + 20, 16, d // 2
     (q, k, v), _ = _clustered_keys(t, h, 24, 0.5, torch.Generator().manual_seed(31), d)
     qkv = torch.cat([x.reshape(t, h * d) for x in (q, k, v)], 1)
     freqs = torch.eye(2, device="cuda").expand(1, t, 1, rot // 2, 2, 2).contiguous()   # no rotation

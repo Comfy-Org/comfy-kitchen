@@ -30,11 +30,11 @@ using half_t = cutlass::half_t;
 // Shared kernel plumbing for the fp16-accum GEMM variants: row-major A [M,K],
 // B given as [N,K] row-major read column-major, row-major D [M,N].
 template <int TBM, int TBN, int TBK, int WM, int WN, int WK, int NumStages,
-          typename EVTD, typename ThreadblockSwizzle>
+          typename EVTD, typename ThreadblockSwizzle, typename Arch>
 struct Fp16GemmBase {
     using TB   = cutlass::gemm::GemmShape<TBM, TBN, TBK>;
     using Warp = cutlass::gemm::GemmShape<WM, WN, WK>;
-    using Inst = cutlass::gemm::GemmShape<16, 8, 16>;
+    using Inst = cutlass::gemm::GemmShape<16, 8, Arch::kMinComputeCapability == 75 ? 8 : 16>;
     static constexpr int EVTStages = 1;
 
     using GemmKernel = typename cutlass::gemm::kernel::DefaultGemmWithVisitor<
@@ -42,7 +42,7 @@ struct Fp16GemmBase {
         half_t, cutlass::layout::ColumnMajor, cutlass::ComplexTransform::kNone, 8,
         half_t, cutlass::layout::RowMajor, 8,
         half_t, float,
-        cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
+        cutlass::arch::OpClassTensorOp, Arch,
         TB, Warp, Inst, EVTD,
         ThreadblockSwizzle,
         NumStages, cutlass::arch::OpMultiplyAdd, EVTStages>::GemmKernel;
@@ -57,7 +57,8 @@ struct Fp16GemmBase {
 };
 
 template <int TBM, int TBN, int TBK, int WM, int WN, int WK, int NumStages,
-          typename ThreadblockSwizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>>
+          typename ThreadblockSwizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
+          typename Arch = cutlass::arch::Sm80>
 struct Fp16Gemm {
     using TB   = cutlass::gemm::GemmShape<TBM, TBN, TBK>;
     using Warp = cutlass::gemm::GemmShape<WM, WN, WK>;
@@ -69,7 +70,7 @@ struct Fp16Gemm {
     using EVT0 = cutlass::epilogue::threadblock::Sm80EVT<Add0, Accum, Bias>;
     using StoreD = cutlass::epilogue::threadblock::VisitorAuxStore<ThreadMap, half_t, cutlass::FloatRoundStyle::round_to_nearest, cute::Stride<int64_t, _1, int64_t>>;
     using EVTD = cutlass::epilogue::threadblock::Sm80EVT<StoreD, EVT0>;
-    using Base = Fp16GemmBase<TBM, TBN, TBK, WM, WN, WK, NumStages, EVTD, ThreadblockSwizzle>;
+    using Base = Fp16GemmBase<TBM, TBN, TBK, WM, WN, WK, NumStages, EVTD, ThreadblockSwizzle, Arch>;
 
     static bool run(const half_t* A, const half_t* B, const half_t* bias,
                     half_t* D, int M, int N, int K, cudaStream_t stream) {
@@ -83,7 +84,8 @@ struct Fp16Gemm {
 // D = resid + rscale[n] * (acc + bias[n]) -- a pre-norm block's addcmul.
 // The multiply and adds run in float; only loads/stores are half.
 template <int TBM, int TBN, int TBK, int WM, int WN, int WK, int NumStages,
-          typename ThreadblockSwizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>>
+          typename ThreadblockSwizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
+          typename Arch = cutlass::arch::Sm80>
 struct Fp16GemmResidual {
     using TB   = cutlass::gemm::GemmShape<TBM, TBN, TBK>;
     using Warp = cutlass::gemm::GemmShape<WM, WN, WK>;
@@ -100,7 +102,7 @@ struct Fp16GemmResidual {
     using EVT2 = cutlass::epilogue::threadblock::Sm80EVT<Add2, EVT1, Resid>;
     using StoreD = cutlass::epilogue::threadblock::VisitorAuxStore<ThreadMap, half_t, cutlass::FloatRoundStyle::round_to_nearest, cute::Stride<int64_t, _1, int64_t>>;
     using EVTD = cutlass::epilogue::threadblock::Sm80EVT<StoreD, EVT2>;
-    using Base = Fp16GemmBase<TBM, TBN, TBK, WM, WN, WK, NumStages, EVTD, ThreadblockSwizzle>;
+    using Base = Fp16GemmBase<TBM, TBN, TBK, WM, WN, WK, NumStages, EVTD, ThreadblockSwizzle, Arch>;
 
     static bool run(const half_t* A, const half_t* B, const half_t* bias,
                     const half_t* rscale, const half_t* resid,
@@ -174,6 +176,11 @@ bool dispatch_fp16(const half_t* A, const half_t* B, const half_t* bias,
                    half_t* D, int M, int N, int K, cudaStream_t stream) {
     // bias == nullptr is fine: VisitorRowBroadcast's EnableNullptr fallback
     // broadcasts null_default (0), verified bitwise-identical to a plain store.
+    if (comfy_cutlass::device_is_turing()) {
+        using Turing = Fp16Gemm<64, 64, 32, 32, 32, 32, 2,
+              cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, cutlass::arch::Sm75>;
+        return M >= 32 && Turing::run(A, B, bias, D, M, N, K, stream);
+    }
     const Fp16Fn* runners = fp16_runners(Fp16Configs{});
     return launch_fp16_heuristic(M, N, K, [&](int config) {
         return runners[config](A, B, bias, D, M, N, K, stream);
@@ -183,6 +190,11 @@ bool dispatch_fp16(const half_t* A, const half_t* B, const half_t* bias,
 bool dispatch_fp16_residual(const half_t* A, const half_t* B, const half_t* bias,
                             const half_t* rscale, const half_t* resid,
                             half_t* D, int M, int N, int K, cudaStream_t stream) {
+    if (comfy_cutlass::device_is_turing()) {
+        using Turing = Fp16GemmResidual<64, 64, 32, 32, 32, 32, 2,
+              cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, cutlass::arch::Sm75>;
+        return M >= 32 && Turing::run(A, B, bias, rscale, resid, D, M, N, K, stream);
+    }
     const Fp16ResidualFn* runners = fp16_residual_runners(Fp16Configs{});
     return launch_fp16_heuristic(M, N, K, [&](int config) {
         return runners[config](A, B, bias, rscale, resid, D, M, N, K, stream);

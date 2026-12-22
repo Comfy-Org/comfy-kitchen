@@ -22,6 +22,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cstdint>
+#include <algorithm>
 #include <type_traits>
 #include <limits>
 #include <stdexcept>
@@ -29,12 +30,16 @@
 
 #include "dtype_dispatch.cuh"
 #include "float_utils.cuh"
+#include "../prefetch_ring.h"
+
+#include "../sage_attention/mma.cuh"
 
 // Grouped int4 -> int8 dequant for the int8-GEMM W4A8 path: out[n,k] =
 // round((q_u[n,k]-8) * s_rel[n, k/G]), q_u packed uint4 (even col=low nibble).
 // s_rel = per-group scale / per-channel scale (so the int8 range is used). The
 // per-channel scale is applied later in the int8 GEMM epilogue. Memory-bound.
 namespace {
+__device__ PrefetchRingState* g_w4a8_prefetch_ring = nullptr;
 
 // Runs f(std::integral_constant<int, bits>) for the code width (3, 5, 6; anything else is 4).
 template <class F>
@@ -313,14 +318,23 @@ __device__ __forceinline__ void mma_m16n8k32_s8(
         : "+r"(acc[0]), "+r"(acc[1]), "+r"(acc[2]), "+r"(acc[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
           "r"(b[0]), "r"(b[1]));
+#elif __CUDA_ARCH__ >= 750
+    mma::mma_sync_m16n8k32_row_col_s8s8s32(acc, a, b);
 #endif
 }
 
-// cp.async is sm_80+, like the mma above; the host launcher rejects older devices
-// so the pre-sm_80 passes only need to compile.
+// SM75 stages the same records synchronously; the warp barriers below protect ring reuse.
 __device__ __forceinline__ void cp_async16(uint32_t smem, const void* gptr) {
 #if __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem), "l"(gptr));
+    // Weights are read once per step: evict_first keeps the demand stream from
+    // displacing lines the prefetch ring already landed; ring-prefetched lines
+    // (inserted with the default priority) still hit.
+    uint64_t policy;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 :: "r"(smem), "l"(gptr), "l"(policy));
+#elif __CUDA_ARCH__ >= 750
+    *reinterpret_cast<uint4*>(__cvta_shared_to_generic(smem)) = *static_cast<const uint4*>(gptr);
 #endif
 }
 __device__ __forceinline__ void cp_async_commit() {
@@ -356,6 +370,8 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 // to OutputT first, as the unfused addcmul sees it (int8_linear.cu's contract).
 constexpr int kStreamStages = 4;
 constexpr int kMmaWarps = 8;
+constexpr int kCreditRecords = 8;   // records between ring credits; rows is a multiple
+constexpr int64_t kPdlPrefetchBytes = 3584 << 10;
 
 template <int BITS> struct StreamRecord {
     static constexpr int kBytes = 512 * BITS / 8 + 32;
@@ -384,7 +400,7 @@ void w4a8_codebook_mma_stream_kernel(
     int* __restrict__ workspace,
     int* __restrict__ counters,
     OutputT* __restrict__ output,
-    int M, int N, int K, int rows)
+    int M, int N, int K, int rows, int pre_stages)
 {
     constexpr int S = kStreamStages;
     constexpr int R = StreamRecord<BITS>::kBytes;
@@ -414,10 +430,23 @@ void w4a8_codebook_mma_stream_kernel(
     const uint8_t* my_stages = stages + warp * S * R;
     const uint32_t st_s = static_cast<uint32_t>(__cvta_generic_to_shared(my_stages)) + lane * 16;
 
+    // Ring consumption: thread 0 credits the block's records every kCreditRecords
+    // of its own, as those loads complete (sibling warps stream in lockstep, so the
+    // error is < 1 block). Every block of the wave passes each step at about the
+    // same time, so the credited total tracks the weight's read front.
+    const uint64_t run_credit = static_cast<uint64_t>(
+        min(kMmaWarps, tiles - static_cast<int>(blockIdx.x) * kMmaWarps)) * kCreditRecords * R;
+    auto credit = [&](int i) {
+        if (threadIdx.x == 0 && ((i + 1) & (kCreditRecords - 1)) == 0)
+            prefetch_ring_consume_device(g_w4a8_prefetch_ring, run_credit);
+    };
+
     #pragma unroll
     for (int s = 0; s < S; ++s) {
-        if (issuer) cp_async16(st_s + s * R, record(s));
-        cp_async_commit();
+        if (s < pre_stages) {
+            if (issuer) cp_async16(st_s + s * R, record(s));
+            cp_async_commit();
+        }
     }
     if constexpr (BITS == 3 || BITS == 4) {
         constexpr int levels = 1 << BITS;
@@ -442,6 +471,20 @@ void w4a8_codebook_mma_stream_kernel(
         }
     } else {
         scale_table[threadIdx.x] = load_scale<uint8_t>(static_cast<uint8_t>(threadIdx.x));
+    }
+    // PDL (only when pre_stages >= 0): everything above reads only weights; x, xs
+    // and the workspace follow the quantizer.
+#if __CUDA_ARCH__ >= 900
+    if (pre_stages >= 0) {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+    }
+#endif
+    #pragma unroll
+    for (int s = 0; s < S; ++s) {
+        if (s >= pre_stages) {
+            if (issuer) cp_async16(st_s + s * R, record(s));
+            cp_async_commit();
+        }
     }
     for (int i = threadIdx.x; i < 8 * TOKEN_TILES * rows * 2; i += kMmaWarps * 32) {
         const int token = i / (rows * 2), v = i % (rows * 2);
@@ -491,6 +534,7 @@ void w4a8_codebook_mma_stream_kernel(
             cp_async_wait<S - 1>();
             __syncwarp();
             consume(j, i + j);
+            credit(i + j);
             __syncwarp();
             if (issuer) cp_async16(st_s + j * R, record(i + S + j));
             cp_async_commit();
@@ -500,9 +544,16 @@ void w4a8_codebook_mma_stream_kernel(
         cp_async_wait<S - 1>();
         __syncwarp();
         consume(i % S, i);
+        credit(i);
         __syncwarp();
         if (issuer && i + S < rows) cp_async16(st_s + (i % S) * R, record(i + S));
         cp_async_commit();
+    }
+    if (threadIdx.x == 0 && (rows & (kCreditRecords - 1)) != 0) {
+        const uint64_t tail_credit = static_cast<uint64_t>(
+            min(kMmaWarps, tiles - static_cast<int>(blockIdx.x) * kMmaWarps))
+            * (rows & (kCreditRecords - 1)) * R;
+        prefetch_ring_consume_device(g_w4a8_prefetch_ring, tail_credit);
     }
 
     const int n_top = output_tile * 16 + token;
@@ -593,22 +644,16 @@ void launch_dequant_grouped_to_int8(
             static_cast<int8_t*>(out), n_vec, static_cast<int>(K), static_cast<int>(G));
     });
 }
-// Non-overlapping backwards batches pack directly from source to destination.
-// Only the bottom slabs overlap: one CTA saves each of those before expanding it.
-template <int BITS, bool OVERLAP>
+// Expand canonical 16-row slabs [first, last) into their records at tile * record
+// stride of data. Slab tile t is read at src + (t - t0) * slab bytes; the caller
+// schedules batches whose reads and writes never overlap.
+template <int BITS>
 __global__ void pack_w4a8_slabs_kernel(uint8_t* data, const uint8_t* scales,
-                                     uint8_t* scratch, int first, int last, int K) {
-    constexpr int code_bytes = 512 * BITS / 8, record_bytes = code_bytes + 32;
-    constexpr int parts = OVERLAP ? 1 : 8;
+                                     const uint8_t* src, int t0, int first, int last, int K) {
+    constexpr int code_bytes = 512 * BITS / 8, record_bytes = code_bytes + 32, parts = 8;
     const int row_bytes = K * BITS / 8, slab_bytes = 16 * row_bytes, k_rows = K / 32;
     for (int tile = last - 1 - blockIdx.x / parts; tile >= first; tile -= gridDim.x / parts) {
-        const uint8_t* slab = data + (int64_t)tile * slab_bytes;
-        if constexpr (OVERLAP) {
-            for (int i = threadIdx.x; i < slab_bytes / 4; i += blockDim.x)
-                reinterpret_cast<unsigned*>(scratch)[i] = reinterpret_cast<const unsigned*>(slab)[i];
-            __syncthreads();
-            slab = scratch;
-        }
+        const uint8_t* slab = src + (int64_t)(tile - t0) * slab_bytes;
         for (int i = threadIdx.x + (blockIdx.x % parts) * blockDim.x; i < k_rows * record_bytes; i += blockDim.x * parts) {
             const int kr = i / record_bytes, b = i % record_bytes;
             uint8_t value;
@@ -664,8 +709,14 @@ __global__ void pack_w4a8_slabs_kernel(uint8_t* data, const uint8_t* scales,
             }
             data[(int64_t)tile * k_rows * record_bytes + i] = value;
         }
-        if constexpr (OVERLAP) __syncthreads();
     }
+}
+
+template <int BITS>
+static void launch_pack_w4a8_slabs(uint8_t* data, const uint8_t* scales, const uint8_t* src,
+                                   int t0, int first, int last, int K, cudaStream_t stream) {
+    if (last > first)
+        pack_w4a8_slabs_kernel<BITS><<<(last - first) * 8, 256, 0, stream>>>(data, scales, src, t0, first, last, K);
 }
 
 // Read record-stream weights directly into one canonical INT8 GEMM chunk.
@@ -710,29 +761,52 @@ __global__ void dequant_w4a8_mma_chunk_kernel(
 }
 }  // namespace
 
+// Pack ordered canonical segments of data into one record stream at its start.
+// Segment s holds tiles[s] slabs at offsets[s]; its bottom zones[s] slabs are
+// the ones whose records would overlap or sit below their own codes. Those are
+// saved to scratch first, so the remaining slabs expand in place backwards, top
+// segment first, in batches whose records all sit above every unread slab; the
+// saved slabs then expand last, after every slab under their records was read.
 extern "C" void launch_pack_w4a8_mma_inplace(
     void* data, const void* scales, void* scratch,
-    int64_t N, int64_t K, int bits, cudaStream_t stream) {
+    const int64_t* offsets, const int64_t* tiles, const int64_t* zones, int segments,
+    int64_t K, int bits, cudaStream_t stream) {
     auto* bytes = static_cast<uint8_t*>(data);
-    auto* temp = static_cast<uint8_t*>(scratch);
-    int last = N / 16;
-    while (last > 2 * bits) {
-        // first * expanded_slab_bytes >= last * canonical_slab_bytes:
-        // the entire destination batch is above its entire source batch.
-        const int first = (last * (2 * bits) + 2 * bits) / (2 * bits + 1);
+    auto* saved = static_cast<uint8_t*>(scratch);
+    const auto* codes = static_cast<const uint8_t*>(scales);
+    const int64_t slab = 2 * K * bits, record = slab + K;
+    auto launch = [&](const uint8_t* src, int t0, int first, int last) {
         dispatch_bits(bits, [&](auto tag) {
-            pack_w4a8_slabs_kernel<decltype(tag)::value, false><<<(last - first) * 8, 256, 0, stream>>>(
-                bytes, static_cast<const uint8_t*>(scales), temp, first, last, K);
+            launch_pack_w4a8_slabs<decltype(tag)::value>(bytes, codes, src, t0, first, last, static_cast<int>(K), stream);
         });
-        last = first;
+    };
+    int64_t total = 0, kept = 0;
+    for (int s = 0; s < segments; ++s) {
+        if (zones[s])
+            cudaMemcpyAsync(saved + kept, bytes + offsets[s], zones[s] * slab, cudaMemcpyDeviceToDevice, stream);
+        kept += zones[s] * slab;
+        total += tiles[s];
     }
-    dispatch_bits(bits, [&](auto tag) {
-        pack_w4a8_slabs_kernel<decltype(tag)::value, true><<<1, 1024, 0, stream>>>(
-            bytes, static_cast<const uint8_t*>(scales), temp, 0, last, K);
-    });
+    for (int s = segments - 1, t0 = static_cast<int>(total); s >= 0; --s) {
+        t0 -= static_cast<int>(tiles[s]);
+        for (int last = t0 + static_cast<int>(tiles[s]), stop = t0 + static_cast<int>(zones[s]); last > stop;) {
+            const int64_t unread = offsets[s] + static_cast<int64_t>(last - t0) * slab;
+            const int first = static_cast<int>(std::max<int64_t>(stop, (unread + record - 1) / record));
+            launch(bytes + offsets[s], t0, first, last);
+            last = first;
+        }
+    }
+    for (int s = 0, t0 = 0; s < segments; t0 += static_cast<int>(tiles[s]), ++s) {
+        launch(saved, t0, t0, t0 + static_cast<int>(zones[s]));
+        saved += zones[s] * slab;
+    }
 }
 
-static void launch_dequant_w4a8_mma_chunk(
+extern "C" cudaError_t set_w4a8_prefetch_ring_state(PrefetchRingState* state) {
+    return cudaMemcpyToSymbol(g_w4a8_prefetch_ring, &state, sizeof(state));
+}
+
+extern "C" void launch_dequant_w4a8_mma_chunk(
     const void* packed, const void* codebook, void* out,
     int64_t n0, int64_t cols, int64_t K, int64_t bits, cudaStream_t stream)
 {
@@ -822,46 +896,79 @@ extern "C" bool launch_w4a8_codebook_mma(
     const void* s_channel, const void* xs, const void* bias, const void* residual,
     const void* residual_scale, void* workspace, void* counters, void* out,
     int64_t M, int64_t N, int64_t K, int64_t G, int64_t bits,
-    int out_dtype_code, cudaStream_t stream)
+    int out_dtype_code, bool enable_pdl, cudaStream_t stream)
 {
     if (M == 0 || N == 0 || K == 0) return true;
     if (M > 16 || ((bits == 4 || bits == 3) && !decode_lut && !codebook) || N > std::numeric_limits<int>::max()
             || (bits != 3 && bits != 4 && bits != 5 && bits != 6)
             || K > std::numeric_limits<int>::max() || N % 16 != 0
-            || G != 16 || K % 256 != 0) {
+            || G != 16 || K % 128 != 0) {
         return false;
     }
     int device = 0;
-    int compute_capability_major = 0;
+    int compute_capability_major = 0, minor = 0;
     if (cudaGetDevice(&device) != cudaSuccess
             || cudaDeviceGetAttribute(
                 &compute_capability_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess
-            || compute_capability_major < 8) {
+            || (compute_capability_major < 8 && (compute_capability_major != 7 ||
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess || minor < 5))) {
         return false;
     }
-    const int rows = K % 512 == 0 ? 16 : 8;
+    const int rows = K % 512 == 0 ? 16 : (K % 256 == 0 ? 8 : 4);
     const int splits = static_cast<int>(K) / 32 / rows;
+    const bool use_pdl = enable_pdl && compute_capability_major >= 9;
     auto launch = [&]<int BITS, int TOKEN_TILES>() {
         constexpr int OutputsPerBlock = kMmaWarps * 16;
         const dim3 grid(
             static_cast<unsigned int>((N + OutputsPerBlock - 1) / OutputsPerBlock),
             static_cast<unsigned int>(splits));
+        const int64_t stage_bytes = static_cast<int64_t>(grid.x) * grid.y * kMmaWarps * StreamRecord<BITS>::kBytes;
+        const int pre_stages = use_pdl
+            ? static_cast<int>(std::min<int64_t>(kStreamStages, kPdlPrefetchBytes / stage_bytes))
+            : -1;
         DISPATCH_FP_DTYPE(out_dtype_code, OutputT, [&] {
-            w4a8_codebook_mma_stream_kernel<OutputT, BITS, TOKEN_TILES>
-                <<<grid, kMmaWarps * 32, w4a8_stream_smem_bytes<BITS, TOKEN_TILES>(rows), stream>>>(
-                static_cast<const int8_t*>(xq),
-                static_cast<const int8_t*>(weight),
-                static_cast<const int8_t*>(decode_lut),
-                codebook,
-                static_cast<const float*>(s_channel),
-                static_cast<const float*>(xs),
-                static_cast<const float*>(bias),
-                static_cast<const OutputT*>(residual),
-                static_cast<const OutputT*>(residual_scale),
-                static_cast<int*>(workspace),
-                static_cast<int*>(counters),
-                static_cast<OutputT*>(out),
-                static_cast<int>(M), static_cast<int>(N), static_cast<int>(K), rows);
+            if (use_pdl) {
+                cudaLaunchAttribute attr;
+                attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                attr.val.programmaticStreamSerializationAllowed = 1;
+                cudaLaunchConfig_t config = {};
+                config.gridDim = grid;
+                config.blockDim = dim3(kMmaWarps * 32);
+                config.dynamicSmemBytes = w4a8_stream_smem_bytes<BITS, TOKEN_TILES>(rows);
+                config.stream = stream;
+                config.attrs = &attr;
+                config.numAttrs = 1;
+                cudaLaunchKernelEx(&config, w4a8_codebook_mma_stream_kernel<OutputT, BITS, TOKEN_TILES>,
+                    static_cast<const int8_t*>(xq),
+                    static_cast<const int8_t*>(weight),
+                    static_cast<const int8_t*>(decode_lut),
+                    codebook,
+                    static_cast<const float*>(s_channel),
+                    static_cast<const float*>(xs),
+                    static_cast<const float*>(bias),
+                    static_cast<const OutputT*>(residual),
+                    static_cast<const OutputT*>(residual_scale),
+                    static_cast<int*>(workspace),
+                    static_cast<int*>(counters),
+                    static_cast<OutputT*>(out),
+                    static_cast<int>(M), static_cast<int>(N), static_cast<int>(K), rows, pre_stages);
+            } else {
+                w4a8_codebook_mma_stream_kernel<OutputT, BITS, TOKEN_TILES>
+                    <<<grid, kMmaWarps * 32, w4a8_stream_smem_bytes<BITS, TOKEN_TILES>(rows), stream>>>(
+                    static_cast<const int8_t*>(xq),
+                    static_cast<const int8_t*>(weight),
+                    static_cast<const int8_t*>(decode_lut),
+                    codebook,
+                    static_cast<const float*>(s_channel),
+                    static_cast<const float*>(xs),
+                    static_cast<const float*>(bias),
+                    static_cast<const OutputT*>(residual),
+                    static_cast<const OutputT*>(residual_scale),
+                    static_cast<int*>(workspace),
+                    static_cast<int*>(counters),
+                    static_cast<OutputT*>(out),
+                    static_cast<int>(M), static_cast<int>(N), static_cast<int>(K), rows, pre_stages);
+            }
         });
     };
     auto dispatch = [&]<int TOKEN_TILES>() {

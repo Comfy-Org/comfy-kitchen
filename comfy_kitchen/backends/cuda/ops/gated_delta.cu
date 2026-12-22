@@ -14,6 +14,9 @@
 #include <cuda_bf16.h>
 #include <cooperative_groups.h>
 #include <cstdint>
+#include "../prefetch_ring.h"
+
+__device__ PrefetchRingState* g_gated_delta_prefetch_ring = nullptr;
 
 #include "float_utils.cuh"
 #include "dtype_dispatch.cuh"
@@ -455,6 +458,9 @@ gated_delta_decode_deferred_kernel(
     #pragma unroll
     for (int r = 0; r < KPL; ++r)
         st[r] = state[state_off + tile_off + r * DV];
+    // ring consumption: this block's [DK, COLS] fp32 tile of the state, when the host listed it
+    if (t == 0 && g_gated_delta_prefetch_ring != nullptr && (g_gated_delta_prefetch_ring->credits & PREFETCH_RING_CREDIT_DELTA))
+        prefetch_ring_consume_device(g_gated_delta_prefetch_ring, static_cast<uint64_t>(DK) * COLS * sizeof(float));
 
     // gate projections of the current tokens (bf16 projection outputs, bf16 sigmoid,
     // fp32 softplus/exp, as in the eager chain) and the q/k sums of squares
@@ -717,6 +723,9 @@ gated_delta_decode_deferred_flat_kernel(
     #pragma unroll
     for (int r = 0; r < KPL; ++r)
         st[r] = state[state_off + tile_off + r * DV];
+    // ring consumption: this block's [DK, COLS] fp32 tile of the state, when the host listed it
+    if (t == 0 && g_gated_delta_prefetch_ring != nullptr && (g_gated_delta_prefetch_ring->credits & PREFETCH_RING_CREDIT_DELTA))
+        prefetch_ring_consume_device(g_gated_delta_prefetch_ring, static_cast<uint64_t>(DK) * COLS * sizeof(float));
 
     // gate projections of the current tokens (bf16 projection outputs, bf16 sigmoid,
     // fp32 softplus/exp, as in the eager chain) and the q/k sums of squares
@@ -937,6 +946,10 @@ bool fused_shmem_ok(const void* fn, int fn_slot, size_t shmem) {
 
 }  // namespace
 
+extern "C" cudaError_t set_gated_delta_prefetch_ring_state(PrefetchRingState* state) {
+    return cudaMemcpyToSymbol(g_gated_delta_prefetch_ring, &state, sizeof(state));
+}
+
 extern "C" bool launch_gated_delta_decode_fused(
     const void* mixed_qkv, const void* x, const void* w_a, const void* w_b,
     const void* dt_bias, const void* g_decay, void* state, void* out, void* snapshots,
@@ -995,10 +1008,12 @@ extern "C" bool launch_gated_delta_decode_deferred(
     if (DK != 128 || DV != 128 || (S != 1 && S != 4 && S != 8 && S != 16) || Hk <= 0 || Hv % Hk != 0 || Hd % 8 != 0
             || dtype_code < 0 || dtype_code > 2)
         return false;
-    int device = 0, cc_major = 0;
+    int device = 0, cc_major = 0, cc_minor = 0;
     if (cudaGetDevice(&device) != cudaSuccess
             || cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess
-            || cc_major < 8)
+            || (cc_major < 8 && (cc_major != 7
+                || cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess
+                || cc_minor < 5)))
         return false;
     return DISPATCH_FP_DTYPE(dtype_code, T, [&] {
         auto launch = [&]<int Steps>() {

@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for INT8 block-wise quantization."""
 
+import dataclasses
+
 import pytest
 import torch
 
 import comfy_kitchen as ck
 from comfy_kitchen.backends import cuda
-from comfy_kitchen.tensor import TensorWiseINT8Layout
+from comfy_kitchen.tensor import QuantizedTensor, TensorWiseINT8Layout
 
 from .conftest import (
     assert_values_close,
@@ -33,6 +35,78 @@ COMFYUI_NVIDIA_16_SERIES = (
 )
 
 
+@pytest.fixture
+def resident_int8_group(device):
+    rows, k = (16, 48, 32), 256
+    sizes = [n * k + 4 * n + 64 for n in rows]
+    buf = torch.full((128 + sum(sizes),), 73, dtype=torch.uint8, device=device)
+    span = buf[64:-64]
+    weights, offset = [], 0
+    for i, (n, size) in enumerate(zip(rows, sizes, strict=True)):
+        q = span[offset:offset + n * k].view(torch.int8).view(n, k)
+        q.copy_(torch.randint(-128, 128, q.shape, device=device, dtype=torch.int8))
+        scale = span[offset + n * k:offset + n * k + 4 * n].view(torch.float32)
+        scale.copy_(torch.linspace(0.01 * (i + 1), 0.03 * (i + 1), n, device=device))
+        params = TensorWiseINT8Layout.Params(
+            scale=scale.view(n, 1), orig_shape=(n, k), orig_dtype=torch.float32,
+        )
+        weights.append(QuantizedTensor(q, "TensorWiseINT8Layout", params))
+        offset += size
+    return buf, span, weights
+
+
+@pytest.mark.parametrize("convrot", [False, True])
+def test_resident_int8_relayout_preserves_weights_and_linear(resident_int8_group, convrot):
+    buf, span, weights = resident_int8_group
+    for i, w in enumerate(weights):
+        # Two different scalar scales plus row scales must not become one scalar.
+        scale = w.params.scale[:1].reshape(()) if not convrot and i < 2 else w.params.scale
+        weights[i] = QuantizedTensor(w._qdata, "TensorWiseINT8Layout", dataclasses.replace(
+            w.params, scale=scale, convrot=convrot,
+        ))
+    codes = torch.cat([w._qdata for w in weights])
+    scales = torch.cat([w.params.scale.reshape(-1).expand(w.shape[0]) for w in weights])
+    dense = torch.cat([w.dequantize() for w in weights])
+    x = torch.randn(3, 256, device=span.device)
+    expected = torch.cat([torch.nn.functional.linear(x, w) for w in weights], dim=-1)
+    combined, views = ck.try_relayout_weights(weights, span)
+    assert torch.equal(combined._qdata, codes)
+    assert torch.equal(combined.params.scale.flatten(), scales)
+    assert torch.equal(combined.dequantize(), dense)
+    assert combined.params.convrot == convrot
+    assert combined.data_ptr() == span.data_ptr()
+    assert torch.all(buf[:64] == 73) and torch.all(buf[-64:] == 73)
+    row = 0
+    for view, original in zip(views, weights, strict=True):
+        n = original.shape[0]
+        assert view.data_ptr() == combined.data_ptr() + row * 256
+        assert torch.equal(view.dequantize(), dense[row:row + n])
+        assert span.data_ptr() <= view.params.scale.data_ptr()
+        assert view.params.scale.data_ptr() + view.params.scale.nbytes <= span.data_ptr() + span.nbytes
+        torch.testing.assert_close(torch.nn.functional.linear(x, view), expected[:, row:row + n])
+        row += n
+    torch.testing.assert_close(torch.nn.functional.linear(x, combined), expected)
+
+
+def test_resident_int8_relayout_declines_without_writes(resident_int8_group):
+    buf, span, weights = resident_int8_group
+    a, b, _ = weights
+    before = buf.clone()
+    for change in ({"convrot": True}, {"orig_dtype": torch.float16}, {"is_weight": False},
+                   {"transposed": True}, {"orig_shape": (48, 128)}, {"scale": b.params.scale[:2]}):
+        incompatible = QuantizedTensor(b._qdata, "TensorWiseINT8Layout", dataclasses.replace(b.params, **change))
+        assert ck.try_relayout_weights((a, incompatible), span) is NotImplemented
+    rotated = [QuantizedTensor(w._qdata, "TensorWiseINT8Layout", dataclasses.replace(
+        w.params, convrot=True, convrot_groupsize=group,
+    )) for w, group in zip((a, b), (128, 256), strict=True)]
+    assert ck.try_relayout_weights(rotated, span) is NotImplemented
+    # Codes fit, but no room remains for the output row scales.
+    assert ck.try_relayout_weights((a,), span[:a._qdata.nbytes]) is NotImplemented
+    with pytest.raises(ValueError):
+        ck.try_relayout_weights((b, a), span)
+    assert torch.equal(buf, before)
+
+
 def test_cuda_int8_cublas_turing_n_alignment(monkeypatch):
     """CUDA cuBLAS fallback pads Turing skinny N to 32."""
     from comfy_kitchen.backends import cuda
@@ -56,6 +130,21 @@ def test_cuda_int8_cublas_turing_n_alignment(monkeypatch):
     assert cuda._cublas_int8_n_alignment(tensor) == 32
     assert cuda._round_up(17, cuda._cublas_int8_n_alignment(tensor)) == 32
     assert calls == [0]
+
+
+@requires_cuda_backend
+@pytest.mark.parametrize("rows", [16, 17, 32, 33, 591])
+def test_turing_int8_cublas_ragged_prefill(rows, device):
+    if torch.cuda.get_device_capability(device) != (7, 5):
+        pytest.skip("Turing cuBLASLt alignment")
+
+    # Odd K and N also exercise trimming an accumulator padded on both axes.
+    x = torch.randint(-7, 8, (rows, 257), device=device, dtype=torch.int8)
+    weight = torch.randint(-7, 8, (65, 257), device=device, dtype=torch.int8)
+    result = cuda._cublas_int8_mm(x, weight, torch.cuda.current_stream(device).cuda_stream)
+    expected = x.cpu().int() @ weight.cpu().int().T
+    assert result.is_contiguous()
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
 
 
 def test_nvidia_16_series_list_matches_comfyui():
@@ -206,24 +295,27 @@ def test_turing_int8_fused_gemm_matches_reference(
 def test_int8_linear_routes_turing_to_fused_kernel(seed, monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    if not hasattr(cuda._C, "cutlass_turing_int8_dequant"):
+    if not hasattr(cuda._C, "quantize_turing_int8_linear"):
         pytest.skip("CUDA extension was built without the Turing INT8 kernel")
 
-    x = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(128, 256, device="cuda", dtype=torch.float16)
     weight = torch.randint(-127, 128, (128, 256), device="cuda", dtype=torch.int8)
     weight_scale = torch.rand(128, device="cuda", dtype=torch.float32)
-    original = cuda._int8_linear_turing_quantized
+    original = cuda._C.quantize_turing_int8_linear
     calls = []
 
     def record_call(*args, **kwargs):
-        calls.append(True)
-        return original(*args, **kwargs)
+        accepted = original(*args, **kwargs)
+        calls.append(accepted)
+        return accepted
 
     monkeypatch.setattr(cuda, "_cuda_device_is_turing", lambda _device_index: True)
-    monkeypatch.setattr(cuda, "_int8_linear_turing_quantized", record_call)
-    output = cuda.int8_linear(x, weight, weight_scale, out_dtype=torch.bfloat16)
+    monkeypatch.setattr(cuda._C, "quantize_turing_int8_linear", record_call)
+    output = cuda.int8_linear(x, weight, weight_scale, out_dtype=torch.float16)
 
-    assert output.shape == (128, 128)
+    xq, xs = cuda.quantize_int8_rowwise(x)
+    expected = (xq.float() @ weight.float().T) * xs.reshape(-1, 1) * weight_scale
+    torch.testing.assert_close(output, expected.half(), rtol=0.002, atol=0.002)
     assert calls == [True]
 
 
@@ -1112,7 +1204,33 @@ class TestBandedStreamK:
         assert pick(2048, n, k) in (0, 1)                 # 16.8 MB: below any threshold
         m = 9216                                          # 75.5 MB
         assert pick(m, n, k) == (13 if m * k > threshold else 0)
-        assert pick(4096, 24576, 32768) in (0, 1)         # fewer M tiles than N: no reroute
+        selected = pick(4096, 24576, 32768)
+        expected = {13} if l2 >= 16 << 20 else {0, 1}
+        assert selected in expected
+
+    @requires_cuda_backend
+    def test_scalar_scale_graph_reads_updated_value(self, seed):
+        if torch.cuda.get_device_capability() not in ((9, 0), (10, 0)):
+            pytest.skip("Native scalar INT8 GEMM targets SM90/SM100")
+        a = torch.randint(-8, 8, (1024, 256), dtype=torch.int8, device="cuda")
+        b = torch.randint(-8, 8, (128, 256), dtype=torch.int8, device="cuda")
+        xs = torch.full((1024,), 0.125, device="cuda")
+        ws = torch.full((), 0.0625, device="cuda")
+        bias = cuda._empty_cuda_tensor(a.device, torch.bfloat16)
+        out = torch.empty(1024, 128, dtype=torch.bfloat16, device="cuda")
+        args = (a, b, xs, ws, bias, out)
+        stream = torch.cuda.current_stream().cuda_stream
+        expected = ((a.float() @ b.float().t()) / 128).bfloat16()
+
+        assert cuda._C.cutlass_int8_dequant_scalar(*(cuda._wrap_for_dlpack(t) for t in args), stream)
+        assert torch.equal(out, expected)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            stream = torch.cuda.current_stream().cuda_stream
+            assert cuda._C.cutlass_int8_dequant_scalar(*(cuda._wrap_for_dlpack(t) for t in args), stream)
+        ws.fill_(0.125)
+        graph.replay()
+        assert torch.equal(out, expected * 2)
 
 
 @requires_cuda_backend

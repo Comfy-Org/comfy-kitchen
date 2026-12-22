@@ -31,6 +31,10 @@ inline int cached_device_attribute(int fallback) {
     }
     return values[dev];
 }
+inline bool device_is_turing() {
+    return cached_device_attribute<cudaDevAttrComputeCapabilityMajor>(0) == 7
+        && cached_device_attribute<cudaDevAttrComputeCapabilityMinor>(0) == 5;
+}
 inline int device_sm_count() { return cached_device_attribute<cudaDevAttrMultiProcessorCount>(1); }
 inline int device_l2_bytes() { return cached_device_attribute<cudaDevAttrL2CacheSize>(1 << 30); }
 
@@ -159,10 +163,10 @@ struct ThreadblockSwizzleLeanStreamKT {
     }
 
     CUTLASS_DEVICE
-    cutlass::gemm::GemmCoord get_tile_offset(int tile_index) const {
+    cutlass::gemm::GemmCoord get_tile_offset(int tile_index, bool prefer_bands = false) const {
         int tile_m;
         int tile_n;
-        if (tiled_shape_.m() < tiled_shape_.n()) {
+        if (!prefer_bands && tiled_shape_.m() < tiled_shape_.n()) {
             tile_n = tile_index / tiled_shape_.m();
             tile_m = tile_index - tile_n * tiled_shape_.m();
         } else if (band_tiles > 0) {
