@@ -17,6 +17,8 @@ import functools
 import importlib.util
 import json
 import logging
+import ctypes
+import math
 import os
 import pathlib
 import sys
@@ -4613,6 +4615,27 @@ def _sage_dense_mask_buffer(attn_mask: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _sage_is_valid_fp8pv_scale(attention_scale: float) -> bool:
+    """Whether attention_scale stays positive and finite once narrowed to float32."""
+    f32 = ctypes.c_float(float(attention_scale)).value
+    return f32 > 0.0 and math.isfinite(f32)
+
+
+def _sage_use_fp8pv(
+    q: torch.Tensor, attn_mask: torch.Tensor | None, attention_scale: float
+) -> bool:
+    """gfx12 has FP8 WMMA with an FP32 accumulator, which the INT8 PV product
+    lacks. The kernel covers head_dim 128 without a mask; the maximum is taken
+    before scaling, so the effective float32 softmax scale must be positive and
+    finite."""
+    return (
+        attn_mask is None
+        and q.shape[-1] == 128
+        and _sage_is_valid_fp8pv_scale(attention_scale)
+        and _gfx_arch(q.device) in _ARCH_WMMA_GFX12
+    )
+
+
 def sage_int8_sdpa(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -4631,6 +4654,25 @@ def sage_int8_sdpa(
 
     cta_k = _sage_cta_k(head_dim, k.shape[2], attn_mask is not None)
     buffers, anchor_indices = _sage_buffers(q, k, cta_k)
+    if _sage_use_fp8pv(q, attn_mask, attention_scale):
+        _C.sage_sdpa_fp8pv(
+            _dl(q),
+            _dl(k),
+            _dl(v),
+            _dl(output),
+            _dl(buffers["q_int8"]),
+            _dl(buffers["q_scale"]),
+            _dl(buffers["k_int8"]),
+            _dl(buffers["k_scale"]),
+            _dl(buffers["v_int8"]),
+            _dl(buffers["v_scale"]),
+            _dl(anchor_indices),
+            float(attention_scale),
+            DTYPE_TO_CODE[q.dtype],
+            DTYPE_TO_CODE[output_dtype],
+            _stream(q),
+        )
+        return output
     raw_dense_mask = None
     if head_dim <= 128 and _sage_can_fuse_dense_mask(attn_mask):
         raw_dense_mask = attn_mask
@@ -4664,8 +4706,14 @@ def sage_int8_quantize(
     v: torch.Tensor,
     *,
     cta_k: int = _SAGE_CTA_K,
+    fp8_v: bool = False,
 ) -> dict:
-    """Quantize q, k and v without allocating the attention output."""
+    """Quantize q, k and v without allocating the attention output. With fp8_v,
+    V is packed as e4m3 for the FP8 PV kernel and returned as float8_e4m3fn."""
+    if fp8_v and _gfx_arch(q.device) not in _ARCH_WMMA_GFX12:
+        raise ValueError(
+            f"fp8_v quantization requires a gfx12 HIP device, got {_gfx_arch(q.device)}"
+        )
     buffers, anchor_indices = _sage_buffers(q, k, cta_k)
     _C.sage_sdpa_quantize(
         _dl(q),
@@ -4681,7 +4729,10 @@ def sage_int8_quantize(
         cta_k,
         DTYPE_TO_CODE[q.dtype],
         _stream(q),
+        fp8_v,
     )
+    if fp8_v:
+        buffers["v_int8"] = buffers["v_int8"].view(torch.float8_e4m3fn)
     return buffers
 
 
@@ -4703,6 +4754,30 @@ def sage_int8_attend(
     output = torch.empty(
         batch, q_heads, q_length, head_dim, dtype=output_dtype, device=q_int8.device
     )
+    if v_int8.dtype == torch.float8_e4m3fn:
+        if _gfx_arch(q_int8.device) not in _ARCH_WMMA_GFX12:
+            raise ValueError(
+                f"FP8-packed V attention requires a gfx12 HIP device, got {_gfx_arch(q_int8.device)}"
+            )
+        if attn_mask is not None:
+            raise ValueError("FP8-packed V has no masked attention kernel")
+        if not _sage_is_valid_fp8pv_scale(attention_scale):
+            raise ValueError(
+                f"FP8-packed V attention requires a positive finite float32 attention_scale, got {attention_scale}"
+            )
+        _C.sage_sdpa_prequantized_fp8pv(
+            _dl(q_int8),
+            _dl(k_int8),
+            _dl(v_int8.view(torch.int8)),
+            _dl(output),
+            _dl(q_scale),
+            _dl(k_scale),
+            _dl(v_scale),
+            float(attention_scale),
+            DTYPE_TO_CODE[output_dtype],
+            _stream(q_int8),
+        )
+        return output
     _C.sage_sdpa_prequantized(
         _dl(q_int8),
         _dl(k_int8),
