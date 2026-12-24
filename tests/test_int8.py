@@ -989,6 +989,40 @@ class TestTensorWisePublicAPI:
         assert out.shape == (17, 1)
         assert out.dtype == torch.bfloat16
 
+    def test_eager_int8_linear_zero_copy_tn_weight_view(self, seed, device, monkeypatch):
+        """Eager int8_linear passes a zero-copy column-major weight.T view to _int8_matmul_accumulate."""
+        import torch
+
+        import comfy_kitchen as ck
+        from comfy_kitchen.backends.eager import quantization
+
+        x = torch.randn(32, 64, device=device, dtype=torch.bfloat16)
+        w = torch.randn(128, 64, device=device, dtype=torch.bfloat16)
+        w_int8, w_scale = quantization.quantize_int8_tensorwise(w)
+
+        seen_rhs = []
+        orig_matmul = quantization._int8_matmul_accumulate
+
+        def spy_matmul(a, b):
+            seen_rhs.append(b)
+            return orig_matmul(a, b)
+
+        monkeypatch.setattr(quantization, "_int8_matmul_accumulate", spy_matmul)
+        with ck.registry.use_backend("eager"):
+            out = ck.int8_linear(x, w_int8, w_scale, out_dtype=torch.bfloat16)
+
+        assert len(seen_rhs) == 1
+        rhs = seen_rhs[0]
+        assert rhs.data_ptr() == w_int8.data_ptr()
+        assert rhs.shape == (64, 128)
+        assert rhs.stride() == (1, 64)
+
+        # Verify bit-exact equivalence with a materialized contiguous transpose.
+        x_8, x_scale = quantization.quantize_int8_rowwise(x)
+        ref_int32 = orig_matmul(x_8, w_int8.T.contiguous())
+        ref_out = (ref_int32.float() * (x_scale.float() * w_scale.float())).to(torch.bfloat16)
+        assert torch.equal(out, ref_out)
+
 
 def test_fused_rms_modulated_declines_batched_modulation():
     """A per-sample (B > 1) modulation falls back to the unfused composition."""
