@@ -200,6 +200,9 @@ def _build_constraints() -> dict:
             )
         if weight.device != x.device or weight.stride(1) != 1:
             return ValidationResult.fail("weight", "must be on x's device with contiguous rows")
+        # F.linear rounds the matmul before adding bias for noncontiguous N-D inputs.
+        if bias is not None and x.dim() > 2 and not x.is_contiguous():
+            return ValidationResult.fail("x", "noncontiguous N-D input with bias needs separate rounding")
         if bias is not None and (bias.device != x.device or bias.shape[0] != weight.shape[0]):
             return ValidationResult.fail(
                 "bias", "must be on x's device with weight.shape[0] elements"

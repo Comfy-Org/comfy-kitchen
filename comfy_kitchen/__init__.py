@@ -874,8 +874,8 @@ def linear_w8a16(
 
     The fused path takes fp16/bf16 ``x``, a ``float8_e4m3fn`` weight with
     contiguous rows and ``in_features % 32 == 0``, and an optional 1D bias
-    (FP8, fp16, bf16 or fp32) on the same device. Everything else runs the eager
-    reference.
+    (FP8, fp16, bf16 or fp32) on the same device. With bias, noncontiguous inputs
+    of rank greater than two use eager to preserve rounding before the addition.
 
     Args:
         x: Input tensor (..., in_features).
