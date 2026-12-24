@@ -76,7 +76,7 @@ __global__ __launch_bounds__(HD) void sol_token_group_kernel(
     float c = 0.f;
     for (int qb = qb0; qb < qb1; ++qb) c += qmean[(static_cast<size_t>(bh) * NQ + qb) * HD + d];
     c /= static_cast<float>(qb1 - qb0);
-    const float csc = fmaxf(block_max128(fabsf(c), sred) / 127.0f, 1e-8f);
+    const float csc = fmaxf(block_max(fabsf(c), sred) / 127.0f, 1e-8f);
     const size_t gs = static_cast<size_t>(bh) * NG + grp;
     gcen8[gs * HD + d] = q8(c, 1.f / csc);
     if (d == 0) {

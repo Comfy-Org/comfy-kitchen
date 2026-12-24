@@ -157,6 +157,8 @@ class TestQuantizedCUDAGraph:
         # We use a large enough difference to avoid numerical issues with small changes
         new_data = torch.randn_like(static_input) * 10.0
         static_input.copy_(new_data)
+        # The copy runs on the current stream; the replay must not start before it lands.
+        stream.wait_stream(torch.cuda.current_stream())
 
         with torch.cuda.stream(stream):
             graph.replay()

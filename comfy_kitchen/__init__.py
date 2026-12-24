@@ -60,7 +60,7 @@ if getattr(torch.version, "hip", None):
     # The HIP backend registers only on a supported AMD device (RDNA2/3/3.5/4),
     # and advertises only the ops that device can run; prefer it where it registers.
     if registry.is_available("hip"):
-        registry.set_priority(["hip", "cuda", "triton", "eager"])
+        registry.set_priority(["hip", "triton", "eager"])
         sol_attn_chunked = _hip_backend.sol_attn_chunked
         _memmove_ = _hip_backend.memmove_
 else:
@@ -214,10 +214,12 @@ def sol_attn(
     below roughly 12k tokens dense or a fused attention is usually faster.
 
     Args:
-        q, k, v: ``(B, T, H, 128)`` tensors of one dtype. k and v share a
+        q, k, v: ``(B, T, H, D)`` tensors of one dtype. k and v share a
             length ``Tk >= T``: they may carry keys the queries leave out,
             such as clean conditioning frames (see ``q_offset``). The fused
-            backends take bfloat16 or float16; head_dim is fixed at 128.
+            backends take bfloat16 or float16 at the head_dims their kernels
+            are built for (``sol_attn_is_available(device, head_dim)``).
+            CUDA SM75 and SM80 also accept float32 inputs and return float32.
         tau: Routing threshold in sigmas of the proxy row. Higher routes fewer
             blocks exactly: cheaper and less accurate.
         scale: Score scale; None means ``head_dim ** -0.5``.
@@ -237,7 +239,7 @@ def sol_attn(
             64-token block, for zero-padded tiles. Values are clamped to
             ``[1, rows in the block]``; dead rows are never keys and their
             output rows are unspecified.
-        coarse_gate: ``(B, T, H, 128)`` per-token gate for VSA's coarse branch:
+        coarse_gate: ``(B, T, H, D)`` per-token gate for VSA's coarse branch:
             ``gate * softmax(q_mean k_mean^T * scale) v_mean`` is added per block.
         token_aug: 0, or a multiple of 64 up to 256: up to that many tokens per
             query block are routed individually, the highest-scoring ones outside
@@ -259,7 +261,7 @@ def sol_attn(
             ``key_bias``, ``coarse_gate`` or ``token_aug``.
 
     Returns:
-        ``(B, T, H, 128)`` attention output, one row per query.
+        ``(B, T, H, D)`` attention output, one row per query.
     """
     return torch.ops.comfy_kitchen.sol_attn(
         q, k, v, tau, scale,
@@ -312,10 +314,12 @@ def memmove(dst: torch.Tensor, src: torch.Tensor):
     dst.copy_(src.clone())
 
 
-def sol_attn_is_available(device: torch.device | None = None) -> bool:
-    """Whether the compiled Sol-Attn kernels can run on ``device``: the CUDA
-    backend on sm_80+, or the HIP backend on a GPU with matrix cores. The
-    per-call rules (bf16/fp16, head_dim 128, matching q/k/v) still apply."""
+def sol_attn_is_available(device: torch.device | None = None, head_dim: int = 128) -> bool:
+    """Whether the compiled Sol-Attn kernels can run on ``device`` at this head
+    width: the CUDA backend on sm_75+ or the HIP backend on a GPU with matrix
+    cores, at the widths it is built for (``SOL_ATTN_HEAD_DIMS`` of the backend).
+    Any other width has no capable backend. The per-call rules (bf16/fp16,
+    matching q/k/v) still apply."""
     if device is not None and device.type != "cuda":
         return False
     if not torch.cuda.is_available():
@@ -323,18 +327,21 @@ def sol_attn_is_available(device: torch.device | None = None) -> bool:
     if getattr(torch.version, "hip", None):
         # torch.cuda is the ROCm API here; the HIP backend advertises sol_attn
         # only on WMMA parts, so its registration is the answer
-        return registry.is_available("hip") and registry.get_constraints("hip", "sol_attn") is not None
+        return (registry.is_available("hip") and head_dim in _hip_backend.SOL_ATTN_HEAD_DIMS
+                and registry.get_constraints("hip", "sol_attn") is not None)
     rules = registry.get_constraints("cuda", "sol_attn")
     ext = getattr(_cuda_backend, "_C", None)
     return (registry.is_available("cuda") and _cuda_backend._EXT_AVAILABLE and hasattr(ext, "sol_attn")
-            and rules is not None
+            and head_dim in _cuda_backend.SOL_ATTN_HEAD_DIMS and rules is not None
             and torch.cuda.get_device_capability(device) >= rules.min_compute_capability)
 
 
 def vsa2_attn_is_available(device: torch.device | None = None) -> bool:
-    """Whether ``vsa2_attn`` has its fused path on ``device``: the CUDA backend on sm_80+. Elsewhere the op is the
-    eager definition, which scores every pair."""
-    return not getattr(torch.version, "hip", None) and sol_attn_is_available(device)
+    """Whether ``vsa2_attn`` has its fused path on ``device``: the CUDA backend on sm_75+, or the HIP backend on a
+    GPU with matrix cores. Elsewhere the op is the eager definition, which scores every pair."""
+    if getattr(torch.version, "hip", None):
+        return sol_attn_is_available(device) and registry.get_constraints("hip", "vsa2_attn") is not None
+    return sol_attn_is_available(device)
 
 
 def na3d(
@@ -472,11 +479,13 @@ def fp16_conv3d(
     stride: int | tuple[int, int, int] = 1,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """fp16-accumulate conv3d with bias and residual fused into the epilogue.
+    """fp16 conv3d with bias and residual fused into the epilogue.
 
-    x [N, C, D, H, W], weight [K, C, T, R, S], zero padding only. Same opt-in
-    numerics as fp16_linear; shapes the kernel declines run torch's conv. x and out may be
-    NDHWC-ordered views of larger tensors, so a tiled conv needs no per-tile copies.
+    x [N, C, D, H, W], weight [K, C, T, R, S], zero padding only. Same opt-in as
+    fp16_linear; on CUDA it accumulates in fp16 except for deep reductions, which take an
+    fp32-accumulate kernel, and on ROCm always in fp32. The ROCm kernel also takes bf16
+    operands. Shapes the kernel declines run torch's conv. x and out may be NDHWC-ordered
+    views of larger tensors, so a tiled conv needs no per-tile copies.
     """
     stride = [stride] * 3 if isinstance(stride, int) else list(stride)
     if out is None:
@@ -1142,10 +1151,11 @@ def fp16_linear(
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """fp16-accumulate linear, optionally with ``residual + residual_scale * out`` fused.
+    """fp16 linear, optionally with ``residual + residual_scale * out`` fused.
 
-    Same numerics as ``torch.backends.cuda.matmul.allow_fp16_accumulation``, so
-    route here only when the user opted into that mode.
+    On CUDA it accumulates in fp16, the same numerics as
+    ``torch.backends.cuda.matmul.allow_fp16_accumulation``, so route here only when
+    the user opted into that mode. On ROCm it accumulates in fp32 and needs no opt-in.
     """
     if not _fp16_linear_fills_gpu(x.shape[:-1].numel(), weight.shape[0], weight.shape[1]):
         # cuBLAS (already fp16-accumulate when the caller opted in) wins outright
