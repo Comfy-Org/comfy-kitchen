@@ -995,10 +995,12 @@ extern "C" bool launch_gated_delta_decode_deferred(
     if (DK != 128 || DV != 128 || (S != 1 && S != 4 && S != 8 && S != 16) || Hk <= 0 || Hv % Hk != 0 || Hd % 8 != 0
             || dtype_code < 0 || dtype_code > 2)
         return false;
-    int device = 0, cc_major = 0;
+    int device = 0, cc_major = 0, cc_minor = 0;
     if (cudaGetDevice(&device) != cudaSuccess
             || cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess
-            || cc_major < 8)
+            || (cc_major < 8 && (cc_major != 7
+                || cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess
+                || cc_minor < 5)))
         return false;
     return DISPATCH_FP_DTYPE(dtype_code, T, [&] {
         auto launch = [&]<int Steps>() {

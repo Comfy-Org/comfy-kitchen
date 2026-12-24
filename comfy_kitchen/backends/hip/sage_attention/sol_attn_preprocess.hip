@@ -74,6 +74,7 @@ __global__ __launch_bounds__(HD) void prep_reduce_kv(
     float sk = 0.f, sv = 0.f, av = 0.f;
     for (int i = 0; i < len; ++i) {
         const int64_t row = ord ? ord[static_cast<size_t>(bh) * T + t0 + i] : t0 + i;
+        if (row < 0) continue;   // an empty slot of the order: a zero row
         const int64_t koff = batch * sb + row * st + head * sh + d;
         const int64_t voff = batch * vb + row * vt + head * vh + d;
         const float kk = static_cast<float>(k[koff]);
@@ -122,7 +123,7 @@ __global__ __launch_bounds__(HD) void prep_pooled_quant(const float* __restrict_
     const size_t o = (static_cast<size_t>(bh) * NPAD + n) * HD + d;
     const bool live = n < NTB;
     const float x = live ? (kc[o] - kmean[static_cast<size_t>(bh) * HD + d]) : 0.f;
-    const float sc = fmaxf(block_max128(fabsf(x), sred) / 127.0f, 1e-12f);
+    const float sc = fmaxf(block_max(fabsf(x), sred) / 127.0f, 1e-12f);
     if (d == 0) kcs[static_cast<size_t>(bh) * NPAD + n] = live ? sc : 0.f;
     kci[(static_cast<size_t>(bh) * NPAD + n) * HD + d] = live ? q8(x, 1.f / sc)
                                                               : static_cast<int8_t>(0);
@@ -172,7 +173,7 @@ __global__ __launch_bounds__(HD) void prep_summary(
     if (d < BLK) sks[d] = ksb[row0 + d].x;
     __syncthreads();
     const float* a = anchor + static_cast<size_t>(bh) * HD;
-    // row scores: wave w takes rows w, w + 4, ..; lane l channels l, l + 32, l + 64, l + 96
+    // row scores: wave w takes rows w, w + HD / 32, ..; lane l channels l, l + 32, ..
     const int wave = d >> 5, lane = d & 31;
     for (int p = wave; p < BLK; p += HD / 32) {
         float dot = 0.f;
@@ -211,8 +212,8 @@ __global__ __launch_bounds__(HD) void prep_summary(
     sk /= wden;
     sv /= wden;
     __syncthreads();   // every thread has read (wmax, wden) before the reductions reuse sred
-    const float adot = block_sum128(a[d] * sk, sred);
-    const float sc = fmaxf(block_max128(fabsf(sk), sred) / 127.0f, 1e-12f);
+    const float adot = block_sum(a[d] * sk, sred);
+    const float sc = fmaxf(block_max(fabsf(sk), sred) / 127.0f, 1e-12f);
     ski[krow + d] = q8(sk, 1.f / sc);
     if (d == 0) {
         sksb[static_cast<size_t>(bh) * NPAD + n] =
@@ -255,7 +256,7 @@ __global__ __launch_bounds__(HD) void reorder_q(const int8_t* __restrict__ qi,
     const float mean = sum / static_cast<float>(len);
     const size_t qrow = static_cast<size_t>(bh) * NQ + qb;
     qmean[qrow * HD + d] = mean;
-    const float csc = fmaxf(block_max128(fabsf(mean), sred) / 127.0f, 1e-8f);
+    const float csc = fmaxf(block_max(fabsf(mean), sred) / 127.0f, 1e-8f);
     cen8[qrow * HD + d] = q8(mean, 1.f / csc);
     if (d == 0) cens[qrow] = csc;
 }
@@ -342,7 +343,7 @@ __global__ __launch_bounds__(HD) void reorder_v(const int8_t* __restrict__ rv,
 // ---- row-order planner: features = unit rows of (k8 ks + kmean) W, from the staged int8 keys ----
 // One wave per block, scored like the exact kernel scores queries: W's 16 directions
 // (dir8 [B*H, 16, HD] int8, scales dsc) are the B operand, so lane % 16 holds a direction
-// and eight keys per tile. doff [B*H, 16] is the mean key's features. feat: [B*H, rows1, 16] bf16.
+// and eight keys per tile. doff [B*H, 16] is the mean key's features. feat: [B*H, rows1, 16] int8, x127.
 #if defined(COMFY_MMA_GFX11)
 constexpr int kFeatPad = 16;
 #else
@@ -355,9 +356,10 @@ __global__ __launch_bounds__(32) void group_features(const int8_t* __restrict__ 
                                                      const int8_t* __restrict__ dir8,
                                                      const float* __restrict__ dsc,
                                                      const float* __restrict__ doff,
-                                                     __bf16* __restrict__ feat, int Tp, int b0,
+                                                     int8_t* __restrict__ feat, int Tp, int b0,
                                                      int rows1) {
     __shared__ __attribute__((aligned(16))) int8_t sK[BLK * kFeatStride];
+    __shared__ __attribute__((aligned(16))) int8_t sF[BLK * 16];
     const int lane = threadIdx.x, r = frag_row(lane), bh = blockIdx.y;
     const size_t row0 = static_cast<size_t>(bh) * Tp + static_cast<size_t>(b0 + blockIdx.x) * BLK;
     for (int idx = lane; idx < BLK * (HD / 8); idx += 32) {
@@ -388,113 +390,15 @@ __global__ __launch_bounds__(32) void group_features(const int8_t* __restrict__ 
             // a key's 16 features sit on the 16 lanes of its half-wave
 #pragma unroll
             for (int o = 1; o < 16; o <<= 1) nrm += __shfl_xor(nrm, o, 32);
-            feat[(static_cast<size_t>(bh) * rows1 + static_cast<size_t>(blockIdx.x) * BLK + key) * 16 + r] =
-                static_cast<__bf16>(f * rsqrtf(fmaxf(nrm, 1e-24f)));
+            sF[key * 16 + r] = static_cast<int8_t>(
+                static_cast<int>(rintf(f * rsqrtf(fmaxf(nrm, 1e-24f)) * 127.f)));
         }
-    }
-}
-
-// ---- row-order planner: the last levels of the grouping tree, one node per workgroup ----
-// feat [B*H, n + 1, 16] bf16 unit rows; perm [B*H, total] row per position, updated in
-// place: a node per `size` (<= kLeafRows) positions, of which the first n hold rows. Four
-// levels of aligned windows (1024 .. 128 slots; the node's rows stay a prefix, padding sorts
-// last): a wave per window takes its rows' covariance (exact integer sums) and top direction
-// (power iteration), every window is sorted along its direction, and its two halves are the
-// next level's windows.
-constexpr int kLeafRows = 1024, kLeafIters = 16, kLeafThreads = kLeafRows / 2;
-
-__global__ __launch_bounds__(kLeafThreads) void group_leaves(const __bf16* __restrict__ feat,
-                                                             int32_t* __restrict__ perm, int n,
-                                                             int size, int total) {
-    __shared__ int8_t sF[kLeafRows * 16];      // the node's rows x127 by slot; slot 1023 is the padding's
-    __shared__ uint32_t sKey[kLeafRows];       // score | slot per position
-    __shared__ int32_t sId[kLeafRows];         // row of each slot
-    __shared__ int32_t sG[8][16 * 16 + 16];    // per wave: its window's second moments, then sums
-    __shared__ float sV[8 * 16];               // split direction per window
-    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    const int p0 = blockIdx.x * size, m = imin(n - p0, size);
-    if (m <= BLK || m > kLeafRows) return;
-    int32_t* out = perm + static_cast<size_t>(blockIdx.y) * total + p0;
-    const __bf16* fr = feat + static_cast<size_t>(blockIdx.y) * (n + 1) * 16;
-    for (int j = tid; j < kLeafRows; j += kLeafThreads) {
-        sKey[j] = j < m ? static_cast<uint32_t>(j) : 0xffffffffu;
-        if (j < m) sId[j] = out[j];
-    }
-    if (tid < 16) sF[1023 * 16 + tid] = 0;
-    __syncthreads();
-    for (int e = tid; e < m * 16; e += kLeafThreads) {
-        const float x = static_cast<float>(fr[static_cast<size_t>(sId[e >> 4]) * 16 + (e & 15)]);
-        sF[e] = static_cast<int8_t>(static_cast<int>(rintf(fminf(fmaxf(x, -1.f), 1.f) * 127.f)));
     }
     __syncthreads();
-    for (int W = kLeafRows, sh = 10; W > BLK; W >>= 1, --sh) {
-        const int a = wave * W, cnt = imin(m - a, W);   // this wave's window and its rows
-        const bool split = wave < 8 && cnt > BLK;
-        if (split) {
-            // lane: second moments of feature row lane / 2, columns 8 * (lane % 2) .. +7
-            const int gr = lane >> 1, gc0 = (lane & 1) * 8;
-            int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            int32_t s = 0;
-            for (int i = a; i < a + cnt; ++i) {
-                const int8_t* f = sF + (sKey[i] & 1023u) * 16;
-                const int32_t x = f[gr];
-#pragma unroll
-                for (int c = 0; c < 8; ++c) acc[c] += x * static_cast<int32_t>(f[gc0 + c]);
-                if (lane < 16) s += f[lane];
-            }
-            int32_t* G = sG[wave];
-#pragma unroll
-            for (int c = 0; c < 8; ++c) G[gr * 16 + gc0 + c] = acc[c];
-            if (lane < 16) G[256 + lane] = s;
-        }
-        __syncthreads();
-        if (split && lane < 16) {   // lane d holds row d of the covariance and v[d]
-            const int32_t* G = sG[wave];
-            const float md = static_cast<float>(G[256 + lane]) / static_cast<float>(cnt);
-            float cv[16], v = 0.f;
-#pragma unroll
-            for (int e = 0; e < 16; ++e) {
-                cv[e] = (static_cast<float>(G[lane * 16 + e]) - md * static_cast<float>(G[256 + e])) *
-                        (1.f / (127.f * 127.f));
-                v += cv[e];
-            }
-            for (int it = 0; it < kLeafIters; ++it) {
-                float nv = 0.f;
-#pragma unroll
-                for (int e = 0; e < 16; ++e) nv = fmaf(cv[e], __shfl(v, e, 16), nv);
-                float nrm = nv * nv;
-#pragma unroll
-                for (int o = 1; o < 16; o <<= 1) nrm += __shfl_xor(nrm, o, 16);
-                v = nv * rsqrtf(fmaxf(nrm, 1e-30f));
-            }
-            sV[wave * 16 + lane] = v;
-        }
-        __syncthreads();
-        for (int p = tid; p < m; p += kLeafThreads) {
-            const int w = p >> sh;
-            const uint32_t slot = sKey[p] & 1023u;
-            float dot = 0.f;
-            if (imin(m - w * W, W) > BLK) {
-#pragma unroll
-                for (int d = 0; d < 16; ++d) dot = fmaf(static_cast<float>(sF[slot * 16 + d]), sV[w * 16 + d], dot);
-            }
-            const int q = static_cast<int>(rintf(dot * (32000.f / 127.f))) + 32768;
-            sKey[p] = static_cast<uint32_t>(imin(imax(q, 0), 65535)) << 10 | slot;
-        }
-        __syncthreads();
-        for (int k = 2; k <= W; k <<= 1) {   // bitonic sort of every window, one pair per thread
-            for (int j = k >> 1; j > 0; j >>= 1) {
-                const int lo = ((tid & ~(j - 1)) << 1) | (tid & (j - 1)), hi = lo | j;
-                const uint32_t x = sKey[lo], y = sKey[hi];
-                if ((x > y) == (k == W || !(lo & k))) {
-                    sKey[lo] = y;
-                    sKey[hi] = x;
-                }
-                __syncthreads();
-            }
-        }
-    }
-    for (int p = tid; p < m; p += kLeafThreads) out[p] = sId[sKey[p] & 1023u];
+    uint4* dst = reinterpret_cast<uint4*>(
+        feat + (static_cast<size_t>(bh) * rows1 + static_cast<size_t>(blockIdx.x) * BLK) * 16);
+    dst[lane] = reinterpret_cast<const uint4*>(sF)[lane];
+    dst[lane + 32] = reinterpret_cast<const uint4*>(sF)[lane + 32];
 }
 
 // ---- pass 4: quantize Q, the centroid and the routing threshold from one tile ----
@@ -529,7 +433,7 @@ __global__ __launch_bounds__(HD) void prep_q(const E* __restrict__ q,
     const float c = centroid_quant(sQ, len, sred, cen8 + qrow * HD, cens + qrow);
     qmean[qrow * HD + threadIdx.x] = c;
     __syncthreads();  // sred held the centroid bytes
-    const float var = block_sum128(c * c * kcvar[static_cast<size_t>(bh) * HD + threadIdx.x], sred);
+    const float var = block_sum(c * c * kcvar[static_cast<size_t>(bh) * HD + threadIdx.x], sred);
     if (threadIdx.x == 0) thr[qrow] = thr_of(var, tau, log2s);
 }
 
@@ -589,7 +493,7 @@ __global__ __launch_bounds__(HD) void prep_thr_from_cen(const int8_t* __restrict
     const int qb = blockIdx.x, bh = blockIdx.y, d = threadIdx.x;
     const float c = static_cast<float>(cen8[(static_cast<size_t>(bh) * NQ + qb) * HD + d]) *
                     cens[static_cast<size_t>(bh) * NQ + qb];
-    const float var = block_sum128(c * c * kcvar[static_cast<size_t>(bh) * HD + d], sred);
+    const float var = block_sum(c * c * kcvar[static_cast<size_t>(bh) * HD + d], sred);
     if (d == 0) thr[static_cast<size_t>(bh) * NQ + qb] = thr_of(var, tau, log2s);
 }
 
@@ -689,14 +593,7 @@ void launch_sol_group_features(const void* ki, const void* ksb, const void* dir8
     group_features<<<dim3(nblocks, BH), 32, 0, stream>>>(
         static_cast<const int8_t*>(ki), static_cast<const float2*>(ksb),
         static_cast<const int8_t*>(dir8), static_cast<const float*>(dsc),
-        static_cast<const float*>(doff), static_cast<__bf16*>(feat), Tp, b0, rows1);
-}
-
-// One node per workgroup, one thread per pair of slots.
-void launch_sol_group_leaves(const void* feat, void* perm, int bh, int n, int size, int total,
-                             hipStream_t stream) {
-    group_leaves<<<dim3(total / size, bh), kLeafThreads, 0, stream>>>(
-        static_cast<const __bf16*>(feat), static_cast<int32_t*>(perm), n, size, total);
+        static_cast<const float*>(doff), static_cast<int8_t*>(feat), Tp, b0, rows1);
 }
 
 // Staged raster k / v carriers (r*) -> the carriers and pooled statistics of the reordered
