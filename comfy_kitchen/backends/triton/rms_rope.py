@@ -149,13 +149,14 @@ def _rms_rope_over_heads(
     row_dim = heads * head_dim
     q_out = torch.empty_like(q)
     k_out = torch.empty_like(k)
-    rms_rope_over_heads_kernel[(batch * seq_len,)](
-        q, k, q_scale.contiguous(), k_scale.contiguous(), freqs_cis, q_out, k_out,
-        seq_len, freqs_cis.shape[1], freqs_cis.stride(1), freqs_cis.stride(3),
-        freqs_cis.stride(4), freqs_cis.stride(5), epsilon,
-        head_dim=head_dim, row_dim=row_dim, block_pairs=triton.next_power_of_2(row_dim // 2),
-        num_warps=8,
-    )
+    with torch.get_device_module(q.device).device(q.device):
+        rms_rope_over_heads_kernel[(batch * seq_len,)](
+            q, k, q_scale.contiguous(), k_scale.contiguous(), freqs_cis, q_out, k_out,
+            seq_len, freqs_cis.shape[1], freqs_cis.stride(1), freqs_cis.stride(3),
+            freqs_cis.stride(4), freqs_cis.stride(5), epsilon,
+            head_dim=head_dim, row_dim=row_dim, block_pairs=triton.next_power_of_2(row_dim // 2),
+            num_warps=8,
+        )
     return q_out, k_out
 
 
