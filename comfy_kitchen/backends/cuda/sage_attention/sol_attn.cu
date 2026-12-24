@@ -21,8 +21,8 @@
 //   route       choose the routed blocks; approximate tail from the centroids
 //   exact       walk each routed list, resuming route's online softmax
 // Entry paths: `launch_sol_attn` (post-rope q/k/v) or the chunked producer
-// (`sol_producer_begin/chunk`, then `launch_sol_attn_core`). sm_80+, tuned
-// for sm_120; tensors are (B, T, H, 128) bf16 or fp16 (the chunked producer
+// (`sol_producer_begin/chunk`, then `launch_sol_attn_core`). sm_75+, tuned
+// for sm_120; tensors are (B, T, H, HEAD_DIM) bf16 or fp16 (the chunked producer
 // takes bf16 only). On the q/k/v path k and v may be longer than q (seq_len
 // queries, key_len keys): the query-side stages take one, the key-side
 // stages the other.
@@ -57,7 +57,7 @@ void launch_sol_route(const void*, const void*, const void*, const void*, const 
                       const void*, const void*, void*, void*, void*, void*, void*, void*,
                       void*, const void*, int,
                       int, int, int, int, int, int, int, int, int, int, int, int,
-                      float, cudaStream_t, int);
+                      float, cudaStream_t, int, const void*);
 void launch_sol_topk_threshold(const void*, void*, int, int, int, int, int, int, cudaStream_t);
 void launch_sol_exact(const void*, const void*, const void*, const void*, const void*,
                       const void*, const void*, const void*, const void*, const void*,
@@ -68,7 +68,6 @@ void launch_sol_summary(const void*, const void*, const void*, const void*, void
                         int, int, int, int, int, int, int, float, cudaStream_t);
 void launch_sol_group_features(const void*, const void*, const void*, const void*, const void*, void*,
                                int, int, int, int, int, cudaStream_t);
-void launch_sol_group_leaves(const void*, void*, int, int, int, int, cudaStream_t);
 void launch_sol_reorder(const void*, const void*, const void*, const void*, const void*,
                         void*, void*, void*, void*, void*, void*, void*, void*,
                         const void*, const void*, const void*, const void*, int,
@@ -87,6 +86,21 @@ constexpr int BLK = sol::BLOCK;
 // Slots start on 128 B lines (the workspace is a CUDA allocation, so it does too): a tile that starts
 // mid-line costs the exact kernel a fifth fetch and twice the shared-memory writes per copy.
 inline size_t align_slot(size_t n) { return (n + 127u) & ~(size_t)127u; }
+
+// One warp computes the centroid dot product for each pair of query and key blocks.
+__global__ void pooled_scores(const float* q, const float* k, const float* center,
+                              __half* scores, size_t pairs, int nq, int nk, int npad, float scale) {
+    const size_t pair = size_t(blockIdx.x) * 4 + threadIdx.x / 32;
+    if (pair >= pairs) return;
+    const int bh = pair / (size_t(nq) * nk);
+    const float* qr = q + (pair / nk) * HD;
+    const float* kr = k + (size_t(bh) * npad + pair % nk) * HD;
+    const int lane = threadIdx.x % 32;
+    float sum = 0.f;
+    for (int d = lane; d < HD; d += 32) sum = fmaf(qr[d], kr[d] - center[size_t(bh) * HD + d], sum);
+    for (int offset = 16; offset; offset >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    if (!lane) scores[pair] = __float2half(sum * scale);
+}
 
 // Workspace carve-up, a function of the shape and the token budget; exported by sol_attn_plan.
 struct Plan {
@@ -217,14 +231,33 @@ void run_route_exact(const Plan& p, char* w, void* out,
     const int diag_lo = ord ? 0 : q_offset / BLK - 1, diag_span = ord ? 0 : 2 + (q_offset % BLK != 0);
     // top-k: a scores pass of route, then each query block's k-th largest score replaces its tau threshold
     const void* thr = w + p.thr;
+    // One warp computes each block-pair centroid score before selecting the
+    // top-k threshold. The FP32 input path keeps close rankings off the INT8 grid.
+    struct RankScores {
+        __half* data = nullptr;
+        cudaStream_t stream;
+        ~RankScores() { if (data) cudaFreeAsync(data, stream); }
+    } scores{nullptr, stream};
     if (topk_count >= 0) {
-        launch_sol_route(w + p.cen8, w + p.cens, w + p.kciP, w + p.kcs, w + p.vcT, w + p.vsc,
+        if (elem == sol::SOL_FP32) {
+            const size_t pairs = size_t(batch) * num_heads * p.NQ * p.NTB;
+            const auto status = cudaMallocAsync(&scores.data, pairs * sizeof(__half), stream);
+            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+            const float* kc = reinterpret_cast<const float*>(w + p.scratch);
+            const float* center = kc + size_t(batch) * num_heads * p.NPAD * HD;
+            pooled_scores<<<(pairs + 3) / 4, 128, 0, stream>>>(
+                reinterpret_cast<const float*>(w + p.qmean), kc, center, scores.data,
+                pairs, p.NQ, p.NTB, p.NPAD, scale_log2);
+        } else {
+            launch_sol_route(w + p.cen8, w + p.cens, w + p.kciP, w + p.kcs, w + p.vcT, w + p.vsc,
                          thr, w + p.idx, w + p.cnt, w + p.oPart, w + p.mPart, w + p.lPart, nullptr, nullptr,
                          blen, tail, batch, key_len, num_heads, p.NTB, p.NPAD, p.NQ,
                          sink_start, sink_end, sink_q_start, sink_q_end, diag_lo, diag_span,
-                         scale_log2, stream, 1);
-        launch_sol_topk_threshold(w + p.idx, w + p.thr, batch * num_heads, p.NTB, p.NQ, topk_count,
-                                  sink_start, sink_end, stream);
+                         scale_log2, stream, 1, nullptr);
+        }
+        const void* ranked = scores.data ? static_cast<const void*>(scores.data) : w + p.idx;
+        launch_sol_topk_threshold(ranked, w + p.thr, batch * num_heads, p.NTB, p.NQ,
+                                  topk_count, sink_start, sink_end, stream);
     }
     // with token routing (or the summary tail) route also flags the unrouted blocks
     if (route)
@@ -233,7 +266,7 @@ void run_route_exact(const Plan& p, char* w, void* out,
                      n_tok ? w + p.tokRef : nullptr, n_tok || summary ? w + p.tokBits : nullptr,
                      blen, tail, batch, key_len, num_heads, p.NTB, p.NPAD, p.NQ,
                      sink_start, sink_end, sink_q_start, sink_q_end, diag_lo, diag_span,
-                     scale_log2, stream, 0);
+                     scale_log2, stream, 0, scores.data);
     if (n_tok)
         launch_sol_token(w + p.qmean, w + p.tokRef, w + p.tokBits,
                          w + p.gCen8, w + p.gCens, w + p.gRef, w + p.gBits,
@@ -256,14 +289,16 @@ void run_route_exact(const Plan& p, char* w, void* out,
 }  // namespace
 
 // Plan dims and slot offsets, in the order sol_attn_plan_names lists them.
+#if SOL_HEAD_DIM == 128
 extern "C" const char* const sol_attn_plan_names[] = {
-    "Tp", "NTB", "NPAD", "NQ",
+    "Tp", "NTB", "NPAD", "NQ", "HD",
     "qiP", "qs", "kiP", "ksb", "vTi", "vsc", "kciP", "kcs", "vcT", "thr", "cen8", "cens",
     "idx", "cnt", "oPart", "mPart", "lPart", "statsV", "qmean",
     "vRow", "tokIdx", "tokCnt", "tokRef", "tokHist", "tokBits", "tokTiles", "tokTileCnt",
     "gCen8", "gCens", "gRef", "gBits", "tokPartO", "tokPartM", "tokPartL",
     "skiP", "sksb", "svT", "scratch", "rkiP", "rksb", "rvRow", "stage", "total", nullptr,
 };
+#endif
 // Writes the values into out[0..count) and returns count; writes nothing if
 // cap < count, so a caller with a fixed buffer can detect a grown Plan.
 extern "C" int sol_attn_plan(int batch, int seq_len, int key_len, int num_heads, int n_tok,
@@ -272,7 +307,7 @@ extern "C" int sol_attn_plan(int batch, int seq_len, int key_len, int num_heads,
     validate_token_aug(n_tok);
     const Plan p(batch, seq_len, key_len, num_heads, n_tok);
     const int64_t v[] = {
-        p.Tp, p.NTB, p.NPAD, p.NQ,
+        p.Tp, p.NTB, p.NPAD, p.NQ, HD,
         (int64_t)p.qiP, (int64_t)p.qs, (int64_t)p.kiP, (int64_t)p.ksb, (int64_t)p.vTi,
         (int64_t)p.vsc, (int64_t)p.kciP, (int64_t)p.kcs, (int64_t)p.vcT, (int64_t)p.thr,
         (int64_t)p.cen8, (int64_t)p.cens, (int64_t)p.idx, (int64_t)p.cnt, (int64_t)p.oPart,
@@ -311,6 +346,9 @@ extern "C" void sol_producer_chunk(
     void* staging)   // sol_attn_reorder follows: k / V rows go to this buffer (Plan::stage bytes), else null
 {
     validate_token_aug(n_tok);
+    if (!split_half && HD / 32 % 2)   // norm_rope_rows: a lane must hold whole pairs
+        throw std::runtime_error("sol_producer_chunk: head_dim " + std::to_string(HD)
+                                 + " takes split-half rope pairs only");
     const Plan p(batch, seq_len, seq_len, num_heads, n_tok);
     char* w = reinterpret_cast<char*>(workspace);
     char* s = reinterpret_cast<char*>(staging);
@@ -337,17 +375,6 @@ extern "C" void sol_group_features(const void* staging, const void* dir8, const 
     launch_sol_group_features(s + p.rkiP, s + p.rksb, dir8, dsc, doff, feat, batch * num_heads, p.Tp,
                               b0, nblocks, nblocks * BLK + 1, stream);
     check_launch("sol_group_features");
-}
-
-// Row-order planner: the last levels of the grouping tree, in place on perm (group_leaves).
-extern "C" void sol_group_leaves(const void* feat, void* perm, int bh, int n, int size, int total,
-                                 cudaStream_t stream)
-{
-    if (bh <= 0 || bh > 65535)   // gridDim.y
-        throw std::runtime_error("sol_group_leaves: batch * num_heads must be in [1, 65535], got "
-                                 + std::to_string(bh));
-    launch_sol_group_leaves(feat, perm, bh, n, size, total, stream);
-    check_launch("sol_group_leaves");
 }
 
 // The staged raster carriers -> the kernels' carriers and block statistics in `order`, for
@@ -413,7 +440,8 @@ extern "C" void launch_sol_attn(
     int topk_count)      // >= 0: top-k routing with this many key blocks beyond the sinks
 {
     if (head_dim != HD)
-        throw std::runtime_error("sol_attn supports head_dim 128, got " + std::to_string(head_dim));
+        throw std::runtime_error("sol_attn: built for head_dim " + std::to_string(HD) + ", got "
+                                 + std::to_string(head_dim));
     validate_shape(batch, seq_len, key_len, num_heads);
     validate_token_aug(n_tok);
 

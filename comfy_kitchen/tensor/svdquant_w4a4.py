@@ -85,6 +85,8 @@ def _direct_cuda_backend(input_tensor: torch.Tensor, qdata: torch.Tensor):
         return None
     if not getattr(cuda_backend, "_EXT_AVAILABLE", False):
         return None
+    if cuda_backend._cuda_device_capability(input_tensor.get_device()) < TensorCoreSVDQuantW4A4Layout.MIN_SM_VERSION:
+        return None
     return cuda_backend
 
 
@@ -348,10 +350,6 @@ class TensorCoreSVDQuantW4A4Layout(QuantizedLayout):
         DeepCompressor pipeline to produce the pre-quantized tensors.
     """
 
-    # m16n8k64 int4 MMA requires SM >= 8.0 (Ampere). The kitchen CUDA kernels
-    # in comfy_kitchen/backends/cuda/ops/{quantize,scaled_mm}_svdquant_w4a4.cu
-    # gate the PTX body on __CUDA_ARCH__ >= 800 and raise at runtime on older
-    # arches (see svdquant_utils.cuh::trap_pre_sm80).
     MIN_SM_VERSION = (8, 0)
 
     # Activation quantization is fused inside the kernel — do not pre-wrap

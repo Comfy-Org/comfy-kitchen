@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device time of candidate configs: interleaved rounds over L2-exceeding buffer sets, CUDA-graph replayed."""
+"""Device time of candidate configs: interleaved rounds over L2-exceeding buffer sets, with graph replay when supported."""
 
 from collections.abc import Callable
 
@@ -71,7 +71,11 @@ def time_candidates(
     Args: makers[i](j) is candidate i's call on buffer set j; candidates over prune x the
     leader stop after round one; errors, when given, receives each candidate's failure or None.
     """
-    pool = torch.cuda.graph_pool_handle() if use_graph and dev.kind == "cuda" else None
+    # Replaying candidate graphs that allocate temporaries in a shared pool can
+    # abort in cudaFreeAsync. Time the same calls with events on this allocator.
+    pool = None
+    if use_graph and dev.kind == "cuda" and torch.cuda.get_allocator_backend() != "cudaMallocAsync":
+        pool = torch.cuda.graph_pool_handle()
     batches: list[_Batch | None] = []
     if errors is not None:
         errors[:] = [None] * len(makers)
