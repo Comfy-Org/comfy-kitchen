@@ -143,6 +143,7 @@ set(CUDA_SOURCES
     sage_attention/sol_attn_route.cu
     sage_attention/sol_attn_exact.cu
     sage_attention/sol_attn_token.cu
+    sage_attention/sol_key_order.cu
     sage_attention/vsa2_router.cu
     ops/quantize_svdquant_w4a4.cu
     ops/scaled_mm_svdquant_w4a4.cu
@@ -150,6 +151,7 @@ set(CUDA_SOURCES
     ops/w4a8_gemm.cu
     ops/memmove.cu
     ops/adaln.cu
+    ops/turing_cache_decode.cu
     ops/flash_decode.cu
     ops/gated_delta.cu
     ops/delaunay3d.cu
@@ -159,6 +161,9 @@ set(CUDA_SOURCES
     ops/min_cut.cu
     sage_attention/quant_v_int8.cu
     sage_attention/quant_qk_int8.cu
+    sage_attention/turing_cross.cu
+    sage_attention/turing_dense.cu
+    sage_attention/turing_decode.cu
     sage_attention/sage_attn_launcher.cu
     sage_attention/int8_decode.cu
 )
@@ -179,8 +184,6 @@ target_compile_options(comfy_kitchen_cuda_kernels PRIVATE
 target_include_directories(comfy_kitchen_cuda_kernels PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/sage_attention
-    ${CMAKE_CURRENT_SOURCE_DIR}/flash_compat
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/flash-attention/csrc/flash_attn/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/cutlass/include
     ${CUDAToolkit_INCLUDE_DIRS}
 )
@@ -218,6 +221,50 @@ else()
 endif()
 
 target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_kitchen_cuda_kernels>)
+
+# TMA/WGMMA/UMMA require architecture-specific images. Compile the same unit
+# once per requested, validated architecture; generic/SM120 kernels stay in the
+# existing target. Family requests (e.g. 100f) also contain the native 100 image.
+if(EXISTS "${COMFY_CUTLASS_DIR}/cutlass/version.h")
+    set(int8_tma_archs "")
+    foreach(arch IN LISTS COMFY_CUDA_ARCHS)
+        if(arch MATCHES "^(90|100)(a|f)?(-real)?$")
+            list(APPEND int8_tma_archs "${CMAKE_MATCH_1}")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES int8_tma_archs)
+    foreach(cc IN LISTS int8_tma_archs)
+        add_library(comfy_int8_sm${cc} OBJECT ops/cutlass_gemm_int8_tma.cu)
+        set_target_properties(comfy_int8_sm${cc} PROPERTIES
+            CUDA_ARCHITECTURES "${cc}a-real"
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        target_compile_definitions(comfy_int8_sm${cc} PRIVATE COMFY_INT8_GEMM_ARCH=${cc})
+        target_compile_options(comfy_int8_sm${cc} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${CUDA_NVCC_FLAGS}>)
+        target_include_directories(comfy_int8_sm${cc} PRIVATE
+            "${COMFY_CUTLASS_DIR}" "${COMFY_CUTLASS_DIR}/../tools/util/include")
+        target_compile_definitions(comfy_kitchen_cuda_kernels PRIVATE COMFY_HAVE_INT8_SM${cc})
+        target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_int8_sm${cc}>)
+    endforeach()
+endif()
+
+# Sol-Attn's head width is a compile-time constant (sol_layout.cuh): its sources are built again for
+# every width other than 128. This list is the only one: the binding dispatches on it (SOL_WIDTHS) and
+# Python reads it back as _C.sol_attn_head_dims.
+set(SOL_ATTN_EXTRA_HEAD_DIMS 64 96 256)
+list(TRANSFORM SOL_ATTN_EXTRA_HEAD_DIMS REPLACE "(.+)" "X(\\1, name)" OUTPUT_VARIABLE SOL_WIDTHS)
+list(JOIN SOL_WIDTHS " " SOL_WIDTHS)
+file(CONFIGURE OUTPUT sol_attn_widths.h CONTENT "#define SOL_WIDTHS(X, name) ${SOL_WIDTHS}\n")
+target_include_directories(_C PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+set(SOL_ATTN_SOURCES ${CUDA_SOURCES})
+list(FILTER SOL_ATTN_SOURCES INCLUDE REGEX "sol_attn")
+foreach(hd ${SOL_ATTN_EXTRA_HEAD_DIMS})
+    add_library(comfy_sol_attn_hd${hd} OBJECT ${SOL_ATTN_SOURCES})
+    target_compile_definitions(comfy_sol_attn_hd${hd} PRIVATE SOL_HEAD_DIM=${hd})
+    target_compile_options(comfy_sol_attn_hd${hd} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${CUDA_NVCC_FLAGS}>)
+    target_include_directories(comfy_sol_attn_hd${hd} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/sage_attention ${CUDAToolkit_INCLUDE_DIRS})
+    target_sources(_C PRIVATE $<TARGET_OBJECTS:comfy_sol_attn_hd${hd}>)
+endforeach()
 
 # The packed converter requires architecture-specific images. Derive these
 # from the requested architectures; NVCC supplies the members of 'f' families.

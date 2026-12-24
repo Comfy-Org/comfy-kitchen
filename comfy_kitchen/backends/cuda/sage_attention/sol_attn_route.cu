@@ -36,7 +36,8 @@ using namespace sol;
 constexpr int HD = HEAD_DIM, BQ = BLOCK, BN = 64;
 constexpr int NWARP = BQ / 16, NTHREADS = NWARP * 32;
 constexpr int KC = HD / 32, NKT = BN / 8, NT = HD / 8, PKC = BN / 16;
-constexpr int LDK = HD, LDV = BN + 8;
+constexpr int LDK = TILE_LDK, LDV = BN + 8;
+constexpr int SMEM = HD > 128 ? BN * LDK + HD * LDV * 2 : 0;   // tiles past the static limit: sized at launch
 
 __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
     const int8_t* __restrict__ cen8, const float* __restrict__ cens,
@@ -53,10 +54,15 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
     int sink_s, int sink_e, int sink_qs, int sink_qe,
     int diag_lo, int diag_span,         // always-exact band: diag_lo <= b - q <= diag_lo + diag_span
     float scale_log2,
-    int scores_only) {                  // top-k pass 1: only write each row's pooled scores (fp16) into blk_idx
-#if SOL_SM80
+    int scores_only, const __half* precise_scores) {                  // top-k pass 1: only write each row's pooled scores (fp16) into blk_idx
+#if SOL_SUPPORTED_ARCH
+#if SOL_HEAD_DIM > 128
+    extern __shared__ __align__(16) int8_t sKc[];
+    __nv_bfloat16* const sVcT = reinterpret_cast<__nv_bfloat16*>(sKc + BN * LDK);
+#else
     __shared__ __align__(16) int8_t sKc[BN * LDK];
     __shared__ __align__(16) __nv_bfloat16 sVcT[HD * LDV];
+#endif
     __shared__ float sLen[BN];
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -179,8 +185,13 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
                     score[cc] = valid[cc]
                         ? (float)s_acc[nt][rr * 2 + cc] * qsc[rr] * (cc ? ks1 : ks0)
                         : NEG;
+                    float rank = score[cc];
+#if __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 800
+                    if (precise_scores && valid[cc])
+                        rank = __half2float(precise_scores[((size_t)bh * NQ + qr[rr]) * NTB + b]);
+#endif
                     const bool routed = valid[cc] &&
-                        ((score[cc] >= thr[rr]) || (unsigned)(b - qr[rr] - diag_lo) <= (unsigned)diag_span);
+                        ((rank >= thr[rr]) || (unsigned)(b - qr[rr] - diag_lo) <= (unsigned)diag_span);
                     cand[cc] = !pre[cc] && (q_in_sink[rr] ? valid[cc] : routed);
                 }
 
@@ -328,6 +339,7 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
 
 // Top-k threshold per query block from the scores pass: the k-th largest fp16 score outside the sinks,
 // as the fp32 bound just below it. Order-preserving fp16 codes, selected with two 256-bin histograms.
+#if SOL_HEAD_DIM == 128   // scores only: no head width in it
 __global__ void sol_topk_threshold_kernel(const uint16_t* __restrict__ scores, float* __restrict__ thr,
                                           int NTB, int NQ, int k, int sink_s, int sink_e) {
     __shared__ uint32_t hist[256];
@@ -372,14 +384,17 @@ __global__ void sol_topk_threshold_kernel(const uint16_t* __restrict__ scores, f
         __syncthreads();
     }
 }
+#endif
 
 }  // namespace
 
+#if SOL_HEAD_DIM == 128
 void launch_sol_topk_threshold(const void* scores, void* thr, int BH, int NTB, int NQ, int k,
                                int sink_s, int sink_e, cudaStream_t stream) {
     sol_topk_threshold_kernel<<<dim3(NQ, BH), 256, 0, stream>>>(
         (const uint16_t*)scores, (float*)thr, NTB, NQ, k, sink_s, sink_e);
 }
+#endif
 
 void launch_sol_route(
     const void* cen8, const void* cens, const void* kciP, const void* kcs,
@@ -390,15 +405,16 @@ void launch_sol_route(
     const void* blen, int tail,
     int B, int T, int H, int NTB, int NPAD, int NQ,
     int sink_s, int sink_e, int sink_qs, int sink_qe, int diag_lo, int diag_span,
-    float scale_log2, cudaStream_t stream, int scores_only)
+    float scale_log2, cudaStream_t stream, int scores_only, const void* precise_scores)
 {
     dim3 grid((NQ + BQ - 1) / BQ, B * H);
-    sol_route_kernel<<<grid, NTHREADS, 0, stream>>>(
+    allow_smem(sol_route_kernel, SMEM);
+    sol_route_kernel<<<grid, NTHREADS, SMEM, stream>>>(
         (const int8_t*)cen8, (const float*)cens, (const int8_t*)kciP,
         (const float*)kcs, (const __nv_bfloat16*)vcT, (const float*)vsc,
         (const float*)threshold,
         (uint16_t*)blk_idx, (int32_t*)blk_cnt, (__nv_bfloat16*)o_part,
         (float*)m_part, (float*)l_part, (float*)tok_ref, (uint32_t*)cand_bits, (const int32_t*)blen, tail,
         T, NTB, NPAD, NQ, sink_s, sink_e, sink_qs, sink_qe, diag_lo, diag_span,
-        scale_log2, scores_only);
+        scale_log2, scores_only, static_cast<const __half*>(precise_scores));
 }
