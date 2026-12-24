@@ -38,7 +38,11 @@ def _l2_norm_silu_kernel(x_ptr, w_ptr, y_ptr, channels, positions, stride_b, str
         x = tl.load(x_ptr + x_base + c[:, None].to(tl.int64) * stride_c + xp[None, :],
                     mask=(c[:, None] < channels) & pm[None, :], other=0.0).to(tl.float32)
         ss += tl.sum(x * x, 0)
-    inv = 1.0 / tl.maximum(tl.sqrt(ss), eps)
+    norm = tl.sqrt(ss)
+    if x_ptr.dtype.element_ty == tl.float16:
+        # F.normalize stores the norm in fp16 before clamping, including overflow to inf.
+        norm = norm.to(tl.float16).to(tl.float32)
+    inv = 1.0 / tl.maximum(norm, eps)
     for c0 in range(0, channels, block_c):
         c = c0 + tl.arange(0, block_c)
         msk = (c[:, None] < channels) & pm[None, :]
