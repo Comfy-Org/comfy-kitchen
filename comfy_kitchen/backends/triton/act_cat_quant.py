@@ -138,7 +138,7 @@ def _act_cat_quant_kernel(
 
 def _rows(t: torch.Tensor) -> torch.Tensor:
     """2D (rows, last dim) view with unit column stride; copies only if needed."""
-    t2 = t.reshape(-1, t.shape[-1])
+    t2 = t.reshape(t.shape[:-1].numel(), t.shape[-1])
     return t2 if t2.stride(-1) == 1 else t2.contiguous()
 
 
