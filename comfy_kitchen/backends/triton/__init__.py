@@ -385,7 +385,7 @@ def _build_constraints() -> dict:
             "x": ParamConstraint(dtypes=half_floats),
             "weight": ParamConstraint(dtypes=standard_floats),
         },
-        default_devices=triton_devices,
+        default_devices=cuda_devices,
         call_rules=(_l2_norm_silu_call_rule,),
     )
     out["na3d"] = FunctionConstraints(
