@@ -140,6 +140,9 @@ def _build_constraints() -> dict:
             return ValidationResult.fail("k", "norm_over_heads: q and k must be [B, S, H, head_dim] of one shape and dtype")
         if q.dtype not in (torch.float16, torch.bfloat16):
             return ValidationResult.fail("q", f"norm_over_heads: fp16/bf16 only, got {q.dtype}")
+        for name, tensor in (("k", k), ("freqs_cis", freqs), ("q_scale", q_scale), ("k_scale", k_scale)):
+            if tensor.device != q.device:
+                return ValidationResult.fail(name, "norm_over_heads: must be on q's device")
         if not q.is_contiguous() or not k.is_contiguous():
             return ValidationResult.fail("q", "norm_over_heads: q and k must be contiguous")
         _, seq_len, heads, head_dim = q.shape
