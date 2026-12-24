@@ -17,12 +17,18 @@ requires_hip_flash_decode = pytest.mark.skipif(
 )
 
 HEAD_DIMS = [64, 128, 256]
+IS_TURING = (
+    torch.version.hip is None
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability() == (7, 5)
+)
+DECODE_DTYPE = torch.float16 if IS_TURING else torch.bfloat16
 
 
 def _decode_operands(batch=2, capacity=256, kv_heads=2, groups=4, head_dim=128):
     heads = kv_heads * groups
-    q = torch.randn(batch, 1, heads, head_dim, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(batch, capacity, kv_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(batch, 1, heads, head_dim, device="cuda", dtype=DECODE_DTYPE)
+    k = torch.randn(batch, capacity, kv_heads, head_dim, device="cuda", dtype=DECODE_DTYPE)
     v = torch.randn_like(k)
     lengths = torch.full((batch,), capacity, device="cuda", dtype=torch.int32)
     return q, k, v, lengths
@@ -181,8 +187,8 @@ def test_flash_attention_decode_hip_gate_follows_bf16_arch(monkeypatch, has_wmma
 @pytest.mark.parametrize("transposed_cache", [False, True])
 def test_flash_attention_decode(head_dim, heads, kv_heads, capacity, transposed_cache):
     torch.manual_seed(0)
-    q = torch.randn(3, 1, heads, head_dim, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(3, capacity, kv_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(3, 1, heads, head_dim, device="cuda", dtype=DECODE_DTYPE)
+    k = torch.randn(3, capacity, kv_heads, head_dim, device="cuda", dtype=DECODE_DTYPE)
     v = torch.randn_like(k)
     if transposed_cache:
         k = k.transpose(1, 2).contiguous().transpose(1, 2)
@@ -201,8 +207,8 @@ def test_flash_attention_decode_split_counts(monkeypatch, num_splits, head_dim):
     # its row decomposition never run. Pin it instead of hoping.
     monkeypatch.setattr(flash_attention_module, "_num_splits", lambda *_, **__: num_splits)
     torch.manual_seed(0)
-    q = torch.randn(3, 1, 24, head_dim, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(3, 257, 4, head_dim, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(3, 1, 24, head_dim, device="cuda", dtype=DECODE_DTYPE)
+    k = torch.randn(3, 257, 4, head_dim, device="cuda", dtype=DECODE_DTYPE)
     v = torch.randn_like(k)
     lengths = torch.tensor([1, 73, 257], device="cuda", dtype=torch.int32)
     actual = ck.flash_attention_decode(q, k, v, lengths)
@@ -225,8 +231,8 @@ def test_flash_attention_decode_64_partial_merge_tile(monkeypatch, groups, num_s
 @requires_flash_decode
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
 def test_flash_attention_decode_cuda_graph_dynamic_lengths(head_dim):
-    q = torch.randn(2, 1, 24, head_dim, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(2, 512, 4, head_dim, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(2, 1, 24, head_dim, device="cuda", dtype=DECODE_DTYPE)
+    k = torch.randn(2, 512, 4, head_dim, device="cuda", dtype=DECODE_DTYPE)
     v = torch.randn_like(k)
     lengths = torch.tensor([128, 512], device="cuda", dtype=torch.int32)
     stream = torch.cuda.Stream()
@@ -298,24 +304,22 @@ def test_flash_attention_decode_concurrent_graphs(second_capacity):
     ],
 )
 def test_flash_attention_decode_rejects_invalid_dimensions(q_dim, k_dim, v_dim):
-    q = torch.randn(1, 1, 24, q_dim, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(1, 257, 4, k_dim, device="cuda", dtype=torch.bfloat16)
-    v = torch.randn(1, 257, 4, v_dim, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(1, 1, 24, q_dim, device="cuda", dtype=DECODE_DTYPE)
+    k = torch.randn(1, 257, 4, k_dim, device="cuda", dtype=DECODE_DTYPE)
+    v = torch.randn(1, 257, 4, v_dim, device="cuda", dtype=DECODE_DTYPE)
     lengths = torch.tensor([257], device="cuda", dtype=torch.int32)
     with pytest.raises(RuntimeError, match=r"dimensions|k/v shape mismatch"):
         ck.flash_attention_decode(q, k, v, lengths)
 
 
-# flash_attention_decode_gqa and flash_attention_decode_tree_merge compute the same result
-# everywhere: the native kernel for BF16 head_dim 256 where one is built, torch otherwise.
-# The reference tests run on the GPU when there is one (native for bf16/256, torch for the
-# other operands) and on the CPU otherwise.
+# GQA decode is native at head dimensions 128/256; tree merge remains native at 256.
 GQA_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-GQA_OPERANDS = [(torch.bfloat16, 256), (torch.float32, 256), (torch.bfloat16, 128)]
+GQA_OPERANDS = [(DECODE_DTYPE, 256), (torch.float32, 256), (DECODE_DTYPE, 128)]
 
 
 @pytest.mark.parametrize(("dtype", "head_dim"), GQA_OPERANDS)
-@pytest.mark.parametrize("parent", [[-1], [-1, 0, 1, 2, 3, 4, 5, 6], [-1, 0, 1, 2, 0, 1, 4, 4]])
+@pytest.mark.parametrize("parent", [[-1], [-1, 0, 1, 2, 3, 4, 5, 6], [-1, 0, 1, 2, 0, 1, 4, 4],
+                                  list(range(-1, 15)), [-1, 0, 1] + [1] * 6 + [0] * 7])
 def test_flash_attention_decode_tree_merge_matches_full_softmax(dtype, head_dim, parent):
     # A verify tree's rows read the committed prefix through one non-causal decode pass and
     # fold their own ancestors in afterwards. Row r must then equal a plain softmax over the
@@ -362,7 +366,7 @@ def test_flash_attention_decode_tree_merge_matches_full_softmax(dtype, head_dim,
 
 
 @pytest.mark.parametrize(("dtype", "head_dim"), GQA_OPERANDS)
-@pytest.mark.parametrize("query_length", [1, 3, 7, 8])
+@pytest.mark.parametrize("query_length", [1, 3, 7, 8, 16])
 @pytest.mark.parametrize("causal", [True, False])
 def test_flash_attention_decode_gqa_matches_reference(query_length, causal, dtype, head_dim):
     # Causal rows see the staircase; non-causal rows all see the committed prefix.
@@ -390,9 +394,88 @@ def test_flash_attention_decode_gqa_matches_reference(query_length, causal, dtyp
     torch.testing.assert_close(lse, scores.logsumexp(-1), atol=1e-3, rtol=1e-4)
 
 
-def test_flash_attention_decode_gqa_native_is_bf16_only():
-    assert not ck.flash_attention_decode_gqa_is_available(dtype=torch.float16)
-    assert not ck.flash_attention_decode_gqa_is_available(dtype=torch.float32)
+@pytest.mark.skipif(
+    not ck.flash_attention_decode_gqa_is_available(dtype=DECODE_DTYPE),
+    reason="requires native GQA decode",
+)
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("query_length", [1, 3, 8, 16])
+@pytest.mark.parametrize("num_splits", [1, 2, 5, 32])
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("batch,heads,kv_heads", [(1, 3, 1), (2, 32, 2)])
+def test_flash_attention_decode_gqa_native_split_counts(monkeypatch, head_dim, query_length, num_splits, causal, batch, heads, kv_heads):
+    torch.manual_seed(0)
+    capacity = 257
+    q = torch.randn(batch, query_length, heads, head_dim, device="cuda", dtype=DECODE_DTYPE).transpose(1, 2)
+    k = torch.randn(batch, kv_heads, capacity, head_dim + 8, device="cuda", dtype=DECODE_DTYPE)[..., :head_dim]
+    v = torch.randn(batch, kv_heads, capacity, head_dim + 8, device="cuda", dtype=DECODE_DTYPE)[..., :head_dim]
+    lengths = torch.tensor([query_length + 5] + [capacity] * (batch - 1), device="cuda", dtype=torch.int32)
+    expected, expected_lse = flash_attention_module._decode_gqa_torch(q, k, v, lengths, causal)
+    monkeypatch.setattr(flash_attention_module, "_num_splits", lambda *args: num_splits)
+    monkeypatch.setattr(flash_attention_module, "_decode_gqa_torch",
+                        lambda *args: pytest.fail("native GQA decode fell back to torch"))
+    out, lse = ck.flash_attention_decode_gqa(q, k, v, lengths, return_lse=True, causal=causal)
+    torch.testing.assert_close(out, expected, atol=3e-3, rtol=1e-2)
+    torch.testing.assert_close(lse, expected_lse, atol=1e-3, rtol=1e-4)
+    assert torch.equal(ck.flash_attention_decode_gqa(q, k, v, lengths, causal=causal), out)
+
+
+@pytest.mark.skipif(
+    not ck.flash_attention_decode_gqa_is_available(dtype=DECODE_DTYPE),
+    reason="requires native GQA decode",
+)
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("query_length", [1, 8, 16])
+def test_flash_attention_decode_gqa_graph_dynamic_lengths(monkeypatch, head_dim, query_length):
+    torch.manual_seed(0)
+    q = torch.randn(1, 32, query_length, head_dim, device="cuda", dtype=DECODE_DTYPE)
+    k = torch.randn(1, 2, 4096, head_dim, device="cuda", dtype=DECODE_DTYPE)
+    v = torch.randn_like(k)
+    lengths = torch.tensor([4096], device="cuda", dtype=torch.int32)
+    reference = flash_attention_module._decode_gqa_torch
+    monkeypatch.setattr(flash_attention_module, "_decode_gqa_torch",
+                        lambda *args: pytest.fail("native GQA decode fell back to torch"))
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        ck.flash_attention_decode_gqa(q, k, v, lengths)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, lse = ck.flash_attention_decode_gqa(q, k, v, lengths, return_lse=True)
+    for prefix in (query_length, 257, 2048, 4096):
+        lengths.fill_(prefix)
+        graph.replay()
+        expected, expected_lse = reference(q, k, v, lengths, True)
+        torch.testing.assert_close(out, expected, atol=3e-3, rtol=1e-2)
+        torch.testing.assert_close(lse, expected_lse, atol=1e-3, rtol=1e-4)
+
+
+@pytest.mark.skipif(not IS_TURING, reason="Turing split decode")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_turing_gqa_graph_growing_prefix(dtype):
+    q = torch.randn(1, 8, 1, 256, device="cuda", dtype=dtype)
+    k = torch.randn(1, 2, 9216, 256, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
+    lengths = torch.zeros(1, device="cuda", dtype=torch.int32)
+    ck.flash_attention_decode_gqa(q, k, v, lengths)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, lse = ck.flash_attention_decode_gqa(q, k, v, lengths, return_lse=True)
+    for prefix in (1024, 4097, 9216, 0, 1):
+        lengths.fill_(prefix)
+        graph.replay()
+        expected, expected_lse = flash_attention_module._decode_gqa_torch(q, k, v, lengths, True)
+        torch.testing.assert_close(out, expected, atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(lse, expected_lse, atol=1e-4, rtol=1e-4)
+
+
+def test_flash_attention_decode_gqa_native_compute_dtypes():
+    native_turing = IS_TURING and ck.flash_attention_decode_is_available()
+    for dtype in (torch.float16, torch.float32):
+        assert ck.flash_attention_decode_gqa_is_available(dtype=dtype) is native_turing
+    if IS_TURING:
+        assert not ck.flash_attention_decode_gqa_is_available(dtype=torch.bfloat16)
 
 
 def test_flash_attention_decode_gqa_torch_empty_prefix_is_zero():

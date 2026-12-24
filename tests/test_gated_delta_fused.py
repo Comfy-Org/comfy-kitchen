@@ -153,15 +153,16 @@ def _eager_step(proj, conv_state, w, b, x, w_a, w_b, dt_bias, g_decay, state, z,
 
 
 def _ctl(pending, parity, slots=None, parent=None, prog=None, device="cuda"):
-    """ctl = {pending, parity, slot[8], parent[8], prog[8]}; defaults describe a straight chain."""
+    """Defaults describe a straight chain."""
+    n = ck.gated_delta_slot_max
     t = torch.zeros(ck.gated_delta_ctl_ints, dtype=torch.int32)
     t[0], t[1] = pending, parity
-    t[2:10] = torch.tensor(list(slots) + list(range(len(slots), 8)) if slots else list(range(8)), dtype=torch.int32)
-    t[10:18] = torch.tensor(list(parent) + [-1] * (8 - len(parent)) if parent else [r - 1 for r in range(8)],
+    t[2:2 + n] = torch.tensor(list(slots) + list(range(len(slots), n)) if slots else list(range(n)), dtype=torch.int32)
+    t[2 + n:2 + 2 * n] = torch.tensor(list(parent) + [-1] * (n - len(parent)) if parent else [r - 1 for r in range(n)],
                             dtype=torch.int32)
-    t[18:] = torch.tensor([r | 32 for r in range(8)], dtype=torch.int32)
+    t[2 + 2 * n:] = torch.tensor([r | 32 for r in range(n)], dtype=torch.int32)
     if prog:
-        t[18:18 + len(prog)] = torch.tensor(prog, dtype=torch.int32)
+        t[2 + 2 * n:2 + 2 * n + len(prog)] = torch.tensor(prog, dtype=torch.int32)
     return t.to(device)
 
 
@@ -209,7 +210,8 @@ class TestGatedDeltaDeferred:
             # outputs of all seq tokens from the committed state, computed eagerly on a scratch copy
             ref_out = _eager_step(proj, ref_conv_state.clone(), w, b, x, w_a, w_b, dt_bias, g_decay,
                                   ref_state.clone(), z, norm_w, seq)
-            assert rel_err(got.float(), ref_out.float()) < tol, f"step {i}: out"
+            # A fp32 reduction can straddle a BF16 rounding midpoint before normalization.
+            assert rel_err(got.float(), ref_out.float()) < max(tol, torch.finfo(dtype).eps), f"step {i}: out"
 
             # eager commit of the accepted drafts + correction token
             pending = accepts + 1
@@ -222,6 +224,7 @@ class TestGatedDeltaDeferred:
     # commits, then the leaves hanging off it run against that state without committing.
     # Row 7 is padding: a disconnected root, evaluated before the committing rows.
     TREE_PARENT = (-1, 0, 1, 1, 1, 0, 0, -1)
+    TREE_ACCEPTED = (0, 1, 4)
     TREE_PROG = (
         7,             # disconnected padding, never committed
         0 | 32,        # c: commit
@@ -290,7 +293,7 @@ class TestGatedDeltaDeferred:
             assert rel_err(got[:, r].float(), ref[:, -1].float()) < tol, f"tree step: row {r}"
 
         # step 2: commit the accepted path c -> d1 -> b2 (rows 0, 1, 4), then verify 4 plain tokens
-        accepted = [0, 1, 4]
+        accepted = list(self.TREE_ACCEPTED)
         _eager_step(proj[:, accepted], ref_conv_state, w, b, x[:, accepted], w_a, w_b, dt_bias, g_decay,
                     ref_state, z[:, accepted], norm_w, len(accepted))
         seq = 4
@@ -303,6 +306,14 @@ class TestGatedDeltaDeferred:
         ref_out = _eager_step(proj, ref_conv_state.clone(), w, b, x, w_a, w_b, dt_bias, g_decay,
                               ref_state.clone(), z, norm_w, seq)
         assert rel_err(got.float(), ref_out.float()) < tol, "path commit: out"
+
+
+@pytest.mark.skipif(ck.gated_delta_slot_max < 16, reason="backend has eight deferred slots")
+class TestGatedDeltaDeferred16(TestGatedDeltaDeferred):
+    STEPS = ((16, 15), (16, 0), (8, 7), (16, 8), (4, 1), (16, 14), (1, 0))
+    TREE_PARENT = (-1, 0, 1) + (1,) * 6 + (0,) * 7
+    TREE_PROG = (0 | 32, 9, 10, 11, 12, 13, 14, 15, 1 | 32, 3, 4, 5, 6, 7, 8, 2)
+    TREE_ACCEPTED = (0, 1, 8)
 
 
 @pytest.mark.skipif(not ck.gated_delta_decode_is_available(), reason="fused DeltaNet decode kernels unavailable")

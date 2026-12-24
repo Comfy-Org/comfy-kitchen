@@ -158,7 +158,7 @@ def w4a8_int8_linear(
 class AsymW4A8Int8Layout(QuantizedLayout):
     """Grouped W4A8 (or uniform W6A8) weights run through the selected INT8 backend."""
 
-    MIN_SM_VERSION = (8, 0)
+    MIN_SM_VERSION = (7, 5)
     QUANTIZES_INPUT = False
 
     @dataclass(frozen=True)
@@ -280,6 +280,8 @@ class AsymW4A8Int8Layout(QuantizedLayout):
             or not qdata.is_cuda
             or torch.version.hip is not None
             or not registry.is_available("cuda")
+            # The canonical single-token GEMV is faster on both GTX 16-series
+            # and T4. Already-packed weights still use the native SM75 kernels.
             or torch.cuda.get_device_capability(qdata.device) < (8, 0)
         ):
             return weight
@@ -325,10 +327,6 @@ class AsymW4A8Int8Layout(QuantizedLayout):
         codebook, decode_lut = params.codebook, None
         if codebook is not None:
             decode_lut = _w4a8_decode_lut(qdata.device, codebook)
-            # copy_ updates this buffer in place, including between graph replays.
-            # The canonical codebook may be shared by several independent weights.
-            codebook = codebook.to(device=qdata.device, dtype=torch.float32, copy=True,
-                                   memory_format=torch.contiguous_format)
         pack_w4a8_mma_weight_(dest, params.scale)
         params = dataclasses.replace(
             params, scale=params.scale.new_empty(0), mma_packed=True, codebook=codebook, decode_lut=decode_lut

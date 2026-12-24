@@ -946,6 +946,28 @@ class TestFP8ViewOperations:
 class TestNVFP4LinearOperations:
     """Tests for NVFP4 linear and matmul operations."""
 
+    @pytest.mark.skipif(torch.version.hip is None, reason="ROCm NVFP4 fallback")
+    def test_rocm_uses_dequantized_matmul(self, monkeypatch):
+        assert not TensorCoreNVFP4Layout.supports_fast_matmul()
+        x = torch.randn(19, 64, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(32, device="cuda", dtype=x.dtype)
+        with comfy_kitchen.use_backend("eager"):
+            xq = QuantizedTensor.from_float(x, "TensorCoreNVFP4Layout")
+            wq = QuantizedTensor.from_float(w, "TensorCoreNVFP4Layout")
+        xd, wd = xq.dequantize(), wq.dequantize()
+
+        def unexpected_scaled_mm(*args, **kwargs):
+            pytest.fail("ROCm attempted an NVIDIA block-scaled matmul")
+
+        monkeypatch.setattr(comfy_kitchen, "scaled_mm_nvfp4", unexpected_scaled_mm)
+        assert torch.equal(torch.mm(xq, wq.t()), torch.mm(xd, wd.t()))
+        assert torch.equal(torch.addmm(bias, xq, wq.t()), torch.addmm(bias, xd, wd.t()))
+        expected = torch.nn.functional.linear(xd, wd, bias)
+        assert torch.equal(torch.nn.functional.linear(xq, wq, bias), expected)
+        compiled = torch.compile(torch.nn.functional.linear, fullgraph=True)
+        torch.testing.assert_close(compiled(xq, wq, bias), expected)
+
     def test_nvfp4_linear_both_quantized(self):
         """Test NVFP4 linear with both input and weight quantized."""
         if not TensorCoreNVFP4Layout.supports_fast_matmul():
@@ -1093,6 +1115,26 @@ class TestNVFP4LinearOperations:
         assert result.shape == expected.shape
         assert torch.equal(result, expected)
 
+    def test_nvfp4_compiled_linear_with_bias_avoids_dequantization(self, monkeypatch):
+        if not TensorCoreNVFP4Layout.supports_fast_matmul():
+            pytest.skip("NVFP4 matmul requires Blackwell")
+        x = QuantizedTensor.from_float(torch.randn(32, 64, device="cuda", dtype=torch.bfloat16),
+                                       "TensorCoreNVFP4Layout")
+        w = QuantizedTensor.from_float(torch.randn(128, 64, device="cuda", dtype=torch.bfloat16),
+                                       "TensorCoreNVFP4Layout")
+        bias = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+        expected = comfy_kitchen.scaled_mm_nvfp4(
+            x._qdata, w._qdata, x._params.scale, w._params.scale,
+            x._params.block_scale, w._params.block_scale, bias=bias,
+        )
+
+        def fail_dequantize(self):
+            pytest.fail("Compiled NVFP4 linear fell back to dequantization")
+
+        monkeypatch.setattr(QuantizedTensor, "dequantize", fail_dequantize)
+        compiled = torch.compile(torch.nn.functional.linear, fullgraph=True)
+        torch.testing.assert_close(compiled(x, w, bias), expected, rtol=0, atol=0)
+
     def test_nvfp4_linear_output_dtype(self):
         """Test that NVFP4 linear output has correct dtype."""
         if not TensorCoreNVFP4Layout.supports_fast_matmul():
@@ -1235,6 +1277,28 @@ class TestTensorCoreMXFP8Layout:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 class TestMXFP8LinearOperations:
+
+    @pytest.mark.skipif(torch.version.hip is None, reason="ROCm MXFP8 fallback")
+    def test_rocm_uses_dequantized_matmul(self, monkeypatch):
+        assert not TensorCoreMXFP8Layout.supports_fast_matmul()
+        x = torch.randn(19, 64, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+        bias = torch.randn(32, device="cuda", dtype=x.dtype)
+        with comfy_kitchen.use_backend("eager"):
+            xq = QuantizedTensor.from_float(x, "TensorCoreMXFP8Layout")
+            wq = QuantizedTensor.from_float(w, "TensorCoreMXFP8Layout")
+        xd, wd = xq.dequantize(), wq.dequantize()
+
+        def unexpected_scaled_mm(*args, **kwargs):
+            pytest.fail("ROCm attempted a cuBLAS-swizzled MXFP8 matmul")
+
+        monkeypatch.setattr(comfy_kitchen, "scaled_mm_mxfp8", unexpected_scaled_mm)
+        assert torch.equal(torch.mm(xq, wq.t()), torch.mm(xd, wd.t()))
+        assert torch.equal(torch.addmm(bias, xq, wq.t()), torch.addmm(bias, xd, wd.t()))
+        expected = torch.nn.functional.linear(xd, wd, bias)
+        assert torch.equal(torch.nn.functional.linear(xq, wq, bias), expected)
+        compiled = torch.compile(torch.nn.functional.linear, fullgraph=True)
+        torch.testing.assert_close(compiled(xq, wq, bias), expected)
 
     def test_mxfp8_linear_both_quantized(self):
         if not TensorCoreMXFP8Layout.supports_fast_matmul():
