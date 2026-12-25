@@ -81,7 +81,7 @@ def try_relayout_int8_weights(weights: tuple[QuantizedTensor, ...], storage: tor
     for weight in weights:
         qdata, params = weight._qdata, weight._params
         if (
-            not params.is_weight or params.transposed
+            not params.is_weight or params.transposed or params.tiled
             or len(params.orig_shape) != 2 or params.orig_shape[1] != k or k <= 0
             or params.orig_shape[0] <= 0
             or params.orig_dtype != first.orig_dtype
