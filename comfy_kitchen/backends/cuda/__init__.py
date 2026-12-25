@@ -81,6 +81,7 @@ __all__ = [
     "int8_linear",
     "w4a8_int8_linear",
     "w4a8_packed_linear",
+    "pack_w4a8_mma_weights_",
     "int4_linear",
     "convrot_w4a4_linear",
     "prepare_int4_weight_for_int8_linear",
@@ -1482,8 +1483,19 @@ def quantize_int8_rowwise_convrot(
     """Fused online ConvRot rotation + per-row INT8 quantization (single kernel).
 
     Avoids materializing the rotated bf16 activation in global memory. Expects a
-    contiguous 2D [M, K] input with K divisible by group_size (256 only).
+    contiguous 2D [M, K] input with K divisible by group_size (64 or 256).
+    Falls back to the staged kernel when the row exceeds the device's dynamic
+    shared-memory limit.
     """
+    stochastic = stochastic_rounding is not None and stochastic_rounding > 0
+    if (
+        group_size in (64, 256)
+        and x_2d.shape[-1] % group_size == 0
+        and not _w4a8_fused_quant_fits(x_2d, x_2d.shape[-1], group_size, stochastic=stochastic)
+    ):
+        return quantize_int8_convrot_staged(
+            x_2d, group_size, stochastic_rounding=stochastic_rounding
+        )
     q_2d = torch.empty_like(x_2d, dtype=torch.int8)
     scales_2d = torch.empty((x_2d.shape[0], 1), dtype=torch.float32, device=x_2d.device)
     stream_ptr = torch.cuda.current_stream(x_2d.device).cuda_stream
@@ -1493,7 +1505,7 @@ def quantize_int8_rowwise_convrot(
         _wrap_for_dlpack(q_2d),
         _wrap_for_dlpack(scales_2d),
         group_size,
-        stochastic_rounding is not None and stochastic_rounding > 0,
+        stochastic,
         int(stochastic_rounding or 0),
         stream_ptr,
     )
@@ -1503,7 +1515,7 @@ def quantize_int8_rowwise_convrot(
 
 def rotate_int8_convrot_weight(weight: torch.Tensor, group_size: int) -> torch.Tensor:
     """ConvRot weight rotation using the CUDA FHT kernel."""
-    if group_size != 256:
+    if group_size not in (64, 256) or weight.shape[-1] % group_size != 0:
         return _rotate_weight(weight, _build_hadamard(group_size, weight.device, weight.dtype), group_size)
     output = torch.empty_like(weight)
     stream_ptr = torch.cuda.current_stream(weight.device).cuda_stream
@@ -1722,8 +1734,25 @@ def quantize_int8_rowwise_convrot64(
     rows are half as wide as the input rows. "rms_norm" normalizes each row with input_act_weight
     (K elements) and input_act_eps before rotating.
     """
+    k_out = weight_2d.shape[1] // _input_act_width(input_act)
+    if (
+        group_size == 256
+        and k_out % 256 == 0
+        and _convrot_int8_fused_shared_memory_bytes(weight_2d.shape[0], k_out)
+        >= _max_dynamic_shared_memory_per_block(weight_2d)
+    ):
+        if input_act not in (None, "none"):
+            act_weight_arg = (
+                _act_weight_arg(input_act, input_act_weight, weight_2d.device, weight_2d.dtype)
+                if input_act == "rms_norm" and input_act_weight is not None
+                else None
+            )
+            weight_2d = _apply_input_act(weight_2d, input_act, act_weight_arg, input_act_eps)
+        return quantize_int8_convrot_staged(
+            weight_2d, group_size, stochastic_rounding=stochastic_rounding
+        )
     q_2d = torch.empty(
-        (weight_2d.shape[0], weight_2d.shape[1] // _input_act_width(input_act)),
+        (weight_2d.shape[0], k_out),
         dtype=torch.int8, device=weight_2d.device)
     scales_2d = torch.empty((weight_2d.shape[0], 1), dtype=torch.float32, device=weight_2d.device)
     stream_ptr = torch.cuda.current_stream(weight_2d.device).cuda_stream
@@ -1851,7 +1880,7 @@ def quantize_int8_convrot_weight(
     if _should_use_convrot_fused_kernel(weight_2d, k, group_size):
         return quantize_int8_rowwise_convrot(weight_2d, group_size, stochastic_rounding=stochastic_rounding)
 
-    if group_size == 256 and k % 256 == 0:
+    if group_size in (64, 256) and k % group_size == 0:
         return quantize_int8_convrot_staged(weight_2d, group_size, stochastic_rounding=stochastic_rounding)
 
     h = _build_hadamard(group_size, device=weight_2d.device, dtype=weight_2d.dtype)
@@ -2173,7 +2202,8 @@ def _w4a8_mma_linear(
     """Quantize x_2d and run the streamed MMA GEMM into out."""
     m, n = out.shape
     # Call-local split-K sums and counters also isolate independently replayed graphs.
-    scratch = torch.zeros(m * n + n // 16, dtype=torch.int32, device=out.device)
+    # The C++ binding zeroes it (inside the cluster quantizer or via cudaMemsetAsync).
+    scratch = torch.empty(m * n + n // 16, dtype=torch.int32, device=out.device)
     workspace, counters = scratch[:m * n].view(m, n), scratch[m * n:]
     used = _C.w4a8_codebook_mma_linear(
         _wrap_for_dlpack(x_2d),
@@ -2539,6 +2569,8 @@ def _dequant_int4_grouped_to_int8(
             stream_ptr,
         )
     else:
+        if s_rel.dtype != torch.float32:
+            s_rel = s_rel.to(torch.float32)
         _C.dequant_int4_grouped_to_int8(
             _wrap_for_dlpack(qdata),
             _wrap_for_dlpack(s_rel),
@@ -2584,22 +2616,59 @@ def dequantize_w4a8_int8_weight(
 def pack_w4a8_mma_weight_(dest: torch.Tensor, s_rel: torch.Tensor):
     """Canonical codes at dest's start -> packed records in the same storage.
 
-    Scratch is the saved group scales plus one 16-row slab. All work runs on
-    the caller's stream; the output keeps slab/K order without a global permutation.
+    Scratch is the saved group scales plus the bottom slabs whose records overlap
+    their codes. All work runs on the caller's stream; the output keeps slab/K
+    order without a global permutation.
     """
     n, groups = s_rel.shape
     k = groups * 16
     bits = _mma_bits(dest.numel(), n, k)
+    _pack_w4a8_mma_records_(dest, s_rel.view(torch.uint8).clone(), [0], [n], bits)
+
+
+def _pack_w4a8_mma_records_(data: torch.Tensor, scales: torch.Tensor, offsets: list[int], rows: list[int], bits: int):
+    # scales: uint8 [N, K / 16], already saved outside data. Segment s holds rows[s]
+    # canonical rows at byte offsets[s] of data, the first at 0, in row order; the
+    # records replace data's start. A segment's bottom slabs whose records would
+    # overlap or sit below their own codes are saved in scratch before any write.
+    from comfy_kitchen import prefetch_ring
+
+    prefetch_ring.retire(data.device, sync=False)
+    k = scales.shape[1] * 16
+    slab, record = 2 * k * bits, 2 * k * bits + k
+    zones, t0 = [], 0
+    for offset, n in zip(offsets, rows, strict=True):
+        zones.append(min(n // 16, max(0, -(-(offset - t0 * record + slab) // k))))
+        t0 += n // 16
+    scratch = torch.empty(sum(zones) * slab, dtype=torch.uint8, device=data.device)
     if bits in (3, 4):
         # Packing runs eagerly; build the decode table here so a first decode that
         # lands inside CUDA graph capture does not copy it from pageable host memory.
-        _w4a8_fixed_decode_lut(dest.device, 1 << bits)
-    scales = s_rel.view(torch.uint8).clone()
-    scratch = torch.empty(2 * k * bits, dtype=torch.uint8, device=dest.device)
+        _w4a8_fixed_decode_lut(data.device, 1 << bits)
     _C.pack_w4a8_mma_inplace(
-        _wrap_for_dlpack(dest), _wrap_for_dlpack(scales), _wrap_for_dlpack(scratch),
-        torch.cuda.current_stream(dest.device).cuda_stream,
+        _wrap_for_dlpack(data), _wrap_for_dlpack(scales), _wrap_for_dlpack(scratch),
+        offsets, rows, zones, bits, torch.cuda.current_stream(data.device).cuda_stream,
     )
+
+
+def pack_w4a8_mma_weights_(
+    storage: torch.Tensor, qdata: list[torch.Tensor], s_rel: list[torch.Tensor]
+) -> torch.Tensor:
+    """Pack ordered canonical weights in ``storage`` as one record stream at qdata[0].
+
+    The caller has validated that the code arrays are ordered, disjoint and inside
+    ``storage`` and share K and bit width. Group scales are saved first; the slabs
+    are then expanded in place in one pass. All work runs on the caller's stream.
+    """
+    scales = torch.cat([s.view(torch.uint8) for s in s_rel])
+    n, k = scales.shape[0], scales.shape[1] * 16
+    bits = qdata[0].shape[1] * 8 // k
+    base = qdata[0].data_ptr() - storage.data_ptr()
+    data = storage[base:].view(torch.int8)
+    _pack_w4a8_mma_records_(
+        data, scales, [q.data_ptr() - storage.data_ptr() - base for q in qdata], [q.shape[0] for q in qdata], bits
+    )
+    return data[:n * k * (2 * bits + 1) // 16]
 
 
 def memmove_(dst: torch.Tensor, src: torch.Tensor):
@@ -2640,8 +2709,8 @@ def w4a8_int8_linear(
             residual_scale,
         )
     turing = _cuda_device_is_turing(x.get_device())
-    if convrot_groupsize != 256 or (turing and (correction is not None or not _CUBLASLT_AVAILABLE)):
-        # The native quantizer only rotates groups of 256. Asymmetric Turing weights
+    if convrot_groupsize not in (64, 256) or (turing and (correction is not None or not _CUBLASLT_AVAILABLE)):
+        # The native quantizer rotates groups of 64 or 256. Asymmetric Turing weights
         # keep the floating linear, including its full-precision accumulation.
         return eager_w4a8_int8_linear(
             x, qdata, s_rel, s_channel, codebook, correction, bias, group_size,
@@ -2686,7 +2755,7 @@ def w4a8_int8_linear(
     if (
         _W4A8_CHUNKED
         and m <= 8
-        and _w4a8_fused_quant_fits(x_2d, k)
+        and _w4a8_fused_quant_fits(x_2d, k, convrot_groupsize)
         and correction is None
         and s_rel.dtype == torch.float8_e4m3fn
         and group_size >= 16
@@ -2721,7 +2790,7 @@ def w4a8_int8_linear(
     # On Turing, combine ConvRot, weight decode and GEMM in one native call
     # for short prefill. Large GTX projections use the faster cuBLASLt path.
     if (turing and 8 < m <= 128 and _W4A8_CHUNKED and s_rel.dtype == torch.float8_e4m3fn
-            and n % 16 == 0 and k % 256 == 0 and _w4a8_fused_quant_fits(x_2d, k)
+            and n % 16 == 0 and k % 256 == 0 and _w4a8_fused_quant_fits(x_2d, k, convrot_groupsize)
             and _prefer_turing_fused_int8(m, n, k, wxa8=True)
             and (_cuda_device_should_use_turing_kernels(x.get_device()) or n * k <= 1024 * 1024)):
         xq = torch.empty((m, k), dtype=torch.int8, device=x.device)
@@ -2737,7 +2806,7 @@ def w4a8_int8_linear(
     if turing:
         if (m >= 1024 or k >= 4096) and _w4a8_fast_act_ok(x_2d, m, k, convrot_groupsize):
             xq, xs = quantize_int8_rowwise_convrot64(x_2d, convrot_groupsize)
-        elif _w4a8_fused_quant_fits(x_2d, k):
+        elif _w4a8_fused_quant_fits(x_2d, k, convrot_groupsize):
             xq, xs = quantize_int8_rowwise_convrot(x_2d, convrot_groupsize)
         else:
             xq, xs = quantize_int8_convrot_staged(x_2d, convrot_groupsize)
@@ -2756,7 +2825,7 @@ def w4a8_int8_linear(
         )
         if used:
             return out.reshape(*x.shape[:-1], n)
-    else:
+    elif _w4a8_fused_quant_fits(x_2d, k, convrot_groupsize):
         _C.quantize_int8_rowwise_convrot(
             _wrap_for_dlpack(x_2d),
             _wrap_for_dlpack(xq),
@@ -2766,6 +2835,8 @@ def w4a8_int8_linear(
             0,
             stream_ptr,
         )
+    else:
+        xq, xs = quantize_int8_convrot_staged(x_2d, convrot_groupsize)
 
     int8_weight = _dequant_int4_grouped_to_int8(qdata, s_rel, codebook, group_size)
 
@@ -2833,14 +2904,26 @@ def w4a8_packed_linear(
         raise ValueError("w4a8_int8_linear: residual requires residual_scale")
     n = s_channel.numel()
     k = x.shape[-1] // _input_act_width(input_act)
+    m = x.numel() // x.shape[-1]
+    cluster_quantizer = convrot_groupsize == 256 and _w4a8_cluster_quantizer_ok(k, input_act, x.device)
+    cooperative_quantizer = False
+    if (
+        m <= 16
+        and x.device.type == "cuda"
+        and x.dtype == torch.bfloat16
+        and convrot_groupsize == 256
+        and _cuda_device_capability(x.device.index)[0] == 8
+    ):
+        cooperative_quantizer = _C.convrot_cooperative_supported(
+            m, k, DTYPE_TO_CODE[x.dtype], _input_act_code(input_act),
+            -1 if x.device.index is None else x.device.index,
+        )
     fuse_act = (
         input_act is not None
-        and x.numel() <= 16 * x.shape[-1]
-        and _w4a8_cluster_quantizer_ok(k, input_act, x.device)
-    ) or (
-        input_act is not None
-        and x.numel() > 16 * x.shape[-1]
-        and _w4a8_chunked_act_fusable(x, input_act, convrot_groupsize)
+        and (
+            (m <= 16 and (cluster_quantizer or cooperative_quantizer))
+            or (m > 16 and _w4a8_chunked_act_fusable(x, input_act, convrot_groupsize))
+        )
     )
     if input_act is not None and not fuse_act:
         x = _apply_input_act(x, input_act, input_act_weight, input_act_eps)
@@ -2884,7 +2967,7 @@ def w4a8_packed_linear(
             xq, xs = quantize_int8_rowwise_convrot64(
                 x_2d, convrot_groupsize, input_act=input_act,
                 input_act_weight=input_act_weight, input_act_eps=input_act_eps)
-        elif _w4a8_fused_quant_fits(x_2d, k):
+        elif _w4a8_fused_quant_fits(x_2d, k, convrot_groupsize):
             xq, xs = quantize_int8_rowwise_convrot(x_2d, convrot_groupsize)
         else:
             xq, xs = quantize_int8_convrot_staged(x_2d, convrot_groupsize)
@@ -2901,37 +2984,41 @@ def w4a8_packed_linear(
     xs = torch.empty(m, 1, dtype=torch.float32, device=x.device)
     out = torch.empty(m, n, dtype=out_dtype, device=x.device)
     if m <= 16:
-        stream_codebook = None
-        # A captured call retains tensor addresses. copy_ updates codebook in
-        # place and rebinds decode_lut, so graph replays must read codebook.
-        if decode_lut is not None and codebook is not None and torch.cuda.is_current_stream_capturing():
-            decode_lut = None
-        if decode_lut is None and bits in (3, 4):
-            if codebook is None:
-                decode_lut = _w4a8_fixed_decode_lut(x.device, 1 << bits)
-            else:
-                stream_codebook = codebook.to(device=x.device, dtype=torch.float32).contiguous()
-        # Staged-pair scratch is only needed where the single cluster quantizer
-        # cannot run (pre-sm_90, very wide K); a fused activation implies the cluster path.
-        rotated = partial_absmax = act_weight = None
-        if input_act is None and not _w4a8_cluster_quantizer_ok(k, None, x.device):
-            rotated = torch.empty_like(x_2d)
-            partial_absmax = torch.empty(
-                m, k // convrot_groupsize, dtype=torch.float32, device=x.device
+        # Guard the operand device BEFORE all capture-sensitive preparation (including
+        # is_current_stream_capturing() LUT selection and scratch allocation).
+        dev_ctx = torch.cuda.device(x.device) if x.device.type == "cuda" else contextlib.nullcontext()
+        with dev_ctx:
+            stream_codebook = None
+            # A captured call retains tensor addresses. copy_ updates codebook in
+            # place and rebinds decode_lut, so graph replays must read codebook.
+            if decode_lut is not None and codebook is not None and torch.cuda.is_current_stream_capturing():
+                decode_lut = None
+            if decode_lut is None and bits in (3, 4):
+                if codebook is None:
+                    decode_lut = _w4a8_fixed_decode_lut(x.device, 1 << bits)
+                else:
+                    stream_codebook = codebook.to(device=x.device, dtype=torch.float32).contiguous()
+            # Cooperative blocks exchange maxima; only the staged fallback materializes rotation.
+            rotated = partial_absmax = act_weight = None
+            if not (convrot_groupsize == 256 and _w4a8_cluster_quantizer_ok(k, None, x.device)):
+                if not cooperative_quantizer:
+                    rotated = torch.empty_like(x_2d)
+                partial_absmax = torch.empty(
+                    m, k // convrot_groupsize, dtype=torch.float32, device=x.device
+                )
+            if input_act == "rms_norm":
+                act_weight = _act_weight_arg(input_act, input_act_weight, x.device, x_2d.dtype)
+            resid_2d = resid_scale = None
+            if residual is not None:
+                resid_2d = residual.reshape(m, n).to(out_dtype).contiguous()
+                resid_scale = _gemm_vector_arg(residual_scale, x.device, out_dtype)
+            bias_float = bias.float().contiguous() if bias is not None else None
+            _w4a8_mma_linear(
+                x_2d, rotated, partial_absmax, act_weight, input_act_eps, input_act, xq, xs,
+                qdata, s_channel, bias_float, resid_2d, resid_scale, out,
+                convrot_groupsize, group_size, DTYPE_TO_CODE[out_dtype],
+                torch.cuda.current_stream(x.device).cuda_stream, decode_lut, stream_codebook,
             )
-        if input_act == "rms_norm":
-            act_weight = _act_weight_arg(input_act, input_act_weight, x.device, x_2d.dtype)
-        resid_2d = resid_scale = None
-        if residual is not None:
-            resid_2d = residual.reshape(m, n).to(out_dtype).contiguous()
-            resid_scale = _gemm_vector_arg(residual_scale, x.device, out_dtype)
-        bias_float = bias.float().contiguous() if bias is not None else None
-        _w4a8_mma_linear(
-            x_2d, rotated, partial_absmax, act_weight, input_act_eps, input_act, xq, xs,
-            qdata, s_channel, bias_float, resid_2d, resid_scale, out,
-            convrot_groupsize, group_size, DTYPE_TO_CODE[out_dtype],
-            torch.cuda.current_stream(x.device).cuda_stream, decode_lut, stream_codebook,
-        )
     else:
         if codebook is None and bits in (3, 4):
             codebook = _w4a8_fixed_codebook(x.device, 1 << bits)
@@ -2967,8 +3054,8 @@ def _w4a8_chunked_act_fusable(x: torch.Tensor, input_act: str | None, convrot_gr
     return _w4a8_fast_act_ok(x, x.numel() // x.shape[-1], x.shape[-1] // _input_act_width(input_act), convrot_groupsize)
 
 
-def _w4a8_fused_quant_fits(x, k):
-    if x.shape[0] <= 8 and k <= 24576:
+def _w4a8_fused_quant_fits(x, k, group_size=256, *, stochastic=False):
+    if not stochastic and group_size == 256 and x.shape[0] <= 8 and k <= 24576:
         return True
     shared_bytes = (k + (2048 if k > 5120 else 512)) * 4
     return shared_bytes < _max_dynamic_shared_memory_per_block(x)
@@ -3001,7 +3088,7 @@ def _w4a8_linear_chunked(
         xq, xs = quantize_int8_rowwise_convrot64(
             x_2d, convrot_groupsize, input_act=input_act,
             input_act_weight=input_act_weight, input_act_eps=input_act_eps)
-    elif not _w4a8_fused_quant_fits(x_2d, k):
+    elif not _w4a8_fused_quant_fits(x_2d, k, convrot_groupsize):
         xq, xs = quantize_int8_convrot_staged(x_2d, convrot_groupsize)
     elif hasattr(_C, "w4a8_codebook_linear_chunked"):
         used = _C.w4a8_codebook_linear_chunked(
@@ -5565,6 +5652,16 @@ def _build_constraints() -> dict:
             },
             default_devices=cuda_devices,
             min_compute_capability=(7, 5),
+        ),
+        "pack_w4a8_mma_weights_": FunctionConstraints(
+            params={
+                "storage": ParamConstraint(
+                    dtypes=frozenset({torch.uint8}),
+                    shape_rules=(ExactDims(1),),
+                ),
+            },
+            default_devices=cuda_devices,
+            min_compute_capability=(8, 0),
         ),
         "w4a8_int8_linear": FunctionConstraints(
             params={

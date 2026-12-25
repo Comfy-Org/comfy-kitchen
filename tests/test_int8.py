@@ -2,12 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for INT8 block-wise quantization."""
 
+import dataclasses
+import types
+
 import pytest
 import torch
 
 import comfy_kitchen as ck
 from comfy_kitchen.backends import cuda
-from comfy_kitchen.tensor import TensorWiseINT8Layout
+from comfy_kitchen.tensor import QuantizedTensor, TensorWiseINT8Layout
 
 from .conftest import (
     assert_values_close,
@@ -31,6 +34,80 @@ COMFYUI_NVIDIA_16_SERIES = (
     "T1000",
     "T1200",
 )
+
+
+@pytest.fixture
+def resident_int8_group(device):
+    rows, k = (16, 48, 32), 256
+    sizes = [n * k + 4 * n + 64 for n in rows]
+    buf = torch.full((128 + sum(sizes),), 73, dtype=torch.uint8, device=device)
+    span = buf[64:-64]
+    weights, offset = [], 0
+    for i, (n, size) in enumerate(zip(rows, sizes, strict=True)):
+        q = span[offset:offset + n * k].view(torch.int8).view(n, k)
+        q.copy_(torch.randint(-128, 128, q.shape, device=device, dtype=torch.int8))
+        scale = span[offset + n * k:offset + n * k + 4 * n].view(torch.float32)
+        scale.copy_(torch.linspace(0.01 * (i + 1), 0.03 * (i + 1), n, device=device))
+        params = TensorWiseINT8Layout.Params(
+            scale=scale.view(n, 1), orig_shape=(n, k), orig_dtype=torch.float32,
+        )
+        weights.append(QuantizedTensor(q, "TensorWiseINT8Layout", params))
+        offset += size
+    return buf, span, weights
+
+
+@pytest.mark.parametrize("convrot", [False, True])
+def test_resident_int8_relayout_preserves_weights_and_linear(resident_int8_group, convrot):
+    buf, span, weights = resident_int8_group
+    for i, w in enumerate(weights):
+        # Two different scalar scales plus row scales must not become one scalar.
+        scale = w.params.scale[:1].reshape(()) if not convrot and i < 2 else w.params.scale
+        weights[i] = QuantizedTensor(w._qdata, "TensorWiseINT8Layout", dataclasses.replace(
+            w.params, scale=scale, convrot=convrot,
+        ))
+    codes = torch.cat([w._qdata for w in weights])
+    scales = torch.cat([w.params.scale.reshape(-1).expand(w.shape[0]) for w in weights])
+    dense = torch.cat([w.dequantize() for w in weights])
+    x = torch.randn(3, 256, device=span.device)
+    expected = torch.cat([torch.nn.functional.linear(x, w) for w in weights], dim=-1)
+    combined, views = ck.try_relayout_weights(weights, span)
+    assert torch.equal(combined._qdata, codes)
+    assert torch.equal(combined.params.scale.flatten(), scales)
+    assert torch.equal(combined.dequantize(), dense)
+    assert combined.params.convrot == convrot
+    assert combined.data_ptr() == span.data_ptr()
+    assert torch.all(buf[:64] == 73) and torch.all(buf[-64:] == 73)
+    row = 0
+    for view, original in zip(views, weights, strict=True):
+        n = original.shape[0]
+        assert view.data_ptr() == combined.data_ptr() + row * 256
+        assert torch.equal(view.dequantize(), dense[row:row + n])
+        assert span.data_ptr() <= view.params.scale.data_ptr()
+        assert view.params.scale.data_ptr() + view.params.scale.nbytes <= span.data_ptr() + span.nbytes
+        torch.testing.assert_close(torch.nn.functional.linear(x, view), expected[:, row:row + n])
+        row += n
+    torch.testing.assert_close(torch.nn.functional.linear(x, combined), expected)
+
+
+def test_resident_int8_relayout_declines_without_writes(resident_int8_group):
+    buf, span, weights = resident_int8_group
+    a, b, _ = weights
+    before = buf.clone()
+    for change in ({"convrot": True}, {"orig_dtype": torch.float16}, {"is_weight": False},
+                   {"transposed": True}, {"tiled": True}, {"orig_shape": (48, 128)}, {"scale": b.params.scale[:2]}):
+        incompatible = QuantizedTensor(b._qdata, "TensorWiseINT8Layout", dataclasses.replace(b.params, **change))
+        assert ck.try_relayout_weights((a, incompatible), span) is NotImplemented
+    tiled_first = QuantizedTensor(a._qdata, "TensorWiseINT8Layout", dataclasses.replace(a.params, tiled=True))
+    assert ck.try_relayout_weights((tiled_first, b), span) is NotImplemented
+    rotated = [QuantizedTensor(w._qdata, "TensorWiseINT8Layout", dataclasses.replace(
+        w.params, convrot=True, convrot_groupsize=group,
+    )) for w, group in zip((a, b), (128, 256), strict=True)]
+    assert ck.try_relayout_weights(rotated, span) is NotImplemented
+    # Codes fit, but no room remains for the output row scales.
+    assert ck.try_relayout_weights((a,), span[:a._qdata.nbytes]) is NotImplemented
+    with pytest.raises(ValueError):
+        ck.try_relayout_weights((b, a), span)
+    assert torch.equal(buf, before)
 
 
 def test_cuda_int8_cublas_turing_n_alignment(monkeypatch):
@@ -1174,3 +1251,336 @@ def test_convrot_bf16_fast_path_matches_existing_kernel(rows, offset):
     expected_q, expected_scale = cuda.quantize_int8_rowwise_convrot64(reference, 256)
     assert torch.equal(q, expected_q)
     assert torch.equal(scale.view(torch.int32), expected_scale.view(torch.int32))
+
+
+_SM89_MAX_DYNAMIC_SMEM = 101_376
+
+
+def _setup_sm89_cpu_dispatch_mocks(monkeypatch, *, chunked_enabled=True):
+    """Mock CUDA backend hooks on CPU with Ada sm_89's 101,376 B dynamic SMEM limit."""
+    staged_calls = []
+    gemm_calls = []
+
+    def fail_fused(name):
+        def _fail(*args, **kwargs):
+            pytest.fail(f"{name} must not be invoked when wide-K exceeds sm_89 101,376 B SMEM")
+
+        return _fail
+
+    def fake_staged(x_2d, group_size, stochastic_rounding=0):
+        staged_calls.append((tuple(x_2d.shape), group_size, stochastic_rounding))
+        return (
+            torch.zeros(x_2d.shape, dtype=torch.int8, device=x_2d.device),
+            torch.ones((x_2d.shape[0], 1), dtype=torch.float32, device=x_2d.device),
+        )
+
+    fake_c = types.SimpleNamespace(
+        quantize_int8_rowwise_convrot=fail_fused("_C.quantize_int8_rowwise_convrot"),
+        quantize_int8_rowwise_convrot64=fail_fused("_C.quantize_int8_rowwise_convrot64"),
+        w4a8_codebook_gemv=fail_fused("_C.w4a8_codebook_gemv"),
+        w4a8_codebook_linear_chunked=fail_fused("_C.w4a8_codebook_linear_chunked"),
+        w4a8_codebook_gemm_chunked=lambda *args, **kwargs: gemm_calls.append("chunked") or True,
+        cutlass_int8_dequant=lambda *args, **kwargs: gemm_calls.append("cutlass") or True,
+    )
+
+    monkeypatch.setattr(cuda, "_C", fake_c)
+    monkeypatch.setattr(cuda, "_W4A8_CHUNKED", chunked_enabled)
+    monkeypatch.setattr(cuda, "_max_dynamic_shared_memory_per_block", lambda x: _SM89_MAX_DYNAMIC_SMEM)
+    monkeypatch.setattr(cuda, "_cuda_device_is_turing", lambda dev: False)
+    monkeypatch.setattr(cuda, "_w4a8_weight_chunk_cols", lambda m, n, dev: n)
+    monkeypatch.setattr(cuda, "_wrap_for_dlpack", lambda t: t)
+    monkeypatch.setattr(cuda, "_empty_cuda_tensor", lambda dev, dtype: torch.empty(0, dtype=dtype, device=dev))
+    monkeypatch.setattr(cuda, "quantize_int8_convrot_staged", fake_staged)
+    monkeypatch.setattr(
+        cuda,
+        "_dequant_int4_grouped_to_int8",
+        lambda qdata, s_rel, codebook, group_size: torch.empty(
+            (qdata.shape[0], s_rel.shape[1] * group_size), dtype=torch.int8, device=qdata.device
+        ),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda device=None: types.SimpleNamespace(cuda_stream=0),
+    )
+    return staged_calls, gemm_calls
+
+
+def test_w4a8_fused_quant_fits_sm89_wide_k_matrix(monkeypatch):
+    """Verify _w4a8_fused_quant_fits matches int8_linear.cu's exact SMEM formula on sm_89."""
+    monkeypatch.setattr(cuda, "_max_dynamic_shared_memory_per_block", lambda x: _SM89_MAX_DYNAMIC_SMEM)
+
+    # K=25600 -> (25600 + 2048) * 4 = 110,592 B > 101,376 B
+    # K=33280 -> (33280 + 2048) * 4 = 141,312 B > 101,376 B
+    for k in (25600, 33280):
+        for m in (1, 4, 8, 16, 256, 1024):
+            x = torch.empty((m, k), dtype=torch.bfloat16)
+            for convrot_gs in (256, 64):
+                for stochastic in (False, True):
+                    assert not cuda._w4a8_fused_quant_fits(x, k, convrot_gs, stochastic=stochastic), (
+                        f"expected False on sm_89 for m={m}, k={k}, gs={convrot_gs}, stoch={stochastic}"
+                    )
+
+    # Warp-shuffle fast path (0 SMEM) only applies to group_size=256, !stochastic, m<=8, k<=24576.
+    x_m8_24k = torch.empty((8, 24576), dtype=torch.bfloat16)
+    assert cuda._w4a8_fused_quant_fits(x_m8_24k, 24576, 256, stochastic=False)
+    assert not cuda._w4a8_fused_quant_fits(x_m8_24k, 24576, 256, stochastic=True)
+    assert not cuda._w4a8_fused_quant_fits(x_m8_24k, 24576, 64, stochastic=False)
+    assert not cuda._w4a8_fused_quant_fits(torch.empty((16, 24576), dtype=torch.bfloat16), 24576, 256)
+
+    # Strict '<' reserves headroom for static SMEM (warp_smem[32] + block_smem = 132 B).
+    # (23296 + 2048) * 4 == 101,376 == limit -> must reject; (23040 + 2048) * 4 == 100,352 -> fits.
+    assert not cuda._w4a8_fused_quant_fits(torch.empty((16, 23296), dtype=torch.bfloat16), 23296, 256)
+    assert cuda._w4a8_fused_quant_fits(torch.empty((16, 23040), dtype=torch.bfloat16), 23040, 256)
+
+
+@pytest.mark.parametrize("k", [25600, 33280])
+@pytest.mark.parametrize("m", [1, 4, 8, 16, 256, 1024])
+@pytest.mark.parametrize("convrot_groupsize", [256, 64])
+@pytest.mark.parametrize("bits", [3, 4])
+@pytest.mark.parametrize("group_size", [16, 256])
+@pytest.mark.parametrize("mode", ["chunked", "non_chunked_fp16_scale", "non_chunked_disabled", "non_chunked_asymmetric"])
+def test_wide_k_sm89_w4a8_int8_linear_dispatches_staged(
+    monkeypatch, k, m, convrot_groupsize, bits, group_size, mode
+):
+    """On sm_89 (101,376 B SMEM), wide-K w4a8_int8_linear must route to staged ConvRot on every path."""
+    if mode == "non_chunked_asymmetric" and bits == 3:
+        pytest.skip("3-bit W4A8 storage is symmetric codebook-only")
+
+    staged_calls, gemm_calls = _setup_sm89_cpu_dispatch_mocks(
+        monkeypatch, chunked_enabled=(mode != "non_chunked_disabled")
+    )
+    n = 16
+    groups = k // group_size
+    x = torch.empty((m, k), dtype=torch.bfloat16)
+    qdata = torch.empty((n, k * bits // 8), dtype=torch.int8)
+    s_rel_dtype = torch.float16 if mode == "non_chunked_fp16_scale" else torch.float8_e4m3fn
+    s_rel = torch.empty((n, groups), dtype=s_rel_dtype)
+    s_channel = torch.ones((n,), dtype=torch.float32)
+    codebook = (
+        None
+        if mode == "non_chunked_asymmetric"
+        else torch.linspace(-1.0, 1.0, 1 << bits, dtype=torch.float32)
+    )
+    correction = torch.zeros((groups, n), dtype=torch.float32) if mode == "non_chunked_asymmetric" else None
+
+    out = cuda.w4a8_int8_linear(
+        x,
+        qdata,
+        s_rel,
+        s_channel,
+        codebook=codebook,
+        correction=correction,
+        group_size=group_size,
+        convrot_groupsize=convrot_groupsize,
+        out_dtype=torch.bfloat16,
+    )
+    assert out.shape == (m, n)
+    assert staged_calls == [((m, k), convrot_groupsize, 0)]
+    expected_gemm = ["chunked"] if mode == "chunked" else ["cutlass"]
+    assert gemm_calls == expected_gemm
+
+
+@pytest.mark.parametrize("k", [25600, 33280])
+@pytest.mark.parametrize("m", [1, 8, 16, 256])
+@pytest.mark.parametrize("group_size", [256, 64])
+@pytest.mark.parametrize("stochastic_rounding", [0, 7])
+def test_wide_k_sm89_quantize_int8_rowwise_convrot_dispatches_staged(
+    monkeypatch, k, m, group_size, stochastic_rounding
+):
+    """Direct quantize_int8_rowwise_convrot calls must fall back to staged when SMEM exceeds sm_89 cap."""
+    staged_calls, _ = _setup_sm89_cpu_dispatch_mocks(monkeypatch)
+    x = torch.empty((m, k), dtype=torch.bfloat16)
+    q, s = cuda.quantize_int8_rowwise_convrot(x, group_size, stochastic_rounding=stochastic_rounding)
+    assert q.shape == (m, k)
+    assert s.shape == (m, 1)
+    assert staged_calls == [((m, k), group_size, stochastic_rounding)]
+
+
+def test_sm89_quantize_int8_rowwise_convrot_stochastic_24576_dispatches_staged(monkeypatch):
+    """Stochastic rounding disables the 0-SMEM warp-shuffle path at K=24576, M<=8."""
+    staged_calls, _ = _setup_sm89_cpu_dispatch_mocks(monkeypatch)
+    x = torch.empty((8, 24576), dtype=torch.bfloat16)
+    q, s = cuda.quantize_int8_rowwise_convrot(x, 256, stochastic_rounding=13)
+    assert q.shape == (8, 24576)
+    assert s.shape == (8, 1)
+    assert staged_calls == [((8, 24576), 256, 13)]
+
+
+@pytest.mark.parametrize("k", [25600, 33280])
+@pytest.mark.parametrize("m", [1, 16, 1024])
+@pytest.mark.parametrize("input_act", [None, "swiglu"])
+def test_wide_k_sm89_quantize_int8_rowwise_convrot64_dispatches_staged(monkeypatch, k, m, input_act):
+    """Direct quantize_int8_rowwise_convrot64 calls must fall back to staged on sm_89 for wide K."""
+    staged_calls, _ = _setup_sm89_cpu_dispatch_mocks(monkeypatch)
+    in_width = 2 if input_act == "swiglu" else 1
+    x = torch.zeros((m, k * in_width), dtype=torch.bfloat16)
+    q, s = cuda.quantize_int8_rowwise_convrot64(x, 256, input_act=input_act)
+    assert q.shape == (m, k)
+    assert s.shape == (m, 1)
+    assert staged_calls == [((m, k), 256, 0)]
+
+
+def test_wide_k_sm89_quantize_int8_rowwise_convrot64_normalizes_rms_norm_weight(monkeypatch):
+    """Wide-K rms_norm fallback must normalize input_act_weight via _act_weight_arg like fused path."""
+    staged_calls, _ = _setup_sm89_cpu_dispatch_mocks(monkeypatch)
+    norm_calls = []
+    act_calls = []
+    orig_act_weight_arg = cuda._act_weight_arg
+    orig_apply_input_act = cuda._apply_input_act
+
+    def spy_act_weight_arg(input_act, input_act_weight, device, dtype):
+        out = orig_act_weight_arg(input_act, input_act_weight, device, dtype)
+        norm_calls.append((input_act, input_act_weight, device, dtype, out.dtype, out.device, out.is_contiguous()))
+        return out
+
+    def spy_apply_input_act(x, input_act, act_weight, act_eps):
+        if act_weight is not None:
+            act_calls.append((input_act, act_weight.dtype, act_weight.device, act_weight.is_contiguous(), act_eps))
+        return orig_apply_input_act(x, input_act, act_weight, act_eps)
+
+    monkeypatch.setattr(cuda, "_act_weight_arg", spy_act_weight_arg)
+    monkeypatch.setattr(cuda, "_apply_input_act", spy_apply_input_act)
+
+    m, k = 2, 25600
+    x = torch.randn((m, k), dtype=torch.bfloat16)
+    # Non-contiguous float32 weight exercises dtype casting and contiguity normalization.
+    raw_w = torch.randn((k, 2), dtype=torch.float32)[:, 0]
+    assert not raw_w.is_contiguous()
+    assert raw_w.dtype != x.dtype
+
+    q, s = cuda.quantize_int8_rowwise_convrot64(
+        x, 256, input_act="rms_norm", input_act_weight=raw_w, input_act_eps=1e-5
+    )
+    assert q.shape == (m, k)
+    assert s.shape == (m, 1)
+    assert staged_calls == [((m, k), 256, 0)]
+    assert len(norm_calls) == 1
+    assert norm_calls[0][0] == "rms_norm"
+    assert norm_calls[0][1] is raw_w
+    assert norm_calls[0][2:] == (x.device, x.dtype, x.dtype, x.device, True)
+    assert act_calls == [("rms_norm", x.dtype, x.device, True, 1e-5)]
+
+    with pytest.raises(ValueError, match="requires act_weight"):
+        cuda.quantize_int8_rowwise_convrot64(
+            x, 256, input_act="rms_norm", input_act_weight=None, input_act_eps=1e-5
+        )
+
+
+@requires_cuda_backend
+@pytest.mark.parametrize("group_size", [64, 256])
+def test_wide_k_quantize_int8_rowwise_convrot_stochastic_cuda_parity(group_size):
+    """Live CUDA parity for wide-K stochastic quantize_int8_rowwise_convrot vs staged reference."""
+    m, k = 4, 25600
+    torch.manual_seed(0)
+    x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+
+    q, s = cuda.quantize_int8_rowwise_convrot(x, group_size, stochastic_rounding=7)
+    q_repeat, s_repeat = cuda.quantize_int8_rowwise_convrot(x, group_size, stochastic_rounding=7)
+    q_ref, s_ref = cuda.quantize_int8_convrot_staged(x, group_size, stochastic_rounding=0)
+
+    assert q.shape == (m, k)
+    assert q.dtype == torch.int8
+    assert s.shape == (m, 1)
+    assert s.dtype == torch.float32
+    assert torch.isfinite(s).all()
+    assert (s > 0).all()
+    assert torch.equal(q, q_repeat)
+    assert torch.equal(s, s_repeat)
+    assert not torch.equal(q, q_ref)
+    if not cuda._w4a8_fused_quant_fits(x, k, group_size, stochastic=True):
+        assert torch.equal(s, s_ref)
+    else:
+        torch.testing.assert_close(s, s_ref, rtol=1e-5, atol=1e-7)
+    assert (q.int() - q_ref.int()).abs().max().item() <= 2
+    assert ((q.float() * s - q_ref.float() * s_ref).abs() <= 2.01 * s_ref + 1e-6).all()
+
+
+@requires_cuda_backend
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_wide_k_quantize_int8_rowwise_convrot64_act_cuda_parity(dtype):
+    """Live CUDA parity for wide-K convrot64 with swiglu and CPU-resident rms_norm weight."""
+    m, k = 4, 25600
+    group_size = 256
+    eps = 1e-5
+    uses_staged = (
+        cuda._convrot_int8_fused_shared_memory_bytes(m, k)
+        >= cuda._max_dynamic_shared_memory_per_block(torch.empty((1,), device="cuda", dtype=dtype))
+    )
+    # Fused path evaluates input_act in fp32 before FHT, while staged rounds
+    # the eager activation output to bf16/fp16 first.
+    s_rtol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+    dq_rel_tol = 0.05 if dtype == torch.bfloat16 else 0.02
+
+    torch.manual_seed(0)
+    x_swiglu = torch.randn((m, 2 * k), device="cuda", dtype=dtype)
+    q_sw, s_sw = cuda.quantize_int8_rowwise_convrot64(x_swiglu, group_size, input_act="swiglu")
+    ref_sw_act = cuda._apply_input_act(x_swiglu, "swiglu", None, 0.0)
+    q_sw_ref, s_sw_ref = cuda.quantize_int8_convrot_staged(ref_sw_act, group_size, stochastic_rounding=0)
+
+    assert q_sw.shape == (m, k)
+    assert q_sw.dtype == torch.int8
+    assert s_sw.shape == (m, 1)
+    assert s_sw.dtype == torch.float32
+    assert torch.isfinite(s_sw).all()
+    assert (s_sw > 0).all()
+    if uses_staged:
+        assert torch.equal(q_sw, q_sw_ref)
+        assert torch.equal(s_sw, s_sw_ref)
+    else:
+        torch.testing.assert_close(s_sw, s_sw_ref, rtol=s_rtol, atol=1e-6)
+        assert rel_err(q_sw.float() * s_sw, q_sw_ref.float() * s_sw_ref) < dq_rel_tol
+
+    x_rms = torch.randn((m, k), device="cuda", dtype=dtype)
+    # Non-contiguous float32 CPU weight exercises device transfer, cast, and contiguity.
+    raw_w_cpu = torch.randn((k, 2), dtype=torch.float32)[:, 0]
+    w_cuda = raw_w_cpu.to(device="cuda", dtype=dtype).contiguous()
+    q_rms_cpu_w, s_rms_cpu_w = cuda.quantize_int8_rowwise_convrot64(
+        x_rms, group_size, input_act="rms_norm", input_act_weight=raw_w_cpu, input_act_eps=eps
+    )
+    q_rms_cuda_w, s_rms_cuda_w = cuda.quantize_int8_rowwise_convrot64(
+        x_rms, group_size, input_act="rms_norm", input_act_weight=w_cuda, input_act_eps=eps
+    )
+    ref_rms_act = cuda._apply_input_act(x_rms, "rms_norm", w_cuda, eps)
+    q_rms_ref, s_rms_ref = cuda.quantize_int8_convrot_staged(ref_rms_act, group_size, stochastic_rounding=0)
+
+    assert q_rms_cpu_w.shape == (m, k)
+    assert q_rms_cpu_w.dtype == torch.int8
+    assert s_rms_cpu_w.shape == (m, 1)
+    assert s_rms_cpu_w.dtype == torch.float32
+    assert torch.isfinite(s_rms_cpu_w).all()
+    assert (s_rms_cpu_w > 0).all()
+    assert torch.equal(q_rms_cpu_w, q_rms_cuda_w)
+    assert torch.equal(s_rms_cpu_w, s_rms_cuda_w)
+    if uses_staged:
+        assert torch.equal(q_rms_cpu_w, q_rms_ref)
+        assert torch.equal(s_rms_cpu_w, s_rms_ref)
+    else:
+        torch.testing.assert_close(s_rms_cpu_w, s_rms_ref, rtol=s_rtol, atol=1e-6)
+        assert rel_err(q_rms_cpu_w.float() * s_rms_cpu_w, q_rms_ref.float() * s_rms_ref) < dq_rel_tol
+
+
+@pytest.mark.parametrize("s_rel_dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float8_e4m3fn])
+def test_dequant_int4_grouped_to_int8_casts_non_e4m3_s_rel_to_float32(monkeypatch, s_rel_dtype):
+    """_C.dequant_int4_grouped_to_int8 requires float32 s_rel; fp16/bf16 scales must be cast."""
+    calls = []
+    fake_c = types.SimpleNamespace(
+        dequant_int4_grouped_to_int8=lambda qw, s_rel, cb, out, gs, stream: calls.append(("f32", s_rel.dtype, s_rel.is_contiguous())),
+        dequant_int4_grouped_to_int8_e4m3=lambda qw, s_rel, cb, out, gs, stream: calls.append(("e4m3", s_rel.dtype, s_rel.is_contiguous())),
+    )
+    monkeypatch.setattr(cuda, "_C", fake_c)
+    monkeypatch.setattr(cuda, "_wrap_for_dlpack", lambda t: t)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: types.SimpleNamespace(cuda_stream=0))
+
+    n, k, group_size = 16, 256, 16
+    qdata = torch.zeros((n, k // 2), dtype=torch.int8)
+    s_rel = torch.ones((n, k // group_size), dtype=s_rel_dtype)
+    codebook = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32)
+
+    out = cuda._dequant_int4_grouped_to_int8(qdata, s_rel, codebook, group_size)
+    assert out.shape == (n, k)
+    assert out.dtype == torch.int8
+    if s_rel_dtype == torch.float8_e4m3fn:
+        assert calls == [("e4m3", torch.uint8, True)]
+    else:
+        assert calls == [("f32", torch.float32, True)]

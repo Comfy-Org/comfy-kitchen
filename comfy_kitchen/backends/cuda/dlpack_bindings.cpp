@@ -17,18 +17,161 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 #include <cuda_runtime.h>
 #include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <tuple>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "cublaslt_runtime.h"
 #include "group_norm_config.h"
 #include "input_act_codes.h"
+#include "prefetch_ring.h"
 
 namespace nb = nanobind;
+
+struct DlpackCudaDeviceGuard {
+    int device = -1;
+    int prev_device = -1;
+    bool switched = false;
+
+    explicit DlpackCudaDeviceGuard(int target_device) : device(target_device) {
+        if (target_device < 0) {
+            throw std::runtime_error("Invalid CUDA device id");
+        }
+        cudaError_t err = cudaGetDevice(&prev_device);
+        if (err != cudaSuccess) {
+            throw std::runtime_error(std::string("cudaGetDevice failed: ") + cudaGetErrorString(err));
+        }
+        if (prev_device != target_device) {
+            err = cudaSetDevice(target_device);
+            if (err != cudaSuccess) {
+                throw std::runtime_error(std::string("cudaSetDevice failed: ") + cudaGetErrorString(err));
+            }
+            switched = true;
+        }
+    }
+
+    ~DlpackCudaDeviceGuard() {
+        if (switched && prev_device >= 0) {
+            cudaSetDevice(prev_device);
+        }
+    }
+
+    DlpackCudaDeviceGuard(const DlpackCudaDeviceGuard&) = delete;
+    DlpackCudaDeviceGuard& operator=(const DlpackCudaDeviceGuard&) = delete;
+};
+
+static void check_same_cuda_device(int expected_device, int actual_device, const char* op, const char* arg_name) {
+    if (actual_device != expected_device) {
+        throw std::runtime_error(
+            std::string(op) + ": " + arg_name + " is on CUDA device " + std::to_string(actual_device)
+            + " but expected device " + std::to_string(expected_device));
+    }
+}
+
+static bool w4a8_pdl_enabled() {
+    // Enabled by default on sm_90+; set COMFY_KITCHEN_W4A8_PDL=0 to disable for A/B testing.
+#ifdef _WIN32
+    char buf[32] = {};
+    const DWORD len = GetEnvironmentVariableA("COMFY_KITCHEN_W4A8_PDL", buf, static_cast<DWORD>(sizeof(buf)));
+    if (len == 0 || len >= sizeof(buf)) return true;
+    const char* env = buf;
+#else
+    const char* env = std::getenv("COMFY_KITCHEN_W4A8_PDL");
+    if (env == nullptr || env[0] == '\0') return true;
+#endif
+    if (std::strcmp(env, "0") == 0
+            || std::strcmp(env, "false") == 0 || std::strcmp(env, "FALSE") == 0
+            || std::strcmp(env, "no") == 0 || std::strcmp(env, "NO") == 0
+            || std::strcmp(env, "off") == 0 || std::strcmp(env, "OFF") == 0) {
+        return false;
+    }
+    if (std::strcmp(env, "1") == 0
+            || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0
+            || std::strcmp(env, "yes") == 0 || std::strcmp(env, "YES") == 0
+            || std::strcmp(env, "on") == 0 || std::strcmp(env, "ON") == 0) {
+        return true;
+    }
+    return true;
+}
+
+bool prefetch_ring_available(int device) {
+    return prefetch_ring_is_available(device);
+}
+
+void prefetch_ring_configure(
+    nb::ndarray<uint64_t, nb::ndim<2>, nb::device::cuda> regions,
+    int64_t count, uint64_t lookahead_bytes, uint64_t min_lead_bytes, uint32_t chunk_bytes,
+    uint32_t credits, int device, uintptr_t stream_ptr) {
+    check_same_cuda_device(device, static_cast<int>(regions.device_id()), "prefetch_ring_configure", "regions");
+    if (regions.shape(1) != 3 || (regions.shape(0) > 0 && (regions.stride(1) != 1 || regions.stride(0) != 3)))
+        throw std::runtime_error("prefetch ring regions must be contiguous [capacity, 3]");
+    if (count < 0 || count > static_cast<int64_t>(regions.shape(0)) || count > INT_MAX)
+        throw std::runtime_error("prefetch ring count exceeds descriptor capacity");
+    if (count > 0) {
+        if (chunk_bytes == 0 || chunk_bytes % 16 != 0 || chunk_bytes > 98304)
+            throw std::runtime_error("prefetch ring chunk must be a multiple of 16 bytes up to 96 KiB");
+        if (lookahead_bytes < min_lead_bytes + chunk_bytes)
+            throw std::runtime_error("prefetch ring lookahead must cover the minimum lead plus one chunk");
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    // launch_prefetch_ring_configure checks stream capture BEFORE initializing/allocating state.
+    launch_prefetch_ring_configure(
+        device, count > 0 ? regions.data() : nullptr, static_cast<int>(count),
+        lookahead_bytes, min_lead_bytes, chunk_bytes, credits, stream);
+}
+
+void prefetch_ring_disable(int device, uintptr_t stream_ptr, bool sync) {
+    launch_prefetch_ring_disable(device, reinterpret_cast<cudaStream_t>(stream_ptr), sync);
+}
+
+void prefetch_ring_retire(int device, uintptr_t stream_ptr, bool sync) {
+    launch_prefetch_ring_retire(device, reinterpret_cast<cudaStream_t>(stream_ptr), sync);
+}
+
+void prefetch_ring_start(int device, uintptr_t stream_ptr) {
+    launch_prefetch_ring_start(device, reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+void prefetch_ring_once(
+    nb::ndarray<uint64_t, nb::ndim<2>, nb::device::cuda> regions,
+    int64_t count, uint64_t max_bytes, uint32_t chunk_bytes, int device, uintptr_t stream_ptr) {
+    check_same_cuda_device(device, static_cast<int>(regions.device_id()), "prefetch_ring_once", "regions");
+    if (regions.shape(1) != 3 || (regions.shape(0) > 0 && (regions.stride(1) != 1 || regions.stride(0) != 3)))
+        throw std::runtime_error("prefetch_once regions must be contiguous [capacity, 3]");
+    if (count < 0 || count > static_cast<int64_t>(regions.shape(0)) || count > INT_MAX)
+        throw std::runtime_error("prefetch_once count exceeds descriptor capacity");
+    if (count > 0 && (chunk_bytes == 0 || chunk_bytes % 16 != 0 || chunk_bytes > 98304))
+        throw std::invalid_argument("prefetch_once chunk must be a multiple of 16 bytes up to 96 KiB");
+    launch_prefetch_ring_once(
+        device, count > 0 ? regions.data() : nullptr, static_cast<int>(count),
+        max_bytes, chunk_bytes, reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+std::tuple<uint64_t, uint64_t, uint32_t> prefetch_ring_counters(int device) {
+    PrefetchRingState s;
+    prefetch_ring_read_counters(device, &s);
+    return {s.total, s.consumed, s.stalled};
+}
+
+std::tuple<uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, int, int, uint64_t> prefetch_ring_stats(int device) {
+    PrefetchRingState s;
+    prefetch_ring_read_counters(device, &s);
+    return {s.total, s.consumed, s.stalled, s.generation, s.launches, s.enabled, s.count, s.oneshot_launches};
+}
 
 // Helper: Map nanobind dtype to internal dtype code
 // Returns: 0=float32, 1=float16, 2=bfloat16, 3=uint8, 4=int8, 5=float8_e4m3fn, 6=float8_e5m2
@@ -2834,7 +2977,8 @@ extern "C" {
 
     void launch_pack_w4a8_mma_inplace(
         void* data, const void* scales, void* scratch,
-        int64_t N, int64_t K, int bits, cudaStream_t stream);
+        const int64_t* offsets, const int64_t* tiles, const int64_t* zones, int segments,
+        int64_t K, int bits, cudaStream_t stream);
 
     int64_t memmove_flag_count(int64_t nbytes);
     void launch_memmove(void* dst, const void* src, int64_t nbytes, void* flags, cudaStream_t stream);
@@ -2923,6 +3067,7 @@ extern "C" {
         int64_t G,
         int64_t bits,
         int out_dtype_code,
+        bool enable_pdl,
         cudaStream_t stream);
 
     void launch_quantize_int8_rowwise_convrot_kernel(
@@ -2972,7 +3117,16 @@ extern "C" {
         int64_t num_rows,
         int64_t num_cols,
         int input_dtype_code,
+        void* zero,
+        int64_t zero_count,
+        bool enable_pdl,
         cudaStream_t stream);
+
+    bool launch_quantize_int8_convrot_cooperative_kernel(
+        const void* input, const void* act_weight, float act_eps, int act_code,
+        void* output, void* scales, void* maxima,
+        int64_t num_rows, int64_t num_cols, int input_dtype_code, cudaStream_t stream,
+        bool query_only);
 
     void launch_quantize_int8_rowwise_convrot64_kernel(
         const void* input,
@@ -3019,6 +3173,7 @@ extern "C" {
         int bias_dtype_code,
         const void* residual,
         const void* residual_scale,
+        int device,
         cudaStream_t stream);
 
     void launch_int8_gemv_convrot_fused_kernel(
@@ -3039,6 +3194,7 @@ extern "C" {
         int64_t weight_scale_size,
         const void* residual,
         const void* residual_scale,
+        int device,
         cudaStream_t stream);
 
     void launch_dequantize_int8_simple_kernel(
@@ -4023,19 +4179,46 @@ bool quantize_wxa8_convrot_fused(
         reinterpret_cast<cudaStream_t>(stream_ptr), rotated_first_row);
 }
 
+// Canonical code segments at byte offsets of data, rows[s] rows each, become one
+// record stream at data's start. zones[s] is the count of bottom slabs of segment s
+// whose records would not sit entirely above their own codes; they are saved to
+// scratch, which holds one slab per zone entry.
 void pack_w4a8_mma_inplace(
     nb::ndarray<int8_t, nb::ndim<1>, nb::device::cuda> data,
     nb::ndarray<uint8_t, nb::ndim<2>, nb::device::cuda> scales,
     nb::ndarray<uint8_t, nb::ndim<1>, nb::device::cuda> scratch,
+    std::vector<int64_t> offsets, std::vector<int64_t> rows, std::vector<int64_t> zones, int bits,
     uintptr_t stream_ptr) {
     const int64_t N = scales.shape(0), K = scales.shape(1) * 16;
-    const int bits = static_cast<int>(w4a8_mma_bits_from_size(static_cast<int64_t>(data.size()), N, K));
-    if (!bits || N <= 0 || N % 16 || K <= 0 || K % 256
-            || data.stride(0) != 1 || scales.stride(1) != 1 || scales.stride(0) != K / 16
-            || scratch.stride(0) != 1 || scratch.size() < static_cast<size_t>(2 * K * bits))
-        throw std::runtime_error("pack_w4a8_mma_inplace: invalid storage or scratch geometry");
+    const int64_t slab = 2 * K * bits, record = slab + K;
+    const int segments = static_cast<int>(offsets.size());
+    if ((bits != 3 && bits != 4 && bits != 5 && bits != 6) || N <= 0 || N % 16 || K <= 0 || K % 128 || !segments
+            || rows.size() != offsets.size() || zones.size() != offsets.size()
+            || data.stride(0) != 1 || scales.stride(1) != 1 || scales.stride(0) != K / 16 || scratch.stride(0) != 1
+            || static_cast<int64_t>(data.size()) < N / 16 * record)
+        throw std::runtime_error("pack_w4a8_mma_inplace: invalid storage geometry");
+    std::vector<int64_t> tiles(segments);
+    int64_t t0 = 0, end = 0, kept = 0;
+    for (int s = 0; s < segments; ++s) {
+        tiles[s] = rows[s] / 16;
+        if (rows[s] <= 0 || rows[s] % 16 || offsets[s] < end || (s == 0 && offsets[s] != 0)
+                || offsets[s] + tiles[s] * slab > static_cast<int64_t>(data.size())
+                || zones[s] < 0 || zones[s] > tiles[s]
+                || (zones[s] < tiles[s] && offsets[s] + (zones[s] + 1) * slab > (t0 + zones[s]) * record))
+            throw std::runtime_error("pack_w4a8_mma_inplace: segments must be ordered, disjoint and zoned");
+        end = offsets[s] + tiles[s] * slab;
+        kept += zones[s] * slab;
+        t0 += tiles[s];
+    }
+    if (t0 * 16 != N || static_cast<int64_t>(scratch.size()) < kept)
+        throw std::runtime_error("pack_w4a8_mma_inplace: segment rows must total N with scratch for every zone slab");
+    const int dev_id = static_cast<int>(data.device_id());
+    check_same_cuda_device(dev_id, static_cast<int>(scales.device_id()), "pack_w4a8_mma_inplace", "scales");
+    check_same_cuda_device(dev_id, static_cast<int>(scratch.device_id()), "pack_w4a8_mma_inplace", "scratch");
+    DlpackCudaDeviceGuard device_guard(dev_id);
     launch_pack_w4a8_mma_inplace(data.data(), scales.data(), scratch.data(),
-        N, K, bits, reinterpret_cast<cudaStream_t>(stream_ptr));
+        offsets.data(), tiles.data(), zones.data(), segments, K, bits,
+        reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
 void dequant_w4a8_mma_to_int8(
@@ -4044,7 +4227,7 @@ void dequant_w4a8_mma_to_int8(
     nb::ndarray<int8_t, nb::ndim<2>, nb::c_contig, nb::device::cuda> out,
     uintptr_t stream_ptr) {
     const int64_t n = out.shape(0), k = out.shape(1);
-    if (n <= 0 || n % 16 || k <= 0 || k % 256 || packed.device_id() != out.device_id()
+    if (n <= 0 || n % 16 || k <= 0 || k % 128 || packed.device_id() != out.device_id()
             || reinterpret_cast<uintptr_t>(packed.data()) % 16 || reinterpret_cast<uintptr_t>(out.data()) % 16)
         throw std::runtime_error("dequant_w4a8_mma_to_int8: invalid packed storage or output geometry");
     const int64_t bits = w4a8_mma_bits_from_size(packed.size(), n, k);
@@ -4085,7 +4268,7 @@ static int64_t validate_w4a8_codebook_gemm_contract(
         throw std::runtime_error("w4a8_codebook_gemm: G must be >=4 and divide 16 or be a multiple of 16");
     int64_t bits;
     if (mma_packed) {
-        if (N <= 0 || N % 16 || K <= 0 || K % 256 || G != 16
+        if (N <= 0 || N % 16 || K <= 0 || K % 128 || G != 16
                 || weight.ndim() != 1 || weight.stride(0) != 1 || s_rel.size() != 0)
             throw std::runtime_error("w4a8_codebook_gemm: invalid packed storage geometry");
         bits = w4a8_mma_bits_from_size(static_cast<int64_t>(weight.size()), N, K);
@@ -4203,12 +4386,13 @@ bool w4a8_codebook_mma_linear(
             && (!has_act_weight || act_weight->size() != K || act_weight->stride(0) != 1
                 || map_dtype_to_code(act_weight->dtype()) != input_dtype_code))
         throw std::runtime_error("w4a8_codebook_mma_linear rms_norm weight must be K contiguous elements in the input dtype");
-    if (rotated.has_value() != partial_absmax.has_value()
+    if ((rotated.has_value() && !partial_absmax.has_value())
             || (rotated.has_value()
                 && (rotated->shape(0) != M || rotated->shape(1) != K
                     || map_dtype_to_code(rotated->dtype()) != input_dtype_code
-                    || rotated->stride(1) != 1 || rotated->stride(0) != K
-                    || partial_absmax->shape(0) != M || partial_absmax->shape(1) != K / convrot_group_size
+                    || rotated->stride(1) != 1 || rotated->stride(0) != K))
+            || (partial_absmax.has_value()
+                && (partial_absmax->shape(0) != M || partial_absmax->shape(1) != K / convrot_group_size
                     || partial_absmax->stride(1) != 1
                     || partial_absmax->stride(0) != K / convrot_group_size)))
         throw std::runtime_error("w4a8_codebook_mma_linear staged scratch mismatch");
@@ -4247,15 +4431,60 @@ bool w4a8_codebook_mma_linear(
     if (input_dtype_code < 0 || input_dtype_code > 2)
         throw std::runtime_error("w4a8_codebook_mma_linear input must be fp32, fp16, or bf16");
 
+    const int dev_id = static_cast<int>(input.device_id());
+    check_same_cuda_device(dev_id, static_cast<int>(xq.device_id()), "w4a8_codebook_mma_linear", "xq");
+    check_same_cuda_device(dev_id, static_cast<int>(weight.device_id()), "w4a8_codebook_mma_linear", "weight");
+    check_same_cuda_device(dev_id, static_cast<int>(s_channel.device_id()), "w4a8_codebook_mma_linear", "s_channel");
+    check_same_cuda_device(dev_id, static_cast<int>(xs.device_id()), "w4a8_codebook_mma_linear", "xs");
+    check_same_cuda_device(dev_id, static_cast<int>(workspace.device_id()), "w4a8_codebook_mma_linear", "workspace");
+    check_same_cuda_device(dev_id, static_cast<int>(counters.device_id()), "w4a8_codebook_mma_linear", "counters");
+    check_same_cuda_device(dev_id, static_cast<int>(out.device_id()), "w4a8_codebook_mma_linear", "out");
+    if (rotated.has_value())
+        check_same_cuda_device(dev_id, static_cast<int>(rotated->device_id()), "w4a8_codebook_mma_linear", "rotated");
+    if (partial_absmax.has_value())
+        check_same_cuda_device(dev_id, static_cast<int>(partial_absmax->device_id()), "w4a8_codebook_mma_linear", "partial_absmax");
+    if (has_act_weight)
+        check_same_cuda_device(dev_id, static_cast<int>(act_weight->device_id()), "w4a8_codebook_mma_linear", "act_weight");
+    if (decode_lut.has_value())
+        check_same_cuda_device(dev_id, static_cast<int>(decode_lut->device_id()), "w4a8_codebook_mma_linear", "decode_lut");
+    if (bias.has_value())
+        check_same_cuda_device(dev_id, static_cast<int>(bias->device_id()), "w4a8_codebook_mma_linear", "bias");
+    if (residual.has_value()) {
+        check_same_cuda_device(dev_id, static_cast<int>(residual->device_id()), "w4a8_codebook_mma_linear", "residual");
+        check_same_cuda_device(dev_id, static_cast<int>(residual_scale->device_id()), "w4a8_codebook_mma_linear", "residual_scale");
+    }
+    if (codebook.has_value())
+        check_same_cuda_device(dev_id, static_cast<int>(codebook->device_id()), "w4a8_codebook_mma_linear", "codebook");
+    DlpackCudaDeviceGuard device_guard(dev_id);
+
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    if (!launch_quantize_int8_convrot_cluster_kernel(
+    const bool enable_pdl = w4a8_pdl_enabled();
+    // The MMA needs its workspace and counters zero on entry. The cluster quantizer clears
+    // them when they are one contiguous range (the Python scratch); otherwise memset here.
+    int32_t* ws = static_cast<int32_t*>(workspace.data());
+    const bool one_range = static_cast<int32_t*>(counters.data()) == ws + M * N;
+    if (!one_range) {
+        cudaMemsetAsync(workspace.data(), 0, static_cast<size_t>(M * N) * sizeof(int32_t), stream);
+        cudaMemsetAsync(counters.data(), 0, static_cast<size_t>(N / 16) * sizeof(int32_t), stream);
+    }
+    const bool cluster = convrot_group_size == 256 && launch_quantize_int8_convrot_cluster_kernel(
             input.data(), has_act_weight ? act_weight->data() : nullptr,
             static_cast<float>(act_eps), static_cast<int>(act_code),
-            xq.data(), xs.data(), M, K, input_dtype_code, stream)) {
+            xq.data(), xs.data(), M, K, input_dtype_code,
+            one_range ? ws : nullptr, one_range ? M * N + N / 16 : 0,
+            enable_pdl, stream);
+    if (!cluster && one_range) {
+        cudaMemsetAsync(ws, 0, static_cast<size_t>(M * N + N / 16) * sizeof(int32_t), stream);
+    }
+    if (!cluster
+            && !(convrot_group_size == 256 && partial_absmax.has_value()
+                && launch_quantize_int8_convrot_cooperative_kernel(
+                    input.data(), has_act_weight ? act_weight->data() : nullptr,
+                    static_cast<float>(act_eps), static_cast<int>(act_code),
+                    xq.data(), xs.data(), partial_absmax->data(), M, K, input_dtype_code, stream, false))) {
         if (act_code != comfy::kActNone || !rotated.has_value())
             throw std::runtime_error(
-                "w4a8_codebook_mma_linear: fused activation quantizer unsupported here "
-                "(needs sm_90+ and K % 256 == 0); apply the activation eagerly");
+                "w4a8_codebook_mma_linear: fused activation quantizer unsupported here; apply the activation eagerly");
         launch_quantize_int8_convrot_staged_kernel(
             input.data(), rotated->data(), partial_absmax->data(), xq.data(), xs.data(), M, K,
             static_cast<int>(convrot_group_size), input_dtype_code, input_dtype_code,
@@ -4268,7 +4497,7 @@ bool w4a8_codebook_mma_linear(
         residual.has_value() ? residual->data() : nullptr,
         residual_scale.has_value() ? residual_scale->data() : nullptr,
         workspace.data(), counters.data(),
-        out.data(), M, N, K, G, bits, out_dtype_code, stream);
+        out.data(), M, N, K, G, bits, out_dtype_code, cluster && enable_pdl, stream);
 }
 // Common W4A8 inference path: online ConvRot activation quantization followed by the
 // chunked int4 decode + strided INT8 GEMM, coordinated through one Python/native call.
@@ -4666,6 +4895,19 @@ void int8_gemv_dequant(
 
     check_gemv_residual(residual, residual_scale, N, output_dtype_code);
 
+    const int dev_id = static_cast<int>(input.device_id());
+    check_same_cuda_device(dev_id, static_cast<int>(weight.device_id()), "int8_gemv_dequant", "weight");
+    check_same_cuda_device(dev_id, static_cast<int>(x_scales.device_id()), "int8_gemv_dequant", "x_scales");
+    check_same_cuda_device(dev_id, static_cast<int>(weight_scales.device_id()), "int8_gemv_dequant", "weight_scales");
+    check_same_cuda_device(dev_id, static_cast<int>(output.device_id()), "int8_gemv_dequant", "output");
+    if (has_bias)
+        check_same_cuda_device(dev_id, static_cast<int>(bias.device_id()), "int8_gemv_dequant", "bias");
+    if (residual) {
+        check_same_cuda_device(dev_id, static_cast<int>(residual->device_id()), "int8_gemv_dequant", "residual");
+        check_same_cuda_device(dev_id, static_cast<int>(residual_scale->device_id()), "int8_gemv_dequant", "residual_scale");
+    }
+    DlpackCudaDeviceGuard device_guard(dev_id);
+
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     launch_int8_gemv_dequant_kernel(
         input.data(),
@@ -4683,6 +4925,7 @@ void int8_gemv_dequant(
         bias_dtype_code,
         residual ? residual->data() : nullptr,
         residual ? residual_scale->data() : nullptr,
+        dev_id,
         stream);
 }
 
@@ -4758,6 +5001,23 @@ void int8_linear_m1(
 
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     check_gemv_residual(residual, residual_scale, N, output_dtype_code);
+    const int dev_id = static_cast<int>(input.device_id());
+    check_same_cuda_device(dev_id, static_cast<int>(weight.device_id()), "int8_linear_m1", "weight");
+    check_same_cuda_device(dev_id, static_cast<int>(weight_scales.device_id()), "int8_linear_m1", "weight_scales");
+    check_same_cuda_device(dev_id, static_cast<int>(output.device_id()), "int8_linear_m1", "output");
+    if (!convrot) {
+        check_same_cuda_device(dev_id, static_cast<int>(q_scratch.device_id()), "int8_linear_m1", "q_scratch");
+        check_same_cuda_device(dev_id, static_cast<int>(x_scales.device_id()), "int8_linear_m1", "x_scales");
+    }
+    if (has_bias)
+        check_same_cuda_device(dev_id, static_cast<int>(bias.device_id()), "int8_linear_m1", "bias");
+    if (residual) {
+        check_same_cuda_device(dev_id, static_cast<int>(residual->device_id()), "int8_linear_m1", "residual");
+        check_same_cuda_device(dev_id, static_cast<int>(residual_scale->device_id()), "int8_linear_m1", "residual_scale");
+    }
+    if (convrot && act_weight.data() && act_weight.size() > 0)
+        check_same_cuda_device(dev_id, static_cast<int>(act_weight.device_id()), "int8_linear_m1", "act_weight");
+    DlpackCudaDeviceGuard device_guard(dev_id);
     if (residual && (K & 3) != 0) {
         throw std::runtime_error("INT8 M=1 linear fused residual requires K divisible by 4");
     }
@@ -4789,6 +5049,7 @@ void int8_linear_m1(
             static_cast<int64_t>(weight_scales.size()),
             residual ? residual->data() : nullptr,
             residual ? residual_scale->data() : nullptr,
+            dev_id,
             stream);
         return;
     }
@@ -4818,6 +5079,7 @@ void int8_linear_m1(
         bias_dtype_code,
         residual ? residual->data() : nullptr,
         residual ? residual_scale->data() : nullptr,
+        dev_id,
         stream);
 }
 
@@ -4926,6 +5188,17 @@ void flash_attention_decode(
     if (k.stride(0) != v.stride(0) || k.stride(1) != v.stride(1) || k.stride(2) != v.stride(2) || k.stride(3) != 1 || v.stride(3) != 1 || q.stride(2) != 1 || output.stride(2) != 1) {
         throw std::runtime_error("Unsupported Flash Attention tensor strides");
     }
+    const int dev_id = static_cast<int>(q.device_id());
+    check_same_cuda_device(dev_id, static_cast<int>(k.device_id()), "flash_attention_decode", "k");
+    check_same_cuda_device(dev_id, static_cast<int>(v.device_id()), "flash_attention_decode", "v");
+    check_same_cuda_device(dev_id, static_cast<int>(kv_lengths.device_id()), "flash_attention_decode", "kv_lengths");
+    check_same_cuda_device(dev_id, static_cast<int>(output.device_id()), "flash_attention_decode", "output");
+    check_same_cuda_device(dev_id, static_cast<int>(softmax_lse.device_id()), "flash_attention_decode", "softmax_lse");
+    if (num_splits > 1) {
+        check_same_cuda_device(dev_id, static_cast<int>(softmax_lse_accum.device_id()), "flash_attention_decode", "softmax_lse_accum");
+        check_same_cuda_device(dev_id, static_cast<int>(output_accum.device_id()), "flash_attention_decode", "output_accum");
+    }
+    DlpackCudaDeviceGuard device_guard(dev_id);
 
     launch_flash_decode(
         q.data(), k.data(), v.data(), kv_lengths.data(), output.data(), softmax_lse.data(),
@@ -4996,6 +5269,17 @@ void flash_attention_decode_gqa(
             causal, dtype, reinterpret_cast<cudaStream_t>(stream_ptr));
         return;
     }
+    const int dev_id = static_cast<int>(q.device_id());
+    check_same_cuda_device(dev_id, static_cast<int>(k.device_id()), "flash_attention_decode_gqa", "k");
+    check_same_cuda_device(dev_id, static_cast<int>(v.device_id()), "flash_attention_decode_gqa", "v");
+    check_same_cuda_device(dev_id, static_cast<int>(kv_lengths.device_id()), "flash_attention_decode_gqa", "kv_lengths");
+    check_same_cuda_device(dev_id, static_cast<int>(output.device_id()), "flash_attention_decode_gqa", "output");
+    check_same_cuda_device(dev_id, static_cast<int>(softmax_lse.device_id()), "flash_attention_decode_gqa", "softmax_lse");
+    if (num_splits > 1) {
+        check_same_cuda_device(dev_id, static_cast<int>(softmax_lse_accum.device_id()), "flash_attention_decode_gqa", "softmax_lse_accum");
+        check_same_cuda_device(dev_id, static_cast<int>(output_accum.device_id()), "flash_attention_decode_gqa", "output_accum");
+    }
+    DlpackCudaDeviceGuard device_guard(dev_id);
     const int64_t groups = heads / kv_heads;
     if (query_length == 1) {
         // Every group head of a kv head attends the same slots: fold the groups into query rows
@@ -5226,6 +5510,20 @@ bool gated_delta_decode_deferred(
     need_contiguous(out, who, "out");
     const int64_t ldz = row_stride_3d(z, who, "z");
     need_contiguous(norm_w, who, "norm_w");
+    const int dev_id = static_cast<int>(x.device_id());
+    check_same_cuda_device(dev_id, static_cast<int>(w_a.device_id()), who, "w_a");
+    check_same_cuda_device(dev_id, static_cast<int>(w_b.device_id()), who, "w_b");
+    check_same_cuda_device(dev_id, static_cast<int>(dt_bias.device_id()), who, "dt_bias");
+    check_same_cuda_device(dev_id, static_cast<int>(g_decay.device_id()), who, "g_decay");
+    check_same_cuda_device(dev_id, static_cast<int>(qkv_buf.device_id()), who, "qkv_buf");
+    check_same_cuda_device(dev_id, static_cast<int>(gates_buf.device_id()), who, "gates_buf");
+    check_same_cuda_device(dev_id, static_cast<int>(sumsq_buf.device_id()), who, "sumsq_buf");
+    check_same_cuda_device(dev_id, static_cast<int>(ctl.device_id()), who, "ctl");
+    check_same_cuda_device(dev_id, static_cast<int>(state.device_id()), who, "state");
+    check_same_cuda_device(dev_id, static_cast<int>(out.device_id()), who, "out");
+    check_same_cuda_device(dev_id, static_cast<int>(z.device_id()), who, "z");
+    check_same_cuda_device(dev_id, static_cast<int>(norm_w.device_id()), who, "norm_w");
+    DlpackCudaDeviceGuard device_guard(dev_id);
     return launch_gated_delta_decode_deferred(
         x.data(), w_a.data(), w_b.data(), dt_bias.data(), g_decay.data(),
         qkv_buf.data(), gates_buf.data(), sumsq_buf.data(), ctl.data(),
@@ -5276,6 +5574,32 @@ void register_int8_decode(nb::module_& m);
 NB_MODULE(_C, m) {
     m.doc() = "comfy_kitchen CUDA kernels - nanobind + DLPack interface (NO PyTorch C++ dependencies)";
     register_int8_decode(m);
+
+    m.def("prefetch_ring_available", &prefetch_ring_available, nb::arg("device") = -1);
+    m.def("prefetch_ring_configure", &prefetch_ring_configure,
+          nb::arg("regions"), nb::arg("count"), nb::arg("lookahead_bytes"), nb::arg("min_lead_bytes"),
+          nb::arg("chunk_bytes"), nb::arg("credits"), nb::arg("device"), nb::arg("stream_ptr"));
+    m.def("prefetch_ring_disable", &prefetch_ring_disable,
+          nb::arg("device"), nb::arg("stream_ptr"), nb::arg("sync") = false);
+    m.def("prefetch_ring_retire", &prefetch_ring_retire,
+          nb::arg("device"), nb::arg("stream_ptr"), nb::arg("sync") = true);
+    m.def("prefetch_ring_start", &prefetch_ring_start,
+          nb::arg("device"), nb::arg("stream_ptr"));
+    m.def("prefetch_ring_once", &prefetch_ring_once,
+          nb::arg("regions"), nb::arg("count"), nb::arg("max_bytes"),
+          nb::arg("chunk_bytes"), nb::arg("device"), nb::arg("stream_ptr"));
+    m.def("prefetch_ring_counters", &prefetch_ring_counters, nb::arg("device") = -1);
+    m.def("prefetch_ring_stats", &prefetch_ring_stats, nb::arg("device") = -1);
+    m.def("prefetch_ring_sm89_enabled", &prefetch_ring_sm89_enabled);
+    m.def("prefetch_ring_sm89_ctas", &prefetch_ring_sm89_ctas);
+    m.def("prefetch_ring_pace_fraction", &prefetch_ring_pace_fraction, nb::arg("is_sm89") = false);
+    m.def("w4a8_pdl_enabled", &w4a8_pdl_enabled);
+    m.def("convrot_cooperative_supported", [](int64_t rows, int64_t cols, int dtype, int act, int device) {
+        std::optional<DlpackCudaDeviceGuard> guard;
+        if (device >= 0) guard.emplace(device);
+        return launch_quantize_int8_convrot_cooperative_kernel(
+            nullptr, nullptr, 0.0f, act, nullptr, nullptr, nullptr, rows, cols, dtype, nullptr, true);
+    }, nb::arg("rows"), nb::arg("cols"), nb::arg("dtype"), nb::arg("act"), nb::arg("device") = -1);
     
     m.def("quantize_per_tensor_fp8", &quantize_per_tensor_fp8,
           "Quantize to FP8 using nanobind ndarrays",
@@ -5560,8 +5884,9 @@ NB_MODULE(_C, m) {
           nb::arg("rotated_first_row"));
 
     m.def("pack_w4a8_mma_inplace", &pack_w4a8_mma_inplace,
-          "In-place backwards slab expansion into tiled codes and interleaved scales",
-          nb::arg("data"), nb::arg("scales"), nb::arg("scratch"), nb::arg("stream_ptr"));
+          "In-place slab expansion of ordered code segments into one record stream",
+          nb::arg("data"), nb::arg("scales"), nb::arg("scratch"), nb::arg("offsets"), nb::arg("rows"),
+          nb::arg("zones"), nb::arg("bits"), nb::arg("stream_ptr"));
 
     m.def("dequant_w4a8_mma_to_int8", &dequant_w4a8_mma_to_int8,
           nb::arg("packed"), nb::arg("codebook").none(), nb::arg("out"), nb::arg("stream_ptr"));
