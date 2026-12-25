@@ -9,6 +9,9 @@
 #endif
 
 #include "flash_decode.cuh"
+#include "../prefetch_ring.h"
+
+__device__ PrefetchRingState* g_flash_prefetch_ring = nullptr;
 
 namespace flash {
 
@@ -26,9 +29,39 @@ using Traits64 = Flash_fwd_kernel_traits<64, 64, 256, 4, cutlass::bfloat16_t>;
 using Traits128 = Flash_fwd_kernel_traits<128, 64, 128, 4, cutlass::bfloat16_t>;
 using Traits256 = Flash_fwd_kernel_traits<256, 64, 64, 4, cutlass::bfloat16_t>;
 
+// Ring consumption: each split CTA credits the exact K and V rows [row_begin, row_end)
+// that split actually attends (matching compute_decode's block partition), summed across
+// splits to exactly min(kv_lengths[bidb], seqlen_k) * d * 2 * sizeof(bf16) without
+// early-credit skew from split 0 or over-credit from idle trailing splits.
+template<typename Traits, bool Split>
+__device__ __forceinline__ void flash_decode_credit_kv(const DecodeParams& params) {
+    PrefetchRingState* ring = g_flash_prefetch_ring;
+    if (ring == nullptr || !(ring->credits & PREFETCH_RING_CREDIT_KV)) return;
+    const int bidb = Split ? blockIdx.z / params.h : blockIdx.y;
+    const int bidh = Split ? blockIdx.z - bidb * params.h : blockIdx.z;
+    if (blockIdx.x != 0 || bidh % params.h_h_k_ratio != 0 || threadIdx.x != 0) return;
+    const int seqlen_k = max(0, min(params.kv_lengths[bidb], params.seqlen_k));
+    if (seqlen_k <= 0) return;
+    int rows_read = seqlen_k;
+    if constexpr (Split) {
+        constexpr int kBlockN = Traits::kBlockN;
+        const int n_split_idx = static_cast<int>(blockIdx.y);
+        const int num_n_splits = static_cast<int>(gridDim.y);
+        const int n_blocks_per_split =
+            ((params.seqlen_k + kBlockN - 1) / kBlockN + num_n_splits - 1) / num_n_splits;
+        const int row_begin = n_split_idx * n_blocks_per_split * kBlockN;
+        const int row_end = min(seqlen_k, (n_split_idx + 1) * n_blocks_per_split * kBlockN);
+        rows_read = row_end > row_begin ? (row_end - row_begin) : 0;
+        if (rows_read <= 0) return;
+    }
+    prefetch_ring_consume_device(
+        ring, static_cast<uint64_t>(rows_read) * Traits::kHeadDim * 2 * sizeof(cutlass::bfloat16_t));
+}
+
 template<typename Traits, bool Is_causal, bool Ring, bool Split>
 __global__ void flash_decode_kernel(COMFY_FLASH_PARAM const DecodeParams params) {
     COMFY_FLASH_BODY((compute_decode<Traits, Is_causal, Ring, Split>(params));)
+    COMFY_FLASH_BODY((flash_decode_credit_kv<Traits, Split>(params));)
 }
 
 template<typename Traits, int LogMaxSplits>
@@ -71,6 +104,10 @@ void launch_flash_decode_typed(DecodeParams& params, cudaStream_t stream) {
 }
 
 } // namespace flash
+
+extern "C" cudaError_t set_flash_prefetch_ring_state(PrefetchRingState* state) {
+    return cudaMemcpyToSymbol(g_flash_prefetch_ring, &state, sizeof(state));
+}
 
 static flash::DecodeParams decode_params(
     const void* q, const void* k, const void* v, const int* kv_lengths,

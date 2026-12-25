@@ -6,6 +6,7 @@ from .backends import cuda as _cuda_backend
 # Import backends to trigger auto-registration
 from .backends import ascend as _ascend_backend  # noqa: F401
 from .backends import eager as _eager_backend  # noqa: F401
+from .backends import nvrtc as _nvrtc_backend  # noqa: F401
 from .backends import tilelang as _tilelang_backend  # noqa: F401
 from .backends import triton as _triton_backend  # noqa: F401
 # The adapters API imports eager ops and tensor layouts, which need the CUDA module in place.
@@ -25,6 +26,15 @@ from .flash_attention import is_available as flash_attention_decode_is_available
 from .flash_attention import flash_attention_decode_gqa, flash_attention_decode_gqa_is_available
 from .flash_attention import flash_attention_decode_step_merge, flash_attention_decode_tree_merge
 from .float_utils import from_blocked, swap_nibbles, to_blocked
+from . import prefetch_ring
+from .prefetch_ring import (
+    configure as configure_prefetch_ring,
+    disable as disable_prefetch_ring,
+    is_available as prefetch_ring_is_available,
+    prefetch_once as prefetch_ring_once,
+    retire as retire_prefetch_ring,
+    start as start_prefetch_ring,
+)
 from .gated_delta import deltanet_conv_step, gated_delta_decode_fused
 from .gated_delta import is_available as gated_delta_decode_is_available
 from .gated_delta import deferred_is_available as gated_delta_deferred_is_available
@@ -45,6 +55,7 @@ from .tensor.convrot_w4a4 import (
     dequantize_convrot_w4a4_weight,
     quantize_convrot_w4a4_weight,
 )
+from .tensor import try_relayout_weights
 from .tensor.w4a8_int8 import (
     dequantize_w4a8_int8_weight,
     quantize_w4a8_int8_weight,
@@ -95,6 +106,13 @@ __all__ = [
     "gated_delta_ctl_ints",
     "gated_delta_slot_max",
     "flash_attention_decode_is_available",
+    "prefetch_ring",
+    "configure_prefetch_ring",
+    "disable_prefetch_ring",
+    "retire_prefetch_ring",
+    "prefetch_ring_is_available",
+    "prefetch_ring_once",
+    "start_prefetch_ring",
     "na2d",
     "na3d",
     "window_attention",
@@ -116,6 +134,8 @@ __all__ = [
     "quantize_int8_rowwise",
     "quantize_int8_tensorwise",
     "dequantize_int8_simple",
+    "kv_int8_quantize",
+    "kv_int8_dequantize",
     # Fused matmul
     "scaled_mm_nvfp4",
     "scaled_mm_mxfp8",
@@ -129,6 +149,7 @@ __all__ = [
     "int8_linear_modulated",
     "int8_linear_rms_modulated",
     "w4a8_int8_linear",
+    "try_relayout_weights",
     # Positional encoding
     "apply_rope",
     "apply_rope_",
@@ -1113,6 +1134,23 @@ def quantize_int8_rowwise(
 def dequantize_int8_simple(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Dequantize INT8 tensor with scale."""
     return torch.ops.comfy_kitchen.dequantize_int8_simple(q, scale)
+
+
+def kv_int8_quantize(kv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize groups of 64 KV channels with finite FP16 scales."""
+    groups = kv.float().unflatten(-1, (-1, 64)).nan_to_num().clamp_(-65504, 65504)
+    # Rounding 65504 / 127 to FP16 gives 516, which overflows on dequantization.
+    scales = (groups.abs().amax(-1) * (1.0 / 127)).clamp_max_(515.5).half()
+    inv = torch.where(scales > 0, scales.float().reciprocal(), 0)
+    packed = (groups * inv.unsqueeze(-1)).round_().clamp_(-127, 127).to(torch.int8)
+    return packed.flatten(-2), scales
+
+
+def kv_int8_dequantize(
+    q: torch.Tensor, scale: torch.Tensor, *, out_dtype: torch.dtype = torch.float32
+) -> torch.Tensor:
+    """Restore KV rows using their stored FP16 group scales."""
+    return (q.unflatten(-1, (-1, 64)) * scale.float().unsqueeze(-1)).flatten(-2).to(out_dtype)
 
 
 def mm_int8(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

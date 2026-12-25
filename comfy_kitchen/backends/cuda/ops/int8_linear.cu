@@ -14,6 +14,7 @@
 #include "utils.cuh"
 #include "dtype_dispatch.cuh"
 #include "input_act_codes.h"
+#include "../prefetch_ring.h"
 #include <cooperative_groups.h>
 #endif
 
@@ -141,6 +142,32 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
     }
     return v;
 }
+
+// Weights are read once per step: evict_first keeps the demand stream from
+// displacing lines the prefetch ring already landed (see w4a8_gemm.cu).
+// L2 cache hints are sm_80+; Turing takes plain read-only loads.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+__device__ __forceinline__ uint64_t l2_evict_first_policy() { return 0; }
+__device__ __forceinline__ int ld_evict_first(const int* p, uint64_t) { return __ldg(p); }
+__device__ __forceinline__ int4 ld_evict_first(const int4* p, uint64_t) { return __ldg(p); }
+#else
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+    uint64_t policy;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+    return policy;
+}
+__device__ __forceinline__ int ld_evict_first(const int* p, uint64_t policy) {
+    int v;
+    asm volatile("ld.global.nc.L2::cache_hint.b32 %0, [%1], %2;\n" : "=r"(v) : "l"(p), "l"(policy));
+    return v;
+}
+__device__ __forceinline__ int4 ld_evict_first(const int4* p, uint64_t policy) {
+    int4 v;
+    asm volatile("ld.global.nc.L2::cache_hint.v4.b32 {%0, %1, %2, %3}, [%4], %5;\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(policy));
+    return v;
+}
+#endif
 
 __device__ __forceinline__ int warp_reduce_sum_i32(int v) {
     for (int offset = kThreadsPerWarp / 2; offset > 0; offset >>= 1) {
@@ -672,7 +699,7 @@ __global__ __launch_bounds__(256) void quantize_convrot_runtime(
 }
 #else
 
-template<typename InputType, int BLOCK_THREADS, bool STOCHASTIC>
+template<typename InputType, int BLOCK_THREADS, bool STOCHASTIC, int GROUP_SIZE = kConvRotGroup>
 __global__ void quantize_int8_rowwise_convrot_kernel(
     const InputType* __restrict__ x,
     int8_t* __restrict__ q,
@@ -680,12 +707,14 @@ __global__ void quantize_int8_rowwise_convrot_kernel(
     int K,
     uint64_t seed)
 {
-    constexpr int kGroupsInFlight = BLOCK_THREADS / kConvRotGroup;
+    static_assert(GROUP_SIZE == 64 || GROUP_SIZE == 256, "ConvRot supports group size 64 or 256");
+    constexpr int kStages = (GROUP_SIZE == 64) ? 3 : 4;
+    constexpr int kGroupsInFlight = BLOCK_THREADS / GROUP_SIZE;
     constexpr int kWarps = BLOCK_THREADS / kThreadsPerWarp;
 
     extern __shared__ float smem[];
     float* row_buf = smem;                         // K floats: rotated row, in place
-    float* tmp = smem + K;                          // kGroupsInFlight * 2 * 256 floats
+    float* tmp = smem + K;                          // kGroupsInFlight * 2 * GROUP_SIZE floats
 
     __shared__ float warp_smem[kWarps];
     __shared__ float block_smem;
@@ -701,25 +730,26 @@ __global__ void quantize_int8_rowwise_convrot_kernel(
     __syncthreads();
 
     // Fast Hadamard transform, kGroupsInFlight groups at a time.
-    const int n_groups = K / kConvRotGroup;
-    const int sub = tid / kConvRotGroup;
-    const int i = tid % kConvRotGroup;
+    const int n_groups = K / GROUP_SIZE;
+    const int sub = tid / GROUP_SIZE;
+    const int i = tid % GROUP_SIZE;
     // Each slot gets a private double buffer so inactive lanes (when n_groups is
     // not a multiple of kGroupsInFlight) can keep hitting __syncthreads without
     // touching the live row data.
-    float* buf0 = tmp + sub * (2 * kConvRotGroup);
-    float* buf1 = buf0 + kConvRotGroup;
+    float* buf0 = tmp + sub * (2 * GROUP_SIZE);
+    float* buf1 = buf0 + GROUP_SIZE;
     const int iters = (n_groups + kGroupsInFlight - 1) / kGroupsInFlight;
 
     for (int it = 0; it < iters; ++it) {
         const int g = it * kGroupsInFlight + sub;
         const bool active = (g < n_groups);
-        // active: ping-pong between the row region and buf0, ending in the row
-        // region after 4 swaps. inactive: ping-pong privately in buf0/buf1.
-        float* src = active ? (row_buf + g * kConvRotGroup) : buf0;
+        // active: ping-pong between the row region and buf0 (4 stages -> lands in
+        // row_buf; 3 stages -> lands in buf0 and is written back to row_buf).
+        // inactive: ping-pong privately in buf0/buf1.
+        float* src = active ? (row_buf + g * GROUP_SIZE) : buf0;
         float* dst = active ? buf0 : buf1;
         #pragma unroll
-        for (int stage = 0; stage < 4; ++stage) {
+        for (int stage = 0; stage < kStages; ++stage) {
             const int s = (stage == 0) ? 1 : (stage == 1) ? 4 : (stage == 2) ? 16 : 64;
             const int d = (i / s) & 3;
             const int base = i - d * s;
@@ -728,6 +758,12 @@ __global__ void quantize_int8_rowwise_convrot_kernel(
             dst[i] = v;
             __syncthreads();
             float* t = src; src = dst; dst = t;
+        }
+        if constexpr (kStages % 2 == 1) {
+            if (active) {
+                row_buf[g * GROUP_SIZE + i] = src[i];
+            }
+            __syncthreads();
         }
     }
 
@@ -1030,49 +1066,56 @@ __global__ void int8_gemv_dequant_warp_kernel(
     int weight_scale_size,
     bool has_bias,
     const OutputType* __restrict__ residual,
-    const OutputType* __restrict__ residual_scale)
+    const OutputType* __restrict__ residual_scale,
+    PrefetchRingState* ring)
 {
     const int lane = threadIdx.x & (kThreadsPerWarp - 1);
     const int warp = threadIdx.x >> 5;
-    const int n = static_cast<int>(blockIdx.x) * WARPS_PER_BLOCK + warp;
-    if (n >= N) {
-        return;
-    }
+    const int n0 = static_cast<int>(blockIdx.x) * WARPS_PER_BLOCK;
+    const int n = n0 + warp;
+    if (n < N) {
+        const int8_t* __restrict__ w_row = weight + static_cast<int64_t>(n) * K;
+        const uint64_t policy = l2_evict_first_policy();
+        int acc = 0;
+        if constexpr (Vec16) {
+            const int4* __restrict__ x16 = reinterpret_cast<const int4*>(x);
+            const int4* __restrict__ w16 = reinterpret_cast<const int4*>(w_row);
+            const int K16 = K >> 4;
+            for (int i = lane; i < K16; i += kThreadsPerWarp) {
+                const int4 w = ld_evict_first(w16 + i, policy);
+                const int4 xv = x16[i];
+                acc = __dp4a(xv.x, w.x, acc);
+                acc = __dp4a(xv.y, w.y, acc);
+                acc = __dp4a(xv.z, w.z, acc);
+                acc = __dp4a(xv.w, w.w, acc);
+            }
+        } else {
+            const int* __restrict__ x4 = reinterpret_cast<const int*>(x);
+            const int* __restrict__ w4 = reinterpret_cast<const int*>(w_row);
+            for (int k4 = lane; k4 < (K >> 2); k4 += kThreadsPerWarp) {
+                acc = __dp4a(x4[k4], ld_evict_first(w4 + k4, policy), acc);
+            }
+        }
+        acc = warp_reduce_sum_i32(acc);
 
-    const int8_t* __restrict__ w_row = weight + static_cast<int64_t>(n) * K;
-    int acc = 0;
-    if constexpr (Vec16) {
-        const int4* __restrict__ x16 = reinterpret_cast<const int4*>(x);
-        const int4* __restrict__ w16 = reinterpret_cast<const int4*>(w_row);
-        const int K16 = K >> 4;
-        for (int i = lane; i < K16; i += kThreadsPerWarp) {
-            const int4 w = w16[i];
-            const int4 xv = x16[i];
-            acc = __dp4a(xv.x, w.x, acc);
-            acc = __dp4a(xv.y, w.y, acc);
-            acc = __dp4a(xv.z, w.z, acc);
-            acc = __dp4a(xv.w, w.w, acc);
-        }
-    } else {
-        const int* __restrict__ x4 = reinterpret_cast<const int*>(x);
-        const int* __restrict__ w4 = reinterpret_cast<const int*>(w_row);
-        for (int k4 = lane; k4 < (K >> 2); k4 += kThreadsPerWarp) {
-            acc = __dp4a(x4[k4], w4[k4], acc);
+        if (lane == 0) {
+            const float weight_scale = weight_scales[weight_scale_size == 1 ? 0 : n];
+            float value = static_cast<float>(acc) * x_scales[0] * weight_scale;
+            if (has_bias) {
+                value += to_float(bias[n]);
+            }
+            if (residual != nullptr) {
+                const float linear = to_float(from_float<OutputType>(value));
+                value = to_float(residual[n]) + to_float(residual_scale[n]) * linear;
+            }
+            output[n] = from_float<OutputType>(value);
         }
     }
-    acc = warp_reduce_sum_i32(acc);
-
-    if (lane == 0) {
-        const float weight_scale = weight_scales[weight_scale_size == 1 ? 0 : n];
-        float value = static_cast<float>(acc) * x_scales[0] * weight_scale;
-        if (has_bias) {
-            value += to_float(bias[n]);
-        }
-        if (residual != nullptr) {
-            const float linear = to_float(from_float<OutputType>(value));
-            value = to_float(residual[n]) + to_float(residual_scale[n]) * linear;
-        }
-        output[n] = from_float<OutputType>(value);
+    // Ring consumption: one add per block for the rows its warps read (the
+    // weight is recorded as one region; blocks walk it in address order).
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        prefetch_ring_consume_device(ring, static_cast<uint64_t>(min(WARPS_PER_BLOCK, N - n0)) * K);
     }
 }
 
@@ -1086,35 +1129,41 @@ __global__ void int8_gemv2_dequant_warp_kernel(
     OutputType* __restrict__ output,
     int n,
     int k,
-    int scale_size)
+    int scale_size,
+    PrefetchRingState* ring)
 {
     const int lane = threadIdx.x % 32;
-    const int row = blockIdx.x * WARPS + threadIdx.x / 32;
-    if (row >= n) {
-        return;
+    const int row0 = blockIdx.x * WARPS;
+    const int row = row0 + threadIdx.x / 32;
+    if (row < n) {
+        const int4* xv0 = reinterpret_cast<const int4*>(x);
+        const int4* xv1 = reinterpret_cast<const int4*>(x + k);
+        const int4* wv = reinterpret_cast<const int4*>(w + static_cast<int64_t>(row) * k);
+        const uint64_t policy = l2_evict_first_policy();
+        int a0 = 0, a1 = 0;
+        for (int i = lane; i < k / 16; i += 32) {
+            const int4 weights = ld_evict_first(wv + i, policy), x0 = xv0[i], x1 = xv1[i];
+            a0 = __dp4a(x0.x, weights.x, a0);
+            a1 = __dp4a(x1.x, weights.x, a1);
+            a0 = __dp4a(x0.y, weights.y, a0);
+            a1 = __dp4a(x1.y, weights.y, a1);
+            a0 = __dp4a(x0.z, weights.z, a0);
+            a1 = __dp4a(x1.z, weights.z, a1);
+            a0 = __dp4a(x0.w, weights.w, a0);
+            a1 = __dp4a(x1.w, weights.w, a1);
+        }
+        a0 = warp_reduce_sum_i32(a0);
+        a1 = warp_reduce_sum_i32(a1);
+        if (lane == 0) {
+            const float scale = weight_scales[scale_size == 1 ? 0 : row];
+            const float b = bias ? to_float(bias[row]) : 0.0f;
+            output[row] = from_float<OutputType>(float(a0) * x_scales[0] * scale + b);
+            output[n + row] = from_float<OutputType>(float(a1) * x_scales[1] * scale + b);
+        }
     }
-    const int4* xv0 = reinterpret_cast<const int4*>(x);
-    const int4* xv1 = reinterpret_cast<const int4*>(x + k);
-    const int4* wv = reinterpret_cast<const int4*>(w + static_cast<int64_t>(row) * k);
-    int a0 = 0, a1 = 0;
-    for (int i = lane; i < k / 16; i += 32) {
-        const int4 weights = wv[i], x0 = xv0[i], x1 = xv1[i];
-        a0 = __dp4a(x0.x, weights.x, a0);
-        a1 = __dp4a(x1.x, weights.x, a1);
-        a0 = __dp4a(x0.y, weights.y, a0);
-        a1 = __dp4a(x1.y, weights.y, a1);
-        a0 = __dp4a(x0.z, weights.z, a0);
-        a1 = __dp4a(x1.z, weights.z, a1);
-        a0 = __dp4a(x0.w, weights.w, a0);
-        a1 = __dp4a(x1.w, weights.w, a1);
-    }
-    a0 = warp_reduce_sum_i32(a0);
-    a1 = warp_reduce_sum_i32(a1);
-    if (lane == 0) {
-        const float scale = weight_scales[scale_size == 1 ? 0 : row];
-        const float b = bias ? to_float(bias[row]) : 0.0f;
-        output[row] = from_float<OutputType>(float(a0) * x_scales[0] * scale + b);
-        output[n + row] = from_float<OutputType>(float(a1) * x_scales[1] * scale + b);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        prefetch_ring_consume_device(ring, static_cast<uint64_t>(min(WARPS, n - row0)) * k);
     }
 }
 
@@ -1538,6 +1587,102 @@ __global__ void rotate_int8_convrot_groups64_kernel(
     }
 }
 
+// 64-wide ConvRot rotation + per-group absmax: 16 threads per group, 4 elements each,
+// 3-stage FHT (s=1, 4, 16). Each group occupies one half-warp so butterfly XOR reduce
+// computes group absmax in registers with zero bank conflicts.
+template<int GROUPS_PER_BLOCK, typename InputType, typename OutputType>
+__global__ void rotate_int8_convrot_g64_amax_kernel(
+    const InputType* __restrict__ x,
+    OutputType* __restrict__ output,
+    float* __restrict__ partial_absmax,
+    int K)
+{
+    constexpr int kGroup = 64;
+    constexpr int kGroupThreads = kGroup / 4;
+    extern __shared__ float smem[];
+
+    const int sub = threadIdx.x / kGroupThreads;
+    const int lane = threadIdx.x % kGroupThreads;
+    const int group = static_cast<int>(blockIdx.y) * GROUPS_PER_BLOCK + sub;
+    const int64_t row = blockIdx.x;
+    const int n_groups = K / kGroup;
+    const bool active = group < n_groups;
+    const int64_t row_offset = static_cast<int64_t>(row) * K;
+    const int group_col = group * kGroup;
+
+    float* buf0 = smem + sub * (2 * kGroup);
+    float* buf1 = buf0 + kGroup;
+
+    const int base = lane * 4;
+    const int64_t x_offset = row_offset + group_col + base;
+    const float x0 = active ? to_float(x[x_offset]) : 0.0f;
+    const float x1 = active ? to_float(x[x_offset + 1]) : 0.0f;
+    const float x2 = active ? to_float(x[x_offset + 2]) : 0.0f;
+    const float x3 = active ? to_float(x[x_offset + 3]) : 0.0f;
+    buf1[base] = 0.5f * (x0 + x1 + x2 - x3);
+    buf1[base + 1] = 0.5f * (x0 + x1 - x2 + x3);
+    buf1[base + 2] = 0.5f * (x0 - x1 + x2 + x3);
+    buf1[base + 3] = 0.5f * (-x0 + x1 + x2 + x3);
+    __syncthreads();
+
+    convrot_fht_stage64<4>(buf1, buf0, lane);
+    __syncthreads();
+
+    float local_max = 0.0f;
+    if (active) {
+        local_max = convrot_fht_stage64_store_absmax<16, OutputType>(
+            buf0, output + row_offset + group_col, lane);
+    }
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+    }
+    if (lane == 0 && active) {
+        partial_absmax[static_cast<int64_t>(row) * n_groups + group] = local_max;
+    }
+}
+
+template<int GROUPS_PER_BLOCK, typename InputType, typename OutputType>
+__global__ void rotate_int8_convrot_g64_kernel(
+    const InputType* __restrict__ x,
+    OutputType* __restrict__ output,
+    int K)
+{
+    constexpr int kGroup = 64;
+    constexpr int kGroupThreads = kGroup / 4;
+    extern __shared__ float smem[];
+
+    const int sub = threadIdx.x / kGroupThreads;
+    const int lane = threadIdx.x % kGroupThreads;
+    const int group = static_cast<int>(blockIdx.y) * GROUPS_PER_BLOCK + sub;
+    const int64_t row = blockIdx.x;
+    const bool active = group < K / kGroup;
+    const int64_t row_offset = static_cast<int64_t>(row) * K;
+    const int group_col = group * kGroup;
+
+    float* buf0 = smem + sub * (2 * kGroup);
+    float* buf1 = buf0 + kGroup;
+
+    const int base = lane * 4;
+    const int64_t x_offset = row_offset + group_col + base;
+    const float x0 = active ? to_float(x[x_offset]) : 0.0f;
+    const float x1 = active ? to_float(x[x_offset + 1]) : 0.0f;
+    const float x2 = active ? to_float(x[x_offset + 2]) : 0.0f;
+    const float x3 = active ? to_float(x[x_offset + 3]) : 0.0f;
+    buf1[base] = 0.5f * (x0 + x1 + x2 - x3);
+    buf1[base + 1] = 0.5f * (x0 + x1 - x2 + x3);
+    buf1[base + 2] = 0.5f * (x0 - x1 + x2 + x3);
+    buf1[base + 3] = 0.5f * (-x0 + x1 + x2 + x3);
+    __syncthreads();
+
+    convrot_fht_stage64<4>(buf1, buf0, lane);
+    __syncthreads();
+
+    if (active) {
+        convrot_fht_stage64_store<16, OutputType>(buf0, output + row_offset + group_col, lane);
+    }
+}
+
 template<typename InputType, int BLOCK_THREADS, bool STOCHASTIC>
 __global__ void quantize_int8_rowwise_from_partials_kernel(
     const InputType* __restrict__ x,
@@ -1545,6 +1690,7 @@ __global__ void quantize_int8_rowwise_from_partials_kernel(
     int8_t* __restrict__ q,
     float* __restrict__ scales,
     int K,
+    int group_size,
     uint64_t seed)
 {
     constexpr int kWarps = BLOCK_THREADS / kThreadsPerWarp;
@@ -1553,7 +1699,7 @@ __global__ void quantize_int8_rowwise_from_partials_kernel(
 
     const int row = static_cast<int>(blockIdx.x);
     const int tid = threadIdx.x;
-    const int n_groups = K / kConvRotGroup;
+    const int n_groups = K / group_size;
     const int64_t row_offset = static_cast<int64_t>(row) * K;
     const float* row_partials = partial_absmax + static_cast<int64_t>(row) * n_groups;
 
@@ -1787,7 +1933,8 @@ __global__ void __launch_bounds__(kFusedGemvThreads) int8_gemv_convrot_fused_ker
     int weight_scale_size,
     bool has_bias,
     const OutputType* __restrict__ residual,
-    const OutputType* __restrict__ residual_scale)
+    const OutputType* __restrict__ residual_scale,
+    PrefetchRingState* ring)
 {
     constexpr int kWarps = kFusedGemvThreads / kThreadsPerWarp;
     extern __shared__ float smem[];
@@ -1801,6 +1948,7 @@ __global__ void __launch_bounds__(kFusedGemvThreads) int8_gemv_convrot_fused_ker
     const int lane = threadIdx.x & (kThreadsPerWarp - 1);
     const int warp = threadIdx.x >> 5;
     const int K16 = K >> 4;
+    const uint64_t policy = l2_evict_first_policy();
 
     const float x_scale = convrot64_quantize_row<InputType, kFusedGemvThreads, false, ACT>(
         x, q_smem, K, 0, 0, act_weight, act_eps, row_buf, tmp, warp_smem, &block_smem);
@@ -1815,7 +1963,7 @@ __global__ void __launch_bounds__(kFusedGemvThreads) int8_gemv_convrot_fused_ker
             int acc = 0;
             #pragma unroll 4
             for (int i = lane; i < K16; i += kThreadsPerWarp) {
-                const int4 w = w16[i];
+                const int4 w = ld_evict_first(w16 + i, policy);
                 const int4 xv = x16[i];
                 acc = __dp4a(xv.x, w.x, acc);
                 acc = __dp4a(xv.y, w.y, acc);
@@ -1835,6 +1983,11 @@ __global__ void __launch_bounds__(kFusedGemvThreads) int8_gemv_convrot_fused_ker
                 }
                 output[n] = from_float<OutputType>(value);
             }
+        }
+        // one ring add per column group once every warp has read its row
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            prefetch_ring_consume_device(ring, static_cast<uint64_t>(min(kFusedGemvCols, N - n0)) * K);
         }
     }
 }
@@ -1924,20 +2077,17 @@ __device__ __forceinline__ float torch_rms_rstd(
     return rsqrtf(buf[4] + eps);
 }
 
-template<typename InputType, int CL, int ACT>
-__global__ void CLUSTER_DIMS(CL) __launch_bounds__(kClusterQuantThreads)
-quantize_int8_convrot_cluster_kernel(
+template<typename InputType, int CL, int ACT, bool COOPERATIVE>
+__device__ __forceinline__ void quantize_int8_convrot_blocks(
     const InputType* __restrict__ x,
     const InputType* __restrict__ act_weight,
     float act_eps,
     int8_t* __restrict__ q,
     float* __restrict__ scales,
-    int K)
+    int K,
+    float* __restrict__ maxima)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    namespace cg = cooperative_groups;
-    cg::cluster_group cluster = cg::this_cluster();
-    const int rank = static_cast<int>(cluster.block_rank());
+    const int rank = static_cast<int>(blockIdx.x) % CL;
     constexpr int kWarps = kClusterQuantThreads / kThreadsPerWarp;
     constexpr int kSlots = CL * kClusterQuantGroups;
 
@@ -2016,14 +2166,24 @@ quantize_int8_convrot_cluster_kernel(
     }
 
     abs_max = block_reduce_max_t<kWarps>(abs_max, warp_smem, &block_smem);
-    if (tid == 0) cluster_max = abs_max;
-    cluster.sync();
     float row_max = 0.0f;
-    #pragma unroll
-    for (int r = 0; r < CL; ++r) {
-        row_max = fmaxf(row_max, cluster.map_shared_rank(&cluster_max, r)[0]);
+    if constexpr (COOPERATIVE) {
+        if (tid == 0) maxima[blockIdx.x] = abs_max;
+        cooperative_groups::this_grid().sync();
+        #pragma unroll
+        for (int r = 0; r < CL; ++r) row_max = fmaxf(row_max, maxima[row * CL + r]);
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        auto cluster = cooperative_groups::this_cluster();
+        if (tid == 0) cluster_max = abs_max;
+        cluster.sync();
+        #pragma unroll
+        for (int r = 0; r < CL; ++r) {
+            row_max = fmaxf(row_max, cluster.map_shared_rank(&cluster_max, r)[0]);
+        }
+        cluster.sync();  // every peer has read cluster_max before anyone may exit
+#endif
     }
-    cluster.sync();  // every peer has read cluster_max before anyone may exit
 
     const float scale = fmaxf(
         finite_absmax_for_int8_scale<InputType>(row_max) * (1.0f / 127.0f),
@@ -2046,7 +2206,49 @@ quantize_int8_convrot_cluster_kernel(
             qg[i * 64] = static_cast<int8_t>(quantized);
         }
     }
+}
+
+template<typename InputType, int CL, int ACT>
+__global__ void CLUSTER_DIMS(CL) __launch_bounds__(kClusterQuantThreads)
+quantize_int8_convrot_cluster_kernel(
+    const InputType* __restrict__ x,
+    const InputType* __restrict__ act_weight,
+    float act_eps,
+    int8_t* __restrict__ q,
+    float* __restrict__ scales,
+    int K,
+    int* __restrict__ zero,
+    int64_t zero_count,
+    bool enable_pdl)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // PDL overlap (default-ON on sm_90+; COMFY_KITCHEN_W4A8_PDL=0 disables): release the
+    // dependent W4A8 MMA early so it prefetches weights while we quantize and clear its split-K scratch.
+    if (enable_pdl) {
+        asm volatile("griddepcontrol.launch_dependents;");
+    }
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * kClusterQuantThreads + threadIdx.x;
+         i < zero_count;
+         i += static_cast<int64_t>(gridDim.x) * kClusterQuantThreads) {
+        zero[i] = 0;
+    }
+    quantize_int8_convrot_blocks<InputType, CL, ACT, false>(x, act_weight, act_eps, q, scales, K, nullptr);
 #endif
+}
+
+// Same dataflow as the cluster kernel for Ampere/Ada: only block maxima leave the block.
+template<typename InputType, int CL, int ACT>
+__global__ void __launch_bounds__(kClusterQuantThreads)
+quantize_int8_convrot_cooperative_kernel(
+    const InputType* __restrict__ x,
+    const InputType* __restrict__ act_weight,
+    float act_eps,
+    int8_t* __restrict__ q,
+    float* __restrict__ scales,
+    float* __restrict__ maxima,
+    int K)
+{
+    quantize_int8_convrot_blocks<InputType, CL, ACT, true>(x, act_weight, act_eps, q, scales, K, maxima);
 }
 
 #endif // COMFY_BUILD_CONVROT_FAST
@@ -2209,18 +2411,18 @@ void launch_quantize_int8_rowwise_convrot_kernel(
     if (num_rows == 0 || num_cols == 0) {
         return;
     }
-    if (group_size != comfy::kConvRotGroup) {
-        throw std::runtime_error("convrot fused kernel only supports group_size 256");
+    if (group_size != 64 && group_size != comfy::kConvRotGroup) {
+        throw std::runtime_error("convrot fused kernel only supports group_size 64 or 256");
     }
-    if (num_cols % comfy::kConvRotGroup != 0) {
-        throw std::runtime_error("convrot fused kernel requires K divisible by 256");
+    if (num_cols % group_size != 0) {
+        throw std::runtime_error("convrot fused kernel requires K divisible by group_size");
     }
     if (num_cols > static_cast<int64_t>(std::numeric_limits<int>::max())) {
         throw std::runtime_error("convrot fused kernel only supports K <= INT_MAX");
     }
 
 #ifdef COMFY_HAVE_CONVROT_BF16
-    if (!stochastic && num_cols <= 16384 && num_rows > 8) {
+    if (group_size == comfy::kConvRotGroup && !stochastic && num_cols <= 16384 && num_rows > 8) {
         if (comfy::try_quantize_int8_convrot_fast(
                 input, output, static_cast<float *>(scales), num_rows, int(num_cols), input_dtype_code, stream))
             return;
@@ -2230,7 +2432,7 @@ void launch_quantize_int8_rowwise_convrot_kernel(
     // Decode fast path: at small M the smem kernel's barrier chain dominates
     // its runtime (1-3 blocks in flight); the warp-shuffle variant is bit-exact
     // and latency-bound only on the absmax reduce.
-    if (!stochastic && num_rows <= 8 && num_cols <= 24576) {  // 256*12 groups covers K<=24576
+    if (group_size == comfy::kConvRotGroup && !stochastic && num_rows <= 8 && num_cols <= 24576) {  // 256*12 groups covers K<=24576
         // 512-thread wide blocks: a 1024-thread block caps threads at 64
         // registers and spills the register-resident groups to local memory
         DISPATCH_FP_DTYPE(input_dtype_code, InputType, [&] {
@@ -2256,43 +2458,52 @@ void launch_quantize_int8_rowwise_convrot_kernel(
 
     // Narrow block for small K (high occupancy via many small blocks); wide
     // block for large K (single smem-bound block per SM needs many warps to
-    // hide latency). 256 threads -> 1 group/iter; 1024 threads -> 4 groups/iter.
+    // hide latency). 256 threads -> 1 (g256) or 4 (g64) groups/iter;
+    // 1024 threads -> 4 (g256) or 16 (g64) groups/iter (same 2 KiB / 8 KiB scratch).
     const bool wide = num_cols > 5120;
     const int block_threads = wide ? 1024 : comfy::kInt8Threads;  // 1024 or 256
-    const int groups_in_flight = block_threads / comfy::kConvRotGroup;
+    const int groups_in_flight = block_threads / group_size;
     const size_t smem_bytes =
-        (static_cast<size_t>(num_cols) + groups_in_flight * 2 * comfy::kConvRotGroup) * sizeof(float);
+        (static_cast<size_t>(num_cols) + static_cast<size_t>(groups_in_flight) * 2 * static_cast<size_t>(group_size))
+        * sizeof(float);
 
     DISPATCH_FP_DTYPE(input_dtype_code, InputType, [&] {
-        auto launch = [&](auto kernel) {
-            cudaError_t attr_err = cudaFuncSetAttribute(
-                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                static_cast<int>(smem_bytes));
-            if (attr_err != cudaSuccess) {
-                throw std::runtime_error(
-                    std::string("convrot fused kernel shared memory request (") +
-                    std::to_string(smem_bytes) + " bytes) failed: " +
-                    cudaGetErrorString(attr_err));
+        auto dispatch_gs = [&]<int GS>() {
+            auto launch = [&](auto kernel) {
+                cudaError_t attr_err = cudaFuncSetAttribute(
+                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(smem_bytes));
+                if (attr_err != cudaSuccess) {
+                    throw std::runtime_error(
+                        std::string("convrot fused kernel shared memory request (") +
+                        std::to_string(smem_bytes) + " bytes) failed: " +
+                        cudaGetErrorString(attr_err));
+                }
+                kernel<<<static_cast<unsigned int>(num_rows), block_threads, smem_bytes, stream>>>(
+                    static_cast<const InputType*>(input),
+                    static_cast<int8_t*>(output),
+                    static_cast<float*>(scales),
+                    static_cast<int>(num_cols),
+                    seed);
+            };
+            if (wide) {
+                if (stochastic) {
+                    launch(comfy::quantize_int8_rowwise_convrot_kernel<InputType, 1024, true, GS>);
+                } else {
+                    launch(comfy::quantize_int8_rowwise_convrot_kernel<InputType, 1024, false, GS>);
+                }
+            } else {
+                if (stochastic) {
+                    launch(comfy::quantize_int8_rowwise_convrot_kernel<InputType, 256, true, GS>);
+                } else {
+                    launch(comfy::quantize_int8_rowwise_convrot_kernel<InputType, 256, false, GS>);
+                }
             }
-            kernel<<<static_cast<unsigned int>(num_rows), block_threads, smem_bytes, stream>>>(
-                static_cast<const InputType*>(input),
-                static_cast<int8_t*>(output),
-                static_cast<float*>(scales),
-                static_cast<int>(num_cols),
-                seed);
         };
-        if (wide) {
-            if (stochastic) {
-                launch(comfy::quantize_int8_rowwise_convrot_kernel<InputType, 1024, true>);
-            } else {
-                launch(comfy::quantize_int8_rowwise_convrot_kernel<InputType, 1024, false>);
-            }
+        if (group_size == 64) {
+            dispatch_gs.template operator()<64>();
         } else {
-            if (stochastic) {
-                launch(comfy::quantize_int8_rowwise_convrot_kernel<InputType, 256, true>);
-            } else {
-                launch(comfy::quantize_int8_rowwise_convrot_kernel<InputType, 256, false>);
-            }
+            dispatch_gs.template operator()<comfy::kConvRotGroup>();
         }
     });
 
@@ -2315,34 +2526,54 @@ void launch_rotate_int8_convrot_weight_kernel(
     if (num_rows == 0 || num_cols == 0) {
         return;
     }
-    if (group_size != comfy::kConvRotGroup) {
-        throw std::runtime_error("convrot rotate kernel only supports group_size 256");
+    if (group_size != 64 && group_size != comfy::kConvRotGroup) {
+        throw std::runtime_error("convrot rotate kernel only supports group_size 64 or 256");
     }
-    if (num_cols % comfy::kConvRotGroup != 0) {
-        throw std::runtime_error("convrot rotate kernel requires K divisible by 256");
+    if (num_cols % group_size != 0) {
+        throw std::runtime_error("convrot rotate kernel requires K divisible by group_size");
     }
     if (num_cols > static_cast<int64_t>(std::numeric_limits<int>::max())) {
         throw std::runtime_error("convrot rotate kernel only supports K <= INT_MAX");
     }
 
-    constexpr int groups_per_block = 8;
-    constexpr int block_threads = groups_per_block * 64;
-    const int group_blocks =
-        static_cast<int>((num_cols / comfy::kConvRotGroup + groups_per_block - 1) / groups_per_block);
-    const size_t smem_bytes = groups_per_block * 2 * comfy::kConvRotGroup * sizeof(float);
-    const dim3 grid(
-        static_cast<unsigned int>(num_rows),
-        static_cast<unsigned int>(group_blocks));
-
-    DISPATCH_FP_DTYPE(input_dtype_code, InputType, [&] {
-        DISPATCH_FP_DTYPE(output_dtype_code, OutputType, [&] {
-            comfy::rotate_int8_convrot_groups64_kernel<groups_per_block, InputType, OutputType>
-                <<<grid, block_threads, smem_bytes, stream>>>(
-                    static_cast<const InputType*>(input),
-                    static_cast<OutputType*>(output),
-                    static_cast<int>(num_cols));
+    if (group_size == 64) {
+        constexpr int groups_per_block = 16;
+        constexpr int block_threads = groups_per_block * 16;
+        const int group_blocks =
+            static_cast<int>((num_cols / 64 + groups_per_block - 1) / groups_per_block);
+        const size_t smem_bytes = groups_per_block * 2 * 64 * sizeof(float);
+        const dim3 grid(
+            static_cast<unsigned int>(num_rows),
+            static_cast<unsigned int>(group_blocks));
+        DISPATCH_FP_DTYPE(input_dtype_code, InputType, [&] {
+            DISPATCH_FP_DTYPE(output_dtype_code, OutputType, [&] {
+                comfy::rotate_int8_convrot_g64_kernel<groups_per_block, InputType, OutputType>
+                    <<<grid, block_threads, smem_bytes, stream>>>(
+                        static_cast<const InputType*>(input),
+                        static_cast<OutputType*>(output),
+                        static_cast<int>(num_cols));
+            });
         });
-    });
+    } else {
+        constexpr int groups_per_block = 8;
+        constexpr int block_threads = groups_per_block * 64;
+        const int group_blocks =
+            static_cast<int>((num_cols / comfy::kConvRotGroup + groups_per_block - 1) / groups_per_block);
+        const size_t smem_bytes = groups_per_block * 2 * comfy::kConvRotGroup * sizeof(float);
+        const dim3 grid(
+            static_cast<unsigned int>(num_rows),
+            static_cast<unsigned int>(group_blocks));
+
+        DISPATCH_FP_DTYPE(input_dtype_code, InputType, [&] {
+            DISPATCH_FP_DTYPE(output_dtype_code, OutputType, [&] {
+                comfy::rotate_int8_convrot_groups64_kernel<groups_per_block, InputType, OutputType>
+                    <<<grid, block_threads, smem_bytes, stream>>>(
+                        static_cast<const InputType*>(input),
+                        static_cast<OutputType*>(output),
+                        static_cast<int>(num_cols));
+            });
+        });
+    }
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -2368,35 +2599,56 @@ void launch_quantize_int8_convrot_staged_kernel(
     if (num_rows == 0 || num_cols == 0) {
         return;
     }
-    if (group_size != comfy::kConvRotGroup) {
-        throw std::runtime_error("convrot staged quantize only supports group_size 256");
+    if (group_size != 64 && group_size != comfy::kConvRotGroup) {
+        throw std::runtime_error("convrot staged quantize only supports group_size 64 or 256");
     }
-    if (num_cols % comfy::kConvRotGroup != 0) {
-        throw std::runtime_error("convrot staged quantize requires K divisible by 256");
+    if (num_cols % group_size != 0) {
+        throw std::runtime_error("convrot staged quantize requires K divisible by group_size");
     }
     if (num_cols > static_cast<int64_t>(std::numeric_limits<int>::max())) {
         throw std::runtime_error("convrot staged quantize only supports K <= INT_MAX");
     }
 
-    constexpr int groups_per_block = 8;
-    constexpr int rotate_threads = groups_per_block * 64;
-    const int group_blocks =
-        static_cast<int>((num_cols / comfy::kConvRotGroup + groups_per_block - 1) / groups_per_block);
-    const size_t smem_bytes = groups_per_block * 2 * comfy::kConvRotGroup * sizeof(float);
-    const dim3 rotate_grid(
-        static_cast<unsigned int>(num_rows),
-        static_cast<unsigned int>(group_blocks));
-
-    DISPATCH_FP_DTYPE(input_dtype_code, InputType, [&] {
-        DISPATCH_FP_DTYPE(rotated_dtype_code, RotatedType, [&] {
-            comfy::rotate_int8_convrot_groups64_amax_kernel<groups_per_block, InputType, RotatedType>
-                <<<rotate_grid, rotate_threads, smem_bytes, stream>>>(
-                    static_cast<const InputType*>(input),
-                    static_cast<RotatedType*>(rotated),
-                    static_cast<float*>(partial_absmax),
-                    static_cast<int>(num_cols));
+    if (group_size == 64) {
+        constexpr int groups_per_block = 16;
+        constexpr int rotate_threads = groups_per_block * 16;
+        const int group_blocks =
+            static_cast<int>((num_cols / 64 + groups_per_block - 1) / groups_per_block);
+        const size_t smem_bytes = groups_per_block * 2 * 64 * sizeof(float);
+        const dim3 rotate_grid(
+            static_cast<unsigned int>(num_rows),
+            static_cast<unsigned int>(group_blocks));
+        DISPATCH_FP_DTYPE(input_dtype_code, InputType, [&] {
+            DISPATCH_FP_DTYPE(rotated_dtype_code, RotatedType, [&] {
+                comfy::rotate_int8_convrot_g64_amax_kernel<groups_per_block, InputType, RotatedType>
+                    <<<rotate_grid, rotate_threads, smem_bytes, stream>>>(
+                        static_cast<const InputType*>(input),
+                        static_cast<RotatedType*>(rotated),
+                        static_cast<float*>(partial_absmax),
+                        static_cast<int>(num_cols));
+            });
         });
-    });
+    } else {
+        constexpr int groups_per_block = 8;
+        constexpr int rotate_threads = groups_per_block * 64;
+        const int group_blocks =
+            static_cast<int>((num_cols / comfy::kConvRotGroup + groups_per_block - 1) / groups_per_block);
+        const size_t smem_bytes = groups_per_block * 2 * comfy::kConvRotGroup * sizeof(float);
+        const dim3 rotate_grid(
+            static_cast<unsigned int>(num_rows),
+            static_cast<unsigned int>(group_blocks));
+
+        DISPATCH_FP_DTYPE(input_dtype_code, InputType, [&] {
+            DISPATCH_FP_DTYPE(rotated_dtype_code, RotatedType, [&] {
+                comfy::rotate_int8_convrot_groups64_amax_kernel<groups_per_block, InputType, RotatedType>
+                    <<<rotate_grid, rotate_threads, smem_bytes, stream>>>(
+                        static_cast<const InputType*>(input),
+                        static_cast<RotatedType*>(rotated),
+                        static_cast<float*>(partial_absmax),
+                        static_cast<int>(num_cols));
+            });
+        });
+    }
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -2412,6 +2664,7 @@ void launch_quantize_int8_convrot_staged_kernel(
                 static_cast<int8_t*>(output),
                 static_cast<float*>(scales),
                 static_cast<int>(num_cols),
+                group_size,
                 seed);
         };
 
@@ -2451,6 +2704,9 @@ bool launch_quantize_int8_convrot_cluster_kernel(
     int64_t num_rows,
     int64_t num_cols,
     int input_dtype_code,
+    void* zero,
+    int64_t zero_count,
+    bool enable_pdl,
     cudaStream_t stream)
 {
     using namespace comfy;
@@ -2485,7 +2741,10 @@ bool launch_quantize_int8_convrot_cluster_kernel(
                     act_eps,
                     static_cast<int8_t*>(output),
                     static_cast<float*>(scales),
-                    static_cast<int>(num_cols));
+                    static_cast<int>(num_cols),
+                    static_cast<int*>(zero),
+                    zero_count,
+                    enable_pdl);
         };
         auto launch_cl = [&]<int CL>() {
             switch (act_code) {
@@ -2506,6 +2765,66 @@ bool launch_quantize_int8_convrot_cluster_kernel(
         throw std::runtime_error(std::string("CUDA INT8 cluster convrot quantization failed: ") + cudaGetErrorString(err));
     }
     return true;
+}
+
+bool launch_quantize_int8_convrot_cooperative_kernel(
+    const void* input, const void* act_weight, float act_eps, int act_code,
+    void* output, void* scales, void* maxima,
+    int64_t num_rows, int64_t num_cols, int input_dtype_code, cudaStream_t stream,
+    bool query_only)
+{
+    using namespace comfy;
+    if (input_dtype_code != DTYPE_CODE_BFLOAT16 || num_rows < 1 || num_rows > 16
+            || num_cols < kConvRotGroup || num_cols % kConvRotGroup != 0)
+        return false;
+    if (act_code != kActNone && act_code != kActSwiGLU && act_code != kActRmsNorm)
+        return false;
+    if (!query_only && act_code == kActRmsNorm && act_weight == nullptr)
+        return false;
+    const int64_t n_groups = num_cols / kConvRotGroup;
+    int cl = 8;
+    for (int c = 1; c <= 8; c *= 2) {
+        if (n_groups <= static_cast<int64_t>(c) * kClusterQuantGroups) { cl = c; break; }
+    }
+    if (n_groups > static_cast<int64_t>(cl) * kClusterQuantGroups * kClusterQuantMaxPasses)
+        return false;
+    int device = 0, major = 0, cooperative = 0, sms = 0;
+    if (cudaGetDevice(&device) != cudaSuccess
+            || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess
+            || major != 8
+            || cudaDeviceGetAttribute(&cooperative, cudaDevAttrCooperativeLaunch, device) != cudaSuccess
+            || !cooperative
+            || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess)
+        return false;
+    auto launch = [&]<int CL, int ACT>() {
+        auto kernel = quantize_int8_convrot_cooperative_kernel<nv_bfloat16, CL, ACT>;
+        int resident = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, kClusterQuantThreads, 0) != cudaSuccess
+                || num_rows * CL > static_cast<int64_t>(resident) * sms)
+            return false;
+        if (query_only) return true;
+        int k = static_cast<int>(num_cols);
+        void* args[] = {&input, &act_weight, &act_eps, &output, &scales, &maxima, &k};
+        const cudaError_t err = cudaLaunchCooperativeKernel(
+            reinterpret_cast<const void*>(kernel), dim3(static_cast<unsigned>(num_rows * CL)),
+            dim3(kClusterQuantThreads), args, 0, stream);
+        if (err != cudaSuccess)
+            throw std::runtime_error(std::string("CUDA cooperative ConvRot quantization failed: ") + cudaGetErrorString(err));
+        return true;
+    };
+    auto launch_cl = [&]<int CL>() {
+        switch (act_code) {
+            case kActSwiGLU: return launch.template operator()<CL, kActSwiGLU>();
+            case kActRmsNorm: return launch.template operator()<CL, kActRmsNorm>();
+            default: return launch.template operator()<CL, kActNone>();
+        }
+    };
+    switch (cl) {
+        case 1: return launch_cl.template operator()<1>();
+        case 2: return launch_cl.template operator()<2>();
+        case 4: return launch_cl.template operator()<4>();
+        default: return launch_cl.template operator()<8>();
+    }
 }
 
 void launch_quantize_int8_rowwise_convrot64_kernel(
@@ -2726,6 +3045,7 @@ void launch_int8_gemv_dequant_kernel(
     int bias_dtype_code,
     const void* residual,
     const void* residual_scale,
+    int device,
     cudaStream_t stream)
 {
     if (num_cols == 0 || K == 0) {
@@ -2741,6 +3061,9 @@ void launch_int8_gemv_dequant_kernel(
     if (residual != nullptr && (num_rows != 1 || (K & 3) != 0)) {
         throw std::runtime_error("INT8 GEMV fused residual requires M == 1 and K divisible by 4");
     }
+    // Passed to the kernels as an argument: a __device__ global costs each block a
+    // dependent global load before its ring credit.
+    PrefetchRingState* ring = prefetch_ring_consumer_state(device);
     // 16-byte loads need K % 16 == 0 and 16-byte aligned activation and weight bases.
     const bool vec16 = (K & 15) == 0
         && (reinterpret_cast<uintptr_t>(input) & 15) == 0
@@ -2758,7 +3081,7 @@ void launch_int8_gemv_dequant_kernel(
                     <<<(num_cols + warps - 1) / warps, warps * 32, 0, stream>>>(
                         static_cast<const int8_t*>(input), static_cast<const int8_t*>(weight),
                         static_cast<const float*>(x_scales), static_cast<const float*>(weight_scales),
-                        bias_ptr, static_cast<OutputType*>(output), num_cols, K, weight_scale_size);
+                        bias_ptr, static_cast<OutputType*>(output), num_cols, K, weight_scale_size, ring);
             };
             if (has_bias) {
                 DISPATCH_FP_DTYPE(bias_dtype_code, BiasType, [&] {
@@ -2796,7 +3119,8 @@ void launch_int8_gemv_dequant_kernel(
                 static_cast<int>(weight_scale_size),
                 bias_flag,
                 static_cast<const OutputType*>(residual),
-                static_cast<const OutputType*>(residual_scale));
+                static_cast<const OutputType*>(residual_scale),
+                ring);
         };
         if (!has_bias) {
             if ((K & 3) == 0) {
@@ -2862,6 +3186,7 @@ void launch_int8_gemv_convrot_fused_kernel(
     int64_t weight_scale_size,
     const void* residual,
     const void* residual_scale,
+    int device,
     cudaStream_t stream)
 {
     if (N == 0 || K == 0) {
@@ -2892,10 +3217,10 @@ void launch_int8_gemv_convrot_fused_kernel(
         throw std::runtime_error("int8 fused convrot GEMV expects the bias in the output dtype");
     }
 
-    int device = 0;
     int sm_count = 0;
-    if (cudaGetDevice(&device) != cudaSuccess
-        || cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+    int query_device = device;
+    if ((query_device < 0 && cudaGetDevice(&query_device) != cudaSuccess)
+        || cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, query_device) != cudaSuccess) {
         throw std::runtime_error("int8 fused convrot GEMV: failed to query SM count");
     }
     // Every block repeats the quantizer prologue, so cap the blocks per SM and let
@@ -2909,6 +3234,9 @@ void launch_int8_gemv_convrot_fused_kernel(
     const size_t smem_bytes =
         (static_cast<size_t>(K) + (comfy::kFusedGemvThreads / 64) * 2 * comfy::kConvRotGroup) * sizeof(float)
         + static_cast<size_t>(K);
+    // Passed to the kernels as an argument: a __device__ global costs each block a
+    // dependent global load before its ring credit.
+    PrefetchRingState* ring = prefetch_ring_consumer_state(query_device);
 
     DISPATCH_FP_DTYPE(input_dtype_code, InputType, [&] {
         DISPATCH_FP_DTYPE(output_dtype_code, OutputType, [&] {
@@ -2934,7 +3262,8 @@ void launch_int8_gemv_convrot_fused_kernel(
                     static_cast<int>(weight_scale_size),
                     has_bias,
                     static_cast<const OutputType*>(residual),
-                    static_cast<const OutputType*>(residual_scale));
+                    static_cast<const OutputType*>(residual_scale),
+                    ring);
             };
             switch (act_code) {
                 case comfy::kActGeluTanh:
