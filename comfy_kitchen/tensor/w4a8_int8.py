@@ -445,6 +445,8 @@ def try_relayout_w4a8_weights(weights: tuple[QuantizedTensor, ...], storage: tor
     k = first.orig_shape[1]
     if torch.version.hip is not None or k <= 0 or k % 256 != 0:
         return NotImplemented
+    if first.convrot_groupsize not in (64, 256):
+        return NotImplemented
     bits = weights[0]._qdata.shape[-1] * 8 // k
     if bits not in (3, 4, 5, 6):
         return NotImplemented
@@ -495,6 +497,8 @@ def try_relayout_w4a8_weights(weights: tuple[QuantizedTensor, ...], storage: tor
             start = offset
         end = offset + qdata.nbytes
         total_n += n
+    if (storage.data_ptr() + start) % 16 != 0:
+        return NotImplemented
     records_end = start + total_n * k * (2 * bits + 1) // 16
     meta_start = records_end + (-(storage.data_ptr() + records_end)) % 16
     meta_end = meta_start + 4 * (total_n + (levels if levels is not None else 0))

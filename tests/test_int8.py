@@ -93,9 +93,11 @@ def test_resident_int8_relayout_declines_without_writes(resident_int8_group):
     a, b, _ = weights
     before = buf.clone()
     for change in ({"convrot": True}, {"orig_dtype": torch.float16}, {"is_weight": False},
-                   {"transposed": True}, {"orig_shape": (48, 128)}, {"scale": b.params.scale[:2]}):
+                   {"transposed": True}, {"tiled": True}, {"orig_shape": (48, 128)}, {"scale": b.params.scale[:2]}):
         incompatible = QuantizedTensor(b._qdata, "TensorWiseINT8Layout", dataclasses.replace(b.params, **change))
         assert ck.try_relayout_weights((a, incompatible), span) is NotImplemented
+    tiled_first = QuantizedTensor(a._qdata, "TensorWiseINT8Layout", dataclasses.replace(a.params, tiled=True))
+    assert ck.try_relayout_weights((tiled_first, b), span) is NotImplemented
     rotated = [QuantizedTensor(w._qdata, "TensorWiseINT8Layout", dataclasses.replace(
         w.params, convrot=True, convrot_groupsize=group,
     )) for w, group in zip((a, b), (128, 256), strict=True)]

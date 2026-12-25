@@ -7,6 +7,7 @@ import torch
 import comfy_kitchen as ck
 from comfy_kitchen import prefetch_ring
 from comfy_kitchen.backends import cuda as cuda_backend
+from tests.conftest import requires_cuda_backend
 
 @pytest.fixture
 def require_ring():
@@ -714,6 +715,7 @@ def test_unaligned_region_and_bad_chunk_handled_safely():
     )
 
 
+@requires_cuda_backend
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9),
     reason="requires physical sm_89 (RTX 4090)",
@@ -806,6 +808,7 @@ def test_prefetch_once_retire_cancels_under_slow_pacing(monkeypatch):
     regions.zero_()
 
 
+@requires_cuda_backend
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
 @pytest.mark.parametrize("bits", [4, 6])
 @pytest.mark.parametrize("m", [1, 8, 16])
@@ -881,6 +884,62 @@ def test_convrot_groupsize64_cuda_dispatch_does_not_fallback_to_eager(monkeypatc
             DummyTensor(), DummyTensor(), DummyTensor(), DummyTensor(), convrot_groupsize=64,
         )
     assert called == []
+
+
+@pytest.mark.parametrize("convrot_groupsize", [32, 128])
+def test_try_relayout_w4a8_rejects_unsupported_convrot_groupsize_without_writes(convrot_groupsize):
+    from comfy_kitchen.tensor import AsymW4A8Int8Layout, QuantizedTensor
+
+    n, k = 16, 256
+    qbytes = n * k * 4 // 8
+    buf = torch.full((qbytes + 4096,), 73, dtype=torch.uint8)
+    span = buf[64:-64]
+    qdata = span[:qbytes].view(torch.int8).view(n, k * 4 // 8)
+    s_rel = torch.ones((n, k // 16), dtype=torch.float8_e4m3fn)
+    s_channel = torch.ones((n,), dtype=torch.float32)
+    codebook = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32)
+    params = AsymW4A8Int8Layout.Params(
+        scale=s_rel,
+        s_channel=s_channel,
+        codebook=codebook,
+        orig_dtype=torch.bfloat16,
+        orig_shape=(n, k),
+        group_size=16,
+        convrot_groupsize=convrot_groupsize,
+    )
+    weight = QuantizedTensor(qdata, "AsymW4A8Int8Layout", params)
+    before = buf.clone()
+    assert ck.try_relayout_weights((weight,), span) is NotImplemented
+    assert torch.equal(buf, before)
+
+
+def test_try_relayout_w4a8_rejects_unaligned_start_without_writes():
+    from comfy_kitchen.tensor import AsymW4A8Int8Layout, QuantizedTensor
+
+    n, k = 16, 256
+    qbytes = n * k * 4 // 8
+    buf = torch.full((qbytes + 4096,), 73, dtype=torch.uint8)
+    # Pick a contiguous 1D slice whose start code pointer is not 16-byte aligned.
+    misalign = (16 - (buf.data_ptr() % 16)) % 16 + 8
+    span = buf[misalign:]
+    qdata = span[:qbytes].view(torch.int8).view(n, k * 4 // 8)
+    assert qdata.data_ptr() % 16 != 0
+    s_rel = torch.ones((n, k // 16), dtype=torch.float8_e4m3fn)
+    s_channel = torch.ones((n,), dtype=torch.float32)
+    codebook = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32)
+    params = AsymW4A8Int8Layout.Params(
+        scale=s_rel,
+        s_channel=s_channel,
+        codebook=codebook,
+        orig_dtype=torch.bfloat16,
+        orig_shape=(n, k),
+        group_size=16,
+        convrot_groupsize=256,
+    )
+    weight = QuantizedTensor(qdata, "AsymW4A8Int8Layout", params)
+    before = buf.clone()
+    assert ck.try_relayout_weights((weight,), span) is NotImplemented
+    assert torch.equal(buf, before)
 
 
 @requires_ring
