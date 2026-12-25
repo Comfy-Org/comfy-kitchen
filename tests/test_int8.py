@@ -1467,6 +1467,99 @@ def test_wide_k_sm89_quantize_int8_rowwise_convrot64_normalizes_rms_norm_weight(
         )
 
 
+@requires_cuda_backend
+@pytest.mark.parametrize("group_size", [64, 256])
+def test_wide_k_quantize_int8_rowwise_convrot_stochastic_cuda_parity(group_size):
+    """Live CUDA parity for wide-K stochastic quantize_int8_rowwise_convrot vs staged reference."""
+    m, k = 4, 25600
+    torch.manual_seed(0)
+    x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+
+    q, s = cuda.quantize_int8_rowwise_convrot(x, group_size, stochastic_rounding=7)
+    q_repeat, s_repeat = cuda.quantize_int8_rowwise_convrot(x, group_size, stochastic_rounding=7)
+    q_ref, s_ref = cuda.quantize_int8_convrot_staged(x, group_size, stochastic_rounding=0)
+
+    assert q.shape == (m, k)
+    assert q.dtype == torch.int8
+    assert s.shape == (m, 1)
+    assert s.dtype == torch.float32
+    assert torch.isfinite(s).all()
+    assert (s > 0).all()
+    assert torch.equal(q, q_repeat)
+    assert torch.equal(s, s_repeat)
+    assert not torch.equal(q, q_ref)
+    if not cuda._w4a8_fused_quant_fits(x, k, group_size, stochastic=True):
+        assert torch.equal(s, s_ref)
+    else:
+        torch.testing.assert_close(s, s_ref, rtol=1e-5, atol=1e-7)
+    assert (q.int() - q_ref.int()).abs().max().item() <= 2
+    assert ((q.float() * s - q_ref.float() * s_ref).abs() <= 2.01 * s_ref + 1e-6).all()
+
+
+@requires_cuda_backend
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_wide_k_quantize_int8_rowwise_convrot64_act_cuda_parity(dtype):
+    """Live CUDA parity for wide-K convrot64 with swiglu and CPU-resident rms_norm weight."""
+    m, k = 4, 25600
+    group_size = 256
+    eps = 1e-5
+    uses_staged = (
+        cuda._convrot_int8_fused_shared_memory_bytes(m, k)
+        >= cuda._max_dynamic_shared_memory_per_block(torch.empty((1,), device="cuda", dtype=dtype))
+    )
+    # Fused path evaluates input_act in fp32 before FHT, while staged rounds
+    # the eager activation output to bf16/fp16 first.
+    s_rtol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+    dq_rel_tol = 0.05 if dtype == torch.bfloat16 else 0.02
+
+    torch.manual_seed(0)
+    x_swiglu = torch.randn((m, 2 * k), device="cuda", dtype=dtype)
+    q_sw, s_sw = cuda.quantize_int8_rowwise_convrot64(x_swiglu, group_size, input_act="swiglu")
+    ref_sw_act = cuda._apply_input_act(x_swiglu, "swiglu", None, 0.0)
+    q_sw_ref, s_sw_ref = cuda.quantize_int8_convrot_staged(ref_sw_act, group_size, stochastic_rounding=0)
+
+    assert q_sw.shape == (m, k)
+    assert q_sw.dtype == torch.int8
+    assert s_sw.shape == (m, 1)
+    assert s_sw.dtype == torch.float32
+    assert torch.isfinite(s_sw).all()
+    assert (s_sw > 0).all()
+    if uses_staged:
+        assert torch.equal(q_sw, q_sw_ref)
+        assert torch.equal(s_sw, s_sw_ref)
+    else:
+        torch.testing.assert_close(s_sw, s_sw_ref, rtol=s_rtol, atol=1e-6)
+        assert rel_err(q_sw.float() * s_sw, q_sw_ref.float() * s_sw_ref) < dq_rel_tol
+
+    x_rms = torch.randn((m, k), device="cuda", dtype=dtype)
+    # Non-contiguous float32 CPU weight exercises device transfer, cast, and contiguity.
+    raw_w_cpu = torch.randn((k, 2), dtype=torch.float32)[:, 0]
+    w_cuda = raw_w_cpu.to(device="cuda", dtype=dtype).contiguous()
+    q_rms_cpu_w, s_rms_cpu_w = cuda.quantize_int8_rowwise_convrot64(
+        x_rms, group_size, input_act="rms_norm", input_act_weight=raw_w_cpu, input_act_eps=eps
+    )
+    q_rms_cuda_w, s_rms_cuda_w = cuda.quantize_int8_rowwise_convrot64(
+        x_rms, group_size, input_act="rms_norm", input_act_weight=w_cuda, input_act_eps=eps
+    )
+    ref_rms_act = cuda._apply_input_act(x_rms, "rms_norm", w_cuda, eps)
+    q_rms_ref, s_rms_ref = cuda.quantize_int8_convrot_staged(ref_rms_act, group_size, stochastic_rounding=0)
+
+    assert q_rms_cpu_w.shape == (m, k)
+    assert q_rms_cpu_w.dtype == torch.int8
+    assert s_rms_cpu_w.shape == (m, 1)
+    assert s_rms_cpu_w.dtype == torch.float32
+    assert torch.isfinite(s_rms_cpu_w).all()
+    assert (s_rms_cpu_w > 0).all()
+    assert torch.equal(q_rms_cpu_w, q_rms_cuda_w)
+    assert torch.equal(s_rms_cpu_w, s_rms_cuda_w)
+    if uses_staged:
+        assert torch.equal(q_rms_cpu_w, q_rms_ref)
+        assert torch.equal(s_rms_cpu_w, s_rms_ref)
+    else:
+        torch.testing.assert_close(s_rms_cpu_w, s_rms_ref, rtol=s_rtol, atol=1e-6)
+        assert rel_err(q_rms_cpu_w.float() * s_rms_cpu_w, q_rms_ref.float() * s_rms_ref) < dq_rel_tol
+
+
 @pytest.mark.parametrize("s_rel_dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float8_e4m3fn])
 def test_dequant_int4_grouped_to_int8_casts_non_e4m3_s_rel_to_float32(monkeypatch, s_rel_dtype):
     """_C.dequant_int4_grouped_to_int8 requires float32 s_rel; fp16/bf16 scales must be cast."""
