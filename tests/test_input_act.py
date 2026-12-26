@@ -37,6 +37,14 @@ def test_gradients_flow_through_the_eager_path():
     w = torch.rand(8, dtype=torch.double, requires_grad=True)
     assert torch.autograd.gradcheck(lambda x, w: ck.input_act(x, "rms_norm", w, 1e-6), (x, w))
 
+    # A frozen input with a trainable RMS weight must still take the differentiable
+    # eager path instead of the custom op, which has no autograd formula.
+    x_frozen = torch.randn(2, 8, dtype=torch.double)
+    w_frozen = torch.rand(8, dtype=torch.double, requires_grad=True)
+    assert torch.autograd.gradcheck(
+        lambda w: ck.input_act(x_frozen, "rms_norm", w, 1e-6), (w_frozen,)
+    )
+
     for act in ("gelu_tanh", "swiglu", "situ"):
         y = torch.randn(2, 16, dtype=torch.double, requires_grad=True)
         assert torch.autograd.gradcheck(lambda y, act=act: ck.input_act(y, act), (y,))
