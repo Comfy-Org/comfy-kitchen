@@ -65,6 +65,10 @@ def test_transposed_input_keeps_the_eager_layout():
         assert fake.shape == real.shape
         assert fake.stride() == real.stride()
 
+        # opcheck checks the schema, FakeTensor metadata (including the transposed
+        # strides), and compiled dispatch against the real op.
+        torch.library.opcheck(torch.ops.comfy_kitchen.input_act, (x, act, None, 0.0))
+
         # A compiled downstream reshape must see the same layout as eager.
         compiled = torch.compile(lambda t, act=act: ck.input_act(t, act).reshape(-1), fullgraph=True)
         assert torch.equal(compiled(x), apply_input_act(x, act).reshape(-1))
