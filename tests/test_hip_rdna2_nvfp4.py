@@ -142,7 +142,21 @@ def test_rdna2_nvfp4_w4a8_edge_cases(monkeypatch):
     out_3d = torch.nn.functional.linear(x_3d, w_qt)
     assert out_3d.shape == (2, 4, 16)
 
-    # 6) Triton ROCm PTX rejection reports 'qx' for dequantize_nvfp4 and 'x' for quantize_nvfp4.
+    # 6) Cross-device and mixed-dtype operands must fall through to PyTorch errors, not silently convert.
+    with pytest.raises(RuntimeError):
+        torch.mm(x.float(), w_qt.t())
+    with pytest.raises(RuntimeError):
+        torch.nn.functional.linear(x, w_qt, bias=torch.zeros(16, device="cpu", dtype=torch.bfloat16))
+    with pytest.raises(RuntimeError):
+        torch.nn.functional.linear(x, w_qt, bias=torch.zeros(16, device=DEV, dtype=torch.float32))
+
+    # 7) Tiny positive activation block (amax < 3.7e-37) with zeros must not produce NaN.
+    x_tiny = torch.zeros((4, 16), device=DEV, dtype=torch.float32)
+    x_tiny[:, 0] = 2.0e-38
+    out_tiny = hip_backend.nvfp4_w4a8_linear(x_tiny, w_qdata, w_scale, w_bscale, out_dtype=torch.float32)
+    assert torch.isfinite(out_tiny).all()
+
+    # 8) Triton ROCm PTX rejection reports 'qx' for dequantize_nvfp4 and 'x' for quantize_nvfp4.
     if registry.is_available("triton"):
         r_q = registry.validate_backend_for_call(
             "triton", "quantize_nvfp4",

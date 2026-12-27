@@ -166,6 +166,7 @@ def _slice_to_original_shape(
 def _can_use_hip_nvfp4_w4a8(
     input_tensor: torch.Tensor,
     weight: QuantizedTensor,
+    bias: torch.Tensor | None = None,
 ) -> bool:
     """Fast eligibility check before dequantizing any quantized activation."""
     if os.environ.get("COMFY_KITCHEN_HIP_NVFP4_W4A8") == "0":
@@ -184,7 +185,17 @@ def _can_use_hip_nvfp4_w4a8(
     in_dtype = input_tensor._params.orig_dtype if isinstance(input_tensor, QuantizedTensor) else input_tensor.dtype
     if in_dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return False
+    if in_dtype != weight._params.orig_dtype:
+        return False
     w_qdata = weight._qdata
+    if (
+        w_qdata.device != input_tensor.device
+        or weight._params.scale.device != input_tensor.device
+        or weight._params.block_scale.device != input_tensor.device
+    ):
+        return False
+    if bias is not None and (bias.device != input_tensor.device or bias.dtype != in_dtype):
+        return False
     if w_qdata.dim() != 2 or (w_qdata.shape[1] * 2) % 16 != 0:
         return False
     orig_k = weight._params.orig_shape[0] if weight._params.transposed else weight._params.orig_shape[1]
@@ -202,14 +213,14 @@ def _hip_nvfp4_w4a8_linear(
     Enabled automatically on RDNA2 (gfx1030-gfx1036); set
     ``COMFY_KITCHEN_HIP_NVFP4_W4A8=0`` to force exact dequantize + matmul.
     """
-    if not _can_use_hip_nvfp4_w4a8(input_tensor, weight):
+    if not _can_use_hip_nvfp4_w4a8(input_tensor, weight, bias):
         return None
     w_qdata, w_scale, w_block_scale = TensorCoreNVFP4Layout.get_plain_tensors(weight)
     orig_n = weight._params.orig_shape[1] if weight._params.transposed else weight._params.orig_shape[0]
     if bias is not None:
         if bias.ndim != 1 or bias.shape[0] not in (1, orig_n):
             return None
-        if bias.shape[0] == 1 and orig_n > 1:
+        if bias.shape[0] == 1 and orig_n != 1:
             bias = bias.expand(orig_n).contiguous()
         if bias.shape[0] < w_qdata.shape[0]:
             bias = torch.nn.functional.pad(bias, (0, w_qdata.shape[0] - bias.shape[0]))

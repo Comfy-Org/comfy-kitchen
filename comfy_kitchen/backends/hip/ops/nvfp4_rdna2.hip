@@ -116,8 +116,10 @@ __global__ __launch_bounds__(256) void nvfp4_quant_act_q8_16_kernel(
         amax = fmaxf(amax, __shfl_xor(amax, off, 16));
     }
     const float d = amax * (1.0f / 127.0f);
-    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    int qi = static_cast<int>(rintf(v * inv));
+    // Divide by amax before multiplying by 127 so tiny positive blocks (amax < 3.7e-37)
+    // do not overflow 127/amax to +inf and produce 0 * inf = NaN on zero entries.
+    const float scaled = (amax > 0.0f) ? (__fdiv_rn(v, amax) * 127.0f) : 0.0f;
+    int qi = static_cast<int>(rintf(scaled));
     qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
     const int q_u8 = static_cast<int>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
 
