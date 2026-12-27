@@ -162,7 +162,7 @@ def test_hip_wmma_capability(arches, expected):
 
 
 def test_hip_drops_gemms_without_matrix_cores():
-    """RDNA2 keeps the elementwise kernels and hands the GEMMs back to triton/eager."""
+    """RDNA2 keeps elementwise + sdot4/sdot8 integer GEMMs, dropping WMMA-only ops."""
     with_wmma = hip_backend._build_constraints(has_wmma=True)
     without = hip_backend._build_constraints(has_wmma=False)
 
@@ -172,11 +172,12 @@ def test_hip_drops_gemms_without_matrix_cores():
     assert not (hip_backend._WMMA_ONLY_OPS & set(without))
     # na3d is a matrix-core kernel: without one it traps rather than answers.
     assert "na3d" in hip_backend._WMMA_ONLY_OPS
-    # The elementwise kernels need no matrix cores and must survive.
+    # Elementwise kernels and RDNA2 sdot4/sdot8 integer GEMMs survive without WMMA.
     for op in ("apply_rope", "apply_rope_", "rms_rope", "rms_rope_split_half1_", "adaln",
                "rms_adaln", "group_norm_silu_pad3d", "quantize_per_tensor_fp8", "gemv_awq_w4a16",
                "dequantize_int8_simple_dtype",
-               "dequantize_int8_convrot_weight_dtype"):
+               "dequantize_int8_convrot_weight_dtype",
+               "int8_linear", "w4a8_int8_linear", "convrot_w4a4_linear"):
         assert op in without
     # The fused W4A8 requantize is elementwise too: it packs weights and never
     # reaches a matrix core, so RDNA2 must keep it.
@@ -335,6 +336,7 @@ def test_mma_architecture_macros_are_generated_from_the_manifest():
     assert "defined(__gfx" not in mma
     assert "@COMFY_HIP_GFX11_CONDITION@" in template
     assert "@COMFY_HIP_GFX12_CONDITION@" in template
+    assert "@COMFY_HIP_RDNA2_CONDITION@" in template
 
 
 def test_sdist_rules_include_every_hip_build_input():

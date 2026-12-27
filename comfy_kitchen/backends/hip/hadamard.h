@@ -37,12 +37,12 @@ __forceinline__ __device__ int64_t int8_quant_index(int row, int col, int K) {
     return static_cast<int64_t>(row) * K + col;
 }
 
-// convrot_quant_kernel handles 256/G groups per pass and rotates in log4(G)
-// stages, so a G outside this set either divides to a zero-width pass or is not
-// a power of four. The dispatch wrappers fall back to eager before reaching here.
+// convrot_quant_kernel handles G in {16, 64, 256}, and convrot_quant_large_g_kernel
+// handles G in {1024, 4096} (5 and 6 radix-4 stages).
 inline void check_convrot_group_size(int group_size) {
-    if (group_size != 16 && group_size != 64 && group_size != 256) {
-        throw std::runtime_error("convrot: group_size must be 16, 64 or 256");
+    if (group_size != 16 && group_size != 64 && group_size != 256 &&
+        group_size != 1024 && group_size != 4096) {
+        throw std::runtime_error("convrot: group_size must be 16, 64, 256, 1024 or 4096");
     }
 }
 
@@ -181,9 +181,20 @@ inline void check_convrot_k(int k, int group_size, int in_dtype, bool int8_quant
         throw std::runtime_error("convrot: K=" + std::to_string(k) +
                                  " is not divisible by group_size=" + std::to_string(group_size));
     }
-    // INT8 G=256 uses fused LDS or global spill; int4 and G=16/64 still stage the
-    // whole row in dynamic LDS and are bounded by convrot_max_k().
+    // INT8 G=256 uses fused LDS or global spill; G=1024/4096 uses in-place LDS
+    // (G * sizeof(float) + K * elem_size); int4 and G=16/64 stage in dynamic LDS.
     if (int8_quant && group_size == 256) {
+        return;
+    }
+    if (int8_quant && (group_size == 1024 || group_size == 4096)) {
+        const size_t elem_sz = convrot_row_element_size(in_dtype);
+        const int lds = convrot_device_lds_limit();
+        const size_t need = (static_cast<size_t>(group_size) + 9) * sizeof(float) +
+                            static_cast<size_t>(k) * elem_sz;
+        if (elem_sz == 0 || lds <= 0 || need > static_cast<size_t>(lds)) {
+            throw std::runtime_error("convrot: K=" + std::to_string(k) +
+                                     " does not fit in LDS for G=" + std::to_string(group_size));
+        }
         return;
     }
     const int legacy_bt = (group_size == 256 && k >= 512) ? 1024 : 256;
@@ -1465,12 +1476,116 @@ inline void launch_convrot_quant_for_block(
             x, in_dtype, qout, scaleout, M, K, group_size, stream});
 }
 
+// Large regular Hadamard group sizes (G=1024: 5 stages, G=4096: 6 stages).
+// One 256-thread block per row, in-place FP32 LDS stage buffer (4/16 KiB) + RowT rowbuf.
+// Replaces O(K*G) dense BF16 Hadamard matmul (e.g. 32 MiB [4096, 4096]) with O(K*log4(G)).
+template <typename RowT, int ACT, int G, bool TILED_QOUT>
+__global__ __launch_bounds__(256) void convrot_quant_large_g_kernel(
+    const void* __restrict__ x, int in_dtype, int8_t* __restrict__ qout,
+    float* __restrict__ scaleout, int K) {
+    static_assert(G == 1024 || G == 4096, "large_g kernel supports G=1024 or G=4096");
+    constexpr int kThreads = 256;
+    constexpr int kWarps = kThreads / kWarpSize;
+    constexpr int kStages = (G == 1024) ? 5 : 6;
+    constexpr int kQuads = G / 4;
+    constexpr int kInWidth = input_act_width(ACT);
+
+    __shared__ float stage[G];
+    __shared__ float warp_smem[kWarps];
+    __shared__ float block_smem;
+    extern __shared__ unsigned char rowbuf_raw[];
+    RowT* rowbuf = reinterpret_cast<RowT*>(rowbuf_raw);
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int64_t in_row = static_cast<int64_t>(row) * K * kInWidth;
+    const int n_groups = K / G;
+
+    float local_max = 0.0f;
+    for (int grp = 0; grp < n_groups; ++grp) {
+        const int gcol = grp * G;
+        for (int i = tid; i < G; i += kThreads) {
+            stage[i] = load_input_act<ACT>(x, in_row, gcol + i, K, in_dtype);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int s = 0; s < kStages; ++s) {
+            const int stride = 1 << (2 * s);
+            for (int q = tid; q < kQuads; q += kThreads) {
+                const int base = (q % stride) + (q / stride) * (4 * stride);
+                const float x0 = stage[base];
+                const float x1 = stage[base + stride];
+                const float x2 = stage[base + 2 * stride];
+                const float x3 = stage[base + 3 * stride];
+                stage[base]              = 0.5f * (x0 + x1 + x2 - x3);
+                stage[base + stride]     = 0.5f * (x0 + x1 - x2 + x3);
+                stage[base + 2 * stride] = 0.5f * (x0 - x1 + x2 + x3);
+                stage[base + 3 * stride] = 0.5f * (-x0 + x1 + x2 + x3);
+            }
+            __syncthreads();
+        }
+
+        for (int i = tid; i < G; i += kThreads) {
+            const RowT stored = store_row_value<RowT>(stage[i]);
+            rowbuf[gcol + i] = stored;
+            local_max = fmaxf(local_max, fabsf(load_row_value(stored)));
+        }
+        if (grp + 1 < n_groups) __syncthreads();
+    }
+
+    const float abs_max = block_reduce_max<kWarps>(local_max, warp_smem, &block_smem);
+    const float rowmax = fmaxf(finite_absmax_for_quant<RowT>(abs_max), 1e-10f);
+    const float scale = rowmax / 127.0f;
+    const float inv = convrot_int8_inverse_scale(rowmax);
+    if (tid == 0) scaleout[row] = scale;
+
+    for (int col = tid; col < K; col += kThreads) {
+        const float v = load_row_value(rowbuf[col]);
+        int q = static_cast<int>(rintf(v * inv));
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        qout[int8_quant_index<TILED_QOUT>(row, col, K)] = static_cast<int8_t>(q);
+    }
+}
+
+template <int ACT, int G, bool TILED_QOUT>
+struct LaunchConvrotQuantLargeG {
+    const void* x;
+    int in_dtype;
+    int8_t* qout;
+    float* scaleout;
+    int M;
+    int K;
+    hipStream_t stream;
+
+    template <typename RowT>
+    void operator()() const {
+        const size_t shmem = static_cast<size_t>(K) * sizeof(RowT);
+        convrot_quant_large_g_kernel<RowT, ACT, G, TILED_QOUT>
+            <<<M, 256, shmem, stream>>>(x, in_dtype, qout, scaleout, K);
+    }
+};
+
 template <bool PACK_INT4, int ACT = kActNone, bool TILED_QOUT = false>
 inline void launch_convrot_quant(
     const void* x, int in_dtype, int8_t* qout, float* scaleout,
     int M, int K, int group_size, hipStream_t stream,
     void* spill_rotated = nullptr, void* spill_partials = nullptr) {
     static_assert(!PACK_INT4 || !TILED_QOUT);
+
+    // INT8 G=1024 / G=4096: radix-4 fast transform in LDS.
+    if (!PACK_INT4 && group_size == 1024) {
+        dispatch_convrot_row_type(
+            in_dtype, LaunchConvrotQuantLargeG<ACT, 1024, TILED_QOUT>{
+                          x, in_dtype, qout, scaleout, M, K, stream});
+        return;
+    }
+    if (!PACK_INT4 && group_size == 4096) {
+        dispatch_convrot_row_type(
+            in_dtype, LaunchConvrotQuantLargeG<ACT, 4096, TILED_QOUT>{
+                          x, in_dtype, qout, scaleout, M, K, stream});
+        return;
+    }
 
     // INT8 G=256: fused when (M, K) fits in LDS, else caller-owned global spill.
     if (!PACK_INT4 && group_size == 256) {

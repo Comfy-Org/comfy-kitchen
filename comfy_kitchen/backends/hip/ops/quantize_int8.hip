@@ -11,7 +11,13 @@ namespace comfy::hip_backend {
 constexpr float kInt8Max = 127.0f;
 
 inline bool use_convrot_transposed_bf16(int in_code, int M, int K, int group_size) {
-    if (in_code != 2 || group_size != 256 || M < 1024 || K < 2560 || K > 16384) {
+    if (in_code != 2 || group_size != 256 || K > 16384) {
+        return false;
+    }
+    if (is_rdna2_dot_device()) {
+        return M >= 64 && K >= 2048 && convrot_512x2_supported(K);
+    }
+    if (M < 1024 || K < 2560) {
         return false;
     }
 
@@ -297,7 +303,11 @@ static void launch_quantize_int8_convrot(
     hipStream_t stream) {
 
     using namespace comfy::hip_backend;
-    check_convrot_group_size(group_size);
+    if (group_size != 16 && group_size != 64 && group_size != 256 &&
+        group_size != 1024 && group_size != 4096) {
+        throw std::runtime_error(
+            "quantize_int8_convrot: group_size must be 16, 64, 256, 1024 or 4096");
+    }
     check_convrot_k(K, group_size, in_code, /*int8_quant=*/true);
     check_convrot_act(act_code);
     if (act_code == kActRmsNorm && group_size != 256) {
@@ -443,7 +453,10 @@ extern "C" void launch_dequantize_int8_convrot_weight_kernel(
     int scale_size, int group_size, int output_dtype_code, hipStream_t stream) {
 
     using namespace comfy::hip_backend;
-    check_convrot_group_size(group_size);
+    if (group_size != 16 && group_size != 64 && group_size != 256) {
+        throw std::runtime_error(
+            "dequantize_int8_convrot_weight: group_size must be 16, 64 or 256");
+    }
     if (K % group_size != 0) {
         throw std::runtime_error(
             "dequantize_int8_convrot_weight: K=" + std::to_string(K) +

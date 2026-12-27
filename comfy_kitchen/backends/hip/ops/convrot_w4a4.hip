@@ -11,7 +11,9 @@
 #include <stdexcept>
 #include <string>
 
+#include "../device_arch.h"
 #include "../epilogue.h"
+#include "../gemm_rdna2.h"
 #include "../gemm_wmma.h"
 #include "../hadamard.h"
 
@@ -33,6 +35,17 @@ template <typename OutT>
 static void launch_w4a4(const uint8_t* A, const uint8_t* B, OutT* C, int M, int N, int K,
                         EpiRowwise epi, hipStream_t stream) {
     const int kbytes = K / 2;
+    if (is_rdna2_dot_device()) {
+        if (epi.bias == nullptr && epi.scale_b_stride == 1) {
+            EpiRowwiseNoBias no_bias{epi.scale_a, epi.scale_b};
+            launch_gemm_rdna2<Rdna2DotInt4, EpiRowwiseNoBias, OutT>(
+                A, B, C, M, N, kbytes, N, no_bias, stream);
+        } else {
+            launch_gemm_rdna2<Rdna2DotInt4, EpiRowwise, OutT>(
+                A, B, C, M, N, kbytes, N, epi, stream);
+        }
+        return;
+    }
     if (M >= 512 && N >= 128 && K > N) {
         constexpr int BM = 256, BN = 128, BKB = 64;
         dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);

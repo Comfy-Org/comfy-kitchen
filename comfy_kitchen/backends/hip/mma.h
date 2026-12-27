@@ -67,17 +67,37 @@ __forceinline__ __device__ T wave_reduce_sum(T v) {
 }
 
 // Four int8 products accumulated into a 32-bit sum, the operands packed one per
-// byte. RDNA3/4 spell it v_dot4_i32_iu8 with both operands marked signed; RDNA2
-// has the older v_dot4c_i32_i8 under a different builtin, and the host pass has
-// neither, so both fall back to the arithmetic the instruction performs.
+// byte. RDNA3/4 use v_dot4_i32_iu8; RDNA2 uses native v_dot4c_i32_i8 / v_dot4_i32_i8
+// via __builtin_amdgcn_sdot4; host/other passes fall back to scalar arithmetic.
 __forceinline__ __device__ int dot4_i8(int a, int b, int c) {
 #if defined(COMFY_HAS_WMMA)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif defined(COMFY_DOT_RDNA2)
+    return __builtin_amdgcn_sdot4(a, b, c, false);
 #else
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         c += static_cast<int>(static_cast<int8_t>((a >> (i * 8)) & 0xFF)) *
              static_cast<int>(static_cast<int8_t>((b >> (i * 8)) & 0xFF));
+    }
+    return c;
+#endif
+}
+
+// Eight signed int4 products (two nibbles per byte, low nibble = even index)
+// accumulated into a 32-bit sum. RDNA2 executes this in a single v_dot8_i32_i4
+// instruction (~166 TOPS peak on RX 6800 XT).
+__forceinline__ __device__ int dot8_i4(int a, int b, int c) {
+#if defined(COMFY_DOT_RDNA2)
+    return __builtin_amdgcn_sdot8(a, b, c, false);
+#else
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int va = static_cast<int>((static_cast<uint32_t>(a) >> (i * 4)) & 0xFu);
+        const int vb = static_cast<int>((static_cast<uint32_t>(b) >> (i * 4)) & 0xFu);
+        const int sa = va >= 8 ? va - 16 : va;
+        const int sb = vb >= 8 ? vb - 16 : vb;
+        c += sa * sb;
     }
     return c;
 #endif

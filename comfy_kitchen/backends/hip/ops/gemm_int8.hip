@@ -8,6 +8,7 @@
 
 #include "../device_arch.h"
 #include "../epilogue.h"
+#include "../gemm_rdna2.h"
 #include "../gemm_wmma.h"
 #include "../launchers.h"
 
@@ -48,10 +49,10 @@ __global__ __launch_bounds__(256) void gemv_int8_kernel(
             av = *reinterpret_cast<const uint4*>(A + static_cast<int64_t>(row) * K + k);
             bv = *reinterpret_cast<const uint4*>(B + static_cast<int64_t>(col) * K + k);
         }
-        const int8_t* ab = reinterpret_cast<const int8_t*>(&av);
-        const int8_t* bb = reinterpret_cast<const int8_t*>(&bv);
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) sum += ab[i] * bb[i];
+        sum = dot4_i8(static_cast<int>(av.x), static_cast<int>(bv.x), sum);
+        sum = dot4_i8(static_cast<int>(av.y), static_cast<int>(bv.y), sum);
+        sum = dot4_i8(static_cast<int>(av.z), static_cast<int>(bv.z), sum);
+        sum = dot4_i8(static_cast<int>(av.w), static_cast<int>(bv.w), sum);
     }
     #pragma unroll
     for (int offset = lanes / 2; offset > 0; offset /= 2)
@@ -69,6 +70,18 @@ static void launch_int8(const int8_t* A, const int8_t* B, OutT* C, int M, int N,
                         EpiRowwise epi, hipStream_t stream) {
     const uint8_t* Au = reinterpret_cast<const uint8_t*>(A);
     const uint8_t* Bu = reinterpret_cast<const uint8_t*>(B);
+
+    if (is_rdna2_dot_device()) {
+        if (epi.bias == nullptr && epi.scale_b_stride == 1) {
+            EpiRowwiseNoBias no_bias{epi.scale_a, epi.scale_b};
+            launch_gemm_rdna2<Rdna2DotInt8, EpiRowwiseNoBias, OutT>(
+                Au, Bu, C, M, N, K, ldc, no_bias, stream);
+        } else {
+            launch_gemm_rdna2<Rdna2DotInt8, EpiRowwise, OutT>(
+                Au, Bu, C, M, N, K, ldc, epi, stream);
+        }
+        return;
+    }
 
     if (M <= 8) {
         dim3 block(kWave, 8);
