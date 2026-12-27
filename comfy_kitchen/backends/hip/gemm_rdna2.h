@@ -328,8 +328,9 @@ __global__ __launch_bounds__(256, 2) void gemm_rdna2_128x128_kernel(
         }
     }
 
-    const bool full_n_lo = (n0 + n_lo + 4 <= N) && ((ldc & 3) == 0);
-    const bool full_n_hi = (n0 + n_hi + 4 <= N) && ((ldc & 3) == 0);
+    const bool c_aligned = (reinterpret_cast<uintptr_t>(C) & (sizeof(OutT) * 4 - 1)) == 0;
+    const bool full_n_lo = c_aligned && (n0 + n_lo + 4 <= N) && ((ldc & 3) == 0);
+    const bool full_n_hi = c_aligned && (n0 + n_hi + 4 <= N) && ((ldc & 3) == 0);
 
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -523,7 +524,8 @@ __global__ __launch_bounds__(256, 4) void gemm_rdna2_64x64_kernel(
         }
     }
 
-    const bool full_n = (n0 + n_lo + 4 <= N) && ((ldc & 3) == 0);
+    const bool c_aligned = (reinterpret_cast<uintptr_t>(C) & (sizeof(OutT) * 4 - 1)) == 0;
+    const bool full_n = c_aligned && (n0 + n_lo + 4 <= N) && ((ldc & 3) == 0);
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int row = m0 + m_lo + i;

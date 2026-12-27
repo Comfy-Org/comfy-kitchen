@@ -245,6 +245,32 @@ def test_rdna2_int8_convrot_oversized_lds_fallback_and_group_allowlist():
         )
 
 
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_rdna2_w4a8_unaligned_chunk_cols_store(monkeypatch, out_dtype):
+    """Unaligned COMFY_KITCHEN_W4A8_CHUNK_COLS (non-multiple-of-4) must not fault vector stores."""
+    torch.manual_seed(91)
+    m, n, k = 129, 256, 256
+    x = torch.randn(m, k, device=DEV, dtype=out_dtype)
+    w = torch.randn(n, k, device=DEV, dtype=out_dtype)
+    bias = torch.randn(n, device=DEV, dtype=out_dtype)
+    qdata, s_rel, s_ch, corr, cb = ck.quantize_w4a8_int8_weight(
+        w, group_size=16, convrot_groupsize=256, bits=4,
+    )
+    monkeypatch.setenv("COMFY_KITCHEN_W4A8_CHUNK_COLS", "127")
+    with ck.use_backend("hip"):
+        out_unaligned = ck.w4a8_int8_linear(
+            x, qdata, s_rel, s_ch, codebook=cb, correction=corr, bias=bias,
+            group_size=16, convrot_groupsize=256, out_dtype=out_dtype,
+        )
+    monkeypatch.setenv("COMFY_KITCHEN_W4A8_CHUNK_COLS", "128")
+    with ck.use_backend("hip"):
+        out_aligned = ck.w4a8_int8_linear(
+            x, qdata, s_rel, s_ch, codebook=cb, correction=corr, bias=bias,
+            group_size=16, convrot_groupsize=256, out_dtype=out_dtype,
+        )
+    assert torch.equal(out_unaligned, out_aligned)
+
+
 @pytest.mark.parametrize("bits", [3, 4, 5, 6])
 @pytest.mark.parametrize("m", [1, 4, 8, 9, 129])
 def test_rdna2_wxa8_int8_linear_all_bit_widths(bits, m):
