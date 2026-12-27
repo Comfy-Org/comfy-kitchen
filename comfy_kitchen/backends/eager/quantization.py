@@ -6,6 +6,12 @@
 #   Copyright (c) Meta Platforms, Inc. and affiliates.
 #   Licensed under the BSD 3-Clause License (see NOTICE file for details)
 
+import ctypes
+import glob
+import itertools
+import os
+import weakref
+
 import torch
 
 from comfy_kitchen.backends._activations import apply_input_act as _apply_input_act
@@ -738,6 +744,160 @@ def _cuda_device_is_turing(device_index: int) -> bool:
     return is_turing
 
 
+# -----------------------------------------------------------------------------
+# Exact INT8 GEMM on FP16 tensor cores (Volta / sm_70)
+# -----------------------------------------------------------------------------
+# Volta has FP16 tensor cores but no INT8 ones, so ``torch._int_mm`` runs a
+# DP4A GEMM there that is slower than the card's FP16 GEMM.  An INT8 value is
+# exact in FP16, and cuBLAS multiplies FP16 operands on the tensor cores with
+# FP32 accumulation and an FP32 result (``cublasGemmEx`` with A/B = 16F,
+# C = 32F, compute type 32F -- a combination torch does not expose).  Every
+# product is then an integer of magnitude <= 2^14 and every partial sum of a dot
+# product is bounded by sum_k |a_k * w_k| <= 128 * ||w_row||_1.  While that
+# bound is <= 2^24 all of them are exactly representable in FP32, no rounding
+# can happen in any summation order, and the FP32 result holds the same
+# integers as the INT32 accumulators of the INT8 GEMM.  Rows of the weight
+# that exceed the bound are handled by splitting K into slices that do not
+# (a slice of 1024 columns always satisfies it) and adding the slices as
+# integers.  The split depends only on the weight, so it is planned once per
+# weight tensor and needs no per-call check.
+
+_FP16TC_EXACT_LIMIT = 1 << 24
+_FP16TC_ABS_INT8 = 128
+_CUDA_R_32F, _CUDA_R_16F = 0, 2
+_CUBLAS_OP_N, _CUBLAS_OP_T = 0, 1
+_CUBLAS_COMPUTE_32F = 68
+_CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99
+
+_fp16tc_device_cache: dict[int, bool] = {}
+_fp16tc_plan_cache: dict[int, tuple] = {}
+_fp16tc_cublas = None
+_fp16tc_cublas_failed = False
+
+
+def _int8_fp16tc_exact_enabled() -> bool:
+    """``COMFY_KITCHEN_INT8_FP16TC_EXACT=0`` keeps the DP4A INT8 GEMM on Volta."""
+    return os.environ.get("COMFY_KITCHEN_INT8_FP16TC_EXACT", "1") != "0"
+
+
+def _cuda_device_is_volta(device_index: int) -> bool:
+    cached = _fp16tc_device_cache.get(device_index)
+    if cached is not None:
+        return cached
+    try:
+        is_volta = torch.cuda.get_device_capability(device_index) == (7, 0)
+    except RuntimeError:
+        is_volta = False
+    _fp16tc_device_cache[device_index] = is_volta
+    return is_volta
+
+
+def _load_cublas_gemmex():
+    """The ``cublasGemmEx`` of the cuBLAS that torch itself loaded, or None."""
+    global _fp16tc_cublas, _fp16tc_cublas_failed
+    if _fp16tc_cublas is not None or _fp16tc_cublas_failed:
+        return _fp16tc_cublas
+    torch_dir = os.path.dirname(torch.__file__)
+    patterns = (
+        os.path.join(torch_dir, "..", "nvidia", "cublas", "lib", "libcublas.so*"),
+        os.path.join(torch_dir, "lib", "libcublas.so*"),
+        os.path.join(torch_dir, "lib", "cublas64_*.dll"),
+    )
+    for pattern in patterns:
+        for path in sorted(glob.glob(pattern)):
+            try:
+                fn = ctypes.CDLL(path).cublasGemmEx
+            except (OSError, AttributeError):
+                continue
+            fn.restype = ctypes.c_int
+            _fp16tc_cublas = fn
+            return fn
+    _fp16tc_cublas_failed = True
+    return None
+
+
+def _fp16tc_split_plan(weight: torch.Tensor) -> tuple[int, ...]:
+    """Column boundaries of the K slices that keep the FP32 accumulation exact.
+
+    ``weight`` is the INT8 [N, K] matrix.  Returns ``(0, K)`` when one GEMM is
+    exact for every possible INT8 activation, otherwise equal slices whose
+    per-row L1 norm satisfies ``128 * ||w_row||_1 <= 2^24``.
+    """
+    key = id(weight)
+    cached = _fp16tc_plan_cache.get(key)
+    if cached is not None and cached[0]() is weight:
+        return cached[1]
+    n, k = weight.shape
+    limit = _FP16TC_EXACT_LIMIT // _FP16TC_ABS_INT8
+    absw = weight.to(torch.int16).abs_()
+    pieces = 1
+    while True:
+        width = -(-k // pieces)
+        if width * _FP16TC_ABS_INT8 <= limit:
+            break
+        pad = pieces * width - k
+        blocks = torch.nn.functional.pad(absw, (0, pad)) if pad else absw
+        worst = int(blocks.reshape(n, pieces, width).sum(dim=2, dtype=torch.int32).amax())
+        if worst <= limit:
+            break
+        pieces *= 2
+    width = -(-k // pieces)
+    plan = (*(min(i * width, k) for i in range(pieces)), k)
+    if len(_fp16tc_plan_cache) > 8192:
+        for stale in [i for i, (ref, _) in _fp16tc_plan_cache.items() if ref() is None]:
+            del _fp16tc_plan_cache[stale]
+    _fp16tc_plan_cache[key] = (weakref.ref(weight), plan)
+    return plan
+
+
+def _fp16tc_gemm(gemmex, x_16: torch.Tensor, w_16: torch.Tensor) -> torch.Tensor:
+    """FP32 [M, N] = x_16 [M, K] @ w_16 [N, K]^T, FP16 operands, FP32 accumulation and output."""
+    m, k = x_16.shape
+    n = w_16.shape[0]
+    out = torch.empty((m, n), dtype=torch.float32, device=x_16.device)
+    one, zero = ctypes.c_float(1.0), ctypes.c_float(0.0)
+    status = gemmex(
+        ctypes.c_void_p(torch.cuda.current_blas_handle()), _CUBLAS_OP_T, _CUBLAS_OP_N, n, m, k,
+        ctypes.byref(one), ctypes.c_void_p(w_16.data_ptr()), _CUDA_R_16F, k,
+        ctypes.c_void_p(x_16.data_ptr()), _CUDA_R_16F, k,
+        ctypes.byref(zero), ctypes.c_void_p(out.data_ptr()), _CUDA_R_32F, n,
+        _CUBLAS_COMPUTE_32F, _CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+    )
+    if status != 0:
+        raise RuntimeError(f"cublasGemmEx failed with status {status}")
+    return out
+
+
+def _int8_matmul_accumulate_fp16tc(x_8: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+    """Exact ``x_8 [M, K] @ weight [N, K]^T`` on Volta's FP16 tensor cores.
+
+    Returns the accumulators as FP32 integers (INT32 when a slice sum leaves
+    the FP32 integer range), or None when this path does not apply and the
+    caller should use :func:`_int8_matmul_accumulate`.
+    """
+    if not (x_8.is_cuda and weight.is_cuda and x_8.dtype == torch.int8 and weight.dtype == torch.int8):
+        return None
+    if x_8.shape[0] == 0 or x_8.shape[1] == 0 or weight.shape[0] == 0:
+        return None
+    if not (_int8_fp16tc_exact_enabled() and _cuda_device_is_volta(x_8.get_device())):
+        return None
+    gemmex = _load_cublas_gemmex()
+    if gemmex is None:
+        return None
+    plan = _fp16tc_split_plan(weight)
+    if len(plan) == 2:
+        return _fp16tc_gemm(gemmex, x_8.to(torch.float16).contiguous(), weight.to(torch.float16).contiguous())
+    total = None
+    for k0, k1 in itertools.pairwise(plan):
+        part = _fp16tc_gemm(
+            gemmex,
+            x_8[:, k0:k1].to(torch.float16).contiguous(),
+            weight[:, k0:k1].to(torch.float16).contiguous(),
+        ).to(torch.int32)
+        total = part if total is None else total.add_(part)
+    return total
+
+
 def _int8_mm_n_alignment(tensor: torch.Tensor) -> int:
     # Turing cuBLASLt INT8 rejects some skinny-N shapes, e.g. N=17.
     return 32 if tensor.is_cuda and _cuda_device_is_turing(tensor.get_device()) else 8
@@ -1061,8 +1221,11 @@ def int8_linear(
     x_8, x_scale = quantize_int8_rowwise(x_2d)
 
     # Compute: x_8 @ weight.T using fast int8 matmul when shape constraints allow it.
-    # weight is [N, K], we need [K, N] for matmul so transpose
-    result = _int8_matmul_accumulate(x_8, weight.T.contiguous())
+    # Volta runs it on the FP16 tensor cores with the same integer result.
+    result = _int8_matmul_accumulate_fp16tc(x_8, weight)
+    if result is None:
+        # weight is [N, K], we need [K, N] for matmul so transpose
+        result = _int8_matmul_accumulate(x_8, weight.T.contiguous())
 
     # Scale back efficiently: result * (weight_scale * x_scale)
     # Process in chunks to avoid materializing large float32 tensor
