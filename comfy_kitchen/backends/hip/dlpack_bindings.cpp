@@ -789,6 +789,43 @@ static void require_convrot_group(int k, int group_size, const char* fn) {
     }
 }
 
+void nvfp4_w4a8_linear(nb::ndarray<> x, nb::ndarray<> qw, nb::ndarray<> w_global_scale,
+                       nb::ndarray<> w_block_scales, OptArray bias, nb::ndarray<> act_q8,
+                       nb::ndarray<> act_d16, nb::ndarray<> out, int M, int N, int K,
+                       int out_code, bool hi_first, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "nvfp4_w4a8_linear";
+    require_nonneg(M, kFn, "M");
+    require_nonneg(N, kFn, "N");
+    require_nonneg(K, kFn, "K");
+    if (K % 16 != 0) {
+        throw std::runtime_error(std::string(kFn) + ": K must be divisible by 16");
+    }
+    require_dtype(x, 0, 2, kFn, "x");
+    require_dtype(qw, 3, 3, kFn, "qw");
+    require_dtype(w_block_scales, 3, 3, kFn, "w_block_scales");
+    require_dtype(act_q8, 4, 4, kFn, "act_q8");
+    require_dtype(act_d16, 0, 0, kFn, "act_d16");
+    require_dtype(out, 0, 2, kFn, "out");
+    require_out_matches(out, out_code, kFn);
+    require_scale(w_global_scale, kFn);
+    require_len(x, static_cast<int64_t>(M) * K, kFn, "x");
+    require_len(qw, static_cast<int64_t>(N) * (K / 2), kFn, "qw");
+    const int64_t scale_len = (static_cast<int64_t>(N) + 127) / 128 * 128 *
+                              (((static_cast<int64_t>(K) / 16) + 3) / 4 * 4);
+    require_len(w_block_scales, scale_len, kFn, "w_block_scales");
+    require_len(act_q8, static_cast<int64_t>(M) * K, kFn, "act_q8");
+    require_len(act_d16, static_cast<int64_t>(M) * (K / 16), kFn, "act_d16");
+    require_len(out, static_cast<int64_t>(M) * N, kFn, "out");
+    require_bias(bias, N, kFn);
+
+    launch_nvfp4_w4a8_linear_kernel(x.data(), map_dtype_to_code(x.dtype()), qw.data(),
+                                    w_global_scale.data(), w_block_scales.data(), opt_data(bias),
+                                    opt_code(bias), act_q8.data(), act_d16.data(), out.data(),
+                                    out_code, M, N, K, hi_first,
+                                    reinterpret_cast<hipStream_t>(stream_ptr));
+    check_hip_launch();
+}
+
 void memmove_bytes(nb::ndarray<uint8_t, nb::ndim<1>, nb::device::rocm> dst,
                    nb::ndarray<uint8_t, nb::ndim<1>, nb::device::rocm> src,
                    nb::ndarray<int32_t, nb::ndim<1>, nb::device::rocm> flags, uintptr_t stream_ptr) {
@@ -3805,6 +3842,10 @@ NB_MODULE(_C, m) {
     m.def("quantize_per_tensor_fp8", &quantize_per_tensor_fp8);
     m.def("dequantize_per_tensor_fp8", &dequantize_per_tensor_fp8);
     m.def("dequantize_nvfp4", &dequantize_nvfp4);
+    m.def("nvfp4_w4a8_linear", &nvfp4_w4a8_linear, nb::arg("x"), nb::arg("qw"),
+          nb::arg("w_global_scale"), nb::arg("w_block_scales"), nb::arg("bias").none(),
+          nb::arg("act_q8"), nb::arg("act_d16"), nb::arg("out"), nb::arg("M"), nb::arg("N"),
+          nb::arg("K"), nb::arg("out_code"), nb::arg("hi_first"), nb::arg("stream_ptr"));
     m.def("dequantize_mxfp8", &dequantize_mxfp8);
     m.def("stochastic_round_fp8", &stochastic_round_fp8);
     m.def("scaled_mm_fp8", &scaled_mm_fp8);

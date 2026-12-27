@@ -166,6 +166,11 @@ def _build_constraints() -> dict:
             return ValidationResult.fail("q", "head_dim > 128 not supported by triton na3d")
         return ValidationResult.ok()
 
+    def _no_hip_rule(kwargs):
+        if getattr(torch.version, "hip", None) is not None:
+            return ValidationResult.fail("x", "inline NVIDIA PTX not supported on ROCm/HIP")
+        return ValidationResult.ok()
+
     cuda_devices = frozenset({"cuda"})
     triton_devices = frozenset({"cuda", "xpu"})
     standard_floats = frozenset({torch.float32, torch.float16, torch.bfloat16})
@@ -216,6 +221,7 @@ def _build_constraints() -> dict:
                 "per_tensor_scale": ParamConstraint(dtypes=frozenset({torch.float32})),
             },
             default_devices=cuda_devices,
+            call_rules=(_no_hip_rule,),
         ),
         "quantize_mxfp8": FunctionConstraints(
             params={
@@ -241,6 +247,7 @@ def _build_constraints() -> dict:
             },
             default_devices=cuda_devices,
             min_compute_capability=(10, 0),  # SM100 required for cvt.rn.f16x2.e2m1x2
+            call_rules=(_no_hip_rule,),
         ),
         "apply_rope1": FunctionConstraints(
             params={

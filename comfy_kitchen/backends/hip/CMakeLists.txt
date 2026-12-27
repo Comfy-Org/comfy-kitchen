@@ -69,6 +69,7 @@ endfunction()
 
 _ck_make_arch_condition(COMFY_HIP_GFX11_CONDITION ${COMFY_HIP_WMMA_GFX11_ARCHS})
 _ck_make_arch_condition(COMFY_HIP_GFX12_CONDITION ${COMFY_HIP_WMMA_GFX12_ARCHS})
+_ck_make_arch_condition(COMFY_HIP_RDNA2_CONDITION ${COMFY_HIP_ELEMENTWISE_ARCHS})
 set(_CK_HIP_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${_CK_HIP_GENERATED_INCLUDE_DIR}")
 configure_file(
@@ -154,6 +155,7 @@ find_package(hip REQUIRED CONFIG)
 set(HIP_SOURCES
     ops/per_tensor_fp8.hip
     ops/dequantize_nvfp4.hip
+    ops/nvfp4_rdna2.hip
     ops/dequantize_mxfp8.hip
     ops/stochastic_round_fp8.hip
     ops/quantize_int8.hip

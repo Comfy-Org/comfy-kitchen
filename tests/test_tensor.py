@@ -961,9 +961,24 @@ class TestNVFP4LinearOperations:
             pytest.fail("ROCm attempted an NVIDIA block-scaled matmul")
 
         monkeypatch.setattr(comfy_kitchen, "scaled_mm_nvfp4", unexpected_scaled_mm)
+        expected = torch.nn.functional.linear(xd, wd, bias)
+
+        from comfy_kitchen.backends import hip as hip_backend
+
+        if comfy_kitchen.registry.is_available("hip") and hip_backend._is_rdna2_dot():
+            # Automatic RDNA2 W4A8 fast path is close to BF16 dequantize+matmul;
+            # setting COMFY_KITCHEN_HIP_NVFP4_W4A8=0 restores bit-exact fallback.
+            for got, ref in (
+                (torch.mm(xq, wq.t()), torch.mm(xd, wd.t())),
+                (torch.addmm(bias, xq, wq.t()), torch.addmm(bias, xd, wd.t())),
+                (torch.nn.functional.linear(xq, wq, bias), expected),
+            ):
+                rel = (got.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
+                assert rel < 0.03
+            monkeypatch.setenv("COMFY_KITCHEN_HIP_NVFP4_W4A8", "0")
+
         assert torch.equal(torch.mm(xq, wq.t()), torch.mm(xd, wd.t()))
         assert torch.equal(torch.addmm(bias, xq, wq.t()), torch.addmm(bias, xd, wd.t()))
-        expected = torch.nn.functional.linear(xd, wd, bias)
         assert torch.equal(torch.nn.functional.linear(xq, wq, bias), expected)
         compiled = torch.compile(torch.nn.functional.linear, fullgraph=True)
         torch.testing.assert_close(compiled(xq, wq, bias), expected)
@@ -1029,19 +1044,27 @@ class TestNVFP4LinearOperations:
         # Output should be sliced back to original shape
         assert result.shape == (batch, out_features)
 
-    def test_nvfp4_linear_weight_only_quantized(self):
-        """Test NVFP4 linear with only weight quantized (fallback path)."""
+    def test_nvfp4_linear_weight_only_quantized(self, monkeypatch):
+        """Test NVFP4 linear with only weight quantized (fallback or RDNA2 W4A8 path)."""
         batch, in_features, out_features = 16, 32, 64
         x = torch.randn(batch, in_features, device="cuda", dtype=torch.bfloat16)
         w = torch.randn(out_features, in_features, device="cuda", dtype=torch.bfloat16)
 
         qt_w = QuantizedTensor.from_float(w, "TensorCoreNVFP4Layout")
 
-        # Should work via dequantize fallback
         result = torch.nn.functional.linear(x, qt_w)
         expected = torch.nn.functional.linear(x, qt_w.dequantize())
 
         assert result.shape == (batch, out_features)
+        if torch.version.hip is not None and comfy_kitchen.registry.is_available("hip"):
+            from comfy_kitchen.backends import hip as hip_backend
+
+            if hip_backend._is_rdna2_dot():
+                rel = (result.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-6)
+                assert rel < 0.03
+                monkeypatch.setenv("COMFY_KITCHEN_HIP_NVFP4_W4A8", "0")
+                assert torch.equal(torch.nn.functional.linear(x, qt_w), expected)
+                return
         assert torch.equal(result, expected)
 
     def test_nvfp4_linear_input_only_quantized(self):

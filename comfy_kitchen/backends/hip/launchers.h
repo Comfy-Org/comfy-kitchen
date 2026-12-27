@@ -151,4 +151,11 @@ void launch_vsa2_router(const void* q, const void* k, const void* rows, const vo
                         int T, int H, int prefix_rows, int NV, float scale_log2, int elem,
                         hipStream_t stream);
 
+// NVFP4 W4A8 linear on RDNA2 (v_perm_b32 E2M1->2*E2M1 int8x4 + block-16 Q8 + sdot4).
+void launch_nvfp4_w4a8_linear_kernel(const void* x, int in_code, const void* qw,
+                                     const void* w_global_scale, const void* w_block_scales,
+                                     const void* bias, int bias_code, void* act_q8,
+                                     void* act_d16, void* out, int out_code, int M, int N, int K,
+                                     bool hi_first, hipStream_t stream);
+
 }  // extern "C"
