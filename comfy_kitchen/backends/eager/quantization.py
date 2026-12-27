@@ -764,18 +764,22 @@ def _cuda_device_is_turing(device_index: int) -> bool:
 #
 # Evaluating the bound needs the weight's values on the host, i.e. a device
 # sync.  Doing that on every call costs more than the GEMM saves, so the split
-# is planned once per weight buffer and reused while the buffer is known to be
+# is planned once per weight tensor and reused while that tensor is known to be
 # unchanged:
-#   * a buffer is planned only when it is seen a second time, so weights that
+#   * a tensor is planned only when it is seen a second time, so weights that
 #     are copied to the device for each call never pay for a plan and keep
 #     using the integer GEMM;
-#   * the plan is dropped when the buffer's address or shape changes, when its
+#   * the plan belongs to one tensor object.  A new view of the same memory
+#     starts over, even while the old view is alive: ComfyUI's dynamic VRAM
+#     loader writes raw bytes into a buffer and then builds a new weight on it;
+#   * the plan is dropped when the tensor's address or shape changes, when its
 #     version counter moves (an in-place write PyTorch can see), and when
 #     ``QuantizedTensor.copy_`` writes into it (``_fp16tc_forget_plan``).
 # Tensors created under ``torch.inference_mode()`` have no version counter.
-# An in-place write to such a tensor that bypasses ``QuantizedTensor`` is not
-# visible from the host; code that does that must call ``_fp16tc_forget_plan``
-# or set ``COMFY_KITCHEN_INT8_FP16TC_EXACT=0``.
+# Rewriting the memory of such a tensor and then using the same tensor object
+# again, without going through ``QuantizedTensor.copy_``, is not visible from
+# the host; code that does that must call ``_fp16tc_forget_plan`` or set
+# ``COMFY_KITCHEN_INT8_FP16TC_EXACT=0``.
 
 _FP16TC_EXACT_LIMIT = 1 << 24
 _FP16TC_ABS_INT8 = 128
@@ -881,8 +885,8 @@ def _fp16tc_cached_plan(weight: torch.Tensor) -> tuple[int, ...] | None:
     """The split plan of an INT8 [N, K] weight, or None when it has none yet.
 
     None means the caller should use the integer GEMM for this call: the
-    buffer is new, or it changed since it was last seen.  The plan is computed
-    the second time an unchanged buffer shows up.
+    tensor is new, or it changed since it was last seen.  The plan is computed
+    the second time an unchanged tensor shows up.
     """
     k = weight.shape[1]
     if k <= _FP16TC_BLOCK:
@@ -890,8 +894,7 @@ def _fp16tc_cached_plan(weight: torch.Tensor) -> tuple[int, ...] | None:
     key = weight.data_ptr()
     version = None if weight.is_inference() else weight._version
     entry = _fp16tc_plan_cache.get(key)
-    owner = entry[0]() if entry is not None else None
-    if owner is not None and owner.data_ptr() == key and entry[1] == weight.shape and entry[2] == version:
+    if entry is not None and entry[0]() is weight and entry[1] == weight.shape and entry[2] == version:
         if entry[3] is None:
             entry[3] = _fp16tc_split_plan(weight.to(torch.float16).contiguous())
         return entry[3]

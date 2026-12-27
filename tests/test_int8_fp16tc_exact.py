@@ -211,6 +211,25 @@ class TestExactOnVolta:
             assert got is not None and got.dtype == torch.int32
             assert torch.equal(got.to(torch.int64), torch.full((32, 64), -128 * 127 * k, dtype=torch.int64, device="cuda"))
 
+    @pytest.mark.parametrize("keep_old_view", [False, True])
+    def test_new_view_of_a_rewritten_buffer_starts_over(self, keep_old_view):
+        # What a loader that owns the memory does: raw bytes go into the buffer,
+        # then a new weight tensor is built on it.  No tensor sees the write.
+        k = 4096
+        with torch.inference_mode():
+            a = torch.full((32, k), 127, dtype=torch.int8, device="cuda")
+            buffer = torch.zeros(64 * k, dtype=torch.uint8, device="cuda")
+            old = buffer.view(torch.int8).view(64, k)
+            assert _fp16tc(a, old) is not None
+            buffer.fill_(128)  # -128 as INT8: one GEMM is no longer exact
+            if not keep_old_view:
+                del old
+            new = buffer.view(torch.int8).view(64, k)
+            assert quant._int8_matmul_accumulate_fp16tc(a, new) is None
+            got = quant._int8_matmul_accumulate_fp16tc(a, new)
+            assert got is not None and got.dtype == torch.int32
+            assert torch.equal(got.to(torch.int64), torch.full((32, 64), -128 * 127 * k, dtype=torch.int64, device="cuda"))
+
     def test_reused_address_is_not_mistaken_for_the_old_weight(self):
         a = _rows_int8(32, 4096, seed=40, device="cuda")
         w = _rows_int8(64, 4096, seed=41, device="cuda")
