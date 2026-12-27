@@ -16,7 +16,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "comfy-kitchen"
-version = "0.2.44"
+version = "0.2.45"
 description = "Fast Kernel Library for ComfyUI with multiple compute backends"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -64,7 +64,7 @@ include = ["comfy_kitchen*"]
 exclude = ["tests*"]
 
 [tool.setuptools.package-data]
-"comfy_kitchen.backends.cuda" = ["*.cuh", "*.h"]
+"comfy_kitchen.backends.cuda" = ["*.cuh", "*.h", "flash/LICENSE", "flash/AUTHORS"]
 "comfy_kitchen.backends.hip" = ["architectures.json"]
 
 [tool.ruff]

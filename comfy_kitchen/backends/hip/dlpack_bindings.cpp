@@ -2430,24 +2430,23 @@ void flash_attention_decode(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v,
         static_cast<float*>(softmax_lse.data()),
         num_splits > 1 ? static_cast<float*>(output_accum.data()) : nullptr,
         num_splits > 1 ? static_cast<float*>(softmax_lse_accum.data()) : nullptr, batch,
-        query_length, 1, heads, head_dim, kv_capacity, num_splits, false,
+        query_length, 1, heads, head_dim, kv_capacity, num_splits, false, 0,
         q.stride(0) * query_length, q.stride(0), 0, q.stride(1), k.stride(0), k.stride(1),
         k.stride(2), q.stride(0) * query_length, q.stride(0), 0, q.stride(1),
         reinterpret_cast<hipStream_t>(stream_ptr));
     check_hip_launch();
 }
 
-// The head-first GQA entry: q [B, H, S, 256] over k/v [B, Hk, capacity, 256] into
-// output [B, S, H*256] (contiguous), bottom-right causal over kv_lengths[b] slots
+// The head-first GQA entry: q [B, H, S, D] over k/v [B, Hk, capacity, D] into
+// output [B, S, H*D] (contiguous), bottom-right causal over kv_lengths[b] slots
 // when `causal`. The kernel runs the G*S rows of one kv head together, so K/V
 // stream once per kv head.
 void flash_attention_decode_gqa(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v,
                                 nb::ndarray<> kv_lengths, nb::ndarray<> output,
                                 nb::ndarray<> softmax_lse, nb::ndarray<> softmax_lse_accum,
                                 nb::ndarray<> output_accum, int num_splits, bool causal,
-                                uintptr_t stream_ptr) {
+                                uintptr_t stream_ptr, int window) {
     constexpr const char* kFn = "flash_attention_decode_gqa";
-    constexpr int64_t kHeadDim = 256;
     constexpr int kElemsPerLoad = 4;
     if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || output.ndim() != 3 ||
         kv_lengths.ndim() != 1) {
@@ -2455,8 +2454,12 @@ void flash_attention_decode_gqa(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> 
     }
     const int64_t batch = q.shape(0), heads = q.shape(1), query_length = q.shape(2);
     const int64_t kv_heads = k.shape(1), kv_capacity = k.shape(2);
+    if (window < 0 || window > kv_capacity || (window > 0 && causal && window + query_length - 1 > kv_capacity)) {
+        throw std::runtime_error("Ring decode requires capacity >= window + query_length - 1");
+    }
+    const int64_t kHeadDim = q.shape(3);
     if (batch <= 0 || heads <= 0 || query_length <= 0 || query_length > 64 || kv_heads <= 0 ||
-        heads % kv_heads != 0 || kv_capacity <= 0 || q.shape(3) != kHeadDim) {
+        heads % kv_heads != 0 || kv_capacity <= 0 || (kHeadDim != 128 && kHeadDim != 256)) {
         throw std::runtime_error(std::string(kFn) + ": invalid q dimensions");
     }
     if (k.shape(0) != batch || k.shape(3) != kHeadDim || v.shape(0) != batch ||
@@ -2538,7 +2541,7 @@ void flash_attention_decode_gqa(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> 
         num_splits > 1 ? static_cast<float*>(softmax_lse_accum.data()) : nullptr,
         static_cast<int>(batch), static_cast<int>(groups * query_length),
         static_cast<int>(query_length), static_cast<int>(kv_heads), static_cast<int>(kHeadDim),
-        static_cast<int>(kv_capacity), num_splits, causal, q.stride(0), q.stride(1), q.stride(2),
+        static_cast<int>(kv_capacity), num_splits, causal, window, q.stride(0), q.stride(1), q.stride(2),
         groups * q.stride(1), k.stride(0), k.stride(2), k.stride(1), output.stride(0), kHeadDim,
         output.stride(1), groups * kHeadDim, reinterpret_cast<hipStream_t>(stream_ptr));
     check_hip_launch();
@@ -3881,7 +3884,7 @@ NB_MODULE(_C, m) {
     m.def("flash_attention_decode_gqa", &flash_attention_decode_gqa, nb::arg("q"), nb::arg("k"),
           nb::arg("v"), nb::arg("kv_lengths"), nb::arg("output"), nb::arg("softmax_lse"),
           nb::arg("softmax_lse_accum"), nb::arg("output_accum"), nb::arg("num_splits"),
-          nb::arg("causal"), nb::arg("stream_ptr"));
+          nb::arg("causal"), nb::arg("stream_ptr"), nb::arg("window") = 0);
     m.def("flash_attention_decode_tree_merge", &flash_attention_decode_tree_merge, nb::arg("out"),
           nb::arg("lse"), nb::arg("q"), nb::arg("k"), nb::arg("v"), nb::arg("mask"),
           nb::arg("merged"), nb::arg("stream_ptr"));
