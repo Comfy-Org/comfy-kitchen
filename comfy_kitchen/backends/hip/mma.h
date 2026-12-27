@@ -67,17 +67,33 @@ __forceinline__ __device__ T wave_reduce_sum(T v) {
 }
 
 // Four int8 products accumulated into a 32-bit sum, the operands packed one per
-// byte. RDNA3/4 spell it v_dot4_i32_iu8 with both operands marked signed; RDNA2
-// has the older v_dot4c_i32_i8 under a different builtin, and the host pass has
-// neither, so both fall back to the arithmetic the instruction performs.
+// byte. RDNA3/4 use v_dot4_i32_iu8; RDNA2 uses native v_dot4c_i32_i8 / v_dot4_i32_i8
+// via __builtin_amdgcn_sdot4; host/other passes fall back to scalar arithmetic.
 __forceinline__ __device__ int dot4_i8(int a, int b, int c) {
 #if defined(COMFY_HAS_WMMA)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif defined(COMFY_DOT_RDNA2)
+    return __builtin_amdgcn_sdot4(a, b, c, false);
 #else
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         c += static_cast<int>(static_cast<int8_t>((a >> (i * 8)) & 0xFF)) *
              static_cast<int>(static_cast<int8_t>((b >> (i * 8)) & 0xFF));
+    }
+    return c;
+#endif
+}
+
+// Four uint8 products accumulated into an unsigned 32-bit sum. RDNA2 executes
+// this in a single v_dot4_u32_u8 instruction (~90+ TOPS on RX 6800 XT), used
+// with the exact v^0x80 bias shift for full-precision U8xS8 SageAttention PV.
+__forceinline__ __device__ uint32_t dot4_u8(uint32_t a, uint32_t b, uint32_t c) {
+#if defined(COMFY_DOT_RDNA2)
+    return __builtin_amdgcn_udot4(a, b, c, false);
+#else
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        c += ((a >> (i * 8)) & 0xFFu) * ((b >> (i * 8)) & 0xFFu);
     }
     return c;
 #endif

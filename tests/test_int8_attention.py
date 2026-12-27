@@ -236,19 +236,46 @@ def test_int8_attention_capability_dispatch(monkeypatch, capability, expected):
     assert sage_attention_module.is_available() is expected
 
 
-@pytest.mark.parametrize("has_wmma", [True, False])
-def test_int8_attention_hip_dispatch_follows_matrix_cores(monkeypatch, has_wmma):
-    """On ROCm the gate is matrix cores, not a compute capability.
-
-    torch.cuda is the ROCm API there and reports an SM-shaped capability for a
-    gfx part, so the CUDA test above would wave RDNA2 through to a kernel built
-    on WMMA. RDNA2 has none and must decline.
-    """
+@pytest.mark.parametrize(("arches", "ext_avail", "disabled", "expected"), [
+    (("gfx1201",), True, "0", True),
+    (("gfx1030",), True, "0", True),
+    (("gfx1030", "gfx1100"), True, "0", True),
+    (("gfx1030", "gfx90a"), True, "0", False),
+    (("gfx90a",), True, "0", False),
+    ((), True, "0", False),
+    (("gfx1030",), False, "0", False),
+    (("gfx1201",), False, "0", False),
+    (("gfx1030",), True, "1", False),
+    (("gfx1201",), True, "1", False),
+])
+def test_int8_attention_hip_dispatch_follows_matrix_cores(
+    monkeypatch, arches, ext_avail, disabled, expected,
+):
+    """On ROCm the no-arg gate checks extension readiness, disable switch, and every visible GPU."""
     if not getattr(torch.version, "hip", None):
         pytest.skip("requires a ROCm PyTorch runtime")
+    monkeypatch.setenv("COMFY_KITCHEN_DISABLE_HIP", disabled)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(sage_attention_module._hip_backend, "has_wmma", lambda: has_wmma)
-    assert sage_attention_module.is_available() is has_wmma
+    monkeypatch.setattr(sage_attention_module._hip_backend, "_EXT_AVAILABLE", ext_avail)
+    monkeypatch.setattr(sage_attention_module._hip_backend, "_visible_gfx_arches", lambda: arches)
+    assert sage_attention_module.is_available() is expected
+
+
+def test_int8_attention_hip_dispatch_checks_requested_device(monkeypatch):
+    """Mixed RDNA2 + WMMA hosts evaluate availability for the requested device."""
+    if not getattr(torch.version, "hip", None):
+        pytest.skip("requires a ROCm PyTorch runtime")
+    monkeypatch.delenv("COMFY_KITCHEN_DISABLE_HIP", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(sage_attention_module._hip_backend, "_EXT_AVAILABLE", True)
+    monkeypatch.setattr(sage_attention_module._hip_backend, "has_wmma", lambda: False)
+    monkeypatch.setattr(
+        sage_attention_module._hip_backend,
+        "_gfx_arch",
+        lambda dev=None: "gfx1030" if dev == torch.device("cuda:1") else "gfx1201",
+    )
+    assert sage_attention_module.is_available(torch.device("cuda:1")) is True
+    assert sage_attention_module.is_available(torch.device("cuda:0")) is True
 
 
 @requires_int8_attention
@@ -1289,7 +1316,10 @@ def test_hip_attention_rejects_invalid_prepared_mask(invalid):
 @pytest.mark.parametrize("seq", [1, 6, 7, 8, 16])
 @pytest.mark.parametrize("circular", [False, True])
 def test_int8_decode_graph_growing_prefix_and_rollback(seq, circular):
-    from comfy_kitchen.int8_decode import Int8DecodeCache
+    from comfy_kitchen.int8_decode import Int8DecodeCache, is_available as decode_available
+
+    if not decode_available():
+        pytest.skip("requires paged int8_decode support (SM80+ or RDNA3/4 WMMA)")
 
     torch.manual_seed(127)
     batch, heads, kv_heads, capacity = 2, 24, 4, 3079

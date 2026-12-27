@@ -157,7 +157,7 @@ def is_available(device: torch.device | None = None) -> bool:
         # something SM-shaped for a gfx part, so the compute capability test
         # below would wave AMD hardware through to a CUDA extension that never
         # loaded. Ask the HIP backend instead.
-        return _hip_backend.int8_attention_is_available()
+        return _hip_backend.int8_attention_is_available(device)
     capability = torch.cuda.get_device_capability(device)
     return capability >= _NATIVE_MINIMUM_CAPABILITY and _cuda_backend._EXT_AVAILABLE
 

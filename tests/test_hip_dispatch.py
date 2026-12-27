@@ -161,6 +161,26 @@ def test_hip_wmma_capability(arches, expected):
     assert hip_backend._has_wmma(arches) is expected
 
 
+@pytest.mark.parametrize(
+    ("arches", "expected"),
+    [
+        (("gfx1030",), True),
+        (("gfx1030", "gfx1100"), True),
+        (("gfx1201",), True),
+        (("gfx1030", "gfx90a"), False),   # mixed host with unsupported CDNA peer
+        (("gfx1030", "gfx1010"), False),  # mixed host with unsupported RDNA1 peer
+        (("gfx1030", None), False),
+        ((), False),
+    ],
+)
+def test_hip_int8_attention_is_available_process_wide(monkeypatch, arches, expected):
+    """No-arg int8_attention_is_available() must require every visible GPU to be supported."""
+    monkeypatch.setattr(hip_backend, "_EXT_AVAILABLE", True)
+    monkeypatch.delenv("COMFY_KITCHEN_DISABLE_HIP", raising=False)
+    monkeypatch.setattr(hip_backend, "_visible_gfx_arches", lambda: arches)
+    assert hip_backend.int8_attention_is_available() is expected
+
+
 def test_hip_drops_gemms_without_matrix_cores():
     """RDNA2 keeps the elementwise kernels and hands the GEMMs back to triton/eager."""
     with_wmma = hip_backend._build_constraints(has_wmma=True)
@@ -335,6 +355,7 @@ def test_mma_architecture_macros_are_generated_from_the_manifest():
     assert "defined(__gfx" not in mma
     assert "@COMFY_HIP_GFX11_CONDITION@" in template
     assert "@COMFY_HIP_GFX12_CONDITION@" in template
+    assert "@COMFY_HIP_RDNA2_CONDITION@" in template
 
 
 def test_sdist_rules_include_every_hip_build_input():

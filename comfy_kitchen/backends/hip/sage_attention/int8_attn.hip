@@ -24,6 +24,7 @@
 #include <string>
 #include <type_traits>
 
+#include "../device_arch.h"
 #include "../mma.h"
 #include "sage_common.h"
 
@@ -908,6 +909,8 @@ void launch_one(const int8_t* q, const int8_t* k, const int8_t* v, OutT* o, cons
 }  // namespace
 }  // namespace comfy::hip_backend::sage
 
+#include "int8_attn_rdna2.h"
+
 using namespace comfy::hip_backend::sage;
 
 extern "C" void launch_sage_prepare_key_mask(
@@ -977,6 +980,21 @@ extern "C" void launch_sage_int8_attn(
     const auto* qs = static_cast<const float*>(q_scale);
     const auto* ks = static_cast<const float*>(k_scale);
     const auto* vs = static_cast<const float*>(v_scale);
+
+    const auto arch = comfy::hip_backend::device_arch_for_current_device();
+    if (arch == comfy::hip_backend::DeviceArchKind::kRdna2Dot) {
+        launch_sage_int8_attn_rdna2(
+            qi, ki, vi, o, qs, ks, vs, mask, mask_stride_b, mask_stride_h, mask_stride_q,
+            mask_stride_k, mask_dtype_code, batch, qo_len, kv_len, qo_len_padded, num_qo_heads,
+            num_kv_groups, head_dim, k_groups_per_head, q_stride_b, q_stride_h, k_stride_b,
+            k_stride_h, v_stride_b, v_stride_h, v_stride_d, o_stride_b, o_stride_h, o_stride_n,
+            sm_scale, output_dtype_code, stream);
+        return;
+    }
+    if (arch != comfy::hip_backend::DeviceArchKind::kWmma) {
+        throw std::runtime_error(
+            "sage int8 attention: requires RDNA2 dot-product or RDNA3/RDNA4 WMMA device");
+    }
 
 #define SAGE_ATTN_LAUNCH(HD, CK, MM, OUT)                                                        \
     launch_one<HD, CK, MM, OUT>(qi, ki, vi, static_cast<OUT*>(o), qs, ks, vs, mask,              \
@@ -1091,6 +1109,9 @@ extern "C" void launch_int8_decode(
     int8_t* q, int8_t* k, int8_t* v, float* qs, float* ks, float* vs, const int64_t* length,
     void* partial, float* lse, void* out, float* out_lse,
     int batch, int heads, int rows, int pages, int page_size, int seq, hipStream_t stream) {
+    if (comfy::hip_backend::device_arch_for_pointer(q) != comfy::hip_backend::DeviceArchKind::kWmma) {
+        throw std::runtime_error("paged int8_decode requires RDNA3/RDNA4 WMMA");
+    }
     // A 32-key tile keeps the transposed D256 accumulator out of scratch on gfx12.
     int8_attn_kernel<256, 32, MaskMode::kNone, __bf16, true><<<dim3(pages * kDecodeSplits, heads, batch), 128, 0, stream>>>(
         q, k, v, static_cast<__bf16*>(partial), qs, ks, vs, nullptr, 0, 0, 0, 0, 0,
