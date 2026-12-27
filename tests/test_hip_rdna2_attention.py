@@ -95,7 +95,7 @@ def test_rdna2_int8_attention_extreme_negative_uniform_bias():
     out_big = ck.int8_attention(q_big, k_big, v_big, scale=float(2**24))
     assert torch.isfinite(out_big).all()
     torch.testing.assert_close(
-        out_big.float(), torch.full_like(out_big, 1.0 / 64.0, dtype=torch.float32), atol=1e-2, rtol=5e-2,
+        out_big.float(), torch.full_like(out_big, 1.0 / 64.0, dtype=torch.float32), atol=2e-3, rtol=1e-2,
     )
 
     # Fully -inf masked row must still produce exact zeros without NaNs.
