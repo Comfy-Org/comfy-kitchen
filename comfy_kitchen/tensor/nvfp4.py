@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 
 import torch
@@ -162,6 +163,78 @@ def _slice_to_original_shape(
     return result
 
 
+def _can_use_hip_nvfp4_w4a8(
+    input_tensor: torch.Tensor,
+    weight: QuantizedTensor,
+    bias: torch.Tensor | None = None,
+) -> bool:
+    """Fast eligibility check before dequantizing any quantized activation."""
+    if os.environ.get("COMFY_KITCHEN_HIP_NVFP4_W4A8") == "0":
+        return False
+    if torch.version.hip is None or not input_tensor.is_cuda:
+        return False
+    override = ck.registry.selection_state()[3]
+    if override is not None and override != "hip":
+        return False
+    if not ck.registry.is_available("hip"):
+        return False
+    from comfy_kitchen.backends import hip as hip_backend
+
+    if not hip_backend._is_rdna2_dot(input_tensor.device):
+        return False
+    in_dtype = input_tensor._params.orig_dtype if isinstance(input_tensor, QuantizedTensor) else input_tensor.dtype
+    if in_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    if in_dtype != weight._params.orig_dtype:
+        return False
+    w_qdata = weight._qdata
+    if (
+        w_qdata.device != input_tensor.device
+        or weight._params.scale.device != input_tensor.device
+        or weight._params.block_scale.device != input_tensor.device
+    ):
+        return False
+    if bias is not None and (bias.device != input_tensor.device or bias.dtype != in_dtype):
+        return False
+    if w_qdata.dim() != 2 or (w_qdata.shape[1] * 2) % 16 != 0:
+        return False
+    orig_k = weight._params.orig_shape[0] if weight._params.transposed else weight._params.orig_shape[1]
+    return input_tensor.ndim >= 1 and input_tensor.shape[-1] == orig_k
+
+
+def _hip_nvfp4_w4a8_linear(
+    input_tensor: torch.Tensor,
+    weight: QuantizedTensor,
+    bias: torch.Tensor | None,
+    out_dtype: torch.dtype,
+) -> torch.Tensor | None:
+    """Run NVFP4 weight linear via native HIP RDNA2 v_perm_b32 + sdot4 W4A8.
+
+    Enabled automatically on RDNA2 (gfx1030-gfx1036); set
+    ``COMFY_KITCHEN_HIP_NVFP4_W4A8=0`` to force exact dequantize + matmul.
+    """
+    if not _can_use_hip_nvfp4_w4a8(input_tensor, weight, bias):
+        return None
+    w_qdata, w_scale, w_block_scale = TensorCoreNVFP4Layout.get_plain_tensors(weight)
+    orig_n = weight._params.orig_shape[1] if weight._params.transposed else weight._params.orig_shape[0]
+    if bias is not None:
+        if bias.ndim != 1 or bias.shape[0] not in (1, orig_n):
+            return None
+        if bias.shape[0] == 1 and orig_n != 1:
+            bias = bias.expand(orig_n).contiguous()
+        if bias.shape[0] < w_qdata.shape[0]:
+            bias = torch.nn.functional.pad(bias, (0, w_qdata.shape[0] - bias.shape[0]))
+    x_float = input_tensor.dequantize() if isinstance(input_tensor, QuantizedTensor) else input_tensor
+    from comfy_kitchen.backends import hip as hip_backend
+
+    res = hip_backend.nvfp4_w4a8_linear(
+        x_float, w_qdata, w_scale, w_block_scale, bias=bias, out_dtype=out_dtype,
+    )
+    if res.shape[-1] != orig_n:
+        res = res[..., :orig_n]
+    return res
+
+
 @register_layout_op(torch.ops.aten.mm.default, TensorCoreNVFP4Layout)
 def _handle_nvfp4_mm(qt, args, kwargs):
     """NVFP4 matrix multiplication: output = a @ b
@@ -173,6 +246,19 @@ def _handle_nvfp4_mm(qt, args, kwargs):
     This handles the common torch.compile decomposition: linear(x, w) → mm(x, w.t())
     """
     a, b = args[0], args[1]
+
+    # Native RDNA2 W4A8 path: float activation x @ NVFP4 weight.T
+    if (
+        torch.version.hip is not None
+        and a.ndim == 2
+        and isinstance(b, QuantizedTensor)
+        and b._layout_cls == "TensorCoreNVFP4Layout"
+        and getattr(b._params, "transposed", False)
+    ):
+        out_dtype = kwargs.get("out_dtype", b._params.orig_dtype)
+        res = _hip_nvfp4_w4a8_linear(a, b, None, out_dtype)
+        if res is not None:
+            return res
 
     # Fast path: both operands are NVFP4 QuantizedTensors
     if not (isinstance(a, QuantizedTensor) and isinstance(b, QuantizedTensor)):
@@ -219,6 +305,20 @@ def _handle_nvfp4_addmm(qt, args, kwargs):
     """Fuse the default addmm form of linear when the native bias is safe."""
     bias, a, b = args
     if (
+        torch.version.hip is not None
+        and not kwargs
+        and a.ndim == 2
+        and isinstance(b, QuantizedTensor)
+        and b._layout_cls == "TensorCoreNVFP4Layout"
+        and getattr(b._params, "transposed", False)
+        and not isinstance(bias, QuantizedTensor)
+        and bias.ndim == 1
+    ):
+        out_dtype = a._params.orig_dtype if isinstance(a, QuantizedTensor) else a.dtype
+        res = _hip_nvfp4_w4a8_linear(a, b, bias, out_dtype)
+        if res is not None:
+            return res
+    if (
         torch.version.hip is None
         and not kwargs
         and all(isinstance(t, QuantizedTensor) and t._layout_cls == "TensorCoreNVFP4Layout" for t in (a, b))
@@ -257,6 +357,23 @@ def _handle_nvfp4_linear(qt, args, kwargs):
     """
     input_tensor, weight = args[0], args[1]
     bias = args[2] if len(args) > 2 else None
+
+    # Native RDNA2 W4A8 path: float activation @ NVFP4 weight.T + bias
+    if (
+        torch.version.hip is not None
+        and isinstance(weight, QuantizedTensor)
+        and weight._layout_cls == "TensorCoreNVFP4Layout"
+        and not getattr(weight._params, "transposed", False)
+    ):
+        in_dtype = (
+            input_tensor._params.orig_dtype
+            if isinstance(input_tensor, QuantizedTensor)
+            else input_tensor.dtype
+        )
+        out_dtype = kwargs.get("out_dtype", in_dtype)
+        res = _hip_nvfp4_w4a8_linear(input_tensor, weight, bias, out_dtype)
+        if res is not None:
+            return res
 
     # Fast path: both operands are NVFP4 QuantizedTensors
     if not (isinstance(input_tensor, QuantizedTensor) and isinstance(weight, QuantizedTensor)):

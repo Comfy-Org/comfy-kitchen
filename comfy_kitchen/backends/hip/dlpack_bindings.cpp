@@ -286,6 +286,7 @@ static void require_dtype(const nb::ndarray<>& t, int lo, int hi, const char* fn
 // Kernels that synthesize strides from extents instead of reading tensor strides
 // require packed row-major operands, including views passed directly to _C.
 static void require_packed_contiguous(const nb::ndarray<>& t, const char* fn, const char* name) {
+    if (t.size() == 0) return;
     int64_t expected = 1;
     for (int axis = static_cast<int>(t.ndim()) - 1; axis >= 0; --axis) {
         if (t.shape(axis) != 1 && t.stride(axis) != expected) {
@@ -787,6 +788,68 @@ static void require_convrot_group(int k, int group_size, const char* fn) {
         throw std::runtime_error(std::string(fn) + ": K=" + std::to_string(k) +
                                  " is not divisible by group_size=" + std::to_string(group_size));
     }
+}
+
+void nvfp4_w4a8_linear(nb::ndarray<> x, nb::ndarray<> qw, nb::ndarray<> w_global_scale,
+                       nb::ndarray<> w_block_scales, OptArray bias, nb::ndarray<> act_q8,
+                       nb::ndarray<> act_d16, nb::ndarray<> out, int M, int N, int K,
+                       int out_code, bool hi_first, uintptr_t stream_ptr) {
+    constexpr const char* kFn = "nvfp4_w4a8_linear";
+    require_nonneg(M, kFn, "M");
+    require_nonneg(N, kFn, "N");
+    require_nonneg(K, kFn, "K");
+    if (K % 16 != 0) {
+        throw std::runtime_error(std::string(kFn) + ": K must be divisible by 16");
+    }
+    require_dtype(x, 0, 2, kFn, "x");
+    require_dtype(qw, 3, 3, kFn, "qw");
+    require_dtype(w_block_scales, 3, 3, kFn, "w_block_scales");
+    require_dtype(act_q8, 4, 4, kFn, "act_q8");
+    require_dtype(act_d16, 0, 0, kFn, "act_d16");
+    require_dtype(out, 0, 2, kFn, "out");
+    require_out_matches(out, out_code, kFn);
+    require_scale(w_global_scale, kFn);
+    require_len(x, static_cast<int64_t>(M) * K, kFn, "x");
+    require_len(qw, static_cast<int64_t>(N) * (K / 2), kFn, "qw");
+    const int64_t scale_len = (static_cast<int64_t>(N) + 127) / 128 * 128 *
+                              (((static_cast<int64_t>(K) / 16) + 3) / 4 * 4);
+    require_len(w_block_scales, scale_len, kFn, "w_block_scales");
+    require_len(act_q8, static_cast<int64_t>(M) * K, kFn, "act_q8");
+    require_len(act_d16, static_cast<int64_t>(M) * (K / 16), kFn, "act_d16");
+    require_len(out, static_cast<int64_t>(M) * N, kFn, "out");
+    require_bias(bias, N, kFn);
+    require_packed_contiguous(x, kFn, "x");
+    require_packed_contiguous(qw, kFn, "qw");
+    require_packed_contiguous(w_global_scale, kFn, "w_global_scale");
+    require_packed_contiguous(w_block_scales, kFn, "w_block_scales");
+    require_packed_contiguous(act_q8, kFn, "act_q8");
+    require_packed_contiguous(act_d16, kFn, "act_d16");
+    require_packed_contiguous(out, kFn, "out");
+    if (bias.has_value()) {
+        require_packed_contiguous(*bias, kFn, "bias");
+    }
+    auto require_align = [&](const nb::ndarray<>& t, size_t align, const char* name) {
+        if (t.size() != 0 && align > 1 && (reinterpret_cast<uintptr_t>(t.data()) % align) != 0) {
+            throw std::runtime_error(std::string(kFn) + ": " + name + " must be " +
+                                     std::to_string(align) + "-byte aligned");
+        }
+    };
+    require_align(x, x.dtype().bits / 8, "x");
+    require_align(qw, 8, "qw");
+    require_align(w_global_scale, 4, "w_global_scale");
+    require_align(act_q8, 16, "act_q8");
+    require_align(act_d16, 4, "act_d16");
+    require_align(out, out.dtype().bits / 8, "out");
+    if (bias.has_value()) {
+        require_align(*bias, bias->dtype().bits / 8, "bias");
+    }
+
+    launch_nvfp4_w4a8_linear_kernel(x.data(), map_dtype_to_code(x.dtype()), qw.data(),
+                                    w_global_scale.data(), w_block_scales.data(), opt_data(bias),
+                                    opt_code(bias), act_q8.data(), act_d16.data(), out.data(),
+                                    out_code, M, N, K, hi_first,
+                                    reinterpret_cast<hipStream_t>(stream_ptr));
+    check_hip_launch();
 }
 
 void memmove_bytes(nb::ndarray<uint8_t, nb::ndim<1>, nb::device::rocm> dst,
@@ -3805,6 +3868,10 @@ NB_MODULE(_C, m) {
     m.def("quantize_per_tensor_fp8", &quantize_per_tensor_fp8);
     m.def("dequantize_per_tensor_fp8", &dequantize_per_tensor_fp8);
     m.def("dequantize_nvfp4", &dequantize_nvfp4);
+    m.def("nvfp4_w4a8_linear", &nvfp4_w4a8_linear, nb::arg("x"), nb::arg("qw"),
+          nb::arg("w_global_scale"), nb::arg("w_block_scales"), nb::arg("bias").none(),
+          nb::arg("act_q8"), nb::arg("act_d16"), nb::arg("out"), nb::arg("M"), nb::arg("N"),
+          nb::arg("K"), nb::arg("out_code"), nb::arg("hi_first"), nb::arg("stream_ptr"));
     m.def("dequantize_mxfp8", &dequantize_mxfp8);
     m.def("stochastic_round_fp8", &stochastic_round_fp8);
     m.def("scaled_mm_fp8", &scaled_mm_fp8);

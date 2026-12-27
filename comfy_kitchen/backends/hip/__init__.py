@@ -96,6 +96,7 @@ __all__ = [
     "dequantize_int8_simple_dtype",
     "dequantize_mxfp8",
     "dequantize_nvfp4",
+    "nvfp4_w4a8_linear",
     "dequantize_per_tensor_fp8",
     "dequantize_w4a8_int8_weight",
     "has_wmma",
@@ -216,6 +217,11 @@ _ARCH_SUPPORTED = _ARCH_ELEMENTWISE_ONLY | _ARCH_WMMA
 def _has_nonduplicated_wmma(device: torch.device | int | None = None) -> bool:
     """Whether WMMA operands use the gfx12 128-bit layout."""
     return _gfx_arch(device) in (_ARCH_WMMA_GFX12 | _ARCH_WMMA_GFX117)
+
+
+def _is_rdna2_dot(device: torch.device | int | None = None) -> bool:
+    """Whether ``device`` is RDNA2 (gfx1030-gfx1036) with native sdot4/sdot8."""
+    return _gfx_arch(device) in _ARCH_ELEMENTWISE_ONLY
 
 
 # The GEMMs, and only the GEMMs, need matrix cores. Everything else is elementwise
@@ -398,6 +404,50 @@ def dequantize_nvfp4(
             hi_first, _stream(qx),
         )
     return out
+
+
+def nvfp4_w4a8_linear(
+    x: torch.Tensor,
+    weight_qdata: torch.Tensor,
+    weight_global_scale: torch.Tensor,
+    weight_block_scales: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+    hi_first: bool = True,
+) -> torch.Tensor:
+    """Compute ``x @ dequant_nvfp4(weight)^T + bias`` natively via RDNA2 v_perm_b32 + sdot4."""
+    orig_shape = x.shape
+    out_dtype = x.dtype if out_dtype is None else out_dtype
+    m = torch.Size(orig_shape[:-1]).numel()
+    x2d = x.reshape(m, orig_shape[-1]).contiguous()
+    k = x2d.shape[1]
+    n, k_packed = weight_qdata.shape
+    k_padded = k_packed * 2
+    if k > k_padded:
+        raise ValueError(f"nvfp4_w4a8_linear: input K={k} exceeds packed weight K={k_padded}")
+    if k < k_padded:
+        x2d = torch.nn.functional.pad(x2d, (0, k_padded - k))
+        k = k_padded
+    if k % 16 != 0:
+        raise ValueError(f"nvfp4_w4a8_linear requires K divisible by 16, got {k}")
+
+    qw = _operand(weight_qdata, x.device, "weight_qdata")
+    gscale = _scale_operand(weight_global_scale, x.device)
+    bscales = _operand(weight_block_scales, x.device, "weight_block_scales").view(torch.uint8)
+    if bias is not None:
+        bias = _bias_operand(bias, n, x.device)
+
+    act_q8 = torch.empty((m, k), dtype=torch.int8, device=x.device)
+    act_d16 = torch.empty((m, k // 16), dtype=torch.float32, device=x.device)
+    out = torch.empty((m, n), dtype=out_dtype, device=x.device)
+    with torch.cuda.device(x.device):
+        _C.nvfp4_w4a8_linear(
+            _dl(_aligned(x2d)), _dl(qw), _dl(gscale), _dl(bscales),
+            None if bias is None else _dl(bias),
+            _dl(act_q8), _dl(act_d16), _dl(out),
+            m, n, k, DTYPE_TO_CODE[out_dtype], bool(hi_first), _stream(x),
+        )
+    return out.reshape(*orig_shape[:-1], n)
 
 
 def dequantize_mxfp8(
