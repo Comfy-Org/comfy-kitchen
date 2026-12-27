@@ -395,7 +395,7 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
             const int gq = q_idx[qi];
 
             float scores[KN];
-            bool lane_any_kept = true;
+            uint8_t keep_mask = 0xffu;
             if constexpr (!kBoundary) {
                 #pragma unroll
                 for (int e = 0; e < 4; ++e) scores[e] = static_cast<float>(s_acc[qi][e]) * sc0;
@@ -493,9 +493,10 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
                     }
                 }
             } else {
-                // Boundary tail or custom arbitrary 4D mask.
-                constexpr float kDroppedScore = -1.0e30f;
-                lane_any_kept = false;
+                // Boundary tail or custom arbitrary 4D mask. Track kept keys explicitly so
+                // dropped/padded keys never participate in the max or probability sums,
+                // even when kept FP32 biases are arbitrarily negative.
+                keep_mask = 0u;
                 int64_t mask_row = 0;
                 if constexpr (kCustomMask) {
                     mask_row = static_cast<int64_t>(batch) * mask_stride_b +
@@ -517,8 +518,8 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
                             sc += bias * kLog2e;
                         }
                     }
-                    lane_any_kept = lane_any_kept || keep;
-                    scores[e] = keep ? sc : kDroppedScore;
+                    if (keep) keep_mask |= static_cast<uint8_t>(1u << e);
+                    scores[e] = sc;
                 }
                 if constexpr (KN == 8) {
                     #pragma unroll
@@ -536,58 +537,113 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
                                 sc += bias * kLog2e;
                             }
                         }
-                        lane_any_kept = lane_any_kept || keep;
-                        scores[4 + e] = keep ? sc : kDroppedScore;
+                        if (keep) keep_mask |= static_cast<uint8_t>(1u << (4 + e));
+                        scores[4 + e] = sc;
                     }
                 }
             }
 
-            float local_m = scores[0];
-            #pragma unroll
-            for (int e = 1; e < KN; ++e) local_m = fmaxf(local_m, scores[e]);
-            float tile_m = rdna2_subwarp8_max(local_m);
-
+            constexpr bool kTrackedKeep =
+                kBoundary && !(kPreparedDense || kPreparedKey || kDirectKey);
+            float tile_m;
             bool valid_tile = true;
-            if constexpr (kBoundary && (kPreparedDense || kPreparedKey || kDirectKey)) {
-                uint32_t bits = __float_as_uint(tile_m);
-                asm volatile("" : "+v"(bits));
-                valid_tile = (bits & 0x7f800000u) != 0x7f800000u;
-                tile_m = valid_tile ? __uint_as_float(bits) : kMaskedScore;
-            } else if constexpr (kBoundary) {
-                valid_tile = rdna2_subwarp8_sum_u32(lane_any_kept ? 1u : 0u) != 0u;
-                if (!valid_tile) tile_m = kMaskedScore;
+            if constexpr (kTrackedKeep) {
+                float local_m = kMaskedScore;
+                bool any_kept = false;
+                #pragma unroll
+                for (int e = 0; e < KN; ++e) {
+                    if ((keep_mask >> e) & 1u) {
+                        local_m = any_kept ? fmaxf(local_m, scores[e]) : scores[e];
+                        any_kept = true;
+                    }
+                }
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    const float other_m = __shfl_xor(local_m, off, 8);
+                    const int other_k = __shfl_xor(any_kept ? 1 : 0, off, 8);
+                    if (other_k) {
+                        local_m = any_kept ? fmaxf(local_m, other_m) : other_m;
+                        any_kept = true;
+                    }
+                }
+                valid_tile = any_kept;
+                tile_m = valid_tile ? local_m : kMaskedScore;
+            } else {
+                float local_m = scores[0];
+                #pragma unroll
+                for (int e = 1; e < KN; ++e) local_m = fmaxf(local_m, scores[e]);
+                tile_m = rdna2_subwarp8_max(local_m);
+                if constexpr (kBoundary && (kPreparedDense || kPreparedKey || kDirectKey)) {
+                    uint32_t bits = __float_as_uint(tile_m);
+                    asm volatile("" : "+v"(bits));
+                    valid_tile = (bits & 0x7f800000u) != 0x7f800000u;
+                    tile_m = valid_tile ? __uint_as_float(bits) : kMaskedScore;
+                }
             }
             if constexpr (kCustomMask) {
                 row_valid[qi] = row_valid[qi] || valid_tile;
             }
 
             const float local_tile_m = tile_m;
-            if constexpr (kPreparedDense16) tile_m *= kLog2e;
-            tile_m -= kProbU8Offset;
-
-            const bool first_valid = !row_init[qi] && valid_tile;
-            const float m_prev = m_run[qi];
-            const bool update_max = first_valid || (valid_tile && (tile_m > m_prev));
-            const float next_m = update_max ? (tile_m + kSoftmaxHeadroom) : m_prev;
-            if (__any(update_max)) {
-                const float o_scale = first_valid ? 0.0f : softmax_exp2(m_prev - next_m);
-                d_run[qi] = first_valid ? 0.0f : (d_run[qi] * o_scale);
-                #pragma unroll
-                for (int dp = 0; dp < DP; ++dp)
+            float neg_m = 0.0f;
+            if constexpr (kPreparedDense16) {
+                // Keep m_run in natural units and scale score differences by kLog2e so
+                // extreme finite BF16 biases (e.g. bf16.min ~= -3.39e38) never overflow
+                // tile_m * kLog2e to -inf.
+                constexpr float kNaturalHeadroom = kSoftmaxHeadroom / kLog2e;
+                const bool first_valid = !row_init[qi] && valid_tile;
+                const float m_prev = m_run[qi];
+                const bool update_max = first_valid || (valid_tile && (local_tile_m > m_prev));
+                const float next_m = update_max ? (local_tile_m + kNaturalHeadroom) : m_prev;
+                if (__any(update_max)) {
+                    const float o_scale =
+                        first_valid ? 0.0f
+                                    : softmax_exp2(fmaxf(m_prev - next_m, -256.0f) * kLog2e);
+                    d_run[qi] = first_valid ? 0.0f : (d_run[qi] * o_scale);
                     #pragma unroll
-                    for (int dj = 0; dj < 8; ++dj) o_acc[qi][dp][dj] *= o_scale;
+                    for (int dp = 0; dp < DP; ++dp)
+                        #pragma unroll
+                        for (int dj = 0; dj < 8; ++dj) o_acc[qi][dp][dj] *= o_scale;
+                }
+                tile_scale[qi] =
+                    valid_tile
+                        ? softmax_exp2(fmaxf(local_tile_m - next_m, -256.0f) * kLog2e)
+                        : 0.0f;
+                m_run[qi] = next_m;
+                if (first_valid) row_init[qi] = true;
+            } else {
+                tile_m -= kProbU8Offset;
+                const bool first_valid = !row_init[qi] && valid_tile;
+                const float m_prev = m_run[qi];
+                const bool update_max = first_valid || (valid_tile && (tile_m > m_prev));
+                const float next_m = update_max ? (tile_m + kSoftmaxHeadroom) : m_prev;
+                if (__any(update_max)) {
+                    const float o_scale = first_valid ? 0.0f : softmax_exp2(m_prev - next_m);
+                    d_run[qi] = first_valid ? 0.0f : (d_run[qi] * o_scale);
+                    #pragma unroll
+                    for (int dp = 0; dp < DP; ++dp)
+                        #pragma unroll
+                        for (int dj = 0; dj < 8; ++dj) o_acc[qi][dp][dj] *= o_scale;
+                }
+                tile_scale[qi] = valid_tile ? softmax_exp2(tile_m - next_m) : 0.0f;
+                m_run[qi] = next_m;
+                if (first_valid) row_init[qi] = true;
+                neg_m = -tile_m;
             }
-            tile_scale[qi] = valid_tile ? softmax_exp2(tile_m - next_m) : 0.0f;
-            m_run[qi] = next_m;
-            if (first_valid) row_init[qi] = true;
 
             float pv_f[KN];
-            const float neg_m = -tile_m;
             #pragma unroll
             for (int e = 0; e < KN; ++e) {
-                pv_f[e] = softmax_exp2(kPreparedDense16
-                                           ? fmaf(scores[e] - local_tile_m, kLog2e, kProbU8Offset)
-                                           : (scores[e] + neg_m));
+                if constexpr (kTrackedKeep) {
+                    pv_f[e] = ((keep_mask >> e) & 1u)
+                                  ? softmax_exp2((scores[e] - local_tile_m) + kProbU8Offset)
+                                  : 0.0f;
+                } else if constexpr (kPreparedDense16) {
+                    pv_f[e] = softmax_exp2(
+                        fmaf(fmaxf(scores[e] - local_tile_m, -256.0f), kLog2e, kProbU8Offset));
+                } else {
+                    pv_f[e] = softmax_exp2(scores[e] + neg_m);
+                }
             }
             p_lo[qi] = rdna2_pack_u8x4_f32(pv_f[0], pv_f[1], pv_f[2], pv_f[3]);
             uint32_t s_p = rdna2_sad_u8(p_lo[qi], 0u);

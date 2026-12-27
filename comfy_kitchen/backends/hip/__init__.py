@@ -4273,7 +4273,11 @@ def int8_attention_is_available(device: torch.device | int | None = None) -> boo
         return False
     if device is not None:
         return _gfx_arch(device) in (_ARCH_WMMA | _ARCH_ELEMENTWISE_ONLY)
-    return has_wmma() or _is_rdna2_dot()
+    arches = _visible_gfx_arches()
+    return (
+        _unsupported_arch_reason(arches) is None
+        and all(a in (_ARCH_WMMA | _ARCH_ELEMENTWISE_ONLY) for a in arches)
+    )
 
 
 def flash_attention_decode_is_available() -> bool:

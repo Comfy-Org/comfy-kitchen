@@ -236,26 +236,28 @@ def test_int8_attention_capability_dispatch(monkeypatch, capability, expected):
     assert sage_attention_module.is_available() is expected
 
 
-@pytest.mark.parametrize(("has_wmma", "is_rdna2_dot", "ext_avail", "disabled", "expected"), [
-    (True, False, True, "0", True),
-    (False, True, True, "0", True),
-    (False, False, True, "0", False),
-    (False, True, False, "0", False),
-    (True, False, False, "0", False),
-    (False, True, True, "1", False),
-    (True, False, True, "1", False),
+@pytest.mark.parametrize(("arches", "ext_avail", "disabled", "expected"), [
+    (("gfx1201",), True, "0", True),
+    (("gfx1030",), True, "0", True),
+    (("gfx1030", "gfx1100"), True, "0", True),
+    (("gfx1030", "gfx90a"), True, "0", False),
+    (("gfx90a",), True, "0", False),
+    ((), True, "0", False),
+    (("gfx1030",), False, "0", False),
+    (("gfx1201",), False, "0", False),
+    (("gfx1030",), True, "1", False),
+    (("gfx1201",), True, "1", False),
 ])
 def test_int8_attention_hip_dispatch_follows_matrix_cores(
-    monkeypatch, has_wmma, is_rdna2_dot, ext_avail, disabled, expected,
+    monkeypatch, arches, ext_avail, disabled, expected,
 ):
-    """On ROCm the gate checks extension readiness, disable switch, and WMMA/RDNA2 arch."""
+    """On ROCm the no-arg gate checks extension readiness, disable switch, and every visible GPU."""
     if not getattr(torch.version, "hip", None):
         pytest.skip("requires a ROCm PyTorch runtime")
     monkeypatch.setenv("COMFY_KITCHEN_DISABLE_HIP", disabled)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(sage_attention_module._hip_backend, "_EXT_AVAILABLE", ext_avail)
-    monkeypatch.setattr(sage_attention_module._hip_backend, "has_wmma", lambda: has_wmma)
-    monkeypatch.setattr(sage_attention_module._hip_backend, "_is_rdna2_dot", lambda: is_rdna2_dot)
+    monkeypatch.setattr(sage_attention_module._hip_backend, "_visible_gfx_arches", lambda: arches)
     assert sage_attention_module.is_available() is expected
 
 

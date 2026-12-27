@@ -42,7 +42,7 @@ def test_rdna2_int8_attention_dense_matches_fp32_sdpa(head_dim, qo_len, kv_len, 
 
 
 def test_rdna2_int8_attention_extreme_negative_uniform_bias():
-    """Uniform finite FP16 bias below kMaskedScore (-60000) must not underflow softmax."""
+    """Uniform finite biases (FP16 -60000, BF16 min, FP32 -1e31) must produce normalized softmax."""
     q = torch.randn(1, 1, 2, 64, device=DEV, dtype=torch.float16)
     k = torch.randn(1, 1, 65, 64, device=DEV, dtype=torch.float16)
     v = torch.ones(1, 1, 65, 64, device=DEV, dtype=torch.float16)
@@ -50,6 +50,21 @@ def test_rdna2_int8_attention_extreme_negative_uniform_bias():
 
     out = ck.int8_attention(q, k, v, attn_mask=mask, scale=0.0)
     torch.testing.assert_close(out.float(), torch.ones_like(out, dtype=torch.float32), atol=0.02, rtol=0.02)
+
+    # Uniform BF16 min (~-3.39e38) in kPreparedDenseBF16 must not overflow tile_m * kLog2e to NaN.
+    mask_bf16_min = torch.full((1, 1, 2, 65), torch.finfo(torch.bfloat16).min, device=DEV, dtype=torch.bfloat16)
+    out_bf16 = ck.int8_attention(q.bfloat16(), k.bfloat16(), v.bfloat16(), attn_mask=mask_bf16_min, scale=0.0)
+    assert torch.isfinite(out_bf16).all()
+    torch.testing.assert_close(out_bf16.float(), torch.ones_like(out_bf16, dtype=torch.float32), atol=0.02, rtol=0.02)
+
+    # Raw FP32 mask below -1e30 on kv_len=1 (63 padded keys) must exclude dropped keys from max/prob.
+    q1 = torch.randn(1, 1, 1, 64, device=DEV, dtype=torch.float16)
+    k1 = torch.randn(1, 1, 1, 64, device=DEV, dtype=torch.float16)
+    v1 = torch.ones(1, 1, 1, 64, device=DEV, dtype=torch.float16)
+    mask_f32_extreme = torch.full((1, 1, 1, 1), -1.0e31, device=DEV, dtype=torch.float32)
+    out_f32 = ck.int8_attention(q1, k1, v1, attn_mask=mask_f32_extreme, scale=0.0)
+    assert torch.isfinite(out_f32).all()
+    torch.testing.assert_close(out_f32.float(), torch.ones_like(out_f32, dtype=torch.float32), atol=0.02, rtol=0.02)
 
     # Fully -inf masked row must still produce exact zeros without NaNs.
     mask_inf = torch.full((1, 1, 2, 65), float("-inf"), device=DEV, dtype=torch.float16)
