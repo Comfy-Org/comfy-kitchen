@@ -286,6 +286,7 @@ static void require_dtype(const nb::ndarray<>& t, int lo, int hi, const char* fn
 // Kernels that synthesize strides from extents instead of reading tensor strides
 // require packed row-major operands, including views passed directly to _C.
 static void require_packed_contiguous(const nb::ndarray<>& t, const char* fn, const char* name) {
+    if (t.size() == 0) return;
     int64_t expected = 1;
     for (int axis = static_cast<int>(t.ndim()) - 1; axis >= 0; --axis) {
         if (t.shape(axis) != 1 && t.stride(axis) != expected) {
@@ -826,6 +827,21 @@ void nvfp4_w4a8_linear(nb::ndarray<> x, nb::ndarray<> qw, nb::ndarray<> w_global
     require_packed_contiguous(out, kFn, "out");
     if (bias.has_value()) {
         require_packed_contiguous(*bias, kFn, "bias");
+    }
+    auto require_align = [&](const nb::ndarray<>& t, size_t align, const char* name) {
+        if (t.size() != 0 && align > 1 && (reinterpret_cast<uintptr_t>(t.data()) % align) != 0) {
+            throw std::runtime_error(std::string(kFn) + ": " + name + " must be " +
+                                     std::to_string(align) + "-byte aligned");
+        }
+    };
+    require_align(x, x.dtype().bits / 8, "x");
+    require_align(qw, 8, "qw");
+    require_align(w_global_scale, 4, "w_global_scale");
+    require_align(act_q8, 16, "act_q8");
+    require_align(act_d16, 4, "act_d16");
+    require_align(out, out.dtype().bits / 8, "out");
+    if (bias.has_value()) {
+        require_align(*bias, bias->dtype().bits / 8, "bias");
     }
 
     launch_nvfp4_w4a8_linear_kernel(x.data(), map_dtype_to_code(x.dtype()), qw.data(),

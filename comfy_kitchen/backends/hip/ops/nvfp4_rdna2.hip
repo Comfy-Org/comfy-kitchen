@@ -300,15 +300,6 @@ __global__ __launch_bounds__(256, 4) void nvfp4_w4a8_gemm_64x64_kernel(
         for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
 
     const int nt = (nb16 + BK16 - 1) / BK16;
-    int4 ra;
-    float rda;
-    uint2 rb_raw;
-    uint8_t rbs;
-
-    load_tile(0, ra, rda, rb_raw, rbs);
-    store_tile(0, ra, rda, rb_raw, rbs);
-    nvfp4_lds_barrier();
-
     const int m_lo = wm * 16 + lm * 4;
     const int n_lo = wn * 32 + ln * 4;
 
@@ -366,15 +357,26 @@ __global__ __launch_bounds__(256, 4) void nvfp4_w4a8_gemm_64x64_kernel(
         }
     };
 
-    for (int t = 0; t + 1 < nt; ++t) {
-        const int buf = t & 1;
-        const int nbuf = buf ^ 1;
-        load_tile((t + 1) * BK16, ra, rda, rb_raw, rbs);
-        compute_tile(buf);
-        store_tile(nbuf, ra, rda, rb_raw, rbs);
+    if (nt > 0) {
+        int4 ra;
+        float rda;
+        uint2 rb_raw;
+        uint8_t rbs;
+
+        load_tile(0, ra, rda, rb_raw, rbs);
+        store_tile(0, ra, rda, rb_raw, rbs);
         nvfp4_lds_barrier();
+
+        for (int t = 0; t + 1 < nt; ++t) {
+            const int buf = t & 1;
+            const int nbuf = buf ^ 1;
+            load_tile((t + 1) * BK16, ra, rda, rb_raw, rbs);
+            compute_tile(buf);
+            store_tile(nbuf, ra, rda, rb_raw, rbs);
+            nvfp4_lds_barrier();
+        }
+        compute_tile((nt - 1) & 1);
     }
-    compute_tile((nt - 1) & 1);
 
     const float gscale = 0.5f * w_global_scale[0];
     float col_bias[4];
@@ -384,7 +386,8 @@ __global__ __launch_bounds__(256, 4) void nvfp4_w4a8_gemm_64x64_kernel(
         col_bias[j] = (col < N && bias) ? load_scalar(bias, bias_code, col) : 0.0f;
     }
 
-    const bool full_n = (n0 + n_lo + 4 <= N) && ((N & 3) == 0);
+    const bool out_aligned = (reinterpret_cast<uintptr_t>(out) & (sizeof(OutT) * 4 - 1)) == 0;
+    const bool full_n = out_aligned && (n0 + n_lo + 4 <= N) && ((N & 3) == 0);
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int row = m0 + m_lo + i;
@@ -440,9 +443,11 @@ extern "C" void launch_nvfp4_w4a8_linear_kernel(
     }
 
     const int64_t total_blocks = static_cast<int64_t>(M) * (K / 16);
-    const unsigned int q_blocks = static_cast<unsigned int>((total_blocks + 15) / 16);
-    nvfp4_quant_act_q8_16_kernel<<<q_blocks, 256, 0, stream>>>(
-        x, in_code, static_cast<int32_t*>(act_q8), static_cast<float*>(act_d16), total_blocks);
+    if (total_blocks > 0) {
+        const unsigned int q_blocks = static_cast<unsigned int>((total_blocks + 15) / 16);
+        nvfp4_quant_act_q8_16_kernel<<<q_blocks, 256, 0, stream>>>(
+            x, in_code, static_cast<int32_t*>(act_q8), static_cast<float*>(act_d16), total_blocks);
+    }
 
     const int4* aq = static_cast<const int4*>(act_q8);
     const float* ad = static_cast<const float*>(act_d16);

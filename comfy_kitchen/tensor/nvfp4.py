@@ -239,6 +239,7 @@ def _handle_nvfp4_mm(qt, args, kwargs):
     # Native RDNA2 W4A8 path: float activation x @ NVFP4 weight.T
     if (
         torch.version.hip is not None
+        and a.ndim == 2
         and isinstance(b, QuantizedTensor)
         and b._layout_cls == "TensorCoreNVFP4Layout"
         and getattr(b._params, "transposed", False)
@@ -295,6 +296,7 @@ def _handle_nvfp4_addmm(qt, args, kwargs):
     if (
         torch.version.hip is not None
         and not kwargs
+        and a.ndim == 2
         and isinstance(b, QuantizedTensor)
         and b._layout_cls == "TensorCoreNVFP4Layout"
         and getattr(b._params, "transposed", False)

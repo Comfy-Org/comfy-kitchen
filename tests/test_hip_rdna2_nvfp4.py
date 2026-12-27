@@ -91,7 +91,8 @@ def test_rdna2_nvfp4_w4a8_edge_cases(monkeypatch):
     monkeypatch.setattr(hip_backend, "nvfp4_w4a8_linear", orig_w4a8)
     assert torch.equal(out_eager, expected)
 
-    # 4) Direct _C.nvfp4_w4a8_linear binding rejects non-contiguous views.
+    # 4) Direct _C.nvfp4_w4a8_linear binding rejects non-contiguous and misaligned views,
+    #    and accepts empty (M >= 2, N == 0) and K == 0 tensors cleanly.
     w_qdata, w_scale, w_bscale = w_qt._qdata, w_qt._params.scale, w_qt._params.block_scale.view(torch.uint8)
     act_q8 = torch.empty((4, 16), device=DEV, dtype=torch.int8)
     act_d16 = torch.empty((4, 1), device=DEV, dtype=torch.float32)
@@ -104,7 +105,44 @@ def test_rdna2_nvfp4_w4a8_edge_cases(monkeypatch):
             True, hip_backend._stream(x),
         )
 
-    # 5) Triton ROCm PTX rejection reports 'qx' for dequantize_nvfp4 and 'x' for quantize_nvfp4.
+    act_q8_misaligned = torch.empty((4 * 16 + 1,), device=DEV, dtype=torch.int8)[1:].view(4, 16)
+    out_ok = torch.empty((4, 16), device=DEV, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="aligned"):
+        hip_backend._C.nvfp4_w4a8_linear(
+            hip_backend._dl(x), hip_backend._dl(w_qdata), hip_backend._dl(w_scale),
+            hip_backend._dl(w_bscale), None, hip_backend._dl(act_q8_misaligned), hip_backend._dl(act_d16),
+            hip_backend._dl(out_ok), 4, 16, 16, DTYPE_TO_CODE[torch.bfloat16],
+            True, hip_backend._stream(x),
+        )
+
+    # Empty (M=2, N=0) must pass require_packed_contiguous and return shape (2, 0).
+    empty_qw = torch.empty((0, 8), device=DEV, dtype=torch.uint8)
+    empty_bs = torch.empty((0, 4), device=DEV, dtype=torch.uint8)
+    out_empty_n = hip_backend.nvfp4_w4a8_linear(x[:2].contiguous(), empty_qw, w_scale, empty_bs)
+    assert out_empty_n.shape == (2, 0)
+
+    # Empty K=0 contraction must return bias without launching a 0-block quant kernel.
+    bias_k0 = torch.full((16,), 3.0, device=DEV, dtype=torch.bfloat16)
+    out_k0 = hip_backend.nvfp4_w4a8_linear(
+        torch.empty((12, 0), device=DEV, dtype=torch.bfloat16),
+        torch.empty((16, 0), device=DEV, dtype=torch.uint8),
+        w_scale,
+        torch.empty((128, 0), device=DEV, dtype=torch.uint8),
+        bias=bias_k0,
+    )
+    assert torch.equal(out_k0, bias_k0.unsqueeze(0).expand(12, 16))
+
+    # 5) torch.mm and torch.addmm must preserve PyTorch's 2D matrix rank requirement.
+    x_3d = torch.randn(2, 4, 16, device=DEV, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError):
+        torch.mm(x_3d, w_qt.t())
+    with pytest.raises(RuntimeError):
+        torch.addmm(scalar_bias, x_3d, w_qt.t())
+    # While F.linear continues to support 3D batched activations.
+    out_3d = torch.nn.functional.linear(x_3d, w_qt)
+    assert out_3d.shape == (2, 4, 16)
+
+    # 6) Triton ROCm PTX rejection reports 'qx' for dequantize_nvfp4 and 'x' for quantize_nvfp4.
     if registry.is_available("triton"):
         r_q = registry.validate_backend_for_call(
             "triton", "quantize_nvfp4",

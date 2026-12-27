@@ -418,8 +418,9 @@ def nvfp4_w4a8_linear(
     """Compute ``x @ dequant_nvfp4(weight)^T + bias`` natively via RDNA2 v_perm_b32 + sdot4."""
     orig_shape = x.shape
     out_dtype = x.dtype if out_dtype is None else out_dtype
-    x2d = x.reshape(-1, orig_shape[-1]).contiguous()
-    m, k = x2d.shape
+    m = torch.Size(orig_shape[:-1]).numel()
+    x2d = x.reshape(m, orig_shape[-1]).contiguous()
+    k = x2d.shape[1]
     n, k_packed = weight_qdata.shape
     k_padded = k_packed * 2
     if k > k_padded:
