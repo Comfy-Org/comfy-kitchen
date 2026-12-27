@@ -37,6 +37,14 @@ def test_gradients_flow_through_the_eager_path():
     w = torch.rand(8, dtype=torch.double, requires_grad=True)
     assert torch.autograd.gradcheck(lambda x, w: ck.input_act(x, "rms_norm", w, 1e-6), (x, w))
 
+    # A frozen input with a trainable RMS weight must still take the differentiable
+    # eager path instead of the custom op, which has no autograd formula.
+    x_frozen = torch.randn(2, 8, dtype=torch.double)
+    w_frozen = torch.rand(8, dtype=torch.double, requires_grad=True)
+    assert torch.autograd.gradcheck(
+        lambda w: ck.input_act(x_frozen, "rms_norm", w, 1e-6), (w_frozen,)
+    )
+
     for act in ("gelu_tanh", "swiglu", "situ"):
         y = torch.randn(2, 16, dtype=torch.double, requires_grad=True)
         assert torch.autograd.gradcheck(lambda y, act=act: ck.input_act(y, act), (y,))
@@ -99,6 +107,10 @@ def test_transposed_input_keeps_the_eager_layout():
             )
         assert fake.shape == real.shape
         assert fake.stride() == real.stride()
+
+        # opcheck checks the schema, FakeTensor metadata (including the transposed
+        # strides), and compiled dispatch against the real op.
+        torch.library.opcheck(torch.ops.comfy_kitchen.input_act, (x, act, None, 0.0))
 
         # A compiled downstream reshape must see the same layout as eager.
         compiled = torch.compile(lambda t, act=act: ck.input_act(t, act).reshape(-1), fullgraph=True)
