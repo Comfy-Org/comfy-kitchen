@@ -817,6 +817,16 @@ void nvfp4_w4a8_linear(nb::ndarray<> x, nb::ndarray<> qw, nb::ndarray<> w_global
     require_len(act_d16, static_cast<int64_t>(M) * (K / 16), kFn, "act_d16");
     require_len(out, static_cast<int64_t>(M) * N, kFn, "out");
     require_bias(bias, N, kFn);
+    require_packed_contiguous(x, kFn, "x");
+    require_packed_contiguous(qw, kFn, "qw");
+    require_packed_contiguous(w_global_scale, kFn, "w_global_scale");
+    require_packed_contiguous(w_block_scales, kFn, "w_block_scales");
+    require_packed_contiguous(act_q8, kFn, "act_q8");
+    require_packed_contiguous(act_d16, kFn, "act_d16");
+    require_packed_contiguous(out, kFn, "out");
+    if (bias.has_value()) {
+        require_packed_contiguous(*bias, kFn, "bias");
+    }
 
     launch_nvfp4_w4a8_linear_kernel(x.data(), map_dtype_to_code(x.dtype()), qw.data(),
                                     w_global_scale.data(), w_block_scales.data(), opt_data(bias),
