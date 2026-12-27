@@ -774,13 +774,16 @@ bool fp16_conv3d(nb::ndarray<> x, nb::ndarray<> w, OptArray bias, OptArray resid
 
 // The int4 quantizers pack two nibbles per byte, so the packed row is K / 2 bytes
 // and an odd K would round it down and drop the tail.
-static void require_convrot_group(int k, int group_size, const char* fn) {
+static void require_convrot_group(int k, int group_size, const char* fn,
+                                  bool allow_large_g = false) {
     // A negative K divisible by group_size would clear the divisibility check below,
     // and with M=0 the length products collapse to zero, so it would otherwise reach
     // the launcher as a negative extent.
     require_nonneg(k, fn, "K");
-    if (group_size != 16 && group_size != 64 && group_size != 256) {
-        throw std::runtime_error(std::string(fn) + ": group_size must be 16, 64 or 256, got " +
+    const bool valid_g = (group_size == 16 || group_size == 64 || group_size == 256 ||
+                          (allow_large_g && (group_size == 1024 || group_size == 4096)));
+    if (!valid_g) {
+        throw std::runtime_error(std::string(fn) + ": unsupported group_size=" +
                                  std::to_string(group_size));
     }
     if (k % group_size != 0) {
@@ -828,7 +831,7 @@ void quantize_int8_convrot(nb::ndarray<> x, nb::ndarray<> q, nb::ndarray<> scale
                            bool tiled_output = false) {
     constexpr const char* kFn = "quantize_int8_convrot";
     require_nonneg(M, kFn, "M");
-    require_convrot_group(K, group_size, kFn);
+    require_convrot_group(K, group_size, kFn, /*allow_large_g=*/true);
     require_dtype(x, 0, 2, kFn, "x");
     require_dtype(q, 4, 4, kFn, "q");
     // K is the activated (written) width; swiglu and situ (codes 2 and 4) read a row

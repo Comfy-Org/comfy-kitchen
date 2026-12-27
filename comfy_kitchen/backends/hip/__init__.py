@@ -218,26 +218,24 @@ def _has_nonduplicated_wmma(device: torch.device | int | None = None) -> bool:
     return _gfx_arch(device) in (_ARCH_WMMA_GFX12 | _ARCH_WMMA_GFX117)
 
 
-# The GEMMs, and only the GEMMs, need matrix cores. Everything else is elementwise
-# or a scalar reduction and runs on any supported architecture. This set names the
-# registry-dispatched GEMMs so _build_constraints can drop them on RDNA2; the fp8
-# GEMM is not among them because it is reached through scaled_mm_v2's _hip_fp8_gemm,
-# which gates on has_wmma() itself rather than through the registry.
+def _is_rdna2_dot(device: torch.device | int | None = None) -> bool:
+    """Whether ``device`` is RDNA2 (gfx1030-gfx1036) with native sdot4/sdot8."""
+    return _gfx_arch(device) in _ARCH_ELEMENTWISE_ONLY
+
+
+# Ops that strictly require RDNA3/RDNA4 WMMA matrix cores. Integer dot-product
+# GEMMs (int8_linear, w4a8_int8_linear, convrot_w4a4_linear) also run natively
+# on RDNA2 via v_dot4c_i32_i8 / v_dot8_i32_i4 and stay advertised there.
 _WMMA_ONLY_OPS = frozenset({
     "fp16_conv3d",
     "fp16_conv3d_out",
     "fp16_linear",
-    "int8_linear",
     "int8_linear_tiled_weight",
-    "int8_linear_modulated",
-    "int8_linear_rms_modulated",
     "na3d",
     "window_attention",
     "sol_attn",
     "vsa2_attn",
-    "convrot_w4a4_linear",
     "scaled_mm_svdquant_w4a4",
-    "w4a8_int8_linear",
 })
 
 
@@ -669,17 +667,28 @@ def _convrot_supported(
     """Whether the HIP ConvRot quantizer can handle a row of this width on ``device``.
 
     INT8 G=256 with ``int8_global_spill`` uses fused LDS or global spill; K need only
-    divide the group size. Other paths stage the whole row in LDS (K bounded per device).
-    The kernel rotates K/G whole groups; a partial trailing group would quantize
-    uninitialized LDS. The LDS budget is read for the operand's device, not the
-    process-current one.
+    divide the group size. INT8 G=1024/4096 uses the in-place radix-4 LDS kernel
+    when (G + 9)*4 + K*elem_size fits in per-block LDS. Other paths stage the whole
+    row in LDS (K bounded per device).
     """
-    if group_size not in (16, 64, 256) or k % group_size != 0:
+    if group_size not in (16, 64, 256, 1024, 4096) or k % group_size != 0:
         return False
     if dtype not in (torch.float32, torch.float16, torch.bfloat16):
         return False
     if group_size == 256 and int8_global_spill:
         return True
+    if group_size in (1024, 4096):
+        if not int8_global_spill:
+            return False
+        # Conservative check against the device's LDS budget (64 KiB on RDNA2-4).
+        # _convrot_row_max_k already accounts for 2048 B static LDS, so recover raw LDS.
+        elem_bytes = 4 if dtype == torch.float32 else 2
+        max_k_256 = _convrot_row_max_k(device, dtype)
+        if max_k_256 <= 0:
+            return False
+        approx_lds = max_k_256 * elem_bytes + 2048
+        need = (group_size + 9) * 4 + k * elem_bytes
+        return need <= approx_lds
     max_k = _convrot_row_max_k(device, dtype)
     return max_k > 0 and k <= max_k
 
@@ -1020,25 +1029,34 @@ def int8_linear(
         raise ValueError(f"int8_linear requires K divisible by 16, got {k}")
 
     if convrot:
-        if convrot_groupsize not in (16, 64, 256):
-            raise ValueError(f"ConvRot group size must be 16, 64 or 256, got {convrot_groupsize}")
+        if convrot_groupsize not in (16, 64, 256, 1024, 4096):
+            raise ValueError(
+                f"ConvRot group size must be 16, 64, 256, 1024 or 4096, got {convrot_groupsize}"
+            )
         if k % convrot_groupsize != 0:
             raise ValueError(
                 f"ConvRot group size {convrot_groupsize} does not divide input features {k}"
             )
-        if not _convrot_supported(
+        if _convrot_supported(
             k, convrot_groupsize, x.device, x.dtype, int8_global_spill=True
         ):
+            q, x_scale = _rotate_quant_int8(
+                x2d, convrot_groupsize, input_act, act_weight, input_act_eps,
+                tiled_output=tiled)
+        else:
             if weight_tiled:
                 raise ValueError(f"tiled INT8 weights need the fused ConvRot quantizer (K={k}, G={convrot_groupsize})")
-            return _eager.int8_linear(
-                x2d.reshape(*orig_shape[:-1], x2d.shape[-1]),
-                weight, weight_scale, bias, out_dtype, convrot, convrot_groupsize,
-                input_act=input_act, residual=residual, residual_scale=residual_scale,
-            )
-        q, x_scale = _rotate_quant_int8(
-            x2d, convrot_groupsize, input_act, act_weight, input_act_eps,
-            tiled_output=tiled)
+            from comfy_kitchen.tensor.int8_utils import _build_hadamard, _rotate_activation
+
+            # Oversized LDS for the fused ConvRot quantizer: rotate with the portable
+            # Hadamard helper, then quantize in the GEMM's expected layout.
+            x2d = _apply_input_act(x2d, input_act, act_weight, input_act_eps)
+            h = _build_hadamard(convrot_groupsize, device=x.device, dtype=x2d.dtype)
+            x2d = _rotate_activation(x2d, h, convrot_groupsize).contiguous()
+            q_rows = (m + 127) // 128 * 128 if tiled else m
+            q = torch.empty((q_rows, k), dtype=torch.int8, device=x.device)
+            x_scale = torch.empty((m,), dtype=torch.float32, device=x.device)
+            _C.quantize_int8_rowwise(_dl(x2d), _dl(q), _dl(x_scale), m, k, _stream(x), tiled)
     else:
         x2d = _apply_input_act(x2d, input_act)
         q_rows = (m + 127) // 128 * 128 if tiled else m
@@ -1057,10 +1075,11 @@ def int8_linear(
         None if bias is None else _dl(bias), m, n, k,
         DTYPE_TO_CODE[out_dtype], _stream(x),
     )
-    if tiled:
-        _C.int8_gemm_a_tiled128(*args, int(weight_tiled))
-    else:
-        _C.int8_gemm(*args)
+    with torch.cuda.device(x.device):
+        if tiled:
+            _C.int8_gemm_a_tiled128(*args, int(weight_tiled))
+        else:
+            _C.int8_gemm(*args)
     # Unlike CUDA, the residual is not folded into the epilogue: the per-element
     # residual reads there cost more than a separate addcmul at the output widths
     # pre-norm blocks apply it to.
@@ -1149,7 +1168,7 @@ def int8_linear_modulated(
     m = x2d.shape[0]
     n = weight.shape[0]
     use_fused = (
-        _has_nonduplicated_wmma(x.device)
+        (_has_nonduplicated_wmma(x.device) or _is_rdna2_dot(x.device))
         and x2d.dtype == torch.bfloat16
         and modulation_scale.dtype == torch.bfloat16
         and out_dtype == torch.bfloat16
@@ -1182,12 +1201,13 @@ def int8_linear_modulated(
     )
     out = torch.empty((m, n), dtype=out_dtype, device=x.device)
     gemm = _C.int8_gemm_a_tiled128 if tiled else _C.int8_gemm
-    gemm(
-        _dl(q), _dl(weight), _dl(out), _dl(x_scale), _dl(weight_scale),
-        0 if weight_scale.numel() == 1 else 1,
-        None if bias is None else _dl(bias),
-        m, n, k, DTYPE_TO_CODE[out_dtype], _stream(x),
-    )
+    with torch.cuda.device(x.device):
+        gemm(
+            _dl(q), _dl(weight), _dl(out), _dl(x_scale), _dl(weight_scale),
+            0 if weight_scale.numel() == 1 else 1,
+            None if bias is None else _dl(bias),
+            m, n, k, DTYPE_TO_CODE[out_dtype], _stream(x),
+        )
     return out.reshape(*orig_shape[:-1], n)
 
 
@@ -1221,7 +1241,7 @@ def int8_linear_rms_modulated(
     m = x2d.shape[0]
     n = weight.shape[0]
     use_fused = (
-        _has_nonduplicated_wmma(x.device)
+        (_has_nonduplicated_wmma(x.device) or _is_rdna2_dot(x.device))
         and x2d.dtype == torch.bfloat16
         and norm_weight.dtype == torch.bfloat16
         and modulation_scale.dtype == torch.bfloat16
@@ -1259,12 +1279,13 @@ def int8_linear_rms_modulated(
     )
     out = torch.empty((m, n), dtype=out_dtype, device=x.device)
     gemm = _C.int8_gemm_a_tiled128 if tiled else _C.int8_gemm
-    gemm(
-        _dl(q), _dl(weight), _dl(out), _dl(x_scale), _dl(weight_scale),
-        0 if weight_scale.numel() == 1 else 1,
-        None if bias is None else _dl(bias),
-        m, n, k, DTYPE_TO_CODE[out_dtype], _stream(x),
-    )
+    with torch.cuda.device(x.device):
+        gemm(
+            _dl(q), _dl(weight), _dl(out), _dl(x_scale), _dl(weight_scale),
+            0 if weight_scale.numel() == 1 else 1,
+            None if bias is None else _dl(bias),
+            m, n, k, DTYPE_TO_CODE[out_dtype], _stream(x),
+        )
     return out.reshape(*orig_shape[:-1], n)
 
 
@@ -1350,9 +1371,15 @@ def _w4a8_chunk_cols(m: int, n: int, k: int, device: torch.device) -> int:
     """How many weight columns to decode before running the GEMM on them.
 
     ``n`` decodes the weight in one pass, which is what the chunked launcher does
-    with a single chunk.
+    with a single chunk. On RDNA2, also cap huge weights (>32 MiB decoded) at
+    _W4A8_MAX_CHUNK_COLS (4096) so chunks stay inside Infinity Cache and avoid
+    100+ MiB temporary VRAM spikes under dynamic VRAM offloading.
     """
-    if m > _W4A8_CHUNK_MAX_ROWS or not _W4A8_MAX_CHUNK_COLS:
+    if not _W4A8_MAX_CHUNK_COLS:
+        return n
+    if m > _W4A8_CHUNK_MAX_ROWS:
+        if _is_rdna2_dot(device) and n * k > (32 << 20):
+            return min(n, _W4A8_MAX_CHUNK_COLS)
         return n
 
     index = device.index if device.index is not None else torch.cuda.current_device()
@@ -1432,25 +1459,26 @@ def _w4a8_int8_linear_chunked(
     # An empty weight has no chunk to size; the loop then has nothing to walk.
     chunk_cols = max(1, _w4a8_chunk_cols(m, n, k, device))
     workspace = torch.empty((chunk_cols, k), dtype=torch.int8, device=device)
-    _C.w4a8_int8_gemm_chunked(
-        _dl(xq),
-        _dl(qdata_arg),
-        _dl(s_rel_arg),
-        scale_code,
-        None if codebook_arg is None else _dl(codebook_arg),
-        _dl(s_channel_arg),
-        _dl(xs_arg),
-        None if bias_arg is None else _dl(bias_arg),
-        _dl(workspace),
-        _dl(out),
-        m,
-        n,
-        k,
-        group_size,
-        chunk_cols,
-        DTYPE_TO_CODE[out_dtype],
-        _stream(x),
-    )
+    with torch.cuda.device(device):
+        _C.w4a8_int8_gemm_chunked(
+            _dl(xq),
+            _dl(qdata_arg),
+            _dl(s_rel_arg),
+            scale_code,
+            None if codebook_arg is None else _dl(codebook_arg),
+            _dl(s_channel_arg),
+            _dl(xs_arg),
+            None if bias_arg is None else _dl(bias_arg),
+            _dl(workspace),
+            _dl(out),
+            m,
+            n,
+            k,
+            group_size,
+            chunk_cols,
+            DTYPE_TO_CODE[out_dtype],
+            _stream(x),
+        )
     return out.reshape(*orig_shape[:-1], n)
 
 
@@ -1866,11 +1894,12 @@ def convrot_w4a4_linear(
     qw = _operand(qweight, x.device, "qweight", shape=(n, k // 2))
 
     out = torch.empty((m, n), dtype=x.dtype, device=x.device)
-    _C.convrot_w4a4_gemm(
-        _dl(qact), _dl(qw), _dl(out),
-        _dl(x_scale), _dl(wscales), None if bias is None else _dl(bias),
-        m, n, k, DTYPE_TO_CODE[x.dtype], _stream(x),
-    )
+    with torch.cuda.device(x.device):
+        _C.convrot_w4a4_gemm(
+            _dl(qact), _dl(qw), _dl(out),
+            _dl(x_scale), _dl(wscales), None if bias is None else _dl(bias),
+            m, n, k, DTYPE_TO_CODE[x.dtype], _stream(x),
+        )
     return out.reshape(*orig_shape[:-1], n)
 
 
@@ -4752,7 +4781,7 @@ def _register():
     logger.debug(
         "registered HIP backend for %s (%s)",
         ", ".join(sorted({a for a in arches if a})),
-        "with WMMA" if has_wmma else "elementwise only, no matrix cores",
+        "with WMMA" if has_wmma else "RDNA2 dot-product + elementwise",
     )
 
 

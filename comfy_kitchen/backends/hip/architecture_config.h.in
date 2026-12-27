@@ -5,6 +5,8 @@
 #define COMFY_MMA_GFX12 1
 #elif @COMFY_HIP_GFX11_CONDITION@
 #define COMFY_MMA_GFX11 1
+#elif @COMFY_HIP_RDNA2_CONDITION@
+#define COMFY_DOT_RDNA2 1
 #endif
 
 #if defined(COMFY_MMA_GFX12) || defined(COMFY_MMA_GFX11)

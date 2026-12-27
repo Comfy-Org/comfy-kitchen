@@ -114,10 +114,12 @@ the shared device-side helpers; those operations are not fused into its GEMM.
 ## HIP backend (AMD RDNA2 / RDNA3 / RDNA3.5 / RDNA4)
 
 The `hip` backend implements the quantized paths with its own kernels: WMMA
-matrix-core GEMMs on RDNA3/RDNA3.5/RDNA4, and non-WMMA kernels (quantizers,
-INT8 dequantizers, RoPE and the fused RMSNorm+RoPE, AdaLN and RMS-AdaLN, the AWQ
-GEMV) that also run on RDNA2. It does not link or call hipBLAS/hipBLASLt; every
-matmul is compiled from the sources in `comfy_kitchen/backends/hip/`.
+matrix-core GEMMs on RDNA3/RDNA3.5/RDNA4, and native `sdot4`/`sdot8`
+integer dot-product kernels (INT8, grouped WxA8, ConvRot W4A4 GEMMs, plus
+large-G ConvRot `G=1024/4096`) alongside non-WMMA kernels (quantizers, INT8
+dequantizers, RoPE and fused RMSNorm+RoPE, AdaLN and RMS-AdaLN, AWQ GEMV) on
+RDNA2. It does not link or call hipBLAS/hipBLASLt; every matmul is compiled from
+the sources in `comfy_kitchen/backends/hip/`.
 
 Both rope kernels address their inputs through the tensor's own strides, so a q/k
 pair permuted or sliced out of a packed qkv is read where it lies rather than
@@ -130,25 +132,28 @@ either.
 quantizer's load, so an MLP's `linear(act(proj(x)))` never writes act's output to
 HBM just to read it straight back.
 
-What a GPU gets depends on whether it has matrix cores:
+What a GPU gets depends on its hardware matrix / dot-product units:
 
-| Generation | gfx targets                 | Matrix cores | What runs                               |
+| Generation | gfx targets                 | Matrix / Dot | What runs                               |
 |------------|-----------------------------|--------------|-----------------------------------------|
 | RDNA4      | `gfx1200`, `gfx1201`        | WMMA + fp8   | All HIP-supported kernels, fp8 native   |
 | RDNA3.5    | `gfx1150`-`gfx1153`         | WMMA, no fp8 | All HIP-supported kernels; fp8 widened  |
 | RDNA3      | `gfx1100`-`gfx1103`         | WMMA, no fp8 | All HIP-supported kernels; fp8 widened  |
-| RDNA2      | `gfx1030`-`gfx1036`         | none         | Non-WMMA kernels incl. AWQ GEMV; WMMA GEMMs decline |
+| RDNA2      | `gfx1030`-`gfx1036`         | `sdot4`/`sdot8` | Non-WMMA kernels + INT8/WxA8/W4A4 GEMMs; WMMA-only FP16/FP8/attention decline |
 
-fp8, int8 and int4 share one byte-addressed tile kernel (`gemm_wmma.h`). RDNA3
-and RDNA4 spread a WMMA operand across the wave differently and RDNA3 has no fp8
-WMMA (it widens to bf16, which is exact), so each has its own set of `Mma`
-policies in `mma.h`; the tile kernel itself is shared.
+fp8, int8 and int4 share one byte-addressed tile kernel (`gemm_wmma.h`) on
+RDNA3/RDNA4. RDNA3 and RDNA4 spread a WMMA operand across the wave differently
+and RDNA3 has no fp8 WMMA (it widens to bf16, which is exact), so each has its
+own set of `Mma` policies in `mma.h`; the tile kernel itself is shared.
 
-RDNA2 has no matrix cores. It runs the kernels that do not need them (RoPE,
-AdaLN and RMS-AdaLN, the quantizers, stochastic rounding, the AWQ GEMV) and does
-not advertise the GEMMs, which fall through to triton/eager. In a process with a
-mix of GPUs the capability set is the intersection, since kernels launch on the
-tensor's own device.
+RDNA2 has no matrix cores, so it uses native wave32 `v_dot4c_i32_i8` (`sdot4`)
+and `v_dot8_i32_i4` (`sdot8`) kernels for INT8, grouped WxA8, and ConvRot W4A4
+linear ops, in addition to RoPE, AdaLN/RMS-AdaLN, quantizers, stochastic
+rounding, and AWQ GEMV. WMMA-only ops (`fp16_linear`, `fp16_conv3d`, `na3d`,
+`window_attention`, `sol_attn`, `vsa2_attn`, `scaled_mm_svdquant_w4a4`, FP8
+GEMMs, WMMA attention) remain declined and fall through to triton/eager. In a
+process with a mix of GPUs the WMMA capability set is the intersection, while
+per-op launches pin the tensor's device.
 
 A request outside a kernel's domain (swizzled operands, scaling other than
 tensor-wise, a K that is not a multiple of 16) falls back to torch or eager.

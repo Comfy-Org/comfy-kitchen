@@ -69,6 +69,7 @@ endfunction()
 
 _ck_make_arch_condition(COMFY_HIP_GFX11_CONDITION ${COMFY_HIP_WMMA_GFX11_ARCHS})
 _ck_make_arch_condition(COMFY_HIP_GFX12_CONDITION ${COMFY_HIP_WMMA_GFX12_ARCHS})
+_ck_make_arch_condition(COMFY_HIP_RDNA2_CONDITION ${COMFY_HIP_ELEMENTWISE_ARCHS})
 set(_CK_HIP_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${_CK_HIP_GENERATED_INCLUDE_DIR}")
 configure_file(
@@ -211,9 +212,9 @@ set_source_files_properties(
 # Round shared-edge products separately so adjacent triangles agree on ray hits.
 set_property(SOURCE ops/mesh_bvh.hip APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 
-# All INT8 GEMM schedules round (acc * row_scale) * column_scale before
+# All INT8/INT4 GEMM schedules round (acc * row_scale) * column_scale before
 # adding bias. Fast math can fuse the add or reassociate the scales.
-set_source_files_properties(ops/gemm_int8.hip PROPERTIES
+set_source_files_properties(ops/gemm_int8.hip ops/convrot_w4a4.hip PROPERTIES
     COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 
 # Both E2M1 and E4M3 encode signed zero. Preserve its sign through the
