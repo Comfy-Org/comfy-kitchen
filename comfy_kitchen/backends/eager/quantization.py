@@ -10,6 +10,7 @@ import ctypes
 import glob
 import itertools
 import os
+import warnings
 import weakref
 
 import torch
@@ -759,20 +760,39 @@ def _cuda_device_is_turing(device_index: int) -> bool:
 # integers as the INT32 accumulators of the INT8 GEMM.  Rows of the weight
 # that exceed the bound are handled by splitting K into slices that do not
 # (a slice of 1024 columns always satisfies it) and adding the slices as
-# integers.  The split depends only on the weight, so it is planned once per
-# weight tensor and needs no per-call check.
+# integers.
+#
+# Evaluating the bound needs the weight's values on the host, i.e. a device
+# sync.  Doing that on every call costs more than the GEMM saves, so the split
+# is planned once per weight buffer and reused while the buffer is known to be
+# unchanged:
+#   * a buffer is planned only when it is seen a second time, so weights that
+#     are copied to the device for each call never pay for a plan and keep
+#     using the integer GEMM;
+#   * the plan is dropped when the buffer's address or shape changes, when its
+#     version counter moves (an in-place write PyTorch can see), and when
+#     ``QuantizedTensor.copy_`` writes into it (``_fp16tc_forget_plan``).
+# Tensors created under ``torch.inference_mode()`` have no version counter.
+# An in-place write to such a tensor that bypasses ``QuantizedTensor`` is not
+# visible from the host; code that does that must call ``_fp16tc_forget_plan``
+# or set ``COMFY_KITCHEN_INT8_FP16TC_EXACT=0``.
 
 _FP16TC_EXACT_LIMIT = 1 << 24
 _FP16TC_ABS_INT8 = 128
+# 128 * 128 * 1024 == 2^24: a slice of this many columns is exact for any INT8 operands.
+_FP16TC_BLOCK = _FP16TC_EXACT_LIMIT // (_FP16TC_ABS_INT8 * _FP16TC_ABS_INT8)
+# 16 * 128 == 2^11: the L1 norm of this many INT8 values is exact in FP16.
+_FP16TC_CHUNK = 16
 _CUDA_R_32F, _CUDA_R_16F = 0, 2
 _CUBLAS_OP_N, _CUBLAS_OP_T = 0, 1
 _CUBLAS_COMPUTE_32F = 68
 _CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99
 
 _fp16tc_device_cache: dict[int, bool] = {}
-_fp16tc_plan_cache: dict[int, tuple] = {}
 _fp16tc_cublas = None
 _fp16tc_cublas_failed = False
+# data_ptr -> [weakref to the weight, shape, version counter or None, split plan or None]
+_fp16tc_plan_cache: dict[int, list] = {}
 
 
 def _int8_fp16tc_exact_enabled() -> bool:
@@ -816,66 +836,117 @@ def _load_cublas_gemmex():
     return None
 
 
-def _fp16tc_split_plan(weight: torch.Tensor) -> tuple[int, ...]:
+def _fp16tc_split_plan(w_16: torch.Tensor) -> tuple[int, ...]:
     """Column boundaries of the K slices that keep the FP32 accumulation exact.
 
-    ``weight`` is the INT8 [N, K] matrix.  Returns ``(0, K)`` when one GEMM is
-    exact for every possible INT8 activation, otherwise equal slices whose
-    per-row L1 norm satisfies ``128 * ||w_row||_1 <= 2^24``.
+    ``w_16`` is the contiguous FP16 copy of the INT8 [N, K] weight that the
+    GEMM reads.  Returns ``(0, K)`` when one GEMM is exact for every possible
+    INT8 activation, otherwise slices of whole 1024-column blocks whose per-row
+    L1 norm satisfies ``128 * ||w_row||_1 <= 2^24``.  K <= 1024 is always one
+    exact GEMM; a wider weight costs one pass over ``w_16`` and the transfer of
+    one small [N, K / 1024] tensor to the host, which syncs the device.
     """
-    key = id(weight)
-    cached = _fp16tc_plan_cache.get(key)
-    if cached is not None and cached[0]() is weight:
-        return cached[1]
-    n, k = weight.shape
+    n, k = w_16.shape
+    blocks = -(-k // _FP16TC_BLOCK)
+    if blocks <= 1:
+        return (0, k)
+    if k % _FP16TC_BLOCK == 0:
+        # Sums of 16 INT8 magnitudes are <= 2^11 and exact in FP16 in any order.
+        l1 = torch.linalg.vector_norm(w_16.view(n, k // _FP16TC_CHUNK, _FP16TC_CHUNK), ord=1, dim=2)
+        block_l1 = l1.view(n, blocks, _FP16TC_BLOCK // _FP16TC_CHUNK).sum(dim=2, dtype=torch.float32)
+    else:
+        l1 = torch.nn.functional.pad(w_16.float().abs_(), (0, blocks * _FP16TC_BLOCK - k))
+        block_l1 = l1.view(n, blocks, _FP16TC_BLOCK).sum(dim=2)
+    block_l1 = block_l1.cpu()  # integers <= 128 * 1024, exact in FP32
+
+    # Longest run of blocks whose L1 norm stays within the bound for every row.
     limit = _FP16TC_EXACT_LIMIT // _FP16TC_ABS_INT8
-    absw = weight.to(torch.int16).abs_()
-    pieces = 1
-    while True:
-        width = -(-k // pieces)
-        if width * _FP16TC_ABS_INT8 <= limit:
+    span = blocks
+    while span > 1:
+        pieces = -(-blocks // span)
+        pad = pieces * span - blocks
+        padded = torch.nn.functional.pad(block_l1, (0, pad)) if pad else block_l1
+        if float(padded.view(n, pieces, span).sum(dim=2).amax()) <= limit:
             break
-        pad = pieces * width - k
-        blocks = torch.nn.functional.pad(absw, (0, pad)) if pad else absw
-        worst = int(blocks.reshape(n, pieces, width).sum(dim=2, dtype=torch.int32).amax())
-        if worst <= limit:
-            break
-        pieces *= 2
-    width = -(-k // pieces)
-    plan = (*(min(i * width, k) for i in range(pieces)), k)
+        span = -(-span // 2)
+    return (*range(0, k, span * _FP16TC_BLOCK), k)
+
+
+def _fp16tc_forget_plan(weight: torch.Tensor) -> None:
+    """Drop the split plan of ``weight``'s buffer; call after writing into it in place."""
+    _fp16tc_plan_cache.pop(weight.data_ptr(), None)
+
+
+def _fp16tc_cached_plan(weight: torch.Tensor) -> tuple[int, ...] | None:
+    """The split plan of an INT8 [N, K] weight, or None when it has none yet.
+
+    None means the caller should use the integer GEMM for this call: the
+    buffer is new, or it changed since it was last seen.  The plan is computed
+    the second time an unchanged buffer shows up.
+    """
+    k = weight.shape[1]
+    if k <= _FP16TC_BLOCK:
+        return (0, k)  # exact for any values: nothing to remember
+    key = weight.data_ptr()
+    version = None if weight.is_inference() else weight._version
+    entry = _fp16tc_plan_cache.get(key)
+    owner = entry[0]() if entry is not None else None
+    if owner is not None and owner.data_ptr() == key and entry[1] == weight.shape and entry[2] == version:
+        if entry[3] is None:
+            entry[3] = _fp16tc_split_plan(weight.to(torch.float16).contiguous())
+        return entry[3]
     if len(_fp16tc_plan_cache) > 8192:
-        for stale in [i for i, (ref, _) in _fp16tc_plan_cache.items() if ref() is None]:
+        for stale in [ptr for ptr, item in _fp16tc_plan_cache.items() if item[0]() is None]:
             del _fp16tc_plan_cache[stale]
-    _fp16tc_plan_cache[key] = (weakref.ref(weight), plan)
-    return plan
+    _fp16tc_plan_cache[key] = [weakref.ref(weight), weight.shape, version, None]
+    return None
 
 
-def _fp16tc_gemm(gemmex, x_16: torch.Tensor, w_16: torch.Tensor) -> torch.Tensor:
-    """FP32 [M, N] = x_16 [M, K] @ w_16 [N, K]^T, FP16 operands, FP32 accumulation and output."""
+def _fp16tc_gemm(gemmex, x_16: torch.Tensor, w_16: torch.Tensor, k0: int, k1: int) -> torch.Tensor | None:
+    """FP32 [M, N] = x_16[:, k0:k1] @ w_16[:, k0:k1]^T with FP16 operands and FP32 accumulation.
+
+    Returns None, and leaves this path for the rest of the process, when
+    cuBLAS reports an error; the caller then uses the integer GEMM.
+    """
+    global _fp16tc_cublas, _fp16tc_cublas_failed
     m, k = x_16.shape
     n = w_16.shape[0]
     out = torch.empty((m, n), dtype=torch.float32, device=x_16.device)
     one, zero = ctypes.c_float(1.0), ctypes.c_float(0.0)
-    status = gemmex(
-        ctypes.c_void_p(torch.cuda.current_blas_handle()), _CUBLAS_OP_T, _CUBLAS_OP_N, n, m, k,
-        ctypes.byref(one), ctypes.c_void_p(w_16.data_ptr()), _CUDA_R_16F, k,
-        ctypes.c_void_p(x_16.data_ptr()), _CUDA_R_16F, k,
-        ctypes.byref(zero), ctypes.c_void_p(out.data_ptr()), _CUDA_R_32F, n,
-        _CUBLAS_COMPUTE_32F, _CUBLAS_GEMM_DEFAULT_TENSOR_OP,
-    )
+    # A row-major [rows, K] tensor is a column-major [K, rows] matrix with
+    # leading dimension K, so columns k0:k1 are its rows k0:k1: an offset
+    # pointer with the same leading dimension, no copy.
+    offset = k0 * x_16.element_size()
+    # The handle and stream must belong to the operands' device, which need
+    # not be the thread's current device.
+    with torch.cuda.device(x_16.device):
+        status = gemmex(
+            ctypes.c_void_p(torch.cuda.current_blas_handle()), _CUBLAS_OP_T, _CUBLAS_OP_N, n, m, k1 - k0,
+            ctypes.byref(one), ctypes.c_void_p(w_16.data_ptr() + offset), _CUDA_R_16F, k,
+            ctypes.c_void_p(x_16.data_ptr() + offset), _CUDA_R_16F, k,
+            ctypes.byref(zero), ctypes.c_void_p(out.data_ptr()), _CUDA_R_32F, n,
+            _CUBLAS_COMPUTE_32F, _CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        )
     if status != 0:
-        raise RuntimeError(f"cublasGemmEx failed with status {status}")
+        _fp16tc_cublas, _fp16tc_cublas_failed = None, True
+        warnings.warn(
+            f"cublasGemmEx failed with status {status}; INT8 linears use the integer GEMM from now on",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
     return out
 
 
 def _int8_matmul_accumulate_fp16tc(x_8: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
     """Exact ``x_8 [M, K] @ weight [N, K]^T`` on Volta's FP16 tensor cores.
 
-    Returns the accumulators as FP32 integers (INT32 when a slice sum leaves
-    the FP32 integer range), or None when this path does not apply and the
-    caller should use :func:`_int8_matmul_accumulate`.
+    Returns a tensor whose ``.float()`` equals ``.float()`` of the INT32
+    accumulators of :func:`_int8_matmul_accumulate` (FP32 for one or two
+    slices, INT32 otherwise), or None when this path does not apply and the
+    caller should use the integer GEMM.
     """
-    if not (x_8.is_cuda and weight.is_cuda and x_8.dtype == torch.int8 and weight.dtype == torch.int8):
+    if not (x_8.is_cuda and x_8.device == weight.device and x_8.dtype == torch.int8 and weight.dtype == torch.int8):
         return None
     if x_8.shape[0] == 0 or x_8.shape[1] == 0 or weight.shape[0] == 0:
         return None
@@ -884,17 +955,24 @@ def _int8_matmul_accumulate_fp16tc(x_8: torch.Tensor, weight: torch.Tensor) -> t
     gemmex = _load_cublas_gemmex()
     if gemmex is None:
         return None
-    plan = _fp16tc_split_plan(weight)
-    if len(plan) == 2:
-        return _fp16tc_gemm(gemmex, x_8.to(torch.float16).contiguous(), weight.to(torch.float16).contiguous())
+    plan = _fp16tc_cached_plan(weight)
+    if plan is None:
+        return None
+    x_16 = x_8.to(torch.float16).contiguous()
+    w_16 = weight.to(torch.float16).contiguous()
     total = None
     for k0, k1 in itertools.pairwise(plan):
-        part = _fp16tc_gemm(
-            gemmex,
-            x_8[:, k0:k1].to(torch.float16).contiguous(),
-            weight[:, k0:k1].to(torch.float16).contiguous(),
-        ).to(torch.int32)
-        total = part if total is None else total.add_(part)
+        part = _fp16tc_gemm(gemmex, x_16, w_16, k0, k1)
+        if part is None:
+            return None
+        if len(plan) <= 3:
+            # One or two exact FP32 addends.  A single IEEE addition rounds the
+            # exact sum to nearest-even, which is what ``.float()`` does to the
+            # INT32 accumulator, so two slices need no integer pass.
+            total = part if total is None else total.add_(part)
+        else:
+            part = part.to(torch.int32)
+            total = part if total is None else total.add_(part)
     return total
 
 

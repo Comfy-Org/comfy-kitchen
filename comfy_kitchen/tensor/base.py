@@ -492,6 +492,13 @@ def _handle_is_contiguous(qt, args, kwargs):
     return qt._qdata.is_contiguous()
 
 
+def _qdata_written(qdata: torch.Tensor) -> None:
+    """Drop backend state derived from the values of ``qdata`` after an in-place write."""
+    from comfy_kitchen.backends.eager.quantization import _fp16tc_forget_plan
+
+    _fp16tc_forget_plan(qdata)
+
+
 def _handle_copy_(qt, args, kwargs):
     dst, src = args[0], args[1]
     if not isinstance(src, QuantizedTensor):
@@ -503,6 +510,7 @@ def _handle_copy_(qt, args, kwargs):
     non_blocking = kwargs.get("non_blocking", len(args) >= 3)
 
     dst._qdata.copy_(src._qdata, non_blocking=non_blocking)
+    _qdata_written(dst._qdata)
     dst._params.copy_from(src._params, non_blocking=non_blocking)
     dst._params = dataclasses.replace(dst._params, orig_dtype=dst_orig_dtype)
     return dst
