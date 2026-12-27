@@ -1029,7 +1029,11 @@ def int8_linear(
         raise ValueError(f"int8_linear requires K divisible by 16, got {k}")
 
     if convrot:
-        if convrot_groupsize <= 0 or k % convrot_groupsize != 0:
+        if convrot_groupsize not in (16, 64, 256, 1024, 4096):
+            raise ValueError(
+                f"ConvRot group size must be 16, 64, 256, 1024 or 4096, got {convrot_groupsize}"
+            )
+        if k % convrot_groupsize != 0:
             raise ValueError(
                 f"ConvRot group size {convrot_groupsize} does not divide input features {k}"
             )
@@ -1042,14 +1046,17 @@ def int8_linear(
         else:
             if weight_tiled:
                 raise ValueError(f"tiled INT8 weights need the fused ConvRot quantizer (K={k}, G={convrot_groupsize})")
-            # Unsupported group size / oversized large-G LDS: rotate with the portable
-            # Hadamard helper, then still quantize & run the native HIP INT8 GEMM.
+            from comfy_kitchen.tensor.int8_utils import _build_hadamard, _rotate_activation
+
+            # Oversized LDS for the fused ConvRot quantizer: rotate with the portable
+            # Hadamard helper, then quantize in the GEMM's expected layout.
             x2d = _apply_input_act(x2d, input_act, act_weight, input_act_eps)
-            h = _eager._build_hadamard(convrot_groupsize, device=x.device, dtype=x2d.dtype)
-            x2d = _eager._rotate_activation(x2d, h, convrot_groupsize).contiguous()
-            q = torch.empty((m, k), dtype=torch.int8, device=x.device)
+            h = _build_hadamard(convrot_groupsize, device=x.device, dtype=x2d.dtype)
+            x2d = _rotate_activation(x2d, h, convrot_groupsize).contiguous()
+            q_rows = (m + 127) // 128 * 128 if tiled else m
+            q = torch.empty((q_rows, k), dtype=torch.int8, device=x.device)
             x_scale = torch.empty((m,), dtype=torch.float32, device=x.device)
-            _C.quantize_int8_rowwise(_dl(x2d), _dl(q), _dl(x_scale), m, k, _stream(x), False)
+            _C.quantize_int8_rowwise(_dl(x2d), _dl(q), _dl(x_scale), m, k, _stream(x), tiled)
     else:
         x2d = _apply_input_act(x2d, input_act)
         q_rows = (m + 127) // 128 * 128 if tiled else m

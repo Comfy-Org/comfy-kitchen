@@ -233,7 +233,7 @@ __global__ __launch_bounds__(256, 2) void gemm_rdna2_128x128_kernel(
     const int nk = (kbytes + BKB - 1) / BKB;
     // Stagger K-block start for 4 KiB-aligned row strides to eliminate L2 slice camping.
     // int32 addition is associative and commutative, so the sum is bit-identical.
-    const int rot = (kbytes % 4096 == 0) ? ((bid & 15) * 4) % nk : 0;
+    const int rot = (nk > 0 && kbytes % 4096 == 0) ? ((bid & 15) * 4) % nk : 0;
     auto kb_at = [&](int t) {
         const int s = t + rot;
         return (s < nk ? s : s - nk) * BKB;
@@ -244,11 +244,6 @@ __global__ __launch_bounds__(256, 2) void gemm_rdna2_128x128_kernel(
     for (int i = 0; i < 8; ++i)
         #pragma unroll
         for (int j = 0; j < 8; ++j) acc[i][j] = 0;
-
-    uint4 ra0, ra1, rb0, rb1;
-    load_tile(kb_at(0), ra0, ra1, rb0, rb1);
-    store_tile(0, ra0, ra1, rb0, rb1);
-    rdna2_lds_barrier();
 
     const int m_lo = wm * 32 + lm * 4;
     const int m_hi = m_lo + 16;
@@ -301,15 +296,22 @@ __global__ __launch_bounds__(256, 2) void gemm_rdna2_128x128_kernel(
         }
     };
 
-    for (int t = 0; t + 1 < nk; ++t) {
-        const int buf = t & 1;
-        const int nbuf = buf ^ 1;
-        load_tile(kb_at(t + 1), ra0, ra1, rb0, rb1);
-        compute_tile(buf);
-        store_tile(nbuf, ra0, ra1, rb0, rb1);
+    if (nk > 0) {
+        uint4 ra0, ra1, rb0, rb1;
+        load_tile(kb_at(0), ra0, ra1, rb0, rb1);
+        store_tile(0, ra0, ra1, rb0, rb1);
         rdna2_lds_barrier();
+
+        for (int t = 0; t + 1 < nk; ++t) {
+            const int buf = t & 1;
+            const int nbuf = buf ^ 1;
+            load_tile(kb_at(t + 1), ra0, ra1, rb0, rb1);
+            compute_tile(buf);
+            store_tile(nbuf, ra0, ra1, rb0, rb1);
+            rdna2_lds_barrier();
+        }
+        compute_tile((nk - 1) & 1);
     }
-    compute_tile((nk - 1) & 1);
 
     // Epilogue: load column scale & bias once into registers, evaluate strict
     // (acc * row_scale) * col_scale + bias order matching EpiRowwise.
@@ -440,7 +442,7 @@ __global__ __launch_bounds__(256, 4) void gemm_rdna2_64x64_kernel(
     };
 
     const int nk = (kbytes + BKB - 1) / BKB;
-    const int rot = (kbytes % 4096 == 0) ? ((bid & 15) * 4) % nk : 0;
+    const int rot = (nk > 0 && kbytes % 4096 == 0) ? ((bid & 15) * 4) % nk : 0;
     auto kb_at = [&](int t) {
         const int s = t + rot;
         return (s < nk ? s : s - nk) * BKB;
@@ -451,11 +453,6 @@ __global__ __launch_bounds__(256, 4) void gemm_rdna2_64x64_kernel(
     for (int i = 0; i < 4; ++i)
         #pragma unroll
         for (int j = 0; j < 4; ++j) acc[i][j] = 0;
-
-    uint4 ra, rb;
-    load_tile(kb_at(0), ra, rb);
-    store_tile(0, ra, rb);
-    rdna2_lds_barrier();
 
     const int m_lo = wm * 16 + lm * 4;
     const int n_lo = wn * 32 + ln * 4;
@@ -496,15 +493,22 @@ __global__ __launch_bounds__(256, 4) void gemm_rdna2_64x64_kernel(
         }
     };
 
-    for (int t = 0; t + 1 < nk; ++t) {
-        const int buf = t & 1;
-        const int nbuf = buf ^ 1;
-        load_tile(kb_at(t + 1), ra, rb);
-        compute_tile(buf);
-        store_tile(nbuf, ra, rb);
+    if (nk > 0) {
+        uint4 ra, rb;
+        load_tile(kb_at(0), ra, rb);
+        store_tile(0, ra, rb);
         rdna2_lds_barrier();
+
+        for (int t = 0; t + 1 < nk; ++t) {
+            const int buf = t & 1;
+            const int nbuf = buf ^ 1;
+            load_tile(kb_at(t + 1), ra, rb);
+            compute_tile(buf);
+            store_tile(nbuf, ra, rb);
+            rdna2_lds_barrier();
+        }
+        compute_tile((nk - 1) & 1);
     }
-    compute_tile((nk - 1) & 1);
 
     float col_scale[4], col_bias[4];
     #pragma unroll

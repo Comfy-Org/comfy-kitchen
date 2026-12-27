@@ -71,7 +71,8 @@ static void launch_int8(const int8_t* A, const int8_t* B, OutT* C, int M, int N,
     const uint8_t* Au = reinterpret_cast<const uint8_t*>(A);
     const uint8_t* Bu = reinterpret_cast<const uint8_t*>(B);
 
-    if (is_rdna2_dot_device()) {
+    const auto arch = device_arch_for_current_device();
+    if (arch == DeviceArchKind::kRdna2Dot) {
         if (epi.bias == nullptr && epi.scale_b_stride == 1) {
             EpiRowwiseNoBias no_bias{epi.scale_a, epi.scale_b};
             launch_gemm_rdna2<Rdna2DotInt8, EpiRowwiseNoBias, OutT>(
@@ -81,6 +82,9 @@ static void launch_int8(const int8_t* A, const int8_t* B, OutT* C, int M, int N,
                 Au, Bu, C, M, N, K, ldc, epi, stream);
         }
         return;
+    }
+    if (arch != DeviceArchKind::kWmma) {
+        throw std::runtime_error("int8_gemm: requires RDNA2 dot-product or RDNA3/RDNA4 WMMA device");
     }
 
     if (M <= 8) {

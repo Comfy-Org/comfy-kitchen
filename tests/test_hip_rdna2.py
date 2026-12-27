@@ -152,7 +152,7 @@ def test_rdna2_int8_linear_input_acts_and_residual(input_act):
     x_in = torch.randn(m, k * (2 if input_act == "swiglu" else 1), device=DEV, dtype=torch.bfloat16)
     wq = torch.randint(-127, 128, (n, k), device=DEV, dtype=torch.int8)
     ws = torch.rand(n, device=DEV, dtype=torch.float32) * 0.01
-    act_w = torch.ones(k, device=DEV, dtype=torch.bfloat16) if input_act == "rms_norm" else None
+    act_w = (torch.rand(k, device=DEV, dtype=torch.bfloat16) + 0.5) if input_act == "rms_norm" else None
     resid = torch.randn(m, n, device=DEV, dtype=torch.bfloat16)
     rscale = torch.rand(n, device=DEV, dtype=torch.bfloat16)
 
@@ -164,6 +164,85 @@ def test_rdna2_int8_linear_input_acts_and_residual(input_act):
         )
     assert out.shape == (m, n)
     assert torch.isfinite(out).all()
+
+    # Independent activation -> rotation -> quantization -> FP64 GEMM -> residual reference
+    xf = x_in.float()
+    if input_act == "gelu_tanh":
+        x_act = torch.nn.functional.gelu(xf, approximate="tanh")
+    elif input_act == "swiglu":
+        a_part, b_part = xf.chunk(2, dim=-1)
+        x_act = torch.nn.functional.silu(a_part) * b_part
+    elif input_act == "rms_norm":
+        x_act = torch.nn.functional.rms_norm(xf, (k,), act_w.float(), 1e-5)
+    else:
+        x_act = xf
+    h = _build_hadamard(256, device=DEV, dtype=torch.float32)
+    x_rot = _rotate_activation(x_act, h, 256).to(torch.bfloat16)
+    xs = x_rot.abs().amax(dim=-1, keepdim=True).float().clamp(min=1e-10) / 127.0
+    xq = (x_rot.float() / xs).round().clamp(-127, 127).to(torch.int8)
+    gemm_ref = _exact_int8_gemm_ref(xq, wq, xs.squeeze(-1), ws, None, torch.bfloat16)
+    ref = (resid.float() + rscale.float().reshape(1, -1) * gemm_ref.float()).to(torch.bfloat16)
+
+    scale = ref.float().abs().max().item()
+    assert (out.float() - ref.float()).abs().max().item() < 0.04 * max(scale, 1e-3)
+
+
+@pytest.mark.parametrize(("m", "n"), [(1, 16), (9, 16), (129, 128)])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_rdna2_empty_k_contraction(m, n, with_bias):
+    """Empty contractions (K=0) must produce bias (or zero) without UB in tiled kernels."""
+    from comfy_kitchen.backends import hip as hip_backend
+
+    torch.manual_seed(m * 7 + n)
+    sa = torch.ones(m, device=DEV, dtype=torch.float32)
+    sb = torch.ones(n, device=DEV, dtype=torch.float32)
+    bias = torch.randn(n, device=DEV, dtype=torch.bfloat16) if with_bias else None
+    expected = bias.unsqueeze(0).expand(m, n) if with_bias else torch.zeros((m, n), device=DEV, dtype=torch.bfloat16)
+
+    a_i8 = torch.empty((m, 0), device=DEV, dtype=torch.int8)
+    b_i8 = torch.empty((n, 0), device=DEV, dtype=torch.int8)
+    out_i8 = torch.full((m, n), float("nan"), device=DEV, dtype=torch.bfloat16)
+    hip_backend._C.int8_gemm(
+        hip_backend._dl(a_i8), hip_backend._dl(b_i8), hip_backend._dl(out_i8),
+        hip_backend._dl(sa), hip_backend._dl(sb), 1,
+        None if bias is None else hip_backend._dl(bias),
+        m, n, 0, DTYPE_TO_CODE[torch.bfloat16], hip_backend._stream(out_i8),
+    )
+    assert torch.equal(out_i8, expected)
+
+    out_i4 = torch.full((m, n), float("nan"), device=DEV, dtype=torch.bfloat16)
+    hip_backend._C.convrot_w4a4_gemm(
+        hip_backend._dl(a_i8), hip_backend._dl(b_i8), hip_backend._dl(out_i4),
+        hip_backend._dl(sa), hip_backend._dl(sb),
+        None if bias is None else hip_backend._dl(bias),
+        m, n, 0, DTYPE_TO_CODE[torch.bfloat16], hip_backend._stream(out_i4),
+    )
+    assert torch.equal(out_i4, expected)
+
+
+def test_rdna2_int8_convrot_oversized_lds_fallback_and_group_allowlist():
+    """Oversized LDS (K=32768, G=64) uses portable Hadamard fallback; invalid G raises."""
+    torch.manual_seed(77)
+    m, n, k = 16, 64, 32768
+    x = torch.randn(m, k, device=DEV, dtype=torch.bfloat16)
+    wq = torch.randint(-127, 128, (n, k), device=DEV, dtype=torch.int8)
+    ws = torch.rand(n, device=DEV, dtype=torch.float32) * 0.01
+
+    with ck.use_backend("hip"):
+        out = ck.int8_linear(x, wq, ws, None, torch.bfloat16, convrot=True, convrot_groupsize=64)
+    h = _build_hadamard(64, device=DEV, dtype=torch.float32)
+    x_rot = _rotate_activation(x.float(), h, 64).to(torch.bfloat16)
+    xs = x_rot.abs().amax(dim=-1, keepdim=True).float().clamp(min=1e-10) / 127.0
+    xq = (x_rot.float() / xs).round().clamp(-127, 127).to(torch.int8)
+    ref = _exact_int8_gemm_ref(xq, wq, xs.squeeze(-1), ws, None, torch.bfloat16)
+    scale = ref.float().abs().max().item()
+    assert (out.float() - ref.float()).abs().max().item() < 0.04 * max(scale, 1e-3)
+
+    with pytest.raises(ValueError, match="ConvRot group size"), ck.use_backend("hip"):
+        ck.int8_linear(
+            x[:, :1024].contiguous(), wq[:, :1024].contiguous(), ws, None,
+            torch.bfloat16, convrot=True, convrot_groupsize=512,
+        )
 
 
 @pytest.mark.parametrize("bits", [3, 4, 5, 6])
