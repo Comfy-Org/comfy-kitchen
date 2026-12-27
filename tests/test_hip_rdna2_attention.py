@@ -66,6 +66,38 @@ def test_rdna2_int8_attention_extreme_negative_uniform_bias():
     assert torch.isfinite(out_f32).all()
     torch.testing.assert_close(out_f32.float(), torch.ones_like(out_f32, dtype=torch.float32), atol=0.02, rtol=0.02)
 
+    # Raw BF16 mask (kv_len <= 64 -> MaskMode::kCustom) with bf16.min must not overflow bias * kLog2e to NaN.
+    q_s = torch.randn(1, 1, 2, 64, device=DEV, dtype=torch.bfloat16)
+    k_s = torch.randn(1, 1, 4, 64, device=DEV, dtype=torch.bfloat16)
+    v_s = torch.ones(1, 1, 4, 64, device=DEV, dtype=torch.bfloat16)
+    mask_raw_bf16_min = torch.full((1, 1, 2, 4), torch.finfo(torch.bfloat16).min, device=DEV, dtype=torch.bfloat16)
+    out_raw_bf16 = ck.int8_attention(q_s, k_s, v_s, attn_mask=mask_raw_bf16_min, scale=0.0)
+    assert torch.isfinite(out_raw_bf16).all()
+    torch.testing.assert_close(out_raw_bf16.float(), torch.ones_like(out_raw_bf16, dtype=torch.float32), atol=0.02, rtol=0.02)
+
+    # Distinct extreme finite biases (-2.5e38 vs -3.0e38) on kCustom must put all weight on key 0 (V0).
+    q2 = torch.zeros(1, 1, 1, 64, device=DEV, dtype=torch.float16)
+    k2 = torch.zeros(1, 1, 2, 64, device=DEV, dtype=torch.float16)
+    v2 = torch.zeros(1, 1, 2, 64, device=DEV, dtype=torch.float16)
+    v2[:, :, 0, :] = 1.0
+    v2[:, :, 1, :] = -1.0
+    mask_two_extreme = torch.tensor([[[[-2.5e38, -3.0e38]]]], device=DEV, dtype=torch.float32)
+    out_two = ck.int8_attention(q2, k2, v2, attn_mask=mask_two_extreme, scale=0.0)
+    assert torch.isfinite(out_two).all()
+    torch.testing.assert_close(out_two.float(), torch.ones_like(out_two, dtype=torch.float32), atol=0.02, rtol=0.02)
+
+    # Interior vs boundary tail consistency under extreme scale=2**24 (unmasked).
+    q_big = torch.ones(1, 1, 1, 64, device=DEV, dtype=torch.float16)
+    k_big = torch.ones(1, 1, 65, 64, device=DEV, dtype=torch.float16)
+    k_big[:, :, 0, :] = -1.0
+    v_big = torch.zeros(1, 1, 65, 64, device=DEV, dtype=torch.float16)
+    v_big[:, :, -1, :] = 1.0
+    out_big = ck.int8_attention(q_big, k_big, v_big, scale=float(2**24))
+    assert torch.isfinite(out_big).all()
+    torch.testing.assert_close(
+        out_big.float(), torch.full_like(out_big, 1.0 / 64.0, dtype=torch.float32), atol=1e-2, rtol=5e-2,
+    )
+
     # Fully -inf masked row must still produce exact zeros without NaNs.
     mask_inf = torch.full((1, 1, 2, 65), float("-inf"), device=DEV, dtype=torch.float16)
     out_zero = ck.int8_attention(q, k, v, attn_mask=mask_inf, scale=0.0)

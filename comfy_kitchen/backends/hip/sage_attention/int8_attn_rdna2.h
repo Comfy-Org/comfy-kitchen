@@ -136,6 +136,8 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
     constexpr bool kDirectKey = (kMask == MaskMode::kDirectKey);
     constexpr bool kPrepared = kPreparedKey || kPreparedDense || kDirectKey;
     constexpr bool kCustomMask = (kMask != MaskMode::kNone);
+    constexpr bool kRawCustomMask = (kMask == MaskMode::kCustom);
+    constexpr bool kNaturalUnits = kPreparedDense16 || kRawCustomMask;
 
     // Bank-conflict-free XOR-swizzled LDS tiles + wave-private sP (no barrier needed).
     __shared__ __align__(16) int32_t sQ[D4][BQ];
@@ -237,7 +239,7 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
     }
     rdna2_attn_lds_barrier();
 
-    if constexpr (!kPreparedDense16) sm_scale *= kLog2e;
+    if constexpr (!kNaturalUnits) sm_scale *= kLog2e;
 
     const float* q_scale_head =
         q_scale + (static_cast<int64_t>(batch) * num_qo_heads + head) * qo_len_padded;
@@ -515,7 +517,7 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
                             keep = mask_keep(
                                 mask, mask_row + static_cast<int64_t>(key) * mask_stride_k,
                                 mask_dtype_code, bias);
-                            sc += bias * kLog2e;
+                            sc += kNaturalUnits ? bias : (bias * kLog2e);
                         }
                     }
                     if (keep) keep_mask |= static_cast<uint8_t>(1u << e);
@@ -534,7 +536,7 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
                                 keep = mask_keep(
                                     mask, mask_row + static_cast<int64_t>(key) * mask_stride_k,
                                     mask_dtype_code, bias);
-                                sc += bias * kLog2e;
+                                sc += kNaturalUnits ? bias : (bias * kLog2e);
                             }
                         }
                         if (keep) keep_mask |= static_cast<uint8_t>(1u << (4 + e));
@@ -586,10 +588,10 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
 
             const float local_tile_m = tile_m;
             float neg_m = 0.0f;
-            if constexpr (kPreparedDense16) {
+            if constexpr (kNaturalUnits) {
                 // Keep m_run in natural units and scale score differences by kLog2e so
-                // extreme finite BF16 biases (e.g. bf16.min ~= -3.39e38) never overflow
-                // tile_m * kLog2e to -inf.
+                // extreme finite BF16/FP32 biases (e.g. bf16.min ~= -3.39e38) never
+                // overflow bias * kLog2e or tile_m * kLog2e to -inf.
                 constexpr float kNaturalHeadroom = kSoftmaxHeadroom / kLog2e;
                 const bool first_valid = !row_init[qi] && valid_tile;
                 const float m_prev = m_run[qi];
@@ -634,11 +636,16 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
             float pv_f[KN];
             #pragma unroll
             for (int e = 0; e < KN; ++e) {
-                if constexpr (kTrackedKeep) {
+                if constexpr (kTrackedKeep && kNaturalUnits) {
                     pv_f[e] = ((keep_mask >> e) & 1u)
-                                  ? softmax_exp2((scores[e] - local_tile_m) + kProbU8Offset)
+                                  ? softmax_exp2(fmaf(fmaxf(scores[e] - local_tile_m, -256.0f),
+                                                      kLog2e, kProbU8Offset))
                                   : 0.0f;
-                } else if constexpr (kPreparedDense16) {
+                } else if constexpr (kTrackedKeep) {
+                    // Unmasked tail tile: use the same scores[e] + neg_m formulation as
+                    // interior tiles so extreme scales weight boundary and interior keys identically.
+                    pv_f[e] = ((keep_mask >> e) & 1u) ? softmax_exp2(scores[e] + neg_m) : 0.0f;
+                } else if constexpr (kNaturalUnits) {
                     pv_f[e] = softmax_exp2(
                         fmaf(fmaxf(scores[e] - local_tile_m, -256.0f), kLog2e, kProbU8Offset));
                 } else {
