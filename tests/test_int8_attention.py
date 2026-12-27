@@ -236,19 +236,19 @@ def test_int8_attention_capability_dispatch(monkeypatch, capability, expected):
     assert sage_attention_module.is_available() is expected
 
 
-@pytest.mark.parametrize("has_wmma", [True, False])
-def test_int8_attention_hip_dispatch_follows_matrix_cores(monkeypatch, has_wmma):
-    """On ROCm the gate is matrix cores, not a compute capability.
-
-    torch.cuda is the ROCm API there and reports an SM-shaped capability for a
-    gfx part, so the CUDA test above would wave RDNA2 through to a kernel built
-    on WMMA. RDNA2 has none and must decline.
-    """
+@pytest.mark.parametrize(("has_wmma", "is_rdna2_dot", "expected"), [
+    (True, False, True),
+    (False, True, True),
+    (False, False, False),
+])
+def test_int8_attention_hip_dispatch_follows_matrix_cores(monkeypatch, has_wmma, is_rdna2_dot, expected):
+    """On ROCm the gate is WMMA (RDNA3/4) or native sdot4+udot4 (RDNA2)."""
     if not getattr(torch.version, "hip", None):
         pytest.skip("requires a ROCm PyTorch runtime")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(sage_attention_module._hip_backend, "has_wmma", lambda: has_wmma)
-    assert sage_attention_module.is_available() is has_wmma
+    monkeypatch.setattr(sage_attention_module._hip_backend, "_is_rdna2_dot", lambda: is_rdna2_dot)
+    assert sage_attention_module.is_available() is expected
 
 
 @requires_int8_attention
@@ -1289,7 +1289,10 @@ def test_hip_attention_rejects_invalid_prepared_mask(invalid):
 @pytest.mark.parametrize("seq", [1, 6, 7, 8, 16])
 @pytest.mark.parametrize("circular", [False, True])
 def test_int8_decode_graph_growing_prefix_and_rollback(seq, circular):
-    from comfy_kitchen.int8_decode import Int8DecodeCache
+    from comfy_kitchen.int8_decode import Int8DecodeCache, is_available as decode_available
+
+    if not decode_available():
+        pytest.skip("requires paged int8_decode support (SM80+ or RDNA3/4 WMMA)")
 
     torch.manual_seed(127)
     batch, heads, kv_heads, capacity = 2, 24, 4, 3079

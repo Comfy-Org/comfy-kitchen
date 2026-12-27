@@ -218,6 +218,11 @@ def _has_nonduplicated_wmma(device: torch.device | int | None = None) -> bool:
     return _gfx_arch(device) in (_ARCH_WMMA_GFX12 | _ARCH_WMMA_GFX117)
 
 
+def _is_rdna2_dot(device: torch.device | int | None = None) -> bool:
+    """Whether ``device`` is RDNA2 (gfx1030-gfx1036) with native sdot4/udot4."""
+    return _gfx_arch(device) in _ARCH_ELEMENTWISE_ONLY
+
+
 # The GEMMs, and only the GEMMs, need matrix cores. Everything else is elementwise
 # or a scalar reduction and runs on any supported architecture. This set names the
 # registry-dispatched GEMMs so _build_constraints can drop them on RDNA2; the fp8
@@ -4262,10 +4267,9 @@ def _sage_cta_k(head_dim: int, kv_length: int, has_mask: bool) -> int:
 def int8_attention_is_available() -> bool:
     """Whether the INT8 attention kernels can run here.
 
-    Stricter than is_available(): the kernel is built on the matrix cores, so
-    RDNA2 declines it the way it declines the GEMMs.
+    RDNA3/4 use WMMA; RDNA2 (gfx1030-gfx1036) uses native sdot4+udot4 kernels.
     """
-    return has_wmma()
+    return has_wmma() or _is_rdna2_dot()
 
 
 def flash_attention_decode_is_available() -> bool:
@@ -4635,26 +4639,27 @@ def sage_int8_sdpa(
     if head_dim <= 128 and _sage_can_fuse_dense_mask(attn_mask):
         raw_dense_mask = attn_mask
         attn_mask = _sage_dense_mask_buffer(raw_dense_mask)
-    _C.sage_sdpa(
-        _dl(q),
-        _dl(k),
-        _dl(v),
-        _dl(output),
-        _dl(buffers["q_int8"]),
-        _dl(buffers["q_scale"]),
-        _dl(buffers["k_int8"]),
-        _dl(buffers["k_scale"]),
-        _dl(buffers["v_int8"]),
-        _dl(buffers["v_scale"]),
-        _dl(anchor_indices),
-        float(attention_scale),
-        cta_k,
-        DTYPE_TO_CODE[q.dtype],
-        DTYPE_TO_CODE[output_dtype],
-        _stream(q),
-        None if attn_mask is None else _dl(attn_mask),
-        None if raw_dense_mask is None else _dl(raw_dense_mask),
-    )
+    with torch.cuda.device(q.device):
+        _C.sage_sdpa(
+            _dl(q),
+            _dl(k),
+            _dl(v),
+            _dl(output),
+            _dl(buffers["q_int8"]),
+            _dl(buffers["q_scale"]),
+            _dl(buffers["k_int8"]),
+            _dl(buffers["k_scale"]),
+            _dl(buffers["v_int8"]),
+            _dl(buffers["v_scale"]),
+            _dl(anchor_indices),
+            float(attention_scale),
+            cta_k,
+            DTYPE_TO_CODE[q.dtype],
+            DTYPE_TO_CODE[output_dtype],
+            _stream(q),
+            None if attn_mask is None else _dl(attn_mask),
+            None if raw_dense_mask is None else _dl(raw_dense_mask),
+        )
     return output
 
 
@@ -4667,21 +4672,22 @@ def sage_int8_quantize(
 ) -> dict:
     """Quantize q, k and v without allocating the attention output."""
     buffers, anchor_indices = _sage_buffers(q, k, cta_k)
-    _C.sage_sdpa_quantize(
-        _dl(q),
-        _dl(k),
-        _dl(v),
-        _dl(buffers["q_int8"]),
-        _dl(buffers["q_scale"]),
-        _dl(buffers["k_int8"]),
-        _dl(buffers["k_scale"]),
-        _dl(buffers["v_int8"]),
-        _dl(buffers["v_scale"]),
-        _dl(anchor_indices),
-        cta_k,
-        DTYPE_TO_CODE[q.dtype],
-        _stream(q),
-    )
+    with torch.cuda.device(q.device):
+        _C.sage_sdpa_quantize(
+            _dl(q),
+            _dl(k),
+            _dl(v),
+            _dl(buffers["q_int8"]),
+            _dl(buffers["q_scale"]),
+            _dl(buffers["k_int8"]),
+            _dl(buffers["k_scale"]),
+            _dl(buffers["v_int8"]),
+            _dl(buffers["v_scale"]),
+            _dl(anchor_indices),
+            cta_k,
+            DTYPE_TO_CODE[q.dtype],
+            _stream(q),
+        )
     return buffers
 
 
@@ -4703,20 +4709,21 @@ def sage_int8_attend(
     output = torch.empty(
         batch, q_heads, q_length, head_dim, dtype=output_dtype, device=q_int8.device
     )
-    _C.sage_sdpa_prequantized(
-        _dl(q_int8),
-        _dl(k_int8),
-        _dl(v_int8),
-        _dl(output),
-        _dl(q_scale),
-        _dl(k_scale),
-        _dl(v_scale),
-        cta_k,
-        float(attention_scale),
-        DTYPE_TO_CODE[output_dtype],
-        _stream(q_int8),
-        None if attn_mask is None else _dl(attn_mask),
-    )
+    with torch.cuda.device(q_int8.device):
+        _C.sage_sdpa_prequantized(
+            _dl(q_int8),
+            _dl(k_int8),
+            _dl(v_int8),
+            _dl(output),
+            _dl(q_scale),
+            _dl(k_scale),
+            _dl(v_scale),
+            cta_k,
+            float(attention_scale),
+            DTYPE_TO_CODE[output_dtype],
+            _stream(q_int8),
+            None if attn_mask is None else _dl(attn_mask),
+        )
     return output
 
 

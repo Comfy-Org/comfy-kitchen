@@ -35,11 +35,26 @@ inline bool select_nonduplicated_wmma(int device) {
          std::strncmp(properties.gcnArchName, "gfx12", 5) == 0);
 }
 
+inline bool select_rdna2_dot(int device) {
+    hipDeviceProp_t properties{};
+    if (hipGetDeviceProperties(&properties, device) != hipSuccess) return false;
+    const char* arch = properties.gcnArchName;
+    return std::strncmp(arch, "gfx103", 6) == 0 &&
+           arch[6] >= '0' && arch[6] <= '6' &&
+           (arch[7] == '\0' || arch[7] == ':');
+}
+
 // gfx12 and gfx117 use the non-duplicated WMMA operand layout. The tuned
 // INT8 GEMM and 512-thread ConvRot schedules were tuned on these targets;
 // other WMMA targets keep the generic schedules.
 inline bool use_nonduplicated_wmma_schedule() {
     return cached_device_query<select_nonduplicated_wmma>();
+}
+
+// RDNA2 (gfx1030-gfx1036) has no WMMA matrix cores but has native v_dot4c_i32_i8
+// (sdot4) and v_dot8_i32_i4 (sdot8) instructions.
+inline bool is_rdna2_dot_device() {
+    return cached_device_query<select_rdna2_dot>();
 }
 
 }  // namespace comfy::hip_backend
