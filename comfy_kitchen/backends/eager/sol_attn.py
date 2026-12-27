@@ -248,7 +248,10 @@ def sol_attn(
     logits = torch.cat([s_tok, s_blk], dim=-1)
     p = torch.exp2(logits - logits.amax(dim=-1, keepdim=True))
     p = p.masked_fill(logits <= neg, 0.0)
-    num = p[..., :tk] @ vh + p[..., tk:] @ vch
+    # A one-wide contraction is an outer product; torch routes it to a Triton
+    # kernel with no gfx1010/gfx90c target, so multiply it out there.
+    tail = p[..., tk:] * vch if nk == 1 else p[..., tk:] @ vch
+    num = p[..., :tk] @ vh + tail
     den = p[..., :tk].sum(-1) + (p[..., tk:] * lengths.view(1, 1, 1, nk)).sum(-1)
     out = (num / den.clamp_min(1e-30).unsqueeze(-1)).permute(0, 2, 1, 3).to(v.dtype)
     # contiguous, matching the CUDA backend and register_fake

@@ -14,8 +14,10 @@ from .backends import cuda as _cuda_backend
 from .backends.eager.quantization import DTYPE_TO_CODE
 
 if getattr(torch.version, "hip", None):
+    from .backends import amd as _amd
     from .backends import hip as _hip_backend
 else:
+    _amd = None
     _hip_backend = None
 
 CTA_K = 64
@@ -48,6 +50,15 @@ class PrequantizedInt8Attention:
     attention_scale: float
     cta_k: int
     attn_mask: torch.Tensor | None
+
+
+def _hip_backend_for(device: torch.device | None):
+    """The AMD backend module serving ``device``: rdna1 where it does, else
+    _hip_backend (None off ROCm)."""
+    if _amd is None:
+        return None
+    name, module = _amd.backend_for(device)
+    return _hip_backend if name == "hip" else module
 
 
 def _pad_to_cta_k(length: int, cta_k: int = CTA_K) -> int:
@@ -87,6 +98,7 @@ def _prepare_attn_mask(
     fuse_short_dense_mask: bool = False,
 ) -> torch.Tensor | None:
     """Prepare masks for the native tile layout or let a short fused call do it."""
+    _hip_backend = _hip_backend_for(None if attn_mask is None else attn_mask.device)
     if (
         fuse_short_dense_mask
         and _hip_backend is not None
@@ -152,6 +164,7 @@ def is_available(device: torch.device | None = None) -> bool:
         return False
     if not torch.cuda.is_available():
         return False
+    _hip_backend = _hip_backend_for(device)
     if _hip_backend is not None:
         # torch.cuda is the ROCm API here, and get_device_capability reports
         # something SM-shaped for a gfx part, so the compute capability test
@@ -181,7 +194,7 @@ def _validate_inputs(
     if not is_available(q.device):
         raise RuntimeError(
             "INT8 attention requires the comfy-kitchen CUDA extension on SM75 or newer, "
-            "or the HIP extension on an AMD device with matrix cores (RDNA3 or newer)"
+            "or the HIP extension on RDNA3 or newer or gfx1010/gfx90c"
         )
 
     batch, q_heads, q_length, head_dim = q.shape
@@ -245,7 +258,8 @@ def _int8_attention_cuda(
     attention_scale = original_head_dim**-0.5 if scale is None else float(scale)
     if not math.isfinite(attention_scale):
         raise ValueError(f"scale must be finite, got {attention_scale}")
-    if attention_scale < 0 and attn_mask is None and _hip_backend is None:
+    amd_backend = _hip_backend_for(q.device)
+    if attention_scale < 0 and attn_mask is None and amd_backend is None:
         # The unmasked CUDA softmax finds a maximum before scaling the logits.
         # Negate Q so the equivalent scale on the quantized scores is positive.
         q = -q
@@ -257,8 +271,8 @@ def _int8_attention_cuda(
         fuse_short_key_mask=kernel_head_dim <= 128,
         fuse_short_dense_mask=kernel_head_dim <= 128,
     )
-    if _hip_backend is not None:
-        output = _hip_backend.sage_int8_sdpa(
+    if amd_backend is not None:
+        output = amd_backend.sage_int8_sdpa(
             q,
             k,
             v,
@@ -400,21 +414,22 @@ def prequantize_int8_attention(
     attention_scale = original_head_dim**-0.5 if scale is None else float(scale)
     if not math.isfinite(attention_scale):
         raise ValueError(f"scale must be finite, got {attention_scale}")
-    if attention_scale < 0 and attn_mask is None and _hip_backend is None:
+    amd_backend = _hip_backend_for(q.device)
+    if attention_scale < 0 and attn_mask is None and amd_backend is None:
         # The unmasked CUDA softmax finds a maximum before scaling the logits.
         # Negate Q so the equivalent scale on the quantized scores is positive.
         q = -q
         attention_scale = -attention_scale
 
     attn_mask = _prepare_attn_mask(attn_mask, attention_scale)
-    if _hip_backend is not None:
+    if amd_backend is not None:
         # The packed V row width follows this cta_k, so the value that packed the
         # buffers is the one that has to come back to attend over them. Taking the
         # CUDA-side constant here would only agree with the HIP choice by accident.
-        hip_cta_k = _hip_backend._sage_cta_k(
+        hip_cta_k = amd_backend._sage_cta_k(
             kernel_head_dim, k.shape[2], attn_mask is not None
         )
-        packed = _hip_backend.sage_int8_quantize(q, k, v, cta_k=hip_cta_k)
+        packed = amd_backend.sage_int8_quantize(q, k, v, cta_k=hip_cta_k)
         return PrequantizedInt8Attention(
             q=packed["q_int8"],
             k=packed["k_int8"],
@@ -529,7 +544,7 @@ def int8_attention_from_prequantized(
     if not is_available(quantized.q.device):
         raise RuntimeError(
             "INT8 attention requires the comfy-kitchen CUDA extension on SM75 or newer, "
-            "or the HIP extension on an AMD device with matrix cores (RDNA3 or newer)"
+            "or the HIP extension on RDNA3 or newer or gfx1010/gfx90c"
         )
 
     batch, q_heads, q_length, kernel_head_dim = quantized.q.shape
@@ -537,6 +552,7 @@ def int8_attention_from_prequantized(
         torch.bfloat16 if quantized.input_dtype == torch.float32 else quantized.input_dtype
     )
 
+    _hip_backend = _hip_backend_for(quantized.q.device)
     if _hip_backend is not None:
         output = _hip_backend.sage_int8_attend(
             quantized.q,
@@ -584,6 +600,54 @@ def int8_attention_from_prequantized(
 
     output = output[..., : quantized.original_head_dim]
     return output.float() if quantized.input_dtype == torch.float32 else output
+
+
+def is_block_sparse_available(device: torch.device | None = None) -> bool:
+    """Whether :func:`int8_block_sparse_attention` has a kernel for this device (gfx1010, gfx90c)."""
+    return is_available(device) and hasattr(_hip_backend_for(device), "sage_int8_block_sparse_attend")
+
+
+def int8_block_sparse_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    lut: torch.Tensor,
+    *,
+    block_q: int,
+    scale: float | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Block-sparse :func:`int8_attention`: query block ``b`` (``block_q`` 64 or 128
+    queries) of each head attends only to the 64-key tiles ``lut[batch, head, b, :]``.
+
+    ``lut`` is int32 ``[batch, q_heads, ceil(q_len / block_q), topk]`` with distinct
+    tiles per row (a repeated tile is attended twice), as top-k selectors produce it.
+    Inputs use ``[batch, heads, sequence, head_dim]`` layout with head_dim 64 or 128
+    and are quantized exactly as in :func:`int8_attention`. The result has the
+    inputs' dtype and is written by the kernel itself, float32 included. ``out``,
+    when given, is a ``[batch, heads, sequence, head_dim]`` tensor of that dtype,
+    contiguous along ``head_dim`` but otherwise strided as the caller likes (such as
+    a sequence-major buffer, transposed), that receives the result without a copy.
+    Requires :func:`is_block_sparse_available`.
+    """
+    if not is_block_sparse_available(q.device):
+        raise RuntimeError("INT8 block-sparse attention requires the rdna1 backend on gfx1010 or gfx90c")
+    if q.shape[-1] not in (64, 128):
+        raise ValueError(f"head_dim must be 64 or 128, got {q.shape[-1]}")
+    packed = prequantize_int8_attention(q, k, v, scale=scale)
+    return _hip_backend_for(q.device).sage_int8_block_sparse_attend(
+        packed.q,
+        packed.k,
+        packed.v,
+        packed.q_scale,
+        packed.k_scale,
+        packed.v_scale,
+        lut.to(torch.int32).contiguous(),
+        block_q=block_q,
+        attention_scale=packed.attention_scale,
+        output_dtype=packed.input_dtype,
+        out=out,
+    )
 
 
 @torch.library.custom_op("comfy_kitchen::int8_attention", mutates_args=())

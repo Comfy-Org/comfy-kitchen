@@ -16,6 +16,21 @@ requires_hip_flash_decode = pytest.mark.skipif(
     reason="requires the HIP flash decode kernel",
 )
 
+# The hip backend's own binding contract. On gfx1010 the rdna1 backend serves decode
+# instead: it copies a misaligned operand rather than rejecting it.
+_serves_rdna1 = (getattr(flash_attention_module, "_amd", None) is not None and torch.cuda.is_available()
+                 and flash_attention_module._amd.backend_for(None)[0] == "rdna1")
+requires_hip_backend_flash_decode = pytest.mark.skipif(
+    not ck.flash_attention_decode_is_available() or not getattr(torch.version, "hip", None) or _serves_rdna1,
+    reason="requires the hip backend's flash decode kernel",
+)
+
+# On gfx1010/gfx90c the SDPA reference dispatches to a Triton kernel that
+# Triton cannot build for those targets, so _reference computes on the CPU
+# there.
+_on_rdna1 = (torch.cuda.is_available() and getattr(torch.version, "hip", None)
+             and torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0] in ("gfx1010", "gfx90c"))
+
 HEAD_DIMS = [64, 128, 256]
 IS_TURING = (
     torch.version.hip is None
@@ -44,7 +59,7 @@ def test_flash_attention_decode_rejects_host_lengths(head_dim):
     assert torch.isfinite(ck.flash_attention_decode(q, k, v, lengths).float()).all()
 
 
-@requires_hip_flash_decode
+@requires_hip_backend_flash_decode
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
 def test_flash_attention_decode_rejects_pinned_host_memory(head_dim):
     # Pinned host memory reports kDLCUDAHost rather than kDLCPU, so a check for
@@ -81,7 +96,7 @@ def test_flash_attention_decode_rejects_strided_lengths(head_dim):
         ck.flash_attention_decode(q, k, v, strided)
 
 
-@requires_hip_flash_decode
+@requires_hip_backend_flash_decode
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)
 def test_flash_attention_decode_rejects_misaligned_operand(head_dim):
     q, k, v, lengths = _decode_operands(head_dim=head_dim)
@@ -121,7 +136,12 @@ def _reference(q, k, v, lengths):
         query = q[batch].transpose(0, 1).unsqueeze(0)
         key = k[batch, :length].transpose(0, 1).repeat_interleave(groups, dim=0).unsqueeze(0)
         value = v[batch, :length].transpose(0, 1).repeat_interleave(groups, dim=0).unsqueeze(0)
-        output = torch.nn.functional.scaled_dot_product_attention(query, key, value)
+        if _on_rdna1:
+            output = torch.nn.functional.scaled_dot_product_attention(
+                query.float().cpu(), key.float().cpu(), value.float().cpu()
+            ).to(device=q.device, dtype=q.dtype)
+        else:
+            output = torch.nn.functional.scaled_dot_product_attention(query, key, value)
         outputs.append(output.squeeze(0).transpose(0, 1))
     return torch.stack(outputs)
 
