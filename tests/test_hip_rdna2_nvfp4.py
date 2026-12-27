@@ -156,7 +156,17 @@ def test_rdna2_nvfp4_w4a8_edge_cases(monkeypatch):
     out_tiny = hip_backend.nvfp4_w4a8_linear(x_tiny, w_qdata, w_scale, w_bscale, out_dtype=torch.float32)
     assert torch.isfinite(out_tiny).all()
 
-    # 8) Triton ROCm PTX rejection reports 'qx' for dequantize_nvfp4 and 'x' for quantize_nvfp4.
+    # 8) Large FP32 activation (~1e32) with tiny global weight scale (~1e-30) must stay finite.
+    for rows in (4, 16):  # covers both GEMV (M <= 8) and GEMM (M > 8)
+        x_huge = torch.full((rows, 1024), 1.0e32, device=DEV, dtype=torch.float32)
+        w_small = torch.full((16, 1024), 1.0e-30, device=DEV, dtype=torch.float32)
+        w_small_qt = QuantizedTensor.from_float(w_small, "TensorCoreNVFP4Layout")
+        out_huge = torch.nn.functional.linear(x_huge, w_small_qt)
+        assert torch.isfinite(out_huge).all()
+        ref_huge = torch.nn.functional.linear(x_huge, w_small_qt.dequantize())
+        torch.testing.assert_close(out_huge, ref_huge, rtol=3e-2, atol=1e-1)
+
+    # 9) Triton ROCm PTX rejection reports 'qx' for dequantize_nvfp4 and 'x' for quantize_nvfp4.
     if registry.is_available("triton"):
         r_q = registry.validate_backend_for_call(
             "triton", "quantize_nvfp4",

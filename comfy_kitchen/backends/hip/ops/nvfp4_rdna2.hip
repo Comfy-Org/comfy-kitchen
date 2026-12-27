@@ -162,6 +162,7 @@ __global__ __launch_bounds__(kWave * kNvfp4GemvWaves) void nvfp4_w4a8_gemv_kerne
     const uint2* __restrict__ wrow =
         reinterpret_cast<const uint2*>(qw + static_cast<int64_t>(n) * (K >> 1));
 
+    const float gscale = 0.5f * w_global_scale[0];
     float acc[kNvfp4GemvMaxM];
     #pragma unroll
     for (int m = 0; m < kNvfp4GemvMaxM; ++m) acc[m] = 0.0f;
@@ -172,7 +173,8 @@ __global__ __launch_bounds__(kWave * kNvfp4GemvWaves) void nvfp4_w4a8_gemv_kerne
         const int32_t w1 = unpack_e2m1_2x_i8<!HI_FIRST>(raw.x);
         const int32_t w2 = unpack_e2m1_2x_i8<HI_FIRST>(raw.y);
         const int32_t w3 = unpack_e2m1_2x_i8<!HI_FIRST>(raw.y);
-        const float ws = fp8_to_float(w_block_scales[nvfp4_w4a8_scale_offset(n, b, nb16)]);
+        const float ws =
+            fp8_to_float(w_block_scales[nvfp4_w4a8_scale_offset(n, b, nb16)]) * gscale;
 
         #pragma unroll
         for (int m = 0; m < kNvfp4GemvMaxM; ++m) {
@@ -188,15 +190,13 @@ __global__ __launch_bounds__(kWave * kNvfp4GemvWaves) void nvfp4_w4a8_gemv_kerne
         }
     }
 
-    const float gscale = 0.5f * w_global_scale[0];
     const float bval = bias ? load_scalar(bias, bias_code, n) : 0.0f;
     #pragma unroll
     for (int m = 0; m < kNvfp4GemvMaxM; ++m) {
         if (m < M) {
             const float sum = wave_reduce_sum(acc[m]);
             if (lane == 0) {
-                out[static_cast<int64_t>(m) * N + n] =
-                    nvfp4_cast_out<OutT>(fmaf(sum, gscale, bval));
+                out[static_cast<int64_t>(m) * N + n] = nvfp4_cast_out<OutT>(sum + bval);
             }
         }
     }
@@ -280,6 +280,7 @@ __global__ __launch_bounds__(256, 4) void nvfp4_w4a8_gemm_64x64_kernel(
         }
     };
 
+    const float gscale = 0.5f * w_global_scale[0];
     auto store_tile = [&](int buf, const int4& ra, float rda, const uint2& rb_raw, uint8_t rbs) {
         const int k4_base = blk_in_tile << 2;
         sA[buf][k4_base + 0][r_swz] = ra.x;
@@ -292,7 +293,7 @@ __global__ __launch_bounds__(256, 4) void nvfp4_w4a8_gemm_64x64_kernel(
         sB[buf][k4_base + 1][r_swz] = unpack_e2m1_2x_i8<!HI_FIRST>(rb_raw.x);
         sB[buf][k4_base + 2][r_swz] = unpack_e2m1_2x_i8<HI_FIRST>(rb_raw.y);
         sB[buf][k4_base + 3][r_swz] = unpack_e2m1_2x_i8<!HI_FIRST>(rb_raw.y);
-        sSB[buf][blk_in_tile][r_swz] = fp8_to_float(rbs);
+        sSB[buf][blk_in_tile][r_swz] = fp8_to_float(rbs) * gscale;
     };
 
     float acc[4][4];
@@ -380,7 +381,6 @@ __global__ __launch_bounds__(256, 4) void nvfp4_w4a8_gemm_64x64_kernel(
         compute_tile((nt - 1) & 1);
     }
 
-    const float gscale = 0.5f * w_global_scale[0];
     float col_bias[4];
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -398,7 +398,7 @@ __global__ __launch_bounds__(256, 4) void nvfp4_w4a8_gemm_64x64_kernel(
         float ov[4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            ov[j] = fmaf(acc[i][j], gscale, col_bias[j]);
+            ov[j] = acc[i][j] + col_bias[j];
         }
         if (full_n) {
             nvfp4_store4(crow + n0 + n_lo, ov[0], ov[1], ov[2], ov[3]);
