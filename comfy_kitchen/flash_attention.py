@@ -218,6 +218,26 @@ def _decode_gqa_torch(q, k, v, kv_lengths, causal, window=0):
             lse.view(batch, heads, query_length))
 
 
+def _decode_gqa_rdna1(q, k, v, kv_lengths, causal, window):
+    # rdna1 has no head-first GQA decode kernel; its float flash attention takes the
+    # same visibility as the torch fallback, including the sliding-window ring.
+    batch, heads, query_length, head_dim = q.shape
+    kv_capacity = k.shape[2]
+    end = kv_lengths.to(torch.int64).view(batch, 1, 1)
+    limit = end if window else end.clamp(0, kv_capacity)
+    if causal:
+        limit = limit - query_length + 1 + torch.arange(query_length, device=q.device)
+    limit = limit.expand(batch, 1, query_length)
+    slots = torch.arange(kv_capacity, device=q.device)
+    if window:
+        positions = end.unsqueeze(-1) - 1 - ((end.unsqueeze(-1) - 1 - slots) % kv_capacity)
+        visible = (positions >= 0) & (positions < limit.unsqueeze(-1)) & (positions >= limit.unsqueeze(-1) - window)
+    else:
+        visible = slots < limit.unsqueeze(-1)
+    out = _amd.rdna1.flash_attention(q, k, v, attn_mask=visible)
+    return out.transpose(1, 2).reshape(batch, query_length, heads * head_dim)
+
+
 def flash_attention_decode_gqa(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kv_lengths: torch.Tensor, return_lse: bool = False,
     causal: bool = True, window: int = 0,
@@ -239,6 +259,9 @@ def flash_attention_decode_gqa(
     _, kv_heads, kv_capacity, _ = k.shape
     if window < 0 or window > kv_capacity or (window and causal and window + query_length - 1 > kv_capacity):
         raise ValueError("ring decode requires capacity >= window + query_length - 1")
+    if (_amd is not None and not return_lse and _amd.backend_for(q.device)[0] == "rdna1"
+            and _amd.rdna1.flash_attention_supported(q, k)):
+        return _decode_gqa_rdna1(q, k, v, kv_lengths, causal, window)
     if head_dim not in (128, 256) or not flash_attention_decode_gqa_is_available(q.device, q.dtype) or (window and q.dtype != torch.bfloat16):
         output, softmax_lse = _decode_gqa_torch(q, k, v, kv_lengths, causal, window)
         if return_lse:
