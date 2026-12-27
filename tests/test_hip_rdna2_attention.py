@@ -39,3 +39,19 @@ def test_rdna2_int8_attention_dense_matches_fp32_sdpa(head_dim, qo_len, kv_len, 
     assert out.shape == (1, 8, qo_len, head_dim)
     assert out.dtype == dtype
     assert nrmse < 0.03, f"HD={head_dim} ({qo_len},{kv_len}) {dtype}: nrmse={nrmse:.4f}"
+
+
+def test_rdna2_int8_attention_extreme_negative_uniform_bias():
+    """Uniform finite FP16 bias below kMaskedScore (-60000) must not underflow softmax."""
+    q = torch.randn(1, 1, 2, 64, device=DEV, dtype=torch.float16)
+    k = torch.randn(1, 1, 65, 64, device=DEV, dtype=torch.float16)
+    v = torch.ones(1, 1, 65, 64, device=DEV, dtype=torch.float16)
+    mask = torch.full((1, 1, 2, 65), -60000.0, device=DEV, dtype=torch.float16)
+
+    out = ck.int8_attention(q, k, v, attn_mask=mask, scale=0.0)
+    torch.testing.assert_close(out.float(), torch.ones_like(out, dtype=torch.float32), atol=0.02, rtol=0.02)
+
+    # Fully -inf masked row must still produce exact zeros without NaNs.
+    mask_inf = torch.full((1, 1, 2, 65), float("-inf"), device=DEV, dtype=torch.float16)
+    out_zero = ck.int8_attention(q, k, v, attn_mask=mask_inf, scale=0.0)
+    assert torch.equal(out_zero, torch.zeros_like(out_zero))

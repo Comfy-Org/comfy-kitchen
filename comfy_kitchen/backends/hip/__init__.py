@@ -4264,11 +4264,15 @@ def _sage_cta_k(head_dim: int, kv_length: int, has_mask: bool) -> int:
     return _SAGE_CTA_K
 
 
-def int8_attention_is_available() -> bool:
+def int8_attention_is_available(device: torch.device | int | None = None) -> bool:
     """Whether the INT8 attention kernels can run here.
 
     RDNA3/4 use WMMA; RDNA2 (gfx1030-gfx1036) uses native sdot4+udot4 kernels.
     """
+    if not _EXT_AVAILABLE or os.getenv("COMFY_KITCHEN_DISABLE_HIP") == "1":
+        return False
+    if device is not None:
+        return _gfx_arch(device) in (_ARCH_WMMA | _ARCH_ELEMENTWISE_ONLY)
     return has_wmma() or _is_rdna2_dot()
 
 

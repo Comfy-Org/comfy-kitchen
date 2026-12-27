@@ -236,19 +236,44 @@ def test_int8_attention_capability_dispatch(monkeypatch, capability, expected):
     assert sage_attention_module.is_available() is expected
 
 
-@pytest.mark.parametrize(("has_wmma", "is_rdna2_dot", "expected"), [
-    (True, False, True),
-    (False, True, True),
-    (False, False, False),
+@pytest.mark.parametrize(("has_wmma", "is_rdna2_dot", "ext_avail", "disabled", "expected"), [
+    (True, False, True, "0", True),
+    (False, True, True, "0", True),
+    (False, False, True, "0", False),
+    (False, True, False, "0", False),
+    (True, False, False, "0", False),
+    (False, True, True, "1", False),
+    (True, False, True, "1", False),
 ])
-def test_int8_attention_hip_dispatch_follows_matrix_cores(monkeypatch, has_wmma, is_rdna2_dot, expected):
-    """On ROCm the gate is WMMA (RDNA3/4) or native sdot4+udot4 (RDNA2)."""
+def test_int8_attention_hip_dispatch_follows_matrix_cores(
+    monkeypatch, has_wmma, is_rdna2_dot, ext_avail, disabled, expected,
+):
+    """On ROCm the gate checks extension readiness, disable switch, and WMMA/RDNA2 arch."""
     if not getattr(torch.version, "hip", None):
         pytest.skip("requires a ROCm PyTorch runtime")
+    monkeypatch.setenv("COMFY_KITCHEN_DISABLE_HIP", disabled)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(sage_attention_module._hip_backend, "_EXT_AVAILABLE", ext_avail)
     monkeypatch.setattr(sage_attention_module._hip_backend, "has_wmma", lambda: has_wmma)
     monkeypatch.setattr(sage_attention_module._hip_backend, "_is_rdna2_dot", lambda: is_rdna2_dot)
     assert sage_attention_module.is_available() is expected
+
+
+def test_int8_attention_hip_dispatch_checks_requested_device(monkeypatch):
+    """Mixed RDNA2 + WMMA hosts evaluate availability for the requested device."""
+    if not getattr(torch.version, "hip", None):
+        pytest.skip("requires a ROCm PyTorch runtime")
+    monkeypatch.delenv("COMFY_KITCHEN_DISABLE_HIP", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(sage_attention_module._hip_backend, "_EXT_AVAILABLE", True)
+    monkeypatch.setattr(sage_attention_module._hip_backend, "has_wmma", lambda: False)
+    monkeypatch.setattr(
+        sage_attention_module._hip_backend,
+        "_gfx_arch",
+        lambda dev=None: "gfx1030" if dev == torch.device("cuda:1") else "gfx1201",
+    )
+    assert sage_attention_module.is_available(torch.device("cuda:1")) is True
+    assert sage_attention_module.is_available(torch.device("cuda:0")) is True
 
 
 @requires_int8_attention

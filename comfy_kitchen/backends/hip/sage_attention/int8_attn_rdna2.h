@@ -252,6 +252,7 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
     float m_run[QM];
     float d_run[QM];
     bool row_valid[QM];
+    bool row_init[QM];
     #pragma unroll
     for (int qi = 0; qi < QM; ++qi) {
         q_idx[qi] = block_q + q_local_base + qi;
@@ -259,6 +260,7 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
         m_run[qi] = kMaskedScore;
         d_run[qi] = 1.0f;
         row_valid[qi] = !kCustomMask;
+        row_init[qi] = false;
     }
 
     // Running FP32 output accumulators: QM * DP * 8 VGPRs (<= 64 VGPRs for all D=64/128/256).
@@ -393,6 +395,7 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
             const int gq = q_idx[qi];
 
             float scores[KN];
+            bool lane_any_kept = true;
             if constexpr (!kBoundary) {
                 #pragma unroll
                 for (int e = 0; e < 4; ++e) scores[e] = static_cast<float>(s_acc[qi][e]) * sc0;
@@ -402,7 +405,6 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
                         scores[4 + e] = static_cast<float>(s_acc[qi][4 + e]) * sc1;
                 }
             } else if constexpr (kPreparedKey || kDirectKey) {
-                row_valid[qi] = true;
                 const float4 b0 = *reinterpret_cast<const float4*>(key_mask + kb0 + k_lo);
                 const float bv0[4] = {b0.x, b0.y, b0.z, b0.w};
                 #pragma unroll
@@ -492,6 +494,8 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
                 }
             } else {
                 // Boundary tail or custom arbitrary 4D mask.
+                constexpr float kDroppedScore = -1.0e30f;
+                lane_any_kept = false;
                 int64_t mask_row = 0;
                 if constexpr (kCustomMask) {
                     mask_row = static_cast<int64_t>(batch) * mask_stride_b +
@@ -512,9 +516,9 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
                                 mask_dtype_code, bias);
                             sc += bias * kLog2e;
                         }
-                        row_valid[qi] = row_valid[qi] || keep;
                     }
-                    scores[e] = keep ? sc : kMaskedScore;
+                    lane_any_kept = lane_any_kept || keep;
+                    scores[e] = keep ? sc : kDroppedScore;
                 }
                 if constexpr (KN == 8) {
                     #pragma unroll
@@ -531,9 +535,9 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
                                     mask_dtype_code, bias);
                                 sc += bias * kLog2e;
                             }
-                            row_valid[qi] = row_valid[qi] || keep;
                         }
-                        scores[4 + e] = keep ? sc : kMaskedScore;
+                        lane_any_kept = lane_any_kept || keep;
+                        scores[4 + e] = keep ? sc : kDroppedScore;
                     }
                 }
             }
@@ -543,31 +547,39 @@ __global__ __launch_bounds__(WAVES * 32, 2) void int8_attn_rdna2_kernel(
             for (int e = 1; e < KN; ++e) local_m = fmaxf(local_m, scores[e]);
             float tile_m = rdna2_subwarp8_max(local_m);
 
-            if constexpr (kPreparedDense) {
+            bool valid_tile = true;
+            if constexpr (kBoundary && (kPreparedDense || kPreparedKey || kDirectKey)) {
                 uint32_t bits = __float_as_uint(tile_m);
                 asm volatile("" : "+v"(bits));
-                const bool valid_tile = (bits & 0x7f800000u) != 0x7f800000u;
-                row_valid[qi] = row_valid[qi] || valid_tile;
+                valid_tile = (bits & 0x7f800000u) != 0x7f800000u;
                 tile_m = valid_tile ? __uint_as_float(bits) : kMaskedScore;
+            } else if constexpr (kBoundary) {
+                valid_tile = rdna2_subwarp8_sum_u32(lane_any_kept ? 1u : 0u) != 0u;
+                if (!valid_tile) tile_m = kMaskedScore;
+            }
+            if constexpr (kCustomMask) {
+                row_valid[qi] = row_valid[qi] || valid_tile;
             }
 
             const float local_tile_m = tile_m;
             if constexpr (kPreparedDense16) tile_m *= kLog2e;
             tile_m -= kProbU8Offset;
 
+            const bool first_valid = !row_init[qi] && valid_tile;
             const float m_prev = m_run[qi];
-            const bool update_max = tile_m > m_prev;
+            const bool update_max = first_valid || (valid_tile && (tile_m > m_prev));
             const float next_m = update_max ? (tile_m + kSoftmaxHeadroom) : m_prev;
             if (__any(update_max)) {
-                const float o_scale = softmax_exp2(m_prev - next_m);
-                d_run[qi] *= o_scale;
+                const float o_scale = first_valid ? 0.0f : softmax_exp2(m_prev - next_m);
+                d_run[qi] = first_valid ? 0.0f : (d_run[qi] * o_scale);
                 #pragma unroll
                 for (int dp = 0; dp < DP; ++dp)
                     #pragma unroll
                     for (int dj = 0; dj < 8; ++dj) o_acc[qi][dp][dj] *= o_scale;
             }
-            tile_scale[qi] = softmax_exp2(tile_m - next_m);
+            tile_scale[qi] = valid_tile ? softmax_exp2(tile_m - next_m) : 0.0f;
             m_run[qi] = next_m;
+            if (first_valid) row_init[qi] = true;
 
             float pv_f[KN];
             const float neg_m = -tile_m;
