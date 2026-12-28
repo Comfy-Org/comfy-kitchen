@@ -123,6 +123,12 @@ __global__ void pack(const Pair* q, const Pair* k, const Pair* v, Pair* queries,
 
 }  // namespace
 
+bool is_available() {
+    // A newer GPU can JIT compute_75 PTX, where the attention body is compiled out.
+    cudaFuncAttributes attr;
+    return cudaFuncGetAttributes(&attr, attend<64, false>) == cudaSuccess && attr.ptxVersion >= 80;
+}
+
 size_t workspace_size(Shape s) {
     const Layout l(s);
     return l.chunk * l.bytes_per_head + l.windows * sizeof(int2) + l.image * sizeof(int);

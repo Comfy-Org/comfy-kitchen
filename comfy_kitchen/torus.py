@@ -2,17 +2,16 @@
 import torch
 
 from .backends import cuda
+from .registry import registry
 
 
 def torus_attention_is_available(device: torch.device | None = None) -> bool:
-    return (
-        (device is None or device.type == "cuda")
-        and not torch.version.hip
-        and cuda._EXT_AVAILABLE
-        and hasattr(cuda._C, "torus_attention")
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability(device) >= (8, 0)
-    )
+    if device is not None and device.type != "cuda":
+        return False
+    if not registry.is_available("cuda") or not hasattr(cuda._C, "torus_attention_is_available"):
+        return False
+    with torch.cuda.device(device):
+        return cuda._C.torus_attention_is_available()
 
 
 def _axis(rope, blocks, phase, dim):
@@ -58,7 +57,6 @@ def _shape(q, k, v, rope_y, rope_x, blocks_y, blocks_x, phase_y, phase_x):
     return batch, heads, height, width, text, blocks_y, blocks_x, phase_y, phase_x, dim
 
 
-@torch.library.custom_op("comfy_kitchen::torus_attention", mutates_args=())
 def torus_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -71,19 +69,48 @@ def torus_attention(
     phase_y: int = 0,
     phase_x: int = 0,
 ) -> torch.Tensor:
-    """BF16 image queries [B, H, height * width, D] over text-prefixed image K/V.
+    """BF16 inference on image queries [B, H, height * width, D] over text-prefixed image K/V.
 
-    For D in {64, 96, 128, 256}, supply FP32 RoPE tables with D/2 pairs
-    per position. They contain rotations for shifts from -length
-    through +length. Use one block and phase zero to leave an axis unwrapped.
+    For D in {64, 96, 128, 256}, each FP32 RoPE table has shape
+    [2 * length + 1, D / 2, 2, 2]. Supply [[cos, -sin], [sin, cos]] rotations
+    for shifts from -length through +length, with identity at zero.
+    Use one block and phase zero to leave an axis unwrapped.
     Queries and image keys already have their original RoPE applied. Each
     axis is partitioned at floor(i * length / blocks) after shifting the
     origin by phase. A positive phase must be smaller than the shortest block.
     Returns [B, height * width, H * D]. Handle text queries separately.
     """
+    return _op_torus_attention(
+        q,
+        k,
+        v,
+        rope_y,
+        rope_x,
+        blocks_y=blocks_y,
+        blocks_x=blocks_x,
+        phase_y=phase_y,
+        phase_x=phase_x,
+    )
+
+
+@torch.library.custom_op("comfy_kitchen::torus_attention", mutates_args=())
+def _op_torus_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rope_y: torch.Tensor,
+    rope_x: torch.Tensor,
+    *,
+    blocks_y: int,
+    blocks_x: int,
+    phase_y: int = 0,
+    phase_x: int = 0,
+) -> torch.Tensor:
     shape = _shape(q, k, v, rope_y, rope_x, blocks_y, blocks_x, phase_y, phase_x)
     if not torus_attention_is_available(q.device):
-        raise RuntimeError("Torus attention requires the CUDA extension on SM80 or newer")
+        raise RuntimeError(
+            "Torus attention requires an enabled CUDA backend built for SM80 or newer"
+        )
     with torch.cuda.device(q.device):
         inputs = [cuda._contiguous_aligned16(x) for x in (q, k, v, rope_y, rope_x)]
         out = q.new_empty((q.shape[0], q.shape[2], q.shape[1] * q.shape[3]))
@@ -97,7 +124,7 @@ def torus_attention(
         return out
 
 
-@torus_attention.register_fake
+@_op_torus_attention.register_fake
 def _fake(q, k, v, rope_y, rope_x, *, blocks_y, blocks_x, phase_y=0, phase_x=0):
     _shape(q, k, v, rope_y, rope_x, blocks_y, blocks_x, phase_y, phase_x)
     return q.new_empty((q.shape[0], q.shape[2], q.shape[1] * q.shape[3]))

@@ -5,6 +5,7 @@ import torch
 from torch.nn.functional import scaled_dot_product_attention
 
 import comfy_kitchen as ck
+from comfy_kitchen.backends import cuda
 
 HEAD_DIMS = (64, 96, 128, 256)
 
@@ -136,6 +137,39 @@ def test_torus_rejects_unsupported_device():
     assert not ck.torus_attention_is_available(inputs[0].device)
     with pytest.raises(RuntimeError, match="CUDA"):
         ck.torus_attention(*inputs, blocks_y=2, blocks_x=2)
+
+
+@requires_torus
+def test_torus_respects_disabled_backend():
+    inputs = _inputs(1, 1, 8, 8, 0, "cuda")
+    ck.disable_backend("cuda")
+    assert not ck.torus_attention_is_available()
+    with pytest.raises(RuntimeError, match="CUDA"):
+        ck.torus_attention(*inputs, blocks_y=2, blocks_x=2)
+
+
+@requires_torus
+def test_torus_native_rejects_overlapping_writes():
+    q, k, v, ty, tx = _inputs(1, 1, 8, 8, 0, "cuda")
+    shape = (1, 1, 8, 8, 0, 2, 2, 0, 0, 128)
+    size = cuda._C.torus_attention_workspace_size(*shape)
+    scratch = torch.empty(size, device=q.device, dtype=torch.uint8)
+    inside = scratch[16 : 16 + q.nbytes].view(q.dtype).view_as(q)
+    for query, out in [(q, q), (q, inside), (inside, torch.empty_like(q))]:
+        args = (query, k, v, ty, tx, out.view(1, 64, 128), scratch)
+        with pytest.raises(ValueError, match="overlap"):
+            cuda._C.torus_attention(
+                *map(cuda._wrap_for_dlpack, args), *shape, torch.cuda.current_stream().cuda_stream
+            )
+
+
+@requires_torus
+def test_torus_unaligned_input_and_shared_kv(seed):
+    q, k, _, ty, tx = _inputs(1, 1, 8, 8, 3, "cuda")
+    shifted = q.new_empty(q.numel() + 1)[1:].view_as(q).copy_(q)
+    inputs = (shifted, k, k, ty, tx)
+    out = ck.torus_attention(*inputs, blocks_y=2, blocks_x=2)
+    torch.testing.assert_close(out, _reference(*inputs, 2, 2, 0, 0), rtol=0.01, atol=0.003)
 
 
 @pytest.mark.parametrize("head_dim", HEAD_DIMS)

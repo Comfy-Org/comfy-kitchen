@@ -4914,14 +4914,11 @@ static void torus_attention(TorusTensor q, TorusTensor k, TorusTensor v, TorusTe
                             int by, int bx, int py, int px, int dim, uintptr_t stream_ptr) {
     const size_t bytes = torus_attention_workspace_size(batch, heads, height, width, text, by, bx, py, px, dim);
     int device;
-    int major;
-    if (cudaGetDevice(&device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-        major < 8)
-        throw std::runtime_error("Torus attention requires SM80 or newer");
+    if (cudaGetDevice(&device) != cudaSuccess || !torus::is_available())
+        throw std::runtime_error("Torus attention requires a CUDA kernel built for SM80 or newer");
     auto check = [device](const TorusTensor& x, int dtype, std::initializer_list<size_t> shape) {
         if (x.device_id() != device || x.dtype().lanes != 1 || map_dtype_to_code(x.dtype()) != dtype ||
-            x.ndim() != shape.size() || reinterpret_cast<uintptr_t>(x.data()) % 16)
+            x.ndim() != shape.size() || !x.data() || reinterpret_cast<uintptr_t>(x.data()) % 16)
             throw std::invalid_argument("Invalid Torus attention device, dtype, rank or alignment");
         size_t stride = 1;
         for (size_t i = shape.size(); i-- > 0;) {
@@ -4938,6 +4935,18 @@ static void torus_attention(TorusTensor q, TorusTensor k, TorusTensor v, TorusTe
     check(rope_x, 0, {2 * size_t(width) + 1, d / 2, 2, 2});
     check(output, 2, {b, image, h * d});
     check(workspace, 3, {bytes});
+    // Earlier chunks can overwrite later inputs or the workspace's scatter indices.
+    auto overlaps = [](const TorusTensor& a, const TorusTensor& b) {
+        const auto x = reinterpret_cast<uintptr_t>(a.data());
+        const auto y = reinterpret_cast<uintptr_t>(b.data());
+        return x <= y ? y - x < a.nbytes() : x - y < b.nbytes();
+    };
+    if (overlaps(output, workspace))
+        throw std::invalid_argument("Torus output and workspace must not overlap");
+    for (const auto* input : {&q, &k, &v, &rope_y, &rope_x}) {
+        if (overlaps(*input, output) || overlaps(*input, workspace))
+            throw std::invalid_argument("Torus inputs must not overlap output or workspace");
+    }
     torus::launch(q.data(), k.data(), v.data(), static_cast<const float*>(rope_y.data()),
                   static_cast<const float*>(rope_x.data()), output.data(), workspace.data(),
                   {batch, heads, height, width, text, by, bx, py, px, dim}, reinterpret_cast<cudaStream_t>(stream_ptr));
@@ -5328,6 +5337,7 @@ void register_int8_decode(nb::module_& m);
 NB_MODULE(_C, m) {
     m.doc() = "comfy_kitchen CUDA kernels - nanobind + DLPack interface (NO PyTorch C++ dependencies)";
     register_int8_decode(m);
+    m.def("torus_attention_is_available", &torus::is_available);
     m.def("torus_attention_workspace_size", &torus_attention_workspace_size);
     m.def("torus_attention", &torus_attention);
     
