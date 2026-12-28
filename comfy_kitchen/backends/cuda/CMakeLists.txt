@@ -153,6 +153,7 @@ set(CUDA_SOURCES
     ops/adaln.cu
     ops/turing_cache_decode.cu
     ops/flash_decode.cu
+    ops/torus.cu
     ops/gated_delta.cu
     ops/delaunay3d.cu
     ops/mesh_bvh.cu

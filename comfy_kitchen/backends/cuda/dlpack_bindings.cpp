@@ -21,12 +21,14 @@
 #include <cuda_runtime.h>
 #include <climits>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
 #include <tuple>
 
 #include "cublaslt_runtime.h"
 #include "group_norm_config.h"
 #include "input_act_codes.h"
+#include "ops/torus.h"
 
 namespace nb = nanobind;
 
@@ -4891,6 +4893,55 @@ void dequantize_int8_convrot_weight(
         stream);
 }
 
+static size_t torus_attention_workspace_size(int batch, int heads, int height, int width, int text,
+                                             int by, int bx, int py, int px) {
+    auto axis_ok = [](int length, int blocks, int phase) {
+        return length >= 1 && length <= 512 && blocks >= 1 && blocks <= 64 &&
+               phase >= 0 && phase < length / blocks && (blocks != 1 || phase == 0);
+    };
+    if (batch < 1 || heads < 1 || int64_t(batch) * heads > 1024 || text < 0 || text > 4096 ||
+        !axis_ok(height, by, py) || !axis_ok(width, bx, px))
+        throw std::invalid_argument("Invalid Torus attention dimensions or phase");
+    return torus::workspace_size({batch, heads, height, width, text, by, bx, py, px});
+}
+
+using TorusTensor = nb::ndarray<nb::device::cuda>;
+
+static void torus_attention(TorusTensor q, TorusTensor k, TorusTensor v, TorusTensor rope_y,
+                            TorusTensor rope_x, TorusTensor output, TorusTensor workspace,
+                            int batch, int heads, int height, int width, int text,
+                            int by, int bx, int py, int px, uintptr_t stream_ptr) {
+    const size_t bytes = torus_attention_workspace_size(batch, heads, height, width, text, by, bx, py, px);
+    int device;
+    int major;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        major < 8)
+        throw std::runtime_error("Torus attention requires SM80 or newer");
+    auto check = [device](const TorusTensor& x, int dtype, std::initializer_list<size_t> shape) {
+        if (x.device_id() != device || x.dtype().lanes != 1 || map_dtype_to_code(x.dtype()) != dtype ||
+            x.ndim() != shape.size() || reinterpret_cast<uintptr_t>(x.data()) % 16)
+            throw std::invalid_argument("Invalid Torus attention device, dtype, rank or alignment");
+        size_t stride = 1;
+        for (size_t i = shape.size(); i-- > 0;) {
+            if (x.shape(i) != shape.begin()[i] || (x.shape(i) > 1 && x.stride(i) != int64_t(stride)))
+                throw std::invalid_argument("Invalid Torus attention shape or strides");
+            stride *= x.shape(i);
+        }
+    };
+    const size_t b = batch, h = heads, image = height * width;
+    check(q, 2, {b, h, image, 128});
+    check(k, 2, {b, h, image + text, 128});
+    check(v, 2, {b, h, image + text, 128});
+    check(rope_y, 0, {2 * size_t(height) + 1, 64, 2, 2});
+    check(rope_x, 0, {2 * size_t(width) + 1, 64, 2, 2});
+    check(output, 2, {b, image, h * 128});
+    check(workspace, 3, {bytes});
+    torus::launch(q.data(), k.data(), v.data(), static_cast<const float*>(rope_y.data()),
+                  static_cast<const float*>(rope_x.data()), output.data(), workspace.data(),
+                  {batch, heads, height, width, text, by, bx, py, px}, reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
 void flash_attention_decode(
     nb::ndarray<nb::ndim<3>, nb::device::cuda> q,
     nb::ndarray<nb::ndim<4>, nb::device::cuda> k,
@@ -5276,6 +5327,8 @@ void register_int8_decode(nb::module_& m);
 NB_MODULE(_C, m) {
     m.doc() = "comfy_kitchen CUDA kernels - nanobind + DLPack interface (NO PyTorch C++ dependencies)";
     register_int8_decode(m);
+    m.def("torus_attention_workspace_size", &torus_attention_workspace_size);
+    m.def("torus_attention", &torus_attention);
     
     m.def("quantize_per_tensor_fp8", &quantize_per_tensor_fp8,
           "Quantize to FP8 using nanobind ndarrays",
