@@ -50,6 +50,7 @@ from .tensor.w4a8_int8 import (
     quantize_w4a8_int8_weight,
     w4a8_int8_linear,
 )
+from .torus import torus_attention, torus_attention_is_available
 
 # Loading the HIP extension also loads the ROCm runtime. Do that only under a
 # ROCm PyTorch build so CUDA/CPU processes do not pay the import cost or acquire
@@ -98,6 +99,8 @@ __all__ = [
     "na2d",
     "na3d",
     "window_attention",
+    "torus_attention",
+    "torus_attention_is_available",
     "sol_attn",
     "sol_attn_chunked",
     "sol_attn_is_available",
