@@ -6,19 +6,19 @@
 
 namespace torus {
 
-using Traits = Flash_fwd_kernel_traits<128, 64, 64, 4, cutlass::bfloat16_t>;
-constexpr int kTile = Traits::kBlockM;
-static_assert(kTile == Traits::kBlockN);
+constexpr int kTile = 64;
+template<int D>
+using TorusTraits = Flash_fwd_kernel_traits<D, kTile, kTile, 4, cutlass::bfloat16_t>;
 
 // Each CTA owns 64 query rows. Keep consecutive windows of the same head
 // adjacent in the grid so they can reuse V and the four K rotations in L2.
-template<bool Ragged>
+template<int D, bool Ragged>
 __global__ void attend(__nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const int* valid, int nx, int tiles, int text) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using namespace cute;
     using Element = cutlass::bfloat16_t;
-    constexpr int D = Traits::kHeadDim;
+    using Traits = TorusTraits<D>;
     constexpr size_t area = kTile * D;
     const int image = gridDim.x;
     const int window = blockIdx.x / tiles;
@@ -39,7 +39,7 @@ __global__ void attend(__nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bflo
 
     extern __shared__ char storage[];
     flash::AttentionTile<Traits> tile{reinterpret_cast<Element*>(storage)};
-    Traits::GmemTiledCopyQKV load;
+    typename Traits::GmemTiledCopyQKV load;
     auto loader = load.get_thread_slice(threadIdx.x);
     auto stage = [&](const Element* ptr, auto dst) {
         auto src = make_tensor(make_gmem_ptr(ptr), cute::Shape<Int<kTile>, Int<D>>{}, Stride<Int<D>, _1>{});
@@ -63,7 +63,8 @@ __global__ void attend(__nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bflo
     stage(dst, tile.query());
     load_k(0);
     auto acc = tile.output();
-    tile.run<true, false>(image + prefix, 1.f, 0.12751743082871335f, acc, load_v, mask, load_k);
+    const float scale = rsqrtf(float(D));
+    tile.template run<true, false>(image + prefix, scale, scale * float(M_LOG2E), acc, load_v, mask, load_k);
     auto lane = tile.mma.get_thread_slice(threadIdx.x);
     auto coords = lane.partition_C(make_identity_tensor(cute::Shape<Int<kTile>, Int<D>>{}));
     #pragma unroll
@@ -73,10 +74,15 @@ __global__ void attend(__nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bflo
 #endif
 }
 
+template<int D>
 inline void attention(__nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                       const int* valid, int heads, int ny, int nx,
                       int tiles, int text, cudaStream_t stream) {
-    auto kernel = valid ? attend<true> : attend<false>;
+    using Traits = TorusTraits<D>;
+    auto kernel = valid ? attend<D, true> : attend<D, false>;
+    if constexpr (Traits::kSmemSize > 48 * 1024) {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Traits::kSmemSize));
+    }
     dim3 grid(ny * nx * tiles, heads);
     kernel<<<grid, Traits::kNThreads, Traits::kSmemSize, stream>>>(q, k, v, valid, nx, tiles, text);
     CUDA_CHECK(cudaGetLastError());

@@ -6,10 +6,12 @@ from torch.nn.functional import scaled_dot_product_attention
 
 import comfy_kitchen as ck
 
+HEAD_DIMS = (64, 96, 128, 256)
 
-def _inputs(batch, heads, h, w, text, device):
+
+def _inputs(batch, heads, h, w, text, device, head_dim=128):
     def tensor(tokens):
-        x = torch.randn(batch, tokens, heads, 128, dtype=torch.bfloat16, device=device)
+        x = torch.randn(batch, tokens, heads, head_dim, dtype=torch.bfloat16, device=device)
         return x.transpose(1, 2)
 
     def rope(n, frequency):
@@ -18,7 +20,7 @@ def _inputs(batch, heads, h, w, text, device):
         c, s = angles.cos(), angles.sin()
         return torch.stack((c, -s, s, c), dim=-1).unflatten(-1, (2, 2))
 
-    freq = torch.linspace(0.01, 0.27, 64, device=device)
+    freq = torch.linspace(0.01, 0.27, head_dim // 2, device=device)
     return (
         tensor(h * w),
         tensor(h * w + text),
@@ -29,7 +31,7 @@ def _inputs(batch, heads, h, w, text, device):
 
 
 def _rotate(x, matrix):
-    pairs = x.float().unflatten(-1, (64, 2))
+    pairs = x.float().unflatten(-1, (-1, 2))
     return (matrix * pairs.unsqueeze(-2)).sum(-1).flatten(-2).to(x.dtype)
 
 
@@ -65,8 +67,9 @@ def _reference(q, k, v, ty, tx, blocks_y, blocks_x, phase_y, phase_x):
     return out.roll((phase_y, phase_x), dims=(2, 3)).flatten(2, 3).transpose(1, 2).flatten(2)
 
 
-def test_identity_rotations_recover_dense_attention(seed):
-    q, k, v, ty, tx = _inputs(1, 2, 7, 9, 3, "cpu")
+@pytest.mark.parametrize("head_dim", HEAD_DIMS)
+def test_identity_rotations_recover_dense_attention(seed, head_dim):
+    q, k, v, ty, tx = _inputs(1, 2, 7, 9, 3, "cpu", head_dim)
     ty[:] = tx[:] = torch.eye(2)
     actual = _reference(q, k, v, ty, tx, 2, 3, 1, 2)
     dense = scaled_dot_product_attention(q.float(), k.float(), v.float())
@@ -79,27 +82,29 @@ requires_torus = pytest.mark.skipif(
 
 
 @requires_torus
+@pytest.mark.parametrize("head_dim", HEAD_DIMS)
 @pytest.mark.parametrize(
     "batch,heads,h,w,text,by,bx,py,px",
     [
         (1, 4, 32, 48, 359, 2, 3, 0, 0),  # 16 x 16 windows and a text tail
         (2, 3, 23, 35, 7, 3, 4, 6, 7),  # ragged windows, rolled on both axes
-        (2, 23, 23, 35, 359, 3, 4, 6, 7),  # ragged windows across batch and head chunks
+        (2, 23, 23, 35, 359, 3, 4, 6, 7),  # ragged windows with a larger batch
         (1, 2, 9, 25, 0, 1, 3, 0, 5),  # horizontal only, no text
         (1, 1, 19, 8, 64, 2, 1, 3, 0),  # vertical only, exact text tile
         (1, 1, 2, 3, 1, 2, 3, 0, 0),  # one query per window
     ],
 )
-def test_torus_attention(seed, batch, heads, h, w, text, by, bx, py, px):
-    inputs = _inputs(batch, heads, h, w, text, "cuda")
+def test_torus_attention(seed, batch, heads, h, w, text, by, bx, py, px, head_dim):
+    inputs = _inputs(batch, heads, h, w, text, "cuda", head_dim)
     expected = _reference(*inputs, by, bx, py, px)
     result = ck.torus_attention(*inputs, blocks_y=by, blocks_x=bx, phase_y=py, phase_x=px)
     torch.testing.assert_close(result, expected, rtol=0.01, atol=0.003)
 
 
 @requires_torus
-def test_torus_cuda_graph_replays_new_values(seed):
-    inputs = _inputs(1, 2, 16, 16, 9, "cuda")
+@pytest.mark.parametrize("head_dim", HEAD_DIMS)
+def test_torus_cuda_graph_replays_new_values(seed, head_dim):
+    inputs = _inputs(1, 2, 16, 16, 9, "cuda", head_dim)
     options = {"blocks_y": 2, "blocks_x": 2, "phase_y": 3, "phase_x": 2}
     ck.torus_attention(*inputs, **options)
     graph = torch.cuda.CUDAGraph()
@@ -128,18 +133,27 @@ def test_torus_rejects_unsupported_device():
         ck.torus_attention(*inputs, blocks_y=2, blocks_x=2)
 
 
-def test_torus_meta_and_invalid_inputs():
-    q, k, v, ty, tx = _inputs(2, 3, 32, 48, 359, "meta")
+@pytest.mark.parametrize("head_dim", HEAD_DIMS)
+def test_torus_meta_and_invalid_inputs(head_dim):
+    q, k, v, ty, tx = _inputs(2, 3, 32, 48, 359, "meta", head_dim)
     options = {"blocks_y": 2, "blocks_x": 3}
     out = ck.torus_attention(q, k, v, ty, tx, **options)
-    assert out.shape == (2, 32 * 48, 3 * 128)
+    assert out.shape == (2, 32 * 48, 3 * head_dim)
     assert out.dtype == q.dtype and out.device == q.device
     with pytest.raises(ValueError):
         ck.torus_attention(q, k, v[:, :, 1:], ty, tx, **options)
     with pytest.raises(ValueError):
         ck.torus_attention(q, k, v, ty[:-1], tx, **options)
     with pytest.raises(ValueError):
+        ck.torus_attention(q, k, v, ty, tx[:, :-1], **options)
+    with pytest.raises(ValueError):
         ck.torus_attention(q.float(), k, v, ty, tx, **options)
+
+
+def test_torus_meta_rejects_unsupported_head_dim():
+    inputs = _inputs(1, 2, 16, 16, 3, "meta", 80)
+    with pytest.raises(ValueError):
+        ck.torus_attention(*inputs, blocks_y=2, blocks_x=2)
 
 
 def test_torus_meta_rejects_excessive_workspace():
@@ -150,20 +164,27 @@ def test_torus_meta_rejects_excessive_workspace():
 
 
 @requires_torus
-def test_torus_fully_padded_key_tiles_do_not_change_softmax():
+@pytest.mark.parametrize("head_dim", HEAD_DIMS)
+def test_torus_fully_padded_key_tiles_do_not_change_softmax(head_dim):
     # A 7x9 window has 63 keys, while an 8x9 neighbor requires two 64-key tiles.
-    q, k, v, ty, tx = _inputs(1, 1, 23, 35, 7, "cuda")
+    q, k, v, ty, tx = _inputs(1, 1, 23, 35, 7, "cuda", head_dim)
     out = ck.torus_attention(q.zero_(), k.zero_(), v.fill_(1), ty, tx, blocks_y=3, blocks_x=4)
     torch.testing.assert_close(out, torch.ones_like(out), rtol=0, atol=0)
 
 
 @requires_torus
-def test_torus_chunked_heads_preserve_batch_and_head_order():
-    # Several passes must preserve the order of the flattened batch and heads.
-    q, k, v, ty, tx = _inputs(2, 16, 64, 64, 0, "cuda")
-    tags = torch.arange(32, device=q.device, dtype=q.dtype).view(2, 16, 1, 1)
+@pytest.mark.parametrize("head_dim", HEAD_DIMS)
+def test_torus_chunked_heads_preserve_batch_and_head_order(head_dim):
+    # Per-window text keys force multiple passes and a partial final
+    # chunk at every supported width, including chunks spanning batches.
+    batch, heads = 5, 11
+    q, k, v, ty, tx = _inputs(batch, heads, 32, 32, 3072, "cuda", head_dim)
+    tags = torch.arange(batch * heads, device=q.device, dtype=q.dtype).view(batch, heads, 1, 1)
     v.copy_(tags)
     out = ck.torus_attention(q.zero_(), k, v, ty, tx, blocks_y=4, blocks_x=4)
     torch.testing.assert_close(
-        out.view(2, 4096, 16, 128), tags.transpose(1, 2).expand(2, 4096, 16, 128), rtol=0, atol=0
+        out.view(batch, 1024, heads, head_dim),
+        tags.transpose(1, 2).expand(batch, 1024, heads, head_dim),
+        rtol=0,
+        atol=0,
     )

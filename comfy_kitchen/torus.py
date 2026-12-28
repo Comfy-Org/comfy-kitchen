@@ -15,9 +15,9 @@ def torus_attention_is_available(device: torch.device | None = None) -> bool:
     )
 
 
-def _axis(rope, blocks, phase):
-    if rope.ndim != 4 or rope.shape[1:] != (64, 2, 2) or rope.dtype != torch.float32:
-        raise ValueError("Expected FP32 RoPE tables of shape [2 * length + 1, 64, 2, 2]")
+def _axis(rope, blocks, phase, dim):
+    if rope.ndim != 4 or rope.shape[1:] != (dim // 2, 2, 2) or rope.dtype != torch.float32:
+        raise ValueError("Expected FP32 RoPE tables of shape [2 * length + 1, D / 2, 2, 2]")
     length = rope.shape[0] // 2
     if not 1 <= length <= 512 or rope.shape[0] != 2 * length + 1:
         raise ValueError("Invalid Torus axis length or RoPE table size")
@@ -29,15 +29,17 @@ def _axis(rope, blocks, phase):
 
 
 def _shape(q, k, v, rope_y, rope_x, blocks_y, blocks_x, phase_y, phase_x):
-    height = _axis(rope_y, blocks_y, phase_y)
-    width = _axis(rope_x, blocks_x, phase_x)
     if any(x.device != q.device for x in (k, v, rope_y, rope_x)):
         raise ValueError("Torus attention tensors must share a device")
     if any(x.ndim != 4 or x.dtype != torch.bfloat16 for x in (q, k, v)):
-        raise ValueError("Expected BF16 [batch, heads, tokens, 128] inputs")
+        raise ValueError("Expected BF16 [batch, heads, tokens, D] inputs")
     batch, heads, image, dim = q.shape
+    if dim not in (64, 96, 128, 256):
+        raise ValueError("Torus attention requires head dimension 64, 96, 128 or 256")
+    height = _axis(rope_y, blocks_y, phase_y, dim)
+    width = _axis(rope_x, blocks_x, phase_x, dim)
     text = k.shape[2] - image
-    if not 1 <= batch * heads <= 1024 or dim != 128 or image != height * width:
+    if not 1 <= batch * heads <= 1024 or image != height * width:
         raise ValueError("Invalid Torus query dimensions")
     if (
         k.shape != v.shape
@@ -52,7 +54,7 @@ def _shape(q, k, v, rope_y, rope_x, blocks_y, blocks_x, phase_y, phase_x):
     tiles = 4 * ((rows * cols + 63) // 64) + (text + 63) // 64
     if blocks_y * blocks_x * tiles * 64 > (1 << 20):
         raise ValueError("Torus attention exceeds the per-head packing limit")
-    return batch, heads, height, width, text, blocks_y, blocks_x, phase_y, phase_x
+    return batch, heads, height, width, text, blocks_y, blocks_x, phase_y, phase_x, dim
 
 
 @torch.library.custom_op("comfy_kitchen::torus_attention", mutates_args=())
@@ -68,21 +70,22 @@ def torus_attention(
     phase_y: int = 0,
     phase_x: int = 0,
 ) -> torch.Tensor:
-    """BF16 image queries [B, H, height * width, 128] over text-prefixed image K/V.
+    """BF16 image queries [B, H, height * width, D] over text-prefixed image K/V.
 
-    The FP32 RoPE tables contain pairwise rotations for shifts from -length
+    For D in {64, 96, 128, 256}, supply FP32 RoPE tables with D/2 pairs
+    per position. They contain rotations for shifts from -length
     through +length. Use one block and phase zero to leave an axis unwrapped.
     Queries and image keys already have their original RoPE applied. Each
     axis is partitioned at floor(i * length / blocks) after shifting the
     origin by phase. A positive phase must be smaller than the shortest block.
-    Returns [B, height * width, H * 128]. Handle text queries separately.
+    Returns [B, height * width, H * D]. Handle text queries separately.
     """
     shape = _shape(q, k, v, rope_y, rope_x, blocks_y, blocks_x, phase_y, phase_x)
     if not torus_attention_is_available(q.device):
         raise RuntimeError("Torus attention requires the CUDA extension on SM80 or newer")
     with torch.cuda.device(q.device):
         inputs = [cuda._contiguous_aligned16(x) for x in (q, k, v, rope_y, rope_x)]
-        out = q.new_empty((q.shape[0], q.shape[2], q.shape[1] * 128))
+        out = q.new_empty((q.shape[0], q.shape[2], q.shape[1] * q.shape[3]))
         nbytes = cuda._C.torus_attention_workspace_size(*shape)
         workspace = torch.empty(nbytes, device=q.device, dtype=torch.uint8)
         cuda._C.torus_attention(
@@ -96,4 +99,4 @@ def torus_attention(
 @torus_attention.register_fake
 def _fake(q, k, v, rope_y, rope_x, *, blocks_y, blocks_x, phase_y=0, phase_x=0):
     _shape(q, k, v, rope_y, rope_x, blocks_y, blocks_x, phase_y, phase_x)
-    return q.new_empty((q.shape[0], q.shape[2], q.shape[1] * 128))
+    return q.new_empty((q.shape[0], q.shape[2], q.shape[1] * q.shape[3]))

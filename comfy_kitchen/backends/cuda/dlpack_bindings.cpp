@@ -4894,15 +4894,16 @@ void dequantize_int8_convrot_weight(
 }
 
 static size_t torus_attention_workspace_size(int batch, int heads, int height, int width, int text,
-                                             int by, int bx, int py, int px) {
+                                             int by, int bx, int py, int px, int dim) {
     auto axis_ok = [](int length, int blocks, int phase) {
         return length >= 1 && length <= 512 && blocks >= 1 && blocks <= 64 &&
                phase >= 0 && phase < length / blocks && (blocks != 1 || phase == 0);
     };
     if (batch < 1 || heads < 1 || int64_t(batch) * heads > 1024 || text < 0 || text > 4096 ||
+        (dim != 64 && dim != 96 && dim != 128 && dim != 256) ||
         !axis_ok(height, by, py) || !axis_ok(width, bx, px))
         throw std::invalid_argument("Invalid Torus attention dimensions or phase");
-    return torus::workspace_size({batch, heads, height, width, text, by, bx, py, px});
+    return torus::workspace_size({batch, heads, height, width, text, by, bx, py, px, dim});
 }
 
 using TorusTensor = nb::ndarray<nb::device::cuda>;
@@ -4910,8 +4911,8 @@ using TorusTensor = nb::ndarray<nb::device::cuda>;
 static void torus_attention(TorusTensor q, TorusTensor k, TorusTensor v, TorusTensor rope_y,
                             TorusTensor rope_x, TorusTensor output, TorusTensor workspace,
                             int batch, int heads, int height, int width, int text,
-                            int by, int bx, int py, int px, uintptr_t stream_ptr) {
-    const size_t bytes = torus_attention_workspace_size(batch, heads, height, width, text, by, bx, py, px);
+                            int by, int bx, int py, int px, int dim, uintptr_t stream_ptr) {
+    const size_t bytes = torus_attention_workspace_size(batch, heads, height, width, text, by, bx, py, px, dim);
     int device;
     int major;
     if (cudaGetDevice(&device) != cudaSuccess ||
@@ -4929,17 +4930,17 @@ static void torus_attention(TorusTensor q, TorusTensor k, TorusTensor v, TorusTe
             stride *= x.shape(i);
         }
     };
-    const size_t b = batch, h = heads, image = height * width;
-    check(q, 2, {b, h, image, 128});
-    check(k, 2, {b, h, image + text, 128});
-    check(v, 2, {b, h, image + text, 128});
-    check(rope_y, 0, {2 * size_t(height) + 1, 64, 2, 2});
-    check(rope_x, 0, {2 * size_t(width) + 1, 64, 2, 2});
-    check(output, 2, {b, image, h * 128});
+    const size_t b = batch, h = heads, image = height * width, d = dim;
+    check(q, 2, {b, h, image, d});
+    check(k, 2, {b, h, image + text, d});
+    check(v, 2, {b, h, image + text, d});
+    check(rope_y, 0, {2 * size_t(height) + 1, d / 2, 2, 2});
+    check(rope_x, 0, {2 * size_t(width) + 1, d / 2, 2, 2});
+    check(output, 2, {b, image, h * d});
     check(workspace, 3, {bytes});
     torus::launch(q.data(), k.data(), v.data(), static_cast<const float*>(rope_y.data()),
                   static_cast<const float*>(rope_x.data()), output.data(), workspace.data(),
-                  {batch, heads, height, width, text, by, bx, py, px}, reinterpret_cast<cudaStream_t>(stream_ptr));
+                  {batch, heads, height, width, text, by, bx, py, px, dim}, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
 void flash_attention_decode(

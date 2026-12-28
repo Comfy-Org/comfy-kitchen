@@ -8,7 +8,7 @@ namespace torus {
 
 struct Shape {
     int batch, heads, height, width, text;
-    int blocks_y, blocks_x, phase_y, phase_x;
+    int blocks_y, blocks_x, phase_y, phase_x, dim;
 };
 
 size_t workspace_size(Shape shape);
