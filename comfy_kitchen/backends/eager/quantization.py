@@ -1061,8 +1061,10 @@ def int8_linear(
     x_8, x_scale = quantize_int8_rowwise(x_2d)
 
     # Compute: x_8 @ weight.T using fast int8 matmul when shape constraints allow it.
-    # weight is [N, K], we need [K, N] for matmul so transpose
-    result = _int8_matmul_accumulate(x_8, weight.T.contiguous())
+    # weight is contiguous [N, K], so weight.T is a zero-copy column-major [K, N] view
+    # (stride=(1, K)): this avoids copying the weight matrix every call and activates
+    # the fast TN INT8 Tensor Core path in cuBLASLt / oneDNN.
+    result = _int8_matmul_accumulate(x_8, weight.T)
 
     # Scale back efficiently: result * (weight_scale * x_scale)
     # Process in chunks to avoid materializing large float32 tensor
