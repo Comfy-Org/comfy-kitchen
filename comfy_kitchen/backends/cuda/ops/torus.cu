@@ -10,7 +10,7 @@ namespace torus {
 namespace {
 
 using Pair = __nv_bfloat162;
-constexpr int kPairs = 64;
+constexpr int kPairs = Traits::kHeadDim / 2;
 constexpr int kRows = 4;
 
 struct Layout {
@@ -21,18 +21,20 @@ struct Layout {
         const int rows = (s.height + s.blocks_y - 1) / s.blocks_y;
         const int cols = (s.width + s.blocks_x - 1) / s.blocks_x;
         windows = s.blocks_y * s.blocks_x;
-        pitch = (rows * cols + 63) / 64 * 64;
+        pitch = (rows * cols + kTile - 1) / kTile * kTile;
         image = pitch * windows;
-        pad = (s.text + 63) / 64 * 64;
+        pad = (s.text + kTile - 1) / kTile * kTile;
         keys = 4 * image + windows * pad;
         if (keys > (1 << 20))
             throw std::invalid_argument("Torus attention exceeds the per-head packing limit");
         values = image + pad;
-        bytes_per_head = (2 * image + keys + values) * kPairs * sizeof(Pair);
-        // Keep the scratch bounded even with large batches. A single head is
-        // the smallest unit because all of its windows reuse the same KV.
-        const int capacity = (128u << 20) / bytes_per_head;
-        chunk = std::min(s.batch * s.heads, std::max(1, capacity));
+        bytes_per_head = (image + keys + values) * kPairs * sizeof(Pair);
+        // All windows of a head reuse its packed KV. Split large batches
+        // into balanced passes while keeping at least one full head.
+        const int heads = s.batch * s.heads;
+        const int capacity = std::max(1, int((256u << 20) / bytes_per_head));
+        const int passes = (heads + capacity - 1) / capacity;
+        chunk = (heads + passes - 1) / passes;
     }
 };
 
@@ -144,9 +146,8 @@ void launch(const void* q, const void* k, const void* v, const float* rope_y, co
     auto* queries = static_cast<Pair*>(workspace);
     auto* keys = queries + size_t(l.chunk) * l.image * kPairs;
     auto* values = keys + size_t(l.chunk) * l.keys * kPairs;
-    auto* results = values + size_t(l.chunk) * l.values * kPairs;
     int* valid = l.image == s.height * s.width ? nullptr :
-        reinterpret_cast<int*>(results + size_t(l.chunk) * l.image * kPairs);
+        reinterpret_cast<int*>(values + size_t(l.chunk) * l.values * kPairs);
     const dim3 threads(kPairs, kRows);
     for (int start = 0; start < s.batch * s.heads; start += l.chunk) {
         const int count = std::min(l.chunk, s.batch * s.heads - start);
@@ -157,12 +158,12 @@ void launch(const void* q, const void* k, const void* v, const float* rope_y, co
             static_cast<const Pair*>(v) + base, keys, values, valid, s, l, rope);
         reorder<false><<<grid, threads, 0, stream>>>(static_cast<const Pair*>(q), queries, s, l, rope, start);
         CUDA_CHECK(cudaGetLastError());
-        attention(reinterpret_cast<const __nv_bfloat16*>(queries),
+        attention(reinterpret_cast<__nv_bfloat16*>(queries),
                   reinterpret_cast<const __nv_bfloat16*>(keys),
                   reinterpret_cast<const __nv_bfloat16*>(values),
-                  reinterpret_cast<__nv_bfloat16*>(results), valid, count,
-                  s.blocks_y, s.blocks_x, l.pitch / 64, s.text, stream);
-        reorder<true><<<grid, threads, 0, stream>>>(results, static_cast<Pair*>(out), s, l, rope, start);
+                  valid, count,
+                  s.blocks_y, s.blocks_x, l.pitch / kTile, s.text, stream);
+        reorder<true><<<grid, threads, 0, stream>>>(queries, static_cast<Pair*>(out), s, l, rope, start);
         CUDA_CHECK(cudaGetLastError());
     }
 }

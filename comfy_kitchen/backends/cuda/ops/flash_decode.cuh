@@ -2,7 +2,7 @@
 // Adapted from FlashAttention's split-KV forward loop, Copyright (c) 2024, Tri Dao.
 #pragma once
 
-#include "../flash/flash_fwd_kernel.h"
+#include "flash_tile.cuh"
 
 namespace flash {
 
@@ -57,11 +57,10 @@ __device__ void compute_decode(const DecodeParams& p) {
     }
 
     extern __shared__ char smem_[];
-    auto sQ = make_tensor(make_smem_ptr(reinterpret_cast<Element*>(smem_)), typename Traits::SmemLayoutQ{});
-    auto sK = make_tensor(sQ.data() + size(sQ), typename Traits::SmemLayoutKV{});
-    auto sV = make_tensor(sK.data() + size(sK), typename Traits::SmemLayoutKV{});
-    auto sVt = make_tensor(sV.data(), typename Traits::SmemLayoutVtransposed{});
-    auto sVt_plain = make_tensor(sV.data().get(), typename Traits::SmemLayoutVtransposedNoSwizzle{});
+    AttentionTile<Traits> tile{reinterpret_cast<Element*>(smem_)};
+    auto sQ = tile.query();
+    auto sK = tile.key();
+    auto sV = tile.value();
     auto gQ = make_tensor(make_gmem_ptr(static_cast<const Element*>(p.q_ptr) + q_base + row_start * p.q_row_stride),
                          Shape<Int<BM>, Int<D>>{}, make_stride(p.q_row_stride, _1{}));
     auto gK = make_tensor(make_gmem_ptr(static_cast<const Element*>(p.k_ptr) + k_base + (last - 1) * BN * p.k_row_stride),
@@ -83,38 +82,23 @@ __device__ void compute_decode(const DecodeParams& p) {
     auto predicate = make_tensor<bool>(make_shape(size<2>(tQsQ)));
     FLASH_NAMESPACE::copy<false, true>(copy_qkv, tQgQ, tQsQ, tQcQ, predicate, p.seqlen_q - row_start);
     FLASH_NAMESPACE::copy<false, true>(copy_qkv, tKgK, tKsK, tKVcKV, predicate, length - (last - 1) * BN);
-    cute::cp_async_fence();
 
-    typename Traits::TiledMma mma;
-    auto mma_thread = mma.get_thread_slice(threadIdx.x);
-    auto rQ = mma_thread.partition_fragment_A(sQ);
-    auto rK = mma_thread.partition_fragment_B(sK);
-    auto rVt = mma_thread.partition_fragment_B(sVt_plain);
-    auto copy_Q = make_tiled_copy_A(typename Traits::SmemCopyAtom{}, mma);
-    auto copy_K = make_tiled_copy_B(typename Traits::SmemCopyAtom{}, mma);
-    auto copy_V = make_tiled_copy_B(typename Traits::SmemCopyAtomTransposed{}, mma);
-    auto thread_Q = copy_Q.get_thread_slice(threadIdx.x);
-    auto thread_K = copy_K.get_thread_slice(threadIdx.x);
-    auto thread_V = copy_V.get_thread_slice(threadIdx.x);
-    auto tSsQ = thread_Q.partition_S(sQ);
-    auto tSsK = thread_K.partition_S(sK);
-    auto tOsVt = thread_V.partition_S(sVt);
-    auto acc_o = partition_fragment_C(mma, Shape<Int<BM>, Int<D>>{});
-    clear(acc_o);
-    FLASH_NAMESPACE::Softmax<2 * size<1>(acc_o)> softmax;
-    const int cut = Ring ? (end - 1) % p.seqlen_k : 0;
-    for (int block = last - 1; block >= first; --block) {
-        FLASH_NAMESPACE::cp_async_wait<0>();
-        __syncthreads();
-        if (block == last - 1) {
-            FLASH_NAMESPACE::copy<false, true, true>(copy_qkv, tVgV, tVsV, tKVcKV, predicate, length - block * BN);
+    auto load_v = [&](int step) {
+        if (!step) {
+            FLASH_NAMESPACE::copy<false, true, true>(copy_qkv, tVgV, tVsV, tKVcKV, predicate, length - (last - 1) * BN);
         } else {
+            tVgV.data() = tVgV.data() + (-int(BN * p.k_row_stride));
             FLASH_NAMESPACE::copy<true, true>(copy_qkv, tVgV, tVsV, tKVcKV, predicate);
         }
-        cute::cp_async_fence();
-        auto scores = partition_fragment_C(mma, Shape<Int<BM>, Int<BN>>{});
-        clear(scores);
-        FLASH_NAMESPACE::gemm(scores, rQ, rK, tSsQ, tSsK, mma, copy_Q, copy_K, thread_Q, thread_K);
+    };
+    auto load_k = [&](int) {
+        tKgK.data() = tKgK.data() + (-int(BN * p.k_row_stride));
+        FLASH_NAMESPACE::copy<true, true>(copy_qkv, tKgK, tKsK, tKVcKV, predicate);
+    };
+    auto mma_thread = tile.mma.get_thread_slice(threadIdx.x);
+    const int cut = Ring ? (end - 1) % p.seqlen_k : 0;
+    auto mask_scores = [&](int step, auto& scores) {
+        const int block = last - 1 - step;
         if constexpr (Ring) {
             auto coords = mma_thread.partition_C(make_identity_tensor(Shape<Int<BM>, Int<BN>>{}));
             #pragma unroll
@@ -132,21 +116,10 @@ __device__ void compute_decode(const DecodeParams& p) {
                     scores, block * BN, row_start + (threadIdx.x / 32) * 16 + (threadIdx.x % 32) / 4, Traits::kNWarps * 16);
             }
         }
-        FLASH_NAMESPACE::cp_async_wait<0>();
-        __syncthreads();
-        if (block > first) {
-            tKgK.data() = tKgK.data() + (-int(BN * p.k_row_stride));
-            FLASH_NAMESPACE::copy<true, true>(copy_qkv, tKgK, tKsK, tKVcKV, predicate);
-            cute::cp_async_fence();
-        }
-        if (block == last - 1) softmax.template softmax_rescale_o<true, true>(scores, acc_o, p.scale_softmax_log2);
-        else softmax.template softmax_rescale_o<false, true>(scores, acc_o, p.scale_softmax_log2);
-        auto probability = FLASH_NAMESPACE::convert_type<Element>(scores);
-        auto rP = make_tensor(probability.data(), FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Traits::TiledMma>(probability.layout()));
-        FLASH_NAMESPACE::gemm_rs(acc_o, rP, rVt, tOsVt, mma, copy_V, thread_V);
-        tVgV.data() = tVgV.data() + (-int(BN * p.k_row_stride));
-    }
-    auto lse = softmax.template normalize_softmax_lse<false, Split>(acc_o, p.scale_softmax);
+    };
+    auto acc_o = tile.output();
+    auto lse = tile.template run<false, true, Split>(
+        last - first, p.scale_softmax, p.scale_softmax_log2, acc_o, load_v, mask_scores, load_k);
     auto coords = mma_thread.partition_C(make_identity_tensor(Shape<Int<BM>, Int<D>>{}));
     #pragma unroll
     for (int i = 0; i < size(acc_o); ++i) {

@@ -84,6 +84,7 @@ requires_torus = pytest.mark.skipif(
     [
         (1, 4, 32, 48, 359, 2, 3, 0, 0),  # 16 x 16 windows and a text tail
         (2, 3, 23, 35, 7, 3, 4, 6, 7),  # ragged windows, rolled on both axes
+        (2, 23, 23, 35, 359, 3, 4, 6, 7),  # ragged windows across batch and head chunks
         (1, 2, 9, 25, 0, 1, 3, 0, 5),  # horizontal only, no text
         (1, 1, 19, 8, 64, 2, 1, 3, 0),  # vertical only, exact text tile
         (1, 1, 2, 3, 1, 2, 3, 0, 0),  # one query per window
@@ -104,8 +105,12 @@ def test_torus_cuda_graph_replays_new_values(seed):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out = ck.torus_attention(*inputs, **options)
+    inputs[0].normal_()
     inputs[2].neg_()
+    query = inputs[0].clone()
+    out.fill_(float("nan"))
     graph.replay()
+    assert torch.equal(inputs[0], query)
     torch.testing.assert_close(out, _reference(*inputs, **options), rtol=0.01, atol=0.003)
 
 
@@ -154,7 +159,7 @@ def test_torus_fully_padded_key_tiles_do_not_change_softmax():
 
 @requires_torus
 def test_torus_chunked_heads_preserve_batch_and_head_order():
-    # Scratch space holds only part of the second batch alongside the first.
+    # Several passes must preserve the order of the flattened batch and heads.
     q, k, v, ty, tx = _inputs(2, 16, 64, 64, 0, "cuda")
     tags = torch.arange(32, device=q.device, dtype=q.dtype).view(2, 16, 1, 1)
     v.copy_(tags)
