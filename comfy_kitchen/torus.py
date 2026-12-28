@@ -51,7 +51,8 @@ def _shape(q, k, v, rope_y, rope_x, blocks_y, blocks_x, phase_y, phase_x):
     # Keep fake tracing subject to the same padded K budget as the native path.
     rows = (height + blocks_y - 1) // blocks_y
     cols = (width + blocks_x - 1) // blocks_x
-    tiles = 4 * ((rows * cols + 63) // 64) + (text + 63) // 64
+    rotations = min(blocks_y, 2) * min(blocks_x, 2)
+    tiles = rotations * ((rows * cols + 63) // 64) + (text + 63) // 64
     if blocks_y * blocks_x * tiles * 64 > (1 << 20):
         raise ValueError("Torus attention exceeds the per-head packing limit")
     return batch, heads, height, width, text, blocks_y, blocks_x, phase_y, phase_x, dim

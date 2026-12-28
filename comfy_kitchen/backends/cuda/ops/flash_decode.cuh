@@ -116,6 +116,7 @@ __device__ void compute_decode(const DecodeParams& p) {
                     scores, block * BN, row_start + (threadIdx.x / 32) * 16 + (threadIdx.x % 32) / 4, Traits::kNWarps * 16);
             }
         }
+        return step + 1;
     };
     auto acc_o = tile.output();
     auto lse = tile.template run<false, true, Split>(

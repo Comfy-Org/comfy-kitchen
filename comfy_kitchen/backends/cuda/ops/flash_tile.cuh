@@ -54,7 +54,7 @@ struct AttentionTile {
         clear(acc);
         FLASH_NAMESPACE::Softmax<2 * decltype(size<1>(acc))::value> softmax;
         cute::cp_async_fence();
-        for (int step = 0; step < steps; ++step) {
+        for (int step = 0; step < steps;) {
             FLASH_NAMESPACE::cp_async_wait<0>();
             __syncthreads();
             if constexpr (KeepQ) {
@@ -65,12 +65,13 @@ struct AttentionTile {
             auto scores = partition_fragment_C(mma, Shape<Int<BM>, Int<BN>>{});
             clear(scores);
             FLASH_NAMESPACE::gemm<KeepQ>(scores, rQ, rK, tQ, tK, mma, copy_Q, copy_K, thread_Q, thread_K);
-            mask(step, scores);
+            // A partial tile can end a padded window. Resume at the next live tile.
+            const int next = mask(step, scores);
 
             FLASH_NAMESPACE::cp_async_wait<0>();
             __syncthreads();
-            if (step + 1 < steps) {
-                load_k(step + 1);
+            if (next < steps) {
+                load_k(next);
                 cute::cp_async_fence();
             }
             if (!step) softmax.template softmax_rescale_o<true, CheckInf>(scores, acc, scale_log2);
@@ -79,6 +80,7 @@ struct AttentionTile {
             auto rP = make_tensor(probability.data(),
                 FLASH_NAMESPACE::convert_layout_acc_Aregs<typename Traits::TiledMma>(probability.layout()));
             FLASH_NAMESPACE::gemm_rs(acc, rP, rV, tV, mma, copy_V, thread_V);
+            step = next;
         }
         return softmax.template normalize_softmax_lse<false, Split>(acc, scale);
     }

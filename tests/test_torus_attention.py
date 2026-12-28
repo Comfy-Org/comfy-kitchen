@@ -91,6 +91,11 @@ requires_torus = pytest.mark.skipif(
         (2, 23, 23, 35, 359, 3, 4, 6, 7),  # ragged windows with a larger batch
         (1, 2, 9, 25, 0, 1, 3, 0, 5),  # horizontal only, no text
         (1, 1, 19, 8, 64, 2, 1, 3, 0),  # vertical only, exact text tile
+        # The first window has 64 queries and 72 keys, the last has 72 queries and 64 keys.
+        (1, 2, 8, 25, 65, 1, 3, 0, 7),
+        (1, 2, 25, 8, 63, 3, 1, 7, 0),
+        (1, 1, 17, 17, 1, 2, 2, 7, 7),  # opposite corners have an empty Q or K tile
+        (1, 2, 7, 11, 17, 1, 1, 0, 0),  # no wrap on either axis
         (1, 1, 2, 3, 1, 2, 3, 0, 0),  # one query per window
     ],
 )
@@ -161,6 +166,15 @@ def test_torus_meta_rejects_excessive_workspace():
     inputs = _inputs(1, 1, 64, 64, 4096, "meta")
     with pytest.raises(ValueError):
         ck.torus_attention(*inputs, blocks_y=64, blocks_x=64)
+
+
+def test_torus_meta_counts_only_reachable_key_rotations():
+    # Four rotations plus the text prefix would exceed the per-head packing limit.
+    inputs = _inputs(1, 1, 512, 512, 1, "meta", 64)
+    out = ck.torus_attention(*inputs, blocks_y=1, blocks_x=2)
+    assert out.shape == (1, 512 * 512, 64)
+    with pytest.raises(ValueError, match="packing limit"):
+        ck.torus_attention(*inputs, blocks_y=2, blocks_x=2)
 
 
 @requires_torus
