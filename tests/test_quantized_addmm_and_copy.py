@@ -291,11 +291,18 @@ class TestMXFP8PaddedNWithBias:
 
         expected = torch.nn.functional.linear(qt_x.dequantize(), qt_w.dequantize(), bias)
 
-        with patch.object(
-            mxfp8_mod,
-            "_mxfp8_scaled_mm",
-            wraps=mxfp8_mod._mxfp8_scaled_mm,
-        ) as spy:
+        with (
+            patch.object(
+                mxfp8_mod,
+                "_mxfp8_scaled_mm",
+                wraps=mxfp8_mod._mxfp8_scaled_mm,
+            ) as spy,
+            patch.object(
+                mxfp8_mod,
+                "dequantize_args",
+                side_effect=AssertionError("unexpected dequantize fallback"),
+            ),
+        ):
             res_linear = torch.nn.functional.linear(qt_x, qt_w, bias)
             assert spy.call_count == 1
             assert res_linear.shape == (m, n)
