@@ -28,6 +28,7 @@ def _na3d_kernel(
     hd: tl.constexpr, hd_pad: tl.constexpr,
     block_q: tl.constexpr, block_k: tl.constexpr,
     is_fp32: tl.constexpr,
+    use_int64: tl.constexpr = False,
 ):
     pid_w = tl.program_id(0)
     pid_th = tl.program_id(1)
@@ -35,14 +36,22 @@ def _na3d_kernel(
 
     t_q = pid_th // h_size
     h_q = pid_th % h_size
-    base = (pid_bn // num_heads) * s_b + (pid_bn % num_heads) * s_n
 
     w_off = pid_w * block_q + tl.arange(0, block_q)
     w_valid = w_off < w_size
     d_off = tl.arange(0, hd_pad)
     d_mask = d_off < hd
 
-    q_ptrs = q_ptr + base + t_q * s_t + h_q * s_h + w_off[:, None] * s_w + d_off[None, :]
+    if use_int64:
+        base = (pid_bn // num_heads).to(tl.int64) * s_b + (pid_bn % num_heads).to(tl.int64) * s_n
+        q_row_base = base + t_q.to(tl.int64) * s_t + h_q.to(tl.int64) * s_h
+        w_off_ptr = w_off.to(tl.int64)
+    else:
+        base = (pid_bn // num_heads) * s_b + (pid_bn % num_heads) * s_n
+        q_row_base = base + t_q * s_t + h_q * s_h
+        w_off_ptr = w_off
+
+    q_ptrs = q_ptr + q_row_base + w_off_ptr[:, None] * s_w + d_off[None, :]
     q_blk = tl.load(q_ptrs, mask=w_valid[:, None] & d_mask[None, :], other=0.0)
 
     # Scalar T/H windows for the whole block.
@@ -82,11 +91,19 @@ def _na3d_kernel(
 
     for tk in range(t_lo, t_hi):
         for hk in range(h_lo, h_hi):
-            plane = base + tk * s_t + hk * s_h
+            if use_int64:
+                plane = (
+                    base
+                    + (tl.full((), 1, tl.int64) * tk) * s_t
+                    + (tl.full((), 1, tl.int64) * hk) * s_h
+                )
+            else:
+                plane = base + tk * s_t + hk * s_h
             for wk0 in range(w_lo, w_hi, block_k):
                 wk = wk0 + tl.arange(0, block_k)
                 kmask = wk < w_hi
-                kv_ptrs = plane + wk[:, None] * s_w + d_off[None, :]
+                wk_ptr = wk.to(tl.int64) if use_int64 else wk
+                kv_ptrs = plane + wk_ptr[:, None] * s_w + d_off[None, :]
                 kv_mask = kmask[:, None] & d_mask[None, :]
                 k_blk = tl.load(k_ptr + kv_ptrs, mask=kv_mask, other=0.0)
                 if is_fp32:
@@ -109,8 +126,35 @@ def _na3d_kernel(
                 m_i = m_new
 
     out = acc / tl.maximum(l_i, 1e-30)[:, None]
-    out_ptrs = out_ptr + base + t_q * s_t + h_q * s_h + w_off[:, None] * s_w + d_off[None, :]
+    out_ptrs = out_ptr + q_row_base + w_off_ptr[:, None] * s_w + d_off[None, :]
     tl.store(out_ptrs, out.to(out_ptr.dtype.element_ty), mask=w_valid[:, None] & d_mask[None, :])
+
+
+def _na3d_needs_int64(
+    batch: int,
+    t: int,
+    h: int,
+    w: int,
+    nh: int,
+    hd: int,
+    s_b: int,
+    s_t: int,
+    s_h: int,
+    s_w: int,
+    s_n: int,
+) -> bool:
+    if batch <= 0 or t <= 0 or h <= 0 or w <= 0 or nh <= 0 or hd <= 0:
+        return False
+    int32_max = (1 << 31) - 1
+    max_offset = (
+        (batch - 1) * abs(s_b)
+        + (t - 1) * abs(s_t)
+        + (h - 1) * abs(s_h)
+        + (w - 1) * abs(s_w)
+        + (nh - 1) * abs(s_n)
+        + (hd - 1)
+    )
+    return max_offset > int32_max
 
 
 def na3d(
@@ -139,17 +183,21 @@ def na3d(
     block_q = 16
     block_k = max(16, min(32, triton.next_power_of_2(min(w, block_q + kw))))
 
+    s_b, s_t, s_h, s_w, s_n = q.stride(0), q.stride(1), q.stride(2), q.stride(3), q.stride(4)
+    use_int64 = _na3d_needs_int64(batch, t, h, w, nh, hd, s_b, s_t, s_h, s_w, s_n)
+
     grid = (triton.cdiv(w, block_q), t * h, batch * nh)
     _na3d_kernel[grid](
         q, k, v, out,
         t, h, w, nh,
-        q.stride(0), q.stride(1), q.stride(2), q.stride(3), q.stride(4),
+        s_b, s_t, s_h, s_w, s_n,
         scale,
         kt=kt, kh=kh, kw=kw,
         causal_t=causal[0], causal_h=causal[1], causal_w=causal[2],
         hd=hd, hd_pad=hd_p,
         block_q=block_q, block_k=block_k,
         is_fp32=q.dtype == torch.float32,
+        use_int64=use_int64,
         num_warps=4,
     )
     return out
