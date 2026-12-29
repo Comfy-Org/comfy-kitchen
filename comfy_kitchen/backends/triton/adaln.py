@@ -18,8 +18,11 @@ def _adaln_fwd_kernel(
     block_d: tl.constexpr,
     dtype: tl.constexpr,
     subtract_mean: tl.constexpr,
+    use_int64: tl.constexpr = False,
 ):
     row = tl.program_id(0)
+    if use_int64:
+        row = row.to(tl.int64)
     x_base  = row * stride_xr
     # scale/shift are passed in distinct-row form and broadcast over contiguous
     # blocks of `*_group` output rows, mirroring the CUDA kernel (row / group).
@@ -61,6 +64,31 @@ def _adaln_fwd_kernel(
         tl.store(y_ptr + y_base + cols, out.to(dtype), mask=mask)
 
 
+def _adaln_needs_int64(
+    n: int,
+    d: int,
+    scale_group: int,
+    shift_group: int,
+    stride_xr: int,
+    stride_sr: int,
+    stride_shr: int,
+    stride_yr: int,
+) -> bool:
+    if n <= 0 or d <= 0:
+        return False
+    int32_max = (1 << 31) - 1
+    max_row = n - 1
+    max_s_row = max_row // max(scale_group, 1)
+    max_sh_row = max_row // max(shift_group, 1)
+    max_col = d - 1
+    return (
+        max_row * abs(stride_xr) + max_col > int32_max
+        or max_s_row * abs(stride_sr) + max_col > int32_max
+        or max_sh_row * abs(stride_shr) + max_col > int32_max
+        or max_row * abs(stride_yr) + max_col > int32_max
+    )
+
+
 def _adaln(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float,
            subtract_mean: bool) -> torch.Tensor:
     orig_shape = x.shape
@@ -86,15 +114,31 @@ def _adaln(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float
     }
     dtype = dtype_map.get(x.dtype, tl.bfloat16)
 
+    stride_xr = x_flat.stride(0)
+    stride_sr = scale_flat.stride(0)
+    stride_shr = shift_flat.stride(0)
+    stride_yr = out.stride(0)
+    use_int64 = _adaln_needs_int64(
+        n,
+        d,
+        scale_group,
+        shift_group,
+        stride_xr,
+        stride_sr,
+        stride_shr,
+        stride_yr,
+    )
+
     _adaln_fwd_kernel[(n,)](
         x_flat, scale_flat, shift_flat, out,
         d,
         scale_group, shift_group,
-        x_flat.stride(0), scale_flat.stride(0), shift_flat.stride(0), out.stride(0),
+        stride_xr, stride_sr, stride_shr, stride_yr,
         eps,
         block_d=block_d,
         dtype=dtype,
         subtract_mean=subtract_mean,
+        use_int64=use_int64,
     )
     return out.reshape(orig_shape)
 

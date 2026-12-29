@@ -33,6 +33,7 @@ def rms_rope_kernel(
     norm_dtype: tl.constexpr,
     block_size: tl.constexpr,
     split_half: tl.constexpr,
+    use_int64: tl.constexpr = False,
 ):
     batch_idx = tl.program_id(0)
     head_idx = tl.program_id(1)
@@ -41,20 +42,8 @@ def rms_rope_kernel(
     n_pairs = head_dim // 2
     offsets = tl.arange(0, block_size)
     mask = offsets < n_pairs
-
-    x_offset = (batch_idx * stride_x_batch + head_idx * stride_x_head + seq_idx * stride_x_seq)
-    x_base = x_ptr + x_offset
-    out_offset = (batch_idx * stride_out_batch +
-                  head_idx * stride_out_head +
-                  seq_idx * stride_out_seq)
-    out_base = out_ptr + out_offset
-
     full_offsets = tl.arange(0, block_size * 2)
     full_mask = full_offsets < head_dim
-
-    x_full = tl.load(x_base + full_offsets * stride_x_dim, mask=full_mask, other=0.0).to(tl.float32)
-
-    inv_rms = tl.math.rsqrt(tl.sum(x_full * x_full, axis=0) / head_dim + epsilon)
 
     if split_half:
         dim_idx_0 = offsets
@@ -63,33 +52,116 @@ def rms_rope_kernel(
         dim_idx_0 = offsets * 2
         dim_idx_1 = offsets * 2 + 1
 
-    x_0 = tl.load(x_base + dim_idx_0 * stride_x_dim, mask=mask, other=0.0).to(tl.float32)
-    x_1 = tl.load(x_base + dim_idx_1 * stride_x_dim, mask=mask, other=0.0).to(tl.float32)
+    if use_int64:
+        batch_idx = batch_idx.to(tl.int64)
+        head_idx = head_idx.to(tl.int64)
+        seq_idx = seq_idx.to(tl.int64)
+        offsets_ptr = offsets.to(tl.int64)
+        full_offsets_ptr = full_offsets.to(tl.int64)
+        dim_idx_0_ptr = dim_idx_0.to(tl.int64)
+        dim_idx_1_ptr = dim_idx_1.to(tl.int64)
+        zero = tl.full((), 0, tl.int64)
+    else:
+        offsets_ptr = offsets
+        full_offsets_ptr = full_offsets
+        dim_idx_0_ptr = dim_idx_0
+        dim_idx_1_ptr = dim_idx_1
+        zero = 0
 
-    scale_0 = tl.load(scale_ptr + dim_idx_0, mask=mask, other=0.0).to(tl.float32)
-    scale_1 = tl.load(scale_ptr + dim_idx_1, mask=mask, other=0.0).to(tl.float32)
+    x_offset = batch_idx * stride_x_batch + head_idx * stride_x_head + seq_idx * stride_x_seq
+    x_base = x_ptr + x_offset
+    out_offset = (
+        batch_idx * stride_out_batch
+        + head_idx * stride_out_head
+        + seq_idx * stride_out_seq
+    )
+    out_base = out_ptr + out_offset
+
+    x_full = tl.load(
+        x_base + full_offsets_ptr * stride_x_dim, mask=full_mask, other=0.0
+    ).to(tl.float32)
+
+    inv_rms = tl.math.rsqrt(tl.sum(x_full * x_full, axis=0) / head_dim + epsilon)
+
+    x_0 = tl.load(x_base + dim_idx_0_ptr * stride_x_dim, mask=mask, other=0.0).to(tl.float32)
+    x_1 = tl.load(x_base + dim_idx_1_ptr * stride_x_dim, mask=mask, other=0.0).to(tl.float32)
+
+    scale_0 = tl.load(scale_ptr + dim_idx_0_ptr, mask=mask, other=0.0).to(tl.float32)
+    scale_1 = tl.load(scale_ptr + dim_idx_1_ptr, mask=mask, other=0.0).to(tl.float32)
 
     # Match RMSNorm output materialization before RoPE.
     x_0 = (x_0 * inv_rms * scale_0).to(norm_dtype).to(compute_dtype)
     x_1 = (x_1 * inv_rms * scale_1).to(norm_dtype).to(compute_dtype)
 
-    freqs_batch_idx = tl.where(freqs_batch == 1, 0, batch_idx)
-    freqs_seq_idx = tl.where(freqs_seq == 1, 0, seq_idx)
-    freqs_base = (freqs_ptr +
-                  freqs_batch_idx * stride_freqs_batch +
-                  freqs_seq_idx * stride_freqs_seq +
-                  offsets * stride_freqs_dim)
+    freqs_batch_idx = tl.where(freqs_batch == 1, zero, batch_idx)
+    freqs_seq_idx = tl.where(freqs_seq == 1, zero, seq_idx)
+    freqs_base = (
+        freqs_ptr
+        + freqs_batch_idx * stride_freqs_batch
+        + freqs_seq_idx * stride_freqs_seq
+        + offsets_ptr * stride_freqs_dim
+    )
 
     freqs_00 = tl.load(freqs_base, mask=mask, other=0.0)
     freqs_01 = tl.load(freqs_base + stride_freqs_pair, mask=mask, other=0.0)
-    freqs_10 = tl.load(freqs_base + stride_freqs_rot, mask=mask, other=0.0 )
+    freqs_10 = tl.load(freqs_base + stride_freqs_rot, mask=mask, other=0.0)
     freqs_11 = tl.load(freqs_base + stride_freqs_rot + stride_freqs_pair, mask=mask, other=0.0)
 
     out_0 = freqs_00 * x_0 + freqs_01 * x_1
     out_1 = freqs_10 * x_0 + freqs_11 * x_1
 
-    tl.store(out_base + dim_idx_0 * stride_out_dim, out_0, mask=mask)
-    tl.store(out_base + dim_idx_1 * stride_out_dim, out_1, mask=mask)
+    tl.store(out_base + dim_idx_0_ptr * stride_out_dim, out_0, mask=mask)
+    tl.store(out_base + dim_idx_1_ptr * stride_out_dim, out_1, mask=mask)
+
+
+def _rms_rope_needs_int64(
+    batch: int,
+    num_heads: int,
+    seq_len: int,
+    head_dim: int,
+    freqs_batch: int,
+    freqs_seq: int,
+    stride_x_batch: int,
+    stride_x_head: int,
+    stride_x_seq: int,
+    stride_x_dim: int,
+    stride_out_batch: int,
+    stride_out_head: int,
+    stride_out_seq: int,
+    stride_out_dim: int,
+    stride_freqs_batch: int,
+    stride_freqs_seq: int,
+    stride_freqs_dim: int,
+    stride_freqs_rot: int,
+    stride_freqs_pair: int,
+) -> bool:
+    if batch <= 0 or num_heads <= 0 or seq_len <= 0 or head_dim <= 0:
+        return False
+    int32_max = (1 << 31) - 1
+    n_pairs = head_dim // 2
+    max_x = (
+        (batch - 1) * abs(stride_x_batch)
+        + (num_heads - 1) * abs(stride_x_head)
+        + (seq_len - 1) * abs(stride_x_seq)
+        + (head_dim - 1) * abs(stride_x_dim)
+    )
+    max_out = (
+        (batch - 1) * abs(stride_out_batch)
+        + (num_heads - 1) * abs(stride_out_head)
+        + (seq_len - 1) * abs(stride_out_seq)
+        + (head_dim - 1) * abs(stride_out_dim)
+    )
+    max_fb = 0 if freqs_batch == 1 else (batch - 1)
+    max_fs = 0 if freqs_seq == 1 else (seq_len - 1)
+    max_freqs = (
+        max_fb * abs(stride_freqs_batch)
+        + max_fs * abs(stride_freqs_seq)
+        + max(n_pairs - 1, 0) * abs(stride_freqs_dim)
+        + abs(stride_freqs_rot)
+        + abs(stride_freqs_pair)
+    )
+    return max_x > int32_max or max_out > int32_max or max_freqs > int32_max
+
 
 def _rms_rope(
     x: torch.Tensor,
@@ -127,6 +199,38 @@ def _rms_rope(
     }
     out = x if inplace else torch.empty_like(x)
     block_size = triton.next_power_of_2(head_dim // 2)
+    freqs_seq = freqs_cis.shape[1 if bnhd else 2]
+    stride_x_batch = x.stride(0)
+    stride_x_dim = x.stride(3)
+    stride_out_batch = out.stride(0)
+    stride_out_head = out.stride(2 if bnhd else 1)
+    stride_out_seq = out.stride(1 if bnhd else 2)
+    stride_out_dim = out.stride(3)
+    stride_freqs_batch = freqs_cis.stride(0)
+    stride_freqs_dim = freqs_cis.stride(3)
+    stride_freqs_rot = freqs_cis.stride(4)
+    stride_freqs_pair = freqs_cis.stride(5)
+    use_int64 = _rms_rope_needs_int64(
+        batch,
+        num_heads,
+        seq_len,
+        head_dim,
+        freqs_batch,
+        freqs_seq,
+        stride_x_batch,
+        stride_x_head,
+        stride_x_seq,
+        stride_x_dim,
+        stride_out_batch,
+        stride_out_head,
+        stride_out_seq,
+        stride_out_dim,
+        stride_freqs_batch,
+        stride_freqs_seq,
+        stride_freqs_dim,
+        stride_freqs_rot,
+        stride_freqs_pair,
+    )
     grid = (batch, num_heads, seq_len)
     rms_rope_kernel[grid](
         x,
@@ -135,25 +239,26 @@ def _rms_rope(
         out,
         head_dim,
         freqs_batch,
-        freqs_cis.shape[1 if bnhd else 2],
-        x.stride(0),
+        freqs_seq,
+        stride_x_batch,
         stride_x_head,
         stride_x_seq,
-        x.stride(3),
-        out.stride(0),
-        out.stride(2 if bnhd else 1),
-        out.stride(1 if bnhd else 2),
-        out.stride(3),
-        freqs_cis.stride(0),
+        stride_x_dim,
+        stride_out_batch,
+        stride_out_head,
+        stride_out_seq,
+        stride_out_dim,
+        stride_freqs_batch,
         stride_freqs_seq,
-        freqs_cis.stride(3),
-        freqs_cis.stride(4),
-        freqs_cis.stride(5),
+        stride_freqs_dim,
+        stride_freqs_rot,
+        stride_freqs_pair,
         epsilon,
         compute_dtype=dtype_map.get(freqs_cis.dtype, tl.float32),
         norm_dtype=dtype_map.get(x.dtype, tl.float32),
         block_size=block_size,
         split_half=split_half,
+        use_int64=use_int64,
     )
     return out
 
