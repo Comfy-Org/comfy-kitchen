@@ -433,12 +433,6 @@ def _is_w4a8(weight: object) -> bool:
     return isinstance(weight, QuantizedTensor) and weight._layout_cls == "AsymW4A8Int8Layout"
 
 
-def _resolve_w4a8_rhs(rhs: QuantizedTensor) -> QuantizedTensor:
-    if not rhs._params.transposed:
-        raise RuntimeError("W4A8 GEMM expects RHS W.T. Use F.linear(x, W) or mm(x, W.t()).")
-    return rhs
-
-
 def _w4a8_int8_forward(
     input_tensor: torch.Tensor,
     weight: QuantizedTensor,
@@ -481,12 +475,10 @@ def _handle_w4a8int8_t(qt, args, kwargs):
 def _handle_w4a8int8_linear(qt, args, kwargs):
     input_tensor, weight = args[0], args[1]
     bias = args[2] if len(args) > 2 else None
-    if not _is_w4a8(weight):
+    if not _is_w4a8(weight) or weight._params.transposed or isinstance(bias, QuantizedTensor):
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
     if isinstance(input_tensor, QuantizedTensor):
         input_tensor = input_tensor.dequantize()
-    if weight._params.transposed:
-        return torch.nn.functional.linear(input_tensor, weight.dequantize(), bias)
     out_dtype = kwargs.get("out_dtype", weight._params.orig_dtype)
     return _w4a8_int8_forward(input_tensor, weight, bias, out_dtype)
 
@@ -494,11 +486,10 @@ def _handle_w4a8int8_linear(qt, args, kwargs):
 @register_layout_op(torch.ops.aten.mm.default, AsymW4A8Int8Layout)
 def _handle_w4a8int8_mm(qt, args, kwargs):
     input_tensor, weight = args[0], args[1]
-    if not _is_w4a8(weight):
-        return torch.mm(*dequantize_args((input_tensor, weight)))
+    if not _is_w4a8(weight) or not weight._params.transposed:
+        return torch.mm(*dequantize_args(args), **dequantize_args(kwargs))
     if isinstance(input_tensor, QuantizedTensor):
         input_tensor = input_tensor.dequantize()
-    weight = _resolve_w4a8_rhs(weight)
     return _w4a8_int8_forward(
         input_tensor,
         weight,
@@ -511,12 +502,19 @@ def _handle_w4a8int8_mm(qt, args, kwargs):
 def _handle_w4a8int8_addmm(qt, args, kwargs):
     bias, input_tensor, weight = args[0], args[1], args[2]
     scaled = kwargs.get("beta", 1) != 1 or kwargs.get("alpha", 1) != 1
-    matrix_addend = isinstance(bias, torch.Tensor) and bias.dim() != 1
-    if not _is_w4a8(weight) or scaled or matrix_addend:
+    if (
+        not _is_w4a8(weight)
+        or not weight._params.transposed
+        or scaled
+        or isinstance(bias, QuantizedTensor)
+        or (
+            isinstance(bias, torch.Tensor)
+            and (bias.dim() != 1 or bias.shape[0] != weight.shape[1])
+        )
+    ):
         return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
     if isinstance(input_tensor, QuantizedTensor):
         input_tensor = input_tensor.dequantize()
-    weight = _resolve_w4a8_rhs(weight)
     return _w4a8_int8_forward(
         input_tensor,
         weight,

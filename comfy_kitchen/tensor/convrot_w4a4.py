@@ -206,10 +206,11 @@ def _handle_convrot_w4a4_t(qt, args, kwargs):
     return QuantizedTensor(input_tensor._qdata, "TensorCoreConvRotW4A4Layout", new_params)
 
 
-def _resolve_convrot_w4a4_rhs(rhs: QuantizedTensor) -> QuantizedTensor:
-    if not rhs._params.transposed:
-        raise RuntimeError("ConvRot W4A4 GEMM expects RHS W.T. Use F.linear(x, W) or mm(x, W.t()).")
-    return rhs
+def _is_convrot_w4a4(weight: object) -> bool:
+    return (
+        isinstance(weight, QuantizedTensor)
+        and weight._layout_cls == "TensorCoreConvRotW4A4Layout"
+    )
 
 
 def _convrot_w4a4_forward(input_tensor: torch.Tensor, weight: QuantizedTensor, bias: torch.Tensor | None):
@@ -230,32 +231,42 @@ def _convrot_w4a4_forward(input_tensor: torch.Tensor, weight: QuantizedTensor, b
 def _handle_convrot_w4a4_linear(qt, args, kwargs):
     input_tensor, weight = args[0], args[1]
     bias = args[2] if len(args) > 2 else None
-    if not isinstance(weight, QuantizedTensor):
+    if (
+        not _is_convrot_w4a4(weight)
+        or weight._params.transposed
+        or isinstance(bias, QuantizedTensor)
+    ):
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
     if isinstance(input_tensor, QuantizedTensor):
         input_tensor = input_tensor.dequantize()
-    if weight._params.transposed:
-        return torch.nn.functional.linear(input_tensor, weight.dequantize(), bias)
     return _convrot_w4a4_forward(input_tensor, weight, bias)
 
 
 @register_layout_op(torch.ops.aten.mm.default, TensorCoreConvRotW4A4Layout)
 def _handle_convrot_w4a4_mm(qt, args, kwargs):
     a, b = args[0], args[1]
-    if not isinstance(b, QuantizedTensor):
-        return torch.mm(*dequantize_args((a, b)))
+    if not _is_convrot_w4a4(b) or not b._params.transposed:
+        return torch.mm(*dequantize_args(args), **dequantize_args(kwargs))
     if isinstance(a, QuantizedTensor):
         a = a.dequantize()
-    b = _resolve_convrot_w4a4_rhs(b)
     return _convrot_w4a4_forward(a, b, bias=None)
 
 
 @register_layout_op(torch.ops.aten.addmm.default, TensorCoreConvRotW4A4Layout)
 def _handle_convrot_w4a4_addmm(qt, args, kwargs):
     bias, a, b = args[0], args[1], args[2]
-    if not isinstance(b, QuantizedTensor):
-        return torch.addmm(*dequantize_args((bias, a, b)))
+    scaled = kwargs.get("beta", 1) != 1 or kwargs.get("alpha", 1) != 1
+    if (
+        not _is_convrot_w4a4(b)
+        or not b._params.transposed
+        or scaled
+        or isinstance(bias, QuantizedTensor)
+        or (
+            isinstance(bias, torch.Tensor)
+            and (bias.dim() != 1 or bias.shape[0] != b.shape[1])
+        )
+    ):
+        return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
     if isinstance(a, QuantizedTensor):
         a = a.dequantize()
-    b = _resolve_convrot_w4a4_rhs(b)
     return _convrot_w4a4_forward(a, b, bias=bias)
