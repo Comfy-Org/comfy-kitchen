@@ -500,7 +500,7 @@ def _handle_copy_(qt, args, kwargs):
         raise TypeError(f"Layout mismatch: {dst._layout_cls} vs {src._layout_cls}")
 
     dst_orig_dtype = dst._params.orig_dtype
-    non_blocking = kwargs.get("non_blocking", len(args) >= 3)
+    non_blocking = kwargs.get("non_blocking", bool(args[2]) if len(args) >= 3 else False)
 
     dst._qdata.copy_(src._qdata, non_blocking=non_blocking)
     dst._params.copy_from(src._params, non_blocking=non_blocking)
