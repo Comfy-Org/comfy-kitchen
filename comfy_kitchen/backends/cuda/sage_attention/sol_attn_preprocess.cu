@@ -388,7 +388,8 @@ __global__ void prep_q(const E* __restrict__ q, const float* __restrict__ kcvar,
                        int64_t sb, int64_t st, int64_t sh,
                        const int32_t* __restrict__ ord,
                        const float* __restrict__ kmean, float* __restrict__ lse) {
-    __shared__ __align__(16) std::conditional_t<std::is_same_v<E, float> && HD == 256, __nv_bfloat16, E> sQ[BLK * LD_TILE];
+    constexpr bool stage_bf16 = std::is_same_v<E, float> && HD == 256;
+    __shared__ __align__(16) std::conditional_t<stage_bf16, __nv_bfloat16, E> sQ[BLK * LD_TILE];
     __shared__ __align__(16) float sred[HD];
     const int qb = blockIdx.x, bh = blockIdx.y;
     const int batch = bh / H, head = bh % H;
@@ -398,18 +399,21 @@ __global__ void prep_q(const E* __restrict__ q, const float* __restrict__ kcvar,
     else stage_tile64(sQ, q + batch * sb + (int64_t)t0 * st + head * sh, st, len);
     __syncthreads();
     if (lse) {
-        // Centering K subtracts a row constant from every score. Save it in
-        // log2 units while the original Q is staged, before quantization.
+        // Save the key-centering shift in log2 units. For FP32 HD256, read
+        // the original query because the staged tile has already lost precision.
         const int lane = threadIdx.x % 32;
         for (int r = threadIdx.x / 32; r < nrows; r += HD / 32) {
+            const int o = ord ? ord[(size_t)bh * T + t0 + r] : t0 + r;
+            if (o < 0) continue;
             float dot = 0.f;
-            for (int d = lane; d < HD; d += 32)
-                dot = fmaf(to_f32(sQ[r * LD_TILE + d]), kmean[(size_t)bh * HD + d], dot);
-            for (int off = 16; off; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
-            if (!lane) {
-                const int o = ord ? ord[(size_t)bh * T + t0 + r] : t0 + r;
-                if (o >= 0) lse[(size_t)bh * T + o] = dot * log2s;
+            for (int d = lane; d < HD; d += 32) {
+                const float x = stage_bf16 && r < len
+                    ? to_f32(q[batch * sb + (int64_t)o * st + head * sh + d])
+                    : to_f32(sQ[r * LD_TILE + d]);
+                dot = fmaf(x, kmean[(size_t)bh * HD + d], dot);
             }
+            for (int off = 16; off; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+            if (!lane) lse[(size_t)bh * T + o] = dot * log2s;
         }
     }
     const size_t tok0 = (size_t)batch * T + t0;

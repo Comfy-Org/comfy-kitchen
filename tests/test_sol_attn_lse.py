@@ -42,6 +42,23 @@ def test_lse_fully_masked(device):
     assert torch.isneginf(lse).all()
 
 
+@pytest.mark.skipif(
+    not ck.sol_attn_is_available(head_dim=256) or torch.version.hip is not None
+    or torch.cuda.get_device_capability() not in ((7, 5), (8, 0)),
+    reason="native FP32 Sol attention requires SM75 or SM80 with HD256",
+)
+def test_lse_fp32_hd256():
+    # Constant keys isolate the centering shift. The FP32 queries lose low bits in BF16 staging.
+    q = torch.zeros(2, 2, 128, 256, device="cuda", dtype=torch.float32).transpose(1, 2)
+    q[..., 0] = 1 + torch.arange(512, device="cuda").view(2, 128, 2) / 512
+    k = torch.zeros_like(q)
+    k[..., 0] = 1024
+    ref = q[..., 0].transpose(1, 2) * (1024 / 16) + torch.tensor(128, device="cuda").log()
+    _check_lse(cuda.sol_attn, q, k, q, ref)
+    order = torch.arange(127, -1, -1, device="cuda", dtype=torch.int32).expand_as(ref)
+    _check_lse(cuda.sol_attn, q, k, q, ref, order=order)
+
+
 def _constant_keys(device):
     # All keys of a head agree, so a block summary has exactly its live rows' mass.
     t = 8 * 64 + 13
