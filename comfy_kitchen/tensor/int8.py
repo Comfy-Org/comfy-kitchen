@@ -476,7 +476,17 @@ def _handle_int8_addmm_tensorwise(qt, args, kwargs):
     input_tensor = args[1]
     weight = args[2]
 
-    if not isinstance(weight, QuantizedTensor) or weight._layout_cls != "TensorWiseINT8Layout":
+    scaled = kwargs.get("beta", 1) != 1 or kwargs.get("alpha", 1) != 1
+    invalid_bias = isinstance(bias, QuantizedTensor) or (
+        isinstance(bias, torch.Tensor)
+        and (bias.dim() != 1 or (weight.ndim == 2 and bias.shape[0] != weight.shape[1]))
+    )
+    if (
+        not isinstance(weight, QuantizedTensor)
+        or weight._layout_cls != "TensorWiseINT8Layout"
+        or scaled
+        or invalid_bias
+    ):
         return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
 
     if isinstance(input_tensor, QuantizedTensor):

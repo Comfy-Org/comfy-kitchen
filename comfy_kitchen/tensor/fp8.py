@@ -191,9 +191,20 @@ def _handle_fp8_mm(qt, args, kwargs):
 def _handle_fp8_addmm(qt, args, kwargs):
     """FP8 addmm: output = bias + input @ weight"""
     bias, input_tensor, weight = args[0], args[1], args[2]
+    scaled = kwargs.get("beta", 1) != 1 or kwargs.get("alpha", 1) != 1
+    invalid_bias = isinstance(bias, QuantizedTensor) or (
+        isinstance(bias, torch.Tensor)
+        and (bias.dim() != 1 or (weight.ndim == 2 and bias.shape[0] != weight.shape[1]))
+    )
 
-    if not (isinstance(input_tensor, QuantizedTensor) and isinstance(weight, QuantizedTensor)):
-        return torch.addmm(*dequantize_args(args))
+    if (
+        not (isinstance(input_tensor, QuantizedTensor) and isinstance(weight, QuantizedTensor))
+        or input_tensor._layout_cls != "TensorCoreFP8Layout"
+        or weight._layout_cls != "TensorCoreFP8Layout"
+        or scaled
+        or invalid_bias
+    ):
+        return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
 
     input_qdata, scale_a = TensorCoreFP8Layout.get_plain_tensors(input_tensor)
     weight_qdata, scale_b = TensorCoreFP8Layout.get_plain_tensors(weight)
@@ -201,8 +212,8 @@ def _handle_fp8_addmm(qt, args, kwargs):
 
     try:
         return _fp8_scaled_mm(input_qdata, weight_qdata, scale_a, scale_b, bias, out_dtype)
-    except (RuntimeError, TypeError):
-        return torch.addmm(*dequantize_args(args))
+    except (RuntimeError, TypeError, ValueError):
+        return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
 
 
 # ==================== FP8 Shape Operations ====================

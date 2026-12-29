@@ -175,7 +175,7 @@ def _handle_mxfp8_mm(qt, args, kwargs):
     try:
         result = _mxfp8_scaled_mm(a_qdata, b_qdata, scale_a, scale_b, out_dtype=out_dtype)
         return _slice_to_original_shape(result, a._params.orig_shape[0], b._params.orig_shape[1])
-    except (RuntimeError, TypeError) as e:
+    except (RuntimeError, TypeError, ValueError) as e:
         logger.warning(f"MXFP8 mm failed: {e}")
         return torch.mm(*dequantize_args(args))
 
@@ -184,30 +184,57 @@ def _handle_mxfp8_mm(qt, args, kwargs):
 def _handle_mxfp8_addmm(qt, args, kwargs):
     """MXFP8 addmm: bias + input @ weight.T (decomposed from F.linear with bias)."""
     bias, mat1, mat2 = args[0], args[1], args[2]
+    scaled = kwargs.get("beta", 1) != 1 or kwargs.get("alpha", 1) != 1
+    invalid_bias = isinstance(bias, QuantizedTensor) or (
+        isinstance(bias, torch.Tensor)
+        and (bias.dim() != 1 or (mat2.ndim == 2 and bias.shape[0] != mat2.shape[1]))
+    )
 
-    if not (isinstance(mat1, QuantizedTensor) and isinstance(mat2, QuantizedTensor)):
-        return torch.addmm(*dequantize_args((bias, mat1, mat2)))
+    if (
+        not (isinstance(mat1, QuantizedTensor) and isinstance(mat2, QuantizedTensor))
+        or mat1._layout_cls != "TensorCoreMXFP8Layout"
+        or mat2._layout_cls != "TensorCoreMXFP8Layout"
+        or scaled
+        or invalid_bias
+    ):
+        return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
     if torch.version.hip is not None or mat1._qdata.dim() != 2:
-        return torch.addmm(*dequantize_args((bias, mat1, mat2)))
+        return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
 
     input_transposed = getattr(mat1._params, "transposed", False)
     weight_transposed = getattr(mat2._params, "transposed", False)
 
     if input_transposed or not weight_transposed:
-        return torch.addmm(*dequantize_args((bias, mat1, mat2)))
+        return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
 
     input_qdata, scale_a = TensorCoreMXFP8Layout.get_plain_tensors(mat1)
     weight_qdata, scale_b = TensorCoreMXFP8Layout.get_plain_tensors(mat2)
     out_dtype = mat1._params.orig_dtype
+    orig_m = mat1._params.orig_shape[0]
+    orig_n = mat2._params.orig_shape[1]
+
+    # cuBLAS scaled_mm expects bias to match the padded physical output width;
+    # when N is padded (N % 32 != 0), add the unpadded bias after slicing.
+    add_bias_after = bias is not None and bias.shape[0] != weight_qdata.shape[0]
+    if add_bias_after and bias.dtype != out_dtype:
+        return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
 
     try:
-        result = _mxfp8_scaled_mm(input_qdata, weight_qdata, scale_a, scale_b, bias, out_dtype)
-        orig_m = mat1._params.orig_shape[0]
-        orig_n = mat2._params.orig_shape[1]
-        return _slice_to_original_shape(result, orig_m, orig_n)
-    except (RuntimeError, TypeError) as e:
+        result = _mxfp8_scaled_mm(
+            input_qdata,
+            weight_qdata,
+            scale_a,
+            scale_b,
+            None if add_bias_after else bias,
+            out_dtype,
+        )
+        result = _slice_to_original_shape(result, orig_m, orig_n)
+        if add_bias_after:
+            result = result + bias
+        return result
+    except (RuntimeError, TypeError, ValueError) as e:
         logger.warning(f"MXFP8 addmm failed: {e}")
-        return torch.addmm(*dequantize_args((bias, mat1, mat2)))
+        return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
 
 
 @register_layout_op(torch.ops.aten.linear.default, TensorCoreMXFP8Layout)
@@ -216,7 +243,11 @@ def _handle_mxfp8_linear(qt, args, kwargs):
     input_tensor, weight = args[0], args[1]
     bias = args[2] if len(args) > 2 else None
 
-    if not (isinstance(input_tensor, QuantizedTensor) and isinstance(weight, QuantizedTensor)):
+    if (
+        not (isinstance(input_tensor, QuantizedTensor) and isinstance(weight, QuantizedTensor))
+        or input_tensor._layout_cls != "TensorCoreMXFP8Layout"
+        or weight._layout_cls != "TensorCoreMXFP8Layout"
+    ):
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
     if torch.version.hip is not None or input_tensor._qdata.dim() != 2:
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
@@ -227,10 +258,34 @@ def _handle_mxfp8_linear(qt, args, kwargs):
     input_qdata, scale_a = TensorCoreMXFP8Layout.get_plain_tensors(input_tensor)
     weight_qdata, scale_b = TensorCoreMXFP8Layout.get_plain_tensors(weight)
     out_dtype = kwargs.get("out_dtype", input_tensor._params.orig_dtype)
+    orig_m = input_tensor._params.orig_shape[0]
+    orig_n = weight._params.orig_shape[0]
+
+    # cuBLAS scaled_mm expects bias to match the padded physical output width;
+    # when N is padded (N % 32 != 0), add the unpadded bias after slicing.
+    add_bias_after = (
+        bias is not None
+        and not isinstance(bias, QuantizedTensor)
+        and bias.dim() == 1
+        and bias.shape[0] == orig_n
+        and bias.shape[0] != weight_qdata.shape[0]
+    )
+    if add_bias_after and bias.dtype != out_dtype:
+        return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
 
     try:
-        result = _mxfp8_scaled_mm(input_qdata, weight_qdata, scale_a, scale_b, bias, out_dtype)
-        return _slice_to_original_shape(result, input_tensor._params.orig_shape[0], weight._params.orig_shape[0])
-    except (RuntimeError, TypeError) as e:
+        result = _mxfp8_scaled_mm(
+            input_qdata,
+            weight_qdata,
+            scale_a,
+            scale_b,
+            None if add_bias_after else bias,
+            out_dtype,
+        )
+        result = _slice_to_original_shape(result, orig_m, orig_n)
+        if add_bias_after:
+            result = result + bias
+        return result
+    except (RuntimeError, TypeError, ValueError) as e:
         logger.warning(f"MXFP8 linear failed: {e}")
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
