@@ -276,6 +276,13 @@ def test_na3d_needs_int64_boundaries():
     assert not _na3d_needs_int64(2, 1, 1, 1, 1, 1, -INT32_MAX, 1, 1, 1, 1)
     assert _na3d_needs_int64(2, 1, 1, 1, 1, 1, -(INT32_MAX + 1), 1, 1, 1, 1)
 
+    # Large W axis exceeding INT32_MAX (pid_w * block_q / window bounds need int64).
+    w_large = (1 << 31) + 1
+    assert _na3d_needs_int64(1, 1, 1, w_large, 1, 1, w_large, w_large, w_large, 1, 1)
+    assert _na3d_needs_int64(1, 1, 1, INT32_MAX + 1, 1, 1, 0, 0, 0, 0, 0)
+    assert not _na3d_needs_int64(1, 1, 1, INT32_MAX - 31, 1, 1, 0, 0, 0, 0, 0)
+    assert _na3d_needs_int64(1, 1, 1, INT32_MAX - 30, 1, 1, 0, 0, 0, 0, 0)
+
 
 # =============================================================================
 # Direct int32 vs int64 bitwise parity tests (small tensors, any CUDA GPU)
@@ -371,7 +378,8 @@ def test_rope_int32_int64_parity(split_half):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_na3d_int32_int64_parity():
+@pytest.mark.parametrize("causal_w", [False, True], ids=["non_causal_w", "causal_w"])
+def test_na3d_int32_int64_parity(causal_w):
     torch.manual_seed(7)
     b, t, h, w, nh, hd = 2, 4, 7, 19, 3, 48
     q = torch.randn((b, t, h, w, nh, hd), device="cuda", dtype=torch.bfloat16)
@@ -390,7 +398,7 @@ def test_na3d_int32_int64_parity():
             q.stride(0), q.stride(1), q.stride(2), q.stride(3), q.stride(4),
             hd ** -0.5,
             kt=3, kh=3, kw=5,
-            causal_t=False, causal_h=False, causal_w=False,
+            causal_t=False, causal_h=False, causal_w=causal_w,
             hd=hd, hd_pad=hd_p,
             block_q=block_q, block_k=block_k,
             is_fp32=False,
