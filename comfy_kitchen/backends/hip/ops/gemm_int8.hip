@@ -597,6 +597,8 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
                 float value = MmaInt8::get(acc[i][j], e) * row_scale;
                 value *= col_scale[j];
                 if constexpr (kBias) value += col_bias[j];
+                // Keeps clang from folding the bias add into v_fma_mixlo_f16, which rounds once.
+                if constexpr (kBias && std::is_same_v<OutT, __half>) asm("" : "+v"(value));
                 C[static_cast<int64_t>(r) * ldc + col] = static_cast<OutT>(value);
             }
         }
