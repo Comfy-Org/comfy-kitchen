@@ -538,8 +538,10 @@ class TestTensorWiseINT8Layout:
 
         w_int8, w_scale = quantize_int8_tensorwise(w)
 
+        # HIP divides by the scale in fp32; eager divides in the input dtype.
+        ref_x = x.float() if backend == "hip" else x
         with ck.registry.use_backend("eager"):
-            ref_out = ck.int8_linear(x, w_int8, w_scale, bias=bias, out_dtype=torch.float16)
+            ref_out = ck.int8_linear(ref_x, w_int8, w_scale, bias=bias, out_dtype=torch.float16)
 
         with ck.registry.use_backend(backend):
             out = ck.int8_linear(x, w_int8, w_scale, bias=bias, out_dtype=torch.float16)

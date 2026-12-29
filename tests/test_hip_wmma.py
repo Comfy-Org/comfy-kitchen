@@ -2013,6 +2013,29 @@ def test_w4a8_staged_quantize_is_graph_capturable(hip, dtype, k, stochastic_roun
     _assert_same_packed(captured, expected)
 
 
+@pytest.mark.parametrize("input_act", [None, "swiglu"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_fused_convrot_graph_replays_after_narrower_rows(hip, dtype, input_act):
+    """Each row width needs its own LDS size, and a narrower launch must not make a wider
+    captured one invalid. The widest row also checks the default LDS cap is large enough."""
+    code = hip.DTYPE_TO_CODE[dtype]
+    fits = [k for k in range(256, 32768, 256)
+            if not hip._convrot_int8_needs_spill(1, k, code, torch.device(DEV))]
+    widths = [max(fits), 4096, 2560, 256]
+    torch.manual_seed(0)
+    rows = [torch.randn(1, k * (2 if input_act else 1), device=DEV, dtype=dtype) for k in widths]
+    expected = [hip._rotate_quant_int8(x, 256, input_act) for x in rows]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = [hip._rotate_quant_int8(x, 256, input_act) for x in rows]
+    hip._rotate_quant_int8(rows[-1], 256, input_act)
+    graph.replay()
+    torch.cuda.synchronize()
+    for out, ref in zip(captured, expected, strict=True):
+        assert torch.equal(out[0], ref[0])
+        assert torch.equal(out[1], ref[1])
+
+
 def test_wxa8_fused_quantize_realigns_an_offset_weight(hip):
     """The rotation reads 16-byte vectors, so a weight that starts off that alignment
     has to be realigned rather than read misaligned."""

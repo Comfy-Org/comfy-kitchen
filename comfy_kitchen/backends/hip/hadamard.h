@@ -762,12 +762,8 @@ inline bool launch_convrot_quant_fused_impl(
         static_cast<size_t>(K) * sizeof(RowT) +
         static_cast<size_t>(groups_in_flight) * 2 * kConvRotGroup256 * sizeof(float);
     auto kernel = convrot_quant_fused_kernel<RowT, BLOCK_THREADS, ACT, TILED_QOUT>;
-    const hipError_t attr_err = hipFuncSetAttribute(
-        reinterpret_cast<const void*>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(shmem));
-    if (attr_err != hipSuccess) {
-        return false;
-    }
+    // No hipFuncSetAttribute here: the default cap is already the device maximum, and lowering
+    // it invalidates a wider launch in a graph that has not replayed yet.
     kernel<<<M, BLOCK_THREADS, shmem, stream>>>(x, in_dtype, qout, scaleout, M, K, act_weight,
                                                 act_eps);
     return hipGetLastError() == hipSuccess;
