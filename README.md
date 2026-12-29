@@ -51,6 +51,11 @@ Fast kernel library for Diffusion inference with multiple compute backends.
 | `edge_collapse_checks`      |       | ✓    |        | ✓   |     |
 | `min_cut`                   |       | ✓    |        | ✓   |     |
 
+`out, lse = sol_attn(q, k, v, return_lse=True)` also returns the natural log of
+the attention denominator, including any summary blocks. The FP32 tensor has
+shape `[B, H, T]` in the original query order, even with Spark key reordering.
+By default, `sol_attn` returns only the attention output.
+
 Each of the eight rope entries also has an in-place form (`apply_rope_`,
 `rms_rope_split_half1_`, ...) with the same backend coverage as the row above.
 

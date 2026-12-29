@@ -29,6 +29,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <cmath>
 #include <cstdint>
 
 #include "sol_layout.cuh"
@@ -81,7 +82,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     const float2* __restrict__ sum_sb,      // [B*H,NPAD] (ks, log2 mass)
     const int8_t* __restrict__ sum_vT,      // [B*H][group][D][64] int8 summary V (vt_at), block n at perm_d(perm_key(n & 63)) of its group
     const uint32_t* __restrict__ sum_bits,  // [B*H,NQ,ceil(NTB/32)] unrouted blocks per query block
-    int NPAD)
+    int NPAD, float* __restrict__ lse)
 {
 #if SOL_SUPPORTED_ARCH
 #if SOL_HEAD_DIM > 128
@@ -314,6 +315,14 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
         if (r >= T) continue;
         const int o = ORDERED ? ord[(int64_t)bh * T + r] : r;
         if (o < 0) continue;   // an empty slot of the order
+        if (lse && qd == 0) {
+            // l_r carries 255 * sum(2^(score - c_r)). Restore the K-center
+            // shift from prep_q and convert from log2 to natural log once.
+            const size_t i = (size_t)bh * T + o;
+            lse[i] = l_r[rr] > 0.f && m_r[rr] > TILE_MASKED
+                ? (lse[i] + c_r[rr] + log2f(l_r[rr]) - 7.99435344f) * 0.69314718056f
+                : -INFINITY;
+        }
         const float inv = rr ? inv1 : inv0;
         TOut* orow = out + bh_base + (int64_t)o * H * HD;
         #pragma unroll
@@ -336,7 +345,7 @@ void launch_sol_exact(
     const void* vRow, const void* tok_idx, const void* tok_cnt, int n_tok, void* out,
     int B, int T, int Tp, int H, int NQ, int NTB,
     float scale_log2, int elem, cudaStream_t stream, const void* ord, const void* q_ord,
-    const void* sum_k, const void* sum_sb, const void* sum_vT, const void* sum_bits, int NPAD)
+    const void* sum_k, const void* sum_sb, const void* sum_vT, const void* sum_bits, int NPAD, float* lse)
 {
     dim3 grid(NQ, B * H);
 #define SOLX_LAUNCH(TOut, ORD)                                                         \
@@ -349,7 +358,7 @@ void launch_sol_exact(
         (const int8_t*)vRow, (const uint32_t*)tok_idx, (const int32_t*)tok_cnt, n_tok, \
         (TOut*)out, T, Tp, H, NTB, scale_log2, (const int32_t*)ord, (const int32_t*)q_ord, \
         (const int8_t*)sum_k, (const float2*)sum_sb, (const int8_t*)sum_vT,            \
-        (const uint32_t*)sum_bits, NPAD)
+        (const uint32_t*)sum_bits, NPAD, lse)
     if (ord) {
         if (elem == sol::SOL_FP32) { SOLX_LAUNCH(float, true); }
         else if (elem == sol::SOL_FP16) { SOLX_LAUNCH(__half, true); }

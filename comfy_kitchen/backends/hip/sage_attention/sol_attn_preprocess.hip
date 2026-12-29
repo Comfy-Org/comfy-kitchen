@@ -412,7 +412,9 @@ __global__ __launch_bounds__(HD) void prep_q(const E* __restrict__ q,
                                              const int32_t* __restrict__ blen, int T, int H,
                                              int NQ, float tau, float log2s, int64_t sb,
                                              int64_t st, int64_t sh,
-                                             const int32_t* __restrict__ ord) {
+                                             const int32_t* __restrict__ ord,
+                                             const float* __restrict__ kmean,
+                                             float* __restrict__ lse) {
     __shared__ __attribute__((aligned(16))) E sQ[BLK * kLdTile];
     __shared__ __attribute__((aligned(16))) float sred[HD];
     const int qb = blockIdx.x, bh = blockIdx.y;
@@ -428,6 +430,20 @@ __global__ __launch_bounds__(HD) void prep_q(const E* __restrict__ q,
     __syncthreads();
     const size_t tok0 = static_cast<size_t>(batch) * T + t0;
     quant_q_rows(sQ, len, nrows, qi + (tok0 * H + head) * HD, qs + tok0 * H + head, H);
+    // K centering subtracts the same logit from every key. Save it in log2 units
+    // using the original Q and the very same center as prep_k.
+    if (lse && threadIdx.x < nrows) {
+        const int row = threadIdx.x;
+        const size_t base = static_cast<size_t>(bh) * T;
+        const int src = ord ? ord[base + t0 + row] : t0 + row;
+        float dot = 0.f;
+#pragma unroll 8
+        for (int d = 0; d < HD; ++d) {
+            dot = fmaf(static_cast<float>(sQ[row * kLdTile + d]),
+                       kmean[static_cast<size_t>(bh) * HD + d], dot);
+        }
+        if (src >= 0) lse[base + src] = dot * log2s;
+    }
     __syncthreads();
     const size_t qrow = static_cast<size_t>(bh) * NQ + qb;
     const float c = centroid_quant(sQ, len, sred, cen8 + qrow * HD, cens + qrow);
@@ -533,7 +549,7 @@ static void preprocess_launch(const void* q, const void* k, const void* v, void*
                            int64_t qs_b,
                            int64_t qs_t, int64_t qs_h, int64_t ks_b, int64_t ks_t, int64_t ks_h,
                            int64_t vs_b, int64_t vs_t, int64_t vs_h, float tau, float scale_log2,
-                           hipStream_t stream) {
+                           hipStream_t stream, float* lse) {
     const Scratch s = carve_scratch(scratch, B, H, NPAD);
 
     // pass 1 accumulates V's |max| into vsc by atomicMax
@@ -551,7 +567,7 @@ static void preprocess_launch(const void* q, const void* k, const void* v, void*
         static_cast<const E*>(q), s.kcvar, static_cast<int8_t*>(qi), static_cast<float*>(qs),
         static_cast<float*>(threshold), static_cast<int8_t*>(cen8), static_cast<float*>(cens),
         static_cast<float*>(qmean), static_cast<const int32_t*>(blen), T, H, NQ, tau,
-        scale_log2, qs_b, qs_t, qs_h, static_cast<const int32_t*>(ord));
+        scale_log2, qs_b, qs_t, qs_h, static_cast<const int32_t*>(ord), s.kmean, lse);
     prep_k<E><<<dim3(NTB, B * H), HD, 0, stream>>>(
         static_cast<const E*>(k), s.kmean, static_cast<int8_t*>(ki),
         static_cast<float2*>(ksb), static_cast<const float*>(key_bias),
@@ -568,11 +584,11 @@ void launch_sol_preprocess(const void* q, const void* k, const void* v, void* qi
                            int64_t qs_h,
                            int64_t ks_b, int64_t ks_t, int64_t ks_h, int64_t vs_b, int64_t vs_t,
                            int64_t vs_h, float tau, float scale_log2, int elem,
-                           hipStream_t stream) {
+                           hipStream_t stream, float* lse) {
     auto fn = elem == kSolFp16 ? preprocess_launch<_Float16> : preprocess_launch<__bf16>;
     fn(q, k, v, qi, qs, ki, ksb, kci, kcs, vcT, threshold, cen8, cens, vsc, qmean, scratch,
        key_bias, blen, ord, B, T, Tk, Tp, H, NTB, NPAD, NQ, qs_b, qs_t, qs_h, ks_b, ks_t, ks_h, vs_b,
-       vs_t, vs_h, tau, scale_log2, stream);
+       vs_t, vs_h, tau, scale_log2, stream, lse);
 }
 
 // Needs the int8 carriers and the query block means; q and k of one length T.

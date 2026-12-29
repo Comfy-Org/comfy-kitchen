@@ -66,7 +66,7 @@ __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
     const float2* __restrict__ sum_sb,      // [B*H,NPAD] (ks, log2 mass)
     const int8_t* __restrict__ sum_vT,      // [B*H,D,NPAD] int8 summary V
     const uint32_t* __restrict__ sum_bits,  // [B*H,NQ,ceil(NTB/32)] unrouted blocks per query block
-    int NPAD) {
+    int NPAD, float* __restrict__ lse) {
     __shared__ __attribute__((aligned(16))) int8_t sK[BK * kStrideK];
     __shared__ __attribute__((aligned(16))) int8_t sVt[HO * kStrideV];
     __shared__ float2 sKsb[BK];
@@ -267,6 +267,14 @@ __global__ __launch_bounds__(kThreads) void sol_exact_kernel(
     const float inv = 1.f / fmaxf(l_r, 1e-30f);
     const int o_row = ORDERED ? ord[static_cast<int64_t>(bh) * T + q_row] : q_row;
     if (o_row < 0) return;   // an empty slot of the order
+    // Both half waves and both channel splits carry the same denominator.
+    // Undo its u8 scale, restore the log2 shift from prep_q and convert to ln.
+    if (lse && lane < 16 && blockIdx.z == 0) {
+        const size_t idx = static_cast<size_t>(bh) * T + o_row;
+        lse[idx] = l_r > 0.f && m_r > kTileMasked
+                       ? (lse[idx] + c_r + log2f(l_r) - kProbU8Offset) * 0.6931471805599453f
+                       : -INFINITY;
+    }
     TOut* orow = out + bh_base + static_cast<int64_t>(o_row) * H * HD + c0;
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
@@ -291,7 +299,7 @@ void launch_sol_exact(const void* qi, const void* qs, const void* ki, const void
                       void* out, int B, int T, int Tp, int H, int NQ, int NTB, float scale_log2,
                       int elem, hipStream_t stream, const void* ord, const void* q_ord,
                       const void* sum_k, const void* sum_sb, const void* sum_vT,
-                      const void* sum_bits, int NPAD) {
+                      const void* sum_bits, int NPAD, float* lse) {
     dim3 grid(NQ, B * H, kSplit);
 #define SOLX_LAUNCH(TOut, ORD)                                                               \
     sol_exact_kernel<TOut, ORD><<<grid, kThreads, 0, stream>>>(                              \
@@ -305,7 +313,7 @@ void launch_sol_exact(const void* qi, const void* qs, const void* ki, const void
         static_cast<TOut*>(out), T, Tp, H, NTB, scale_log2,                                  \
         static_cast<const int32_t*>(ord), static_cast<const int32_t*>(q_ord),                \
         static_cast<const int8_t*>(sum_k), static_cast<const float2*>(sum_sb),               \
-        static_cast<const int8_t*>(sum_vT), static_cast<const uint32_t*>(sum_bits), NPAD)
+        static_cast<const int8_t*>(sum_vT), static_cast<const uint32_t*>(sum_bits), NPAD, lse)
     if (ord) {
         if (elem == kSolFp16) {
             SOLX_LAUNCH(_Float16, true);
