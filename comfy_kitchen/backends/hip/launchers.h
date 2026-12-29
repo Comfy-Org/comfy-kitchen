@@ -145,7 +145,7 @@ void launch_sol_attn(const void* q, const void* k, const void* v, void* out, voi
                      int64_t qs_b,
                      int64_t qs_t, int64_t qs_h, int64_t ks_b, int64_t ks_t, int64_t ks_h,
                      int64_t vs_b, int64_t vs_t, int64_t vs_h, int n_tok, hipStream_t stream,
-                     const void* order, int topk_count);
+                     const void* order, int topk_count, float* lse);
 void launch_vsa2_router(const void* q, const void* k, const void* rows, const void* order,
                         const void* start, const void* live, void* means, void* scores, int B,
                         int T, int H, int prefix_rows, int NV, float scale_log2, int elem,

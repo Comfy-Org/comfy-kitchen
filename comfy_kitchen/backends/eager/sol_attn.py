@@ -133,7 +133,8 @@ def sol_attn(
     token_aug: int = 0,   # ignored: no token routing in the reference
     q_offset: int = 0,
     key_order_from: int | None = None,
-) -> torch.Tensor:
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Sol-Attn over ``(B, T, H, D)`` tensors. See the module docstring.
 
     k and v may be longer than q (``Tk`` rows): query ``i`` is key ``q_offset + i``,
@@ -149,7 +150,7 @@ def sol_attn(
     branch: ``gate * softmax(q_mean k_mean^T * scale) v_mean`` per block.
     """
     if key_order_from is not None:
-        raise NotImplementedError("sol_attn: row orders (key_order_from) are CUDA-only")
+        raise NotImplementedError("sol_attn: row orders (key_order_from) require CUDA or HIP")
     b, t, h, d = q.shape
     tk = k.shape[1]
     n = (t + BLOCK - 1) // BLOCK                    # query blocks
@@ -246,7 +247,8 @@ def sol_attn(
 
     # one softmax over both branches; a pooled term weighs its block length (vc is a sum)
     logits = torch.cat([s_tok, s_blk], dim=-1)
-    p = torch.exp2(logits - logits.amax(dim=-1, keepdim=True))
+    row_max = logits.amax(dim=-1, keepdim=True)
+    p = torch.exp2(logits - row_max)
     p = p.masked_fill(logits <= neg, 0.0)
     num = p[..., :tk] @ vh + p[..., tk:] @ vch
     den = p[..., :tk].sum(-1) + (p[..., tk:] * lengths.view(1, 1, 1, nk)).sum(-1)
@@ -257,6 +259,11 @@ def sol_attn(
         flat = lambda p: p.permute(0, 2, 1, 3).reshape(b * h, n, d)  # noqa: E731
         oc = coarse_output(flat(centroid), flat(kc), flat(vc / lengths.view(1, -1, 1, 1)), scale)
         add_coarse_(out, oc, coarse_gate)
+    if return_lse:
+        # Undo the base-2 max shift and K centring. A fully masked row has log(0) = -inf.
+        shift = (fq * k_mean).sum(-1).transpose(1, 2) * scale
+        lse = den.log() + row_max.squeeze(-1) / _LOG2E + shift
+        return out, lse.contiguous()
     return out
 
 
@@ -295,3 +302,34 @@ def _op_sol_attn_fake(q, k, v, tau, scale, sink_blocks, sink_q,
                       key_order_from=None):
     # contiguous, NOT empty_like(v): both real implementations return contiguous
     return torch.empty(q.shape, dtype=v.dtype, device=v.device)
+
+
+# Keep the single-Tensor return type for callers that don't request LSE.
+@torch.library.custom_op("comfy_kitchen::sol_attn_with_lse", mutates_args=())
+def _op_sol_attn_with_lse(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    tau: float,
+    scale: float | None,
+    sink_blocks: list[int],
+    sink_q: list[int],
+    key_bias: torch.Tensor | None,
+    topk_ratio: float,
+    tail: bool,
+    block_len: torch.Tensor | None,
+    coarse_gate: torch.Tensor | None,
+    token_aug: int = 0,
+    q_offset: int = 0,
+    key_order_from: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    kwargs = {**locals(), "return_lse": True}
+    impl = registry.get_implementation("sol_attn", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+@_op_sol_attn_with_lse.register_fake
+def _op_sol_attn_with_lse_fake(q, k, v, *args, **kwargs):
+    out = _op_sol_attn_fake(q, k, v, *args, **kwargs)
+    b, t, h, _ = q.shape
+    return out, torch.empty((b, h, t), dtype=torch.float32, device=q.device)

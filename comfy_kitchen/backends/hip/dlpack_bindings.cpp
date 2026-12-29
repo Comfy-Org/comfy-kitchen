@@ -2782,7 +2782,8 @@ void sol_attn(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> o
               OptArray key_bias = std::nullopt, OptArray block_len = std::nullopt,
               int64_t tail = 1,   // 0 none, 1 per query block, 2 per row
               int64_t token_aug = 0, int64_t q_offset = 0, OptArray order = std::nullopt,
-              int64_t topk_count = -1) {   // >= 0: top-k with this many blocks beyond the sinks
+              int64_t topk_count = -1,   // >= 0: top-k with this many blocks beyond the sinks
+              OptArray lse = std::nullopt) {
     constexpr const char* kFn = "sol_attn";
     auto stream = reinterpret_cast<hipStream_t>(stream_ptr);
     sol_need_extents(batch, seq_len, num_heads, kFn);
@@ -2808,6 +2809,16 @@ void sol_attn(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> o
     sol_need_staging_layout(k, kFn, "k");
     sol_need_staging_layout(v, kFn, "v");
     sol_need_contiguous(out, kFn, "out");
+    if (lse) {
+        if (lse->device_type() != nb::device::rocm::value || lse->device_type() != q.device_type() ||
+            lse->device_id() != q.device_id() || lse->dtype() != nb::dtype<float>() ||
+            lse->ndim() != 3 || lse->shape(0) != static_cast<size_t>(batch) ||
+            lse->shape(1) != static_cast<size_t>(num_heads) ||
+            lse->shape(2) != static_cast<size_t>(seq_len)) {
+            throw std::runtime_error("sol_attn: lse must be float32 [B,H,T] on q's device");
+        }
+        sol_need_contiguous(*lse, kFn, "lse");
+    }
     sol_need_workspace(workspace, batch, seq_len, key_len, num_heads, head_dim, token_aug, kFn);
     if (key_bias) sol_need_elems(*key_bias, batch * key_len, 0, kFn, "key_bias");
     if (order) {
@@ -2829,7 +2840,8 @@ void sol_attn(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> o
                     static_cast<int>(q_offset), q.stride(0),
                     q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2), v.stride(0),
                     v.stride(1), v.stride(2), static_cast<int>(token_aug), stream,
-                    opt_data(order), static_cast<int>(topk_count));
+                    opt_data(order), static_cast<int>(topk_count),
+                    lse ? static_cast<float*>(lse->data()) : nullptr);
     check_hip_launch();
 }
 
@@ -2901,7 +2913,7 @@ void vsa2_fine(nb::ndarray<> q, nb::ndarray<> k, nb::ndarray<> v, nb::ndarray<> 
                     scale, nullptr, block_len.data(), 0, 0, 0, 0, 0, 0, 0, q.stride(0),
                     q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2), v.stride(0),
                     v.stride(1), v.stride(2), 0, reinterpret_cast<hipStream_t>(stream_ptr),
-                    order.data(), -1);
+                    order.data(), -1, nullptr);
     check_hip_launch();
 }
 
@@ -3748,7 +3760,7 @@ NB_MODULE(_C, m) {
           nb::arg("sink_q_start"), nb::arg("sink_q_end"), nb::arg("stream_ptr"),
           nb::arg("key_bias") = nb::none(), nb::arg("block_len") = nb::none(),
           nb::arg("tail") = 1, nb::arg("token_aug") = 0, nb::arg("q_offset") = 0,
-          nb::arg("order") = nb::none(), nb::arg("topk_count") = -1);
+          nb::arg("order") = nb::none(), nb::arg("topk_count") = -1, nb::arg("lse") = nb::none());
 
     m.def("vsa2_router", &vsa2_router,
           "VSA2 router scores: window means, then each query window's softmax over every key "

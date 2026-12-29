@@ -204,7 +204,8 @@ def sol_attn(
     token_aug: int = 0,
     q_offset: int = 0,
     key_order_from: int | None = None,
-) -> torch.Tensor:
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Sol-Attn training-free sparse attention (arXiv 2607.24027).
 
     Each 64-token query block attends a routed subset of key blocks exactly and
@@ -258,11 +259,17 @@ def sol_attn(
             so they hold their original rows only below this row. CUDA and HIP;
             needs k and v as long as q and no ``q_offset``, ``block_len``,
             ``key_bias``, ``coarse_gate`` or ``token_aug``.
+        return_lse: Also return the natural log of the attention denominator
+            before any external sink correction, including the pooled terms
+            when enabled. The separate coarse branch does not enter it.
 
     Returns:
-        ``(B, T, H, D)`` attention output, one row per query.
+        ``(B, T, H, D)`` attention output, one row per query. With ``return_lse``,
+        returns ``(output, lse)`` with contiguous float32 ``lse`` of shape
+        ``(B, H, T)`` in the original query order.
     """
-    return torch.ops.comfy_kitchen.sol_attn(
+    op = torch.ops.comfy_kitchen.sol_attn_with_lse if return_lse else torch.ops.comfy_kitchen.sol_attn
+    return op(
         q, k, v, tau, scale,
         [0, 0] if sink_blocks is None else list(sink_blocks),
         [0, 0] if sink_q is None else list(sink_q),

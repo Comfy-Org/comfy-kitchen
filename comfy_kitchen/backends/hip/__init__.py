@@ -3174,7 +3174,8 @@ def sol_attn(
     q_offset: int = 0,
     order: torch.Tensor | None = None,
     key_order_from: int | None = None,
-) -> torch.Tensor:
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Sol-Attn sparse attention over ``(B, T, H, D)`` bf16 or fp16 tensors;
     k and v may be longer than q. See sage_attention/sol_attn.hip and the
     public docstring for ``tail``, ``block_len``, ``coarse_gate``, ``q_offset``
@@ -3195,6 +3196,10 @@ def sol_attn(
     every row attends up to that many unrouted tokens its query block's centroid
     scores highest, and the remaining tail is exact for the centroid instead of
     pooled per block.
+
+    ``return_lse=True`` returns ``(out, lse)``. The contiguous float32 ``[B, H, T]``
+    tensor holds the natural log of the attention denominator in original query
+    order, including the selected tail and before any additive coarse output.
     """
     batch, t, h, d = q.shape
     if q.dtype not in (torch.bfloat16, torch.float16):
@@ -3241,6 +3246,7 @@ def sol_attn(
         kb = _normalize_key_bias(key_bias, batch, tk, q.device)
         kb = (kb * _LOG2E).expand(batch, tk).contiguous()
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    lse = torch.empty((batch, h, t), dtype=torch.float32, device=q.device) if return_lse else None
     p = _C.sol_attn_plan(batch, t, h, token_aug=int(token_aug), key_len=tk, head_dim=d)
     workspace = torch.empty(p["total"], dtype=torch.uint8, device=q.device)
     # an order's blocks hold similar keys, not similar queries: the tail is taken per row (kernel tail 2)
@@ -3256,12 +3262,13 @@ def sol_attn(
         tail=ktail, token_aug=int(token_aug), q_offset=int(q_offset),
         order=None if order is None else _dl(order),
         topk_count=_topk_budget(p, sb, topk_ratio),
+        **({"lse": _dl(lse)} if lse is not None else {}),
     )
     if coarse_gate is not None:
         lengths = _block_lengths(t, (t + 63) // 64, q.device, block_len)
         add_coarse_(out, coarse_output(*_ws_block_means(workspace, p, batch * h, lengths), scale),
                     coarse_gate)
-    return out
+    return (out, lse) if lse is not None else out
 
 
 _SOL_GROUP_DIMS = 16           # feature width (principal subspace of the keys)

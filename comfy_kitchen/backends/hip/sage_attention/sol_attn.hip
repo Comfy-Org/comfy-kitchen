@@ -35,7 +35,7 @@ void launch_sol_preprocess(const void*, const void*, const void*, void*, void*, 
                            const void*, const void*, const void*, int, int, int, int, int, int,
                            int, int,
                            int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                           int64_t, float, float, int, hipStream_t);
+                           int64_t, float, float, int, hipStream_t, float*);
 size_t sol_preprocess_scratch_bytes(int, int, int);
 void launch_sol_producer(const void*, const void*, const void*, const void*, const void*,
                          const void*, void*, void*, void*, void*, void*, void*, void*, void*,
@@ -54,7 +54,7 @@ void launch_sol_exact(const void*, const void*, const void*, const void*, const 
                       const void*, const void*, const void*, const void*, const void*,
                       const void*, const void*, const void*, const void*, int, void*, int, int,
                       int, int, int, int, float, int, hipStream_t, const void*, const void*,
-                      const void*, const void*, const void*, const void*, int);
+                      const void*, const void*, const void*, const void*, int, float*);
 void launch_sol_summary(const void*, const void*, const void*, const void*, void*, void*, void*,
                         void*, int, int, int, int, int, int, int, float, hipStream_t);
 void launch_sol_group_features(const void*, const void*, const void*, const void*, const void*,
@@ -198,7 +198,8 @@ void run_route_exact(const Plan& p, char* w, void* out, const void* blen, int ta
                      int n_tok, hipStream_t stream,
                      const void* ord,   // row order of the carriers (output goes back through it), or null
                      bool q_raster,     // under ord: the q carriers are in source row order (producer path)
-                     int topk_count) {  // >= 0: top-k routing with this many key blocks beyond the sinks
+                     int topk_count,    // >= 0: top-k routing with this many key blocks beyond the sinks
+                     float* lse) {
     if (tail < 0 || tail > 2)
         throw std::runtime_error("sol_attn: tail must be 0, 1 or 2, got " + std::to_string(tail));
     if (ord && (n_tok || (blen && route) || key_len != seq_len))
@@ -251,7 +252,7 @@ void run_route_exact(const Plan& p, char* w, void* out, const void* blen, int ta
                      w + p.tokCnt, n_tok, out, batch, seq_len, p.Tp, num_heads, p.NQ, p.NTB,
                      scale_log2, elem, stream, ord, q_raster ? ord : nullptr,
                      summary ? w + p.skiP : nullptr, summary ? w + p.sksb : nullptr,
-                     summary ? w + p.svT : nullptr, summary ? w + p.tokBits : nullptr, p.NPAD);
+                     summary ? w + p.svT : nullptr, summary ? w + p.tokBits : nullptr, p.NPAD, lse);
     check_launch("sol_attn");
 }
 
@@ -367,7 +368,7 @@ extern "C" void launch_sol_attn_core(void* workspace, void* out, const void* vsc
                       scale_log2, stream);
     run_route_exact(p, w, out, blen, tail, 1, batch, seq_len, seq_len, num_heads, sink_start,
                     sink_end, sink_q_start, sink_q_end, 0, scale_log2,
-                    comfy::hip_backend::sol::kSolBf16, n_tok, stream, order, true, topk_count);
+                    comfy::hip_backend::sol::kSolBf16, n_tok, stream, order, true, topk_count, nullptr);
     sol_check(hipMemcpyAsync(vamax_out, w + p.statsV, stats_bytes, hipMemcpyDeviceToDevice, stream),
               "reading back the V absmax");
 }
@@ -382,7 +383,8 @@ extern "C" void launch_sol_attn(const void* q, const void* k, const void* v, voi
                                 int64_t ks_t, int64_t ks_h, int64_t vs_b, int64_t vs_t,
                                 int64_t vs_h, int n_tok, hipStream_t stream,
                                 const void* order,   // [B*H, T] int32 per-head row order (-1: empty), or nullptr
-                                int topk_count) {    // >= 0: top-k with this many blocks beyond the sinks
+                                int topk_count,      // >= 0: top-k with this many blocks beyond the sinks
+                                float* lse) {
     if (head_dim != HD)
         throw std::runtime_error("sol_attn: built for head_dim " + std::to_string(HD) + ", got " +
                                  std::to_string(head_dim));
@@ -397,12 +399,12 @@ extern "C" void launch_sol_attn(const void* q, const void* k, const void* v, voi
                           w + p.qmean, w + p.scratch, key_bias, blen, order, batch, seq_len,
                           key_len,
                           p.Tp, num_heads, p.NTB, p.NPAD, p.NQ, qs_b, qs_t, qs_h, ks_b, ks_t,
-                          ks_h, vs_b, vs_t, vs_h, tau, scale_log2, elem, stream);
+                          ks_h, vs_b, vs_t, vs_h, tau, scale_log2, elem, stream, lse);
     launch_sol_vtranspose(v, w + p.vsc, w + p.vTi, n_tok ? w + p.vRow : nullptr, batch, key_len,
                           p.Tp, num_heads, vs_b, vs_t, vs_h, elem, stream, order);
     run_route_exact(p, w, out, blen, tail, route, batch, seq_len, key_len, num_heads, sink_start,
                     sink_end, sink_q_start, sink_q_end, q_offset, scale_log2, elem, n_tok, stream,
-                    order, false, topk_count);
+                    order, false, topk_count, lse);
 }
 
 // Row-order planner: grouping features of the staged keys of blocks [b0, b0 + nblocks)

@@ -386,7 +386,8 @@ __global__ void prep_q(const E* __restrict__ q, const float* __restrict__ kcvar,
                        const int32_t* __restrict__ blen,
                        int T, int H, int NQ, float tau, float log2s,
                        int64_t sb, int64_t st, int64_t sh,
-                       const int32_t* __restrict__ ord) {
+                       const int32_t* __restrict__ ord,
+                       const float* __restrict__ kmean, float* __restrict__ lse) {
     __shared__ __align__(16) std::conditional_t<std::is_same_v<E, float> && HD == 256, __nv_bfloat16, E> sQ[BLK * LD_TILE];
     __shared__ __align__(16) float sred[HD];
     const int qb = blockIdx.x, bh = blockIdx.y;
@@ -396,6 +397,21 @@ __global__ void prep_q(const E* __restrict__ q, const float* __restrict__ kcvar,
     if (ord) stage_tile64_rows(sQ, q + batch * sb + head * sh, st, ord + (size_t)bh * T + t0, len);
     else stage_tile64(sQ, q + batch * sb + (int64_t)t0 * st + head * sh, st, len);
     __syncthreads();
+    if (lse) {
+        // Centering K subtracts a row constant from every score. Save it in
+        // log2 units while the original Q is staged, before quantization.
+        const int lane = threadIdx.x % 32;
+        for (int r = threadIdx.x / 32; r < nrows; r += HD / 32) {
+            float dot = 0.f;
+            for (int d = lane; d < HD; d += 32)
+                dot = fmaf(to_f32(sQ[r * LD_TILE + d]), kmean[(size_t)bh * HD + d], dot);
+            for (int off = 16; off; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+            if (!lane) {
+                const int o = ord ? ord[(size_t)bh * T + t0 + r] : t0 + r;
+                if (o >= 0) lse[(size_t)bh * T + o] = dot * log2s;
+            }
+        }
+    }
     const size_t tok0 = (size_t)batch * T + t0;
     quant_q_rows(sQ, len, nrows, qiP + (tok0 * H + head) * HD, qs + tok0 * H + head, H);
     __syncthreads();
@@ -498,7 +514,7 @@ static void preprocess_launch(
     int64_t qs_b, int64_t qs_t, int64_t qs_h,
     int64_t ks_b, int64_t ks_t, int64_t ks_h,
     int64_t vs_b, int64_t vs_t, int64_t vs_h,
-    float tau, float scale_log2, cudaStream_t stream)
+    float tau, float scale_log2, cudaStream_t stream, float* lse)
 {
     const Scratch s = carve_scratch(scratch, B, H, NPAD);
 
@@ -515,7 +531,7 @@ static void preprocess_launch(
     prep_q<E><<<dim3(NQ, B * H), HD, 0, stream>>>(
         (const E*)q, s.kcvar, (int8_t*)qiP, (float*)qs, (float*)threshold,
         (int8_t*)cen8, (float*)cens, (float*)qmean, (const int32_t*)blen,
-        T, H, NQ, tau, scale_log2, qs_b, qs_t, qs_h, (const int32_t*)ord);
+        T, H, NQ, tau, scale_log2, qs_b, qs_t, qs_h, (const int32_t*)ord, s.kmean, lse);
     prep_k<E><<<dim3(NTB, B * H), HD, 0, stream>>>(
         (const E*)k, s.kmean, (int8_t*)kiP, (float2*)ksb,
         (const float*)key_bias, (const int32_t*)blen, Tk, Tp, H, ks_b, ks_t, ks_h, (const int32_t*)ord);
@@ -530,13 +546,13 @@ void launch_sol_preprocess(
     int64_t qs_b, int64_t qs_t, int64_t qs_h,
     int64_t ks_b, int64_t ks_t, int64_t ks_h,
     int64_t vs_b, int64_t vs_t, int64_t vs_h,
-    float tau, float scale_log2, int elem, cudaStream_t stream)
+    float tau, float scale_log2, int elem, cudaStream_t stream, float* lse)
 {
     auto fn = elem == sol::SOL_FP32 ? preprocess_launch<float> :
               elem == sol::SOL_FP16 ? preprocess_launch<__half> : preprocess_launch<__nv_bfloat16>;
     fn(q, k, v, qiP, qs, kiP, ksb, kciP, kcs, vcT, threshold, cen8, cens, vsc, qmean,
        scratch, key_bias, blen, ord, B, T, Tk, Tp, H, NTB, NPAD, NQ,
-       qs_b, qs_t, qs_h, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h, tau, scale_log2, stream);
+       qs_b, qs_t, qs_h, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h, tau, scale_log2, stream, lse);
 }
 
 // Needs the int8 carriers and the query block means; q and k of one length T.
