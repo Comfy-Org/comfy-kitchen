@@ -3,9 +3,12 @@
 """Regression tests for QuantizedTensor addmm, MXFP8 padded-N bias, and copy_."""
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
+import comfy_kitchen.tensor.mxfp8 as mxfp8_mod
 from comfy_kitchen.tensor import (
     QuantizedTensor,
     TensorCoreFP8Layout,
@@ -288,12 +291,19 @@ class TestMXFP8PaddedNWithBias:
 
         expected = torch.nn.functional.linear(qt_x.dequantize(), qt_w.dequantize(), bias)
 
-        res_linear = torch.nn.functional.linear(qt_x, qt_w, bias)
-        assert res_linear.shape == (m, n)
-        assert res_linear.dtype == torch.bfloat16
-        assert torch.allclose(res_linear, expected, rtol=0.2, atol=0.2)
+        with patch.object(
+            mxfp8_mod,
+            "_mxfp8_scaled_mm",
+            wraps=mxfp8_mod._mxfp8_scaled_mm,
+        ) as spy:
+            res_linear = torch.nn.functional.linear(qt_x, qt_w, bias)
+            assert spy.call_count == 1
+            assert res_linear.shape == (m, n)
+            assert res_linear.dtype == torch.bfloat16
+            assert torch.allclose(res_linear, expected, rtol=0.2, atol=0.2)
 
-        res_addmm = torch.addmm(bias, qt_x, qt_w.t())
-        assert res_addmm.shape == (m, n)
-        assert res_addmm.dtype == torch.bfloat16
-        assert torch.allclose(res_addmm, expected, rtol=0.2, atol=0.2)
+            res_addmm = torch.addmm(bias, qt_x, qt_w.t())
+            assert spy.call_count == 2
+            assert res_addmm.shape == (m, n)
+            assert res_addmm.dtype == torch.bfloat16
+            assert torch.allclose(res_addmm, expected, rtol=0.2, atol=0.2)
