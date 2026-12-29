@@ -404,7 +404,7 @@ class TensorCoreSVDQuantW4A4Layout(QuantizedLayout):
         per-group scaling / LoRA composition details. Tile-packed storage is
         handled by the same kernel path and produces the same logical weight.
         """
-        in_features = params.orig_shape[1]
+        in_features = params.orig_shape[0] if params.transposed else params.orig_shape[1]
         device = qdata.device
         dtype = params.orig_dtype
 
@@ -532,14 +532,11 @@ def _handle_w4a4_t(qt, args, kwargs):
     return QuantizedTensor(input_tensor._qdata, "TensorCoreSVDQuantW4A4Layout", new_params)
 
 
-def _resolve_svdquant_rhs(rhs: QuantizedTensor) -> QuantizedTensor:
-    """Return rhs unchanged if it is logically transposed (represents W^T)."""
-    if not rhs._params.transposed:
-        raise RuntimeError(
-            "SVDQuant W4A4 GEMM expects the RHS to be W.T (stored W). "
-            "Use F.linear(x, W) or mm(x, W.t())."
-        )
-    return rhs
+def _is_svdquant_layout(weight: object) -> bool:
+    return (
+        isinstance(weight, QuantizedTensor)
+        and weight._layout_cls == "TensorCoreSVDQuantW4A4Layout"
+    )
 
 
 @register_layout_op(torch.ops.aten.linear.default, TensorCoreSVDQuantW4A4Layout)
@@ -548,12 +545,14 @@ def _handle_w4a4_linear(qt, args, kwargs):
     input_tensor, weight = args[0], args[1]
     bias = args[2] if len(args) > 2 else None
 
-    if not isinstance(weight, QuantizedTensor):
+    if (
+        not _is_svdquant_layout(weight)
+        or weight._params.transposed
+        or isinstance(bias, QuantizedTensor)
+    ):
         return torch.nn.functional.linear(*dequantize_args((input_tensor, weight, bias)))
     if isinstance(input_tensor, QuantizedTensor):
         input_tensor = input_tensor.dequantize()
-    if weight._params.transposed:
-        return torch.nn.functional.linear(input_tensor, weight.dequantize(), bias)
     return _w4a4_forward(input_tensor, weight, bias)
 
 
@@ -563,11 +562,10 @@ def _handle_w4a4_mm(qt, args, kwargs):
     is a non-default tensor subclass.
     """
     a, b = args[0], args[1]
-    if not isinstance(b, QuantizedTensor):
-        return torch.mm(*dequantize_args((a, b)))
+    if not _is_svdquant_layout(b) or not b._params.transposed:
+        return torch.mm(*dequantize_args(args), **dequantize_args(kwargs))
     if isinstance(a, QuantizedTensor):
         a = a.dequantize()
-    b = _resolve_svdquant_rhs(b)
     return _w4a4_forward(a, b, bias=None)
 
 
@@ -575,9 +573,18 @@ def _handle_w4a4_mm(qt, args, kwargs):
 def _handle_w4a4_addmm(qt, args, kwargs):
     """Handle ``addmm(bias, x, W.t())``."""
     bias, a, b = args[0], args[1], args[2]
-    if not isinstance(b, QuantizedTensor):
-        return torch.addmm(*dequantize_args((bias, a, b)))
+    scaled = kwargs.get("beta", 1) != 1 or kwargs.get("alpha", 1) != 1
+    if (
+        not _is_svdquant_layout(b)
+        or not b._params.transposed
+        or scaled
+        or isinstance(bias, QuantizedTensor)
+        or (
+            isinstance(bias, torch.Tensor)
+            and (bias.dim() != 1 or bias.shape[0] != b.shape[1])
+        )
+    ):
+        return torch.addmm(*dequantize_args(args), **dequantize_args(kwargs))
     if isinstance(a, QuantizedTensor):
         a = a.dequantize()
-    b = _resolve_svdquant_rhs(b)
     return _w4a4_forward(a, b, bias=bias)
