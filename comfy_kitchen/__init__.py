@@ -228,7 +228,9 @@ def sol_attn(
         key_bias: Per-key additive logit bias in natural log, ``(Tk,)``,
             ``(B, Tk)`` or an SDPA-style ``(B|1, 1, 1, Tk)`` float or bool mask.
             Honoured by the exact branch only, so biased blocks must be
-            covered by ``sink_blocks``.
+            covered by ``sink_blocks``. With ``key_order_from``, pass only the
+            nonempty fixed prefix (at most ``key_order_from`` keys, entirely
+            covered by sink blocks starting at 0). Later keys get zero bias.
         topk_ratio: > 0 selects SLA-style top-k instead of the tau threshold:
             keep this fraction of key blocks per query block (the selection the
             lightx2v SLA LoRAs were distilled against). tau is ignored then.
@@ -257,7 +259,7 @@ def sol_attn(
             ``sink_blocks`` and ``sink_q`` count blocks after the regrouping,
             so they hold their original rows only below this row. CUDA and HIP;
             needs k and v as long as q and no ``q_offset``, ``block_len``,
-            ``key_bias``, ``coarse_gate`` or ``token_aug``.
+            ``coarse_gate`` or ``token_aug``.
 
     Returns:
         ``(B, T, H, D)`` attention output, one row per query.

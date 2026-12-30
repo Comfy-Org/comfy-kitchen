@@ -1264,6 +1264,33 @@ def test_key_order_lowers_topk_error():
     assert grouped < 0.5 * raster, (grouped, raster)
 
 
+def test_key_order_prefix_bias():
+    t = 1024
+    q = torch.zeros(2, t, 1, HD, dtype=torch.bfloat16, device="cuda")
+    v = torch.ones_like(q)
+    v[:, :4] = 0
+    kw = {"key_order_from": 64, "sink_blocks": [0, 1], "topk_ratio": 0.2}
+    # Four keys of weight 255 balance 1020 unit keys exactly on the uint8 probability grid.
+    bias = torch.tensor([[math.log(255)], [-math.inf]], device="cuda").expand(2, 4)
+    out = ck.sol_attn(q, q, v, key_bias=bias, **kw)
+    torch.testing.assert_close(out[0], torch.full_like(out[0], 0.5), atol=0.01, rtol=0)
+    torch.testing.assert_close(out[1], torch.ones_like(out[1]), atol=0.01, rtol=0)
+    masked = ck.sol_attn(q, q, v, key_bias=torch.zeros(4, dtype=torch.bool, device="cuda"), **kw)
+    torch.testing.assert_close(masked, torch.ones_like(masked), atol=0.01, rtol=0)
+
+
+def test_key_order_rejects_unfixed_bias():
+    q = torch.zeros(1, 512, 1, HD, dtype=torch.bfloat16, device="cuda")
+    for width, start, sinks in [(0, 64, [0, 1]), (65, 64, [0, 2]), (65, 128, [0, 1]),
+                                (1, 64, [1, 2]), (1, 64, None)]:
+        with pytest.raises(ValueError, match="fixed prefix"):
+            backend.sol_attn(q, q, q, key_bias=q.new_zeros(width), key_order_from=start, sink_blocks=sinks)
+    with pytest.raises(ValueError, match="key_bias"):
+        backend.sol_attn(q, q, q, key_bias=q.new_zeros(1), sink_blocks=[0, 1])
+    with pytest.raises(ValueError, match="key_bias"):
+        backend.sol_attn(q, q, q, key_bias=q.new_zeros(1), sink_blocks=[0, 1], order=backend.sol_key_order(q, q, 64))
+
+
 def test_public_key_order_from():
     """ck.sol_attn(key_order_from=) is the fused path under sol_key_order's order; the eager
     reference declines it."""
@@ -1272,6 +1299,7 @@ def test_public_key_order_from():
     (q, k, v), _ = _clustered_keys(t, h, 16, 0.5, g)
     kw = {"topk_ratio": 0.1, "sink_blocks": [0, 1], "sink_q": [0, 1]}
     got = ck.sol_attn(q, k, v, key_order_from=64, **kw)
+    assert torch.equal(got, ck.sol_attn(q, k, v, key_order_from=64, key_bias=q.new_zeros(64), **kw))
     order = backend.sol_key_order(q, k, 64)
     assert torch.equal(got, backend.sol_attn(q, k, v, order=order, **kw))
     with pytest.raises(ValueError, match="not both"):

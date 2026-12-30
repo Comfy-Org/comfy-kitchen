@@ -20,7 +20,7 @@ _LOG2E = 1.4426950408889634
 _MAX_SCORE_BYTES = 4 * 2**30
 
 
-def _normalize_key_bias(key_bias, batch, t, device):
+def _normalize_key_bias(key_bias, batch, t, device, key_order_from=None, sink_blocks=None):
     """Reduce SDPA-mask-like forms -- (T,), (B, T), (B|1, 1, 1, T), bool or
     float -- to (B, T) float log-bias. Rejects head/query-varying masks and
     wrong-device tensors (a host pointer would poison the CUDA context).
@@ -37,12 +37,20 @@ def _normalize_key_bias(key_bias, batch, t, device):
         key_bias = key_bias[:, 0, 0, :]
     if key_bias.dim() == 1:
         key_bias = key_bias.unsqueeze(0)
-    if key_bias.dim() != 2 or key_bias.shape[-1] != t or key_bias.shape[0] not in (1, batch):
+    width = t
+    if key_order_from is not None:
+        # The kernel reads bias in sorted positions. Only the fixed, exact prefix is safe.
+        width = key_bias.shape[-1] if key_bias.dim() else 0
+        if not 0 < width <= key_order_from or sink_blocks[0] != 0 or width > sink_blocks[1] * BLOCK:
+            raise ValueError("sol_attn: key_bias must be a nonempty fixed prefix covered by sink_blocks")
+    if key_bias.dim() != 2 or key_bias.shape[-1] != width or key_bias.shape[0] not in (1, batch):
         raise ValueError(
             f"sol_attn: key_bias has one entry per key, (Tk,), (B, Tk) or (B, 1, 1, Tk), got "
-            f"{tuple(key_bias.shape)} for Tk={t}, B={batch}")
+            f"{tuple(key_bias.shape)} for Tk={width}, B={batch}")
     if key_bias.dtype == torch.bool:
         key_bias = torch.where(key_bias, 0.0, float("-inf"))
+    if width < t:
+        return torch.nn.functional.pad(key_bias.float(), (0, t - width))
     return key_bias.float()
 
 
