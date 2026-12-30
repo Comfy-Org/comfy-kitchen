@@ -442,6 +442,9 @@ __global__ __launch_bounds__(1024, 8) void gemm_int8_big_tiled_kernel(
     auto store_b = [&](auto cnt, int buf) { gstore(cnt, Bs(buf) + s_off, rb); };
     auto lds_barrier = [] {
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+        // The tile stores are inline asm, which the compiler's wait insertion does not
+        // count. Drain them here, or another wave can read the old tile after the barrier.
+        asm volatile("s_wait_dscnt 0x0" ::: "memory");
         __builtin_amdgcn_s_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
     };
