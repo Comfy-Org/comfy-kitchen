@@ -1971,8 +1971,11 @@ void sol_attn(
     if (key_bias && key_bias->dtype() != nb::dtype<float>())
         throw std::runtime_error("sol_attn: key_bias must be float32");
     if (order) {
-        if (key_len != seq_len || q_offset != 0 || block_len || key_bias)
-            throw std::runtime_error("sol_attn: order needs q and k of one length and no q_offset, block_len or key_bias");
+        // Python supplies zero bias outside the fixed prefix covered by sink blocks.
+        if (key_bias && (sink_start != 0 || sink_end <= 0))
+            throw std::runtime_error("sol_attn: ordered key_bias requires a sink prefix");
+        if (key_len != seq_len || q_offset != 0 || block_len)
+            throw std::runtime_error("sol_attn: order needs q and k of one length and no q_offset or block_len");
         need_order(*order, batch, seq_len, num_heads, "sol_attn");
     }
     // Explicit strides: only the last dim must be contiguous (BHND views go in as-is).

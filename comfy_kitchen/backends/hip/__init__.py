@@ -3225,20 +3225,24 @@ def sol_attn(
                     f"be misaligned; call .contiguous() on it")
     sb, sq = _sink_pair(sink_blocks), _sink_pair(sink_q)
     if order is not None or key_order_from is not None:
-        if (tk != t or q_offset or block_len is not None or key_bias is not None or coarse_gate is not None
-                or token_aug):
+        if (tk != t or q_offset or block_len is not None or coarse_gate is not None or token_aug):
             raise ValueError("sol_attn: a row order needs q and k of one length and no q_offset, block_len, "
-                             "key_bias, coarse_gate or token_aug")
+                             "coarse_gate or token_aug")
         if key_order_from is None:
+            if key_bias is not None:
+                raise ValueError("sol_attn: key_bias requires key_order_from with a fixed prefix, not order")
             order = _check_order(order, (batch, h, t), q.device, "sol_attn")
         elif order is not None:
             raise ValueError("sol_attn: give order or key_order_from, not both")
+        elif key_bias is not None and h == 1 and batch > 1:
+            # Heads folded into the batch for distinct biases can still be grouped in parallel.
+            order = sol_key_order(q.transpose(0, 2), k.transpose(0, 2), key_order_from).view(batch, 1, t)
         else:
             order = sol_key_order(q, k, key_order_from)
     kb = None
     if key_bias is not None:
         # exact branch only, in log2 units; biased blocks must be sink-covered
-        kb = _normalize_key_bias(key_bias, batch, tk, q.device)
+        kb = _normalize_key_bias(key_bias, batch, tk, q.device, key_order_from, sb)
         kb = (kb * _LOG2E).expand(batch, tk).contiguous()
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     p = _C.sol_attn_plan(batch, t, h, token_aug=int(token_aug), key_len=tk, head_dim=d)
