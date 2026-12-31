@@ -16,6 +16,7 @@ import sys
 import torch
 
 from comfy_kitchen.constraints import (
+    ExactDims,
     FunctionConstraints,
     MinDims,
     ParamConstraint,
@@ -76,7 +77,7 @@ def _register():
             "int8_linear": FunctionConstraints(
                 params={
                     "x": ParamConstraint(dtypes=frozenset({torch.bfloat16}), shape_rules=(MinDims(2),)),
-                    "weight": ParamConstraint(dtypes=frozenset({torch.int8}), shape_rules=(MinDims(2),)),
+                    "weight": ParamConstraint(dtypes=frozenset({torch.int8}), shape_rules=(ExactDims(2),)),
                     "out_dtype": ParamConstraint(dtypes=frozenset({torch.bfloat16})),
                 },
                 default_devices=frozenset({"mps"}),
