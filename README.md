@@ -76,6 +76,10 @@ It retains eager's intermediate arithmetic, including FP16 range limitations;
 it does not promise higher precision than the reference. Unsupported calls
 continue to use the existing eager fallback.
 
+The optional `mps` backend runs `int8_linear` for ConvRot weights (group size 256,
+bf16 in and out, optional `swiglu`) in Metal on the matrix units of M5 and newer
+GPUs. It needs macOS 26.2 and PyTorch 2.15; other Macs and other calls use eager.
+
 The optional `ascend` backend uses torch-npu operators on Huawei Ascend NPU
 hardware. It is registered only when torch-npu and an Ascend device are
 available, so comfy-kitchen keeps importing normally on CPU, CUDA, HIP, and XPU

@@ -31,6 +31,9 @@ Website: https://pytorch.org/
 
 PyTorch is used as a runtime dependency for tensor operations.
 
+The tiling of the matmul2d kernel in comfy_kitchen/backends/mps/int8.py follows
+aten/src/ATen/native/mps/kernels/LinearAlgebra.metal (int_mm_mpp).
+
 --------------------------------------------------------------------------------
 nanobind
 --------------------------------------------------------------------------------
