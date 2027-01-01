@@ -417,15 +417,17 @@ __global__ void prep_k(const E* __restrict__ k, const float* __restrict__ kmean,
                        int64_t sb, int64_t st, int64_t sh,
                        const int32_t* __restrict__ ord) {
     __shared__ __align__(16) std::conditional_t<std::is_same_v<E, float> && HD == 256, __nv_bfloat16, E> sK[BLK * LD_TILE];
+    __shared__ float s_kmean[HD];
     const int n = blockIdx.x, bh = blockIdx.y;
     const int batch = bh / H, head = bh % H;
     const int t0 = n * BLK, len = block_len_of(blen, n, T);
 
+    s_kmean[threadIdx.x] = kmean[(size_t)bh * HD + threadIdx.x];
     if (ord) stage_tile64_rows(sK, k + batch * sb + head * sh, st, ord + (size_t)bh * T + t0, len);
     else stage_tile64(sK, k + batch * sb + (int64_t)t0 * st + head * sh, st, len);
     __syncthreads();
     const size_t dst0 = (size_t)bh * Tp + n * BLK;
-    quant_k_rows(sK, len, kmean + (size_t)bh * HD,
+    quant_k_rows(sK, len, s_kmean,
                  kbias ? kbias + (size_t)batch * T + t0 : nullptr,
                  kiP + dst0 * HD, ksb + dst0);
 }
