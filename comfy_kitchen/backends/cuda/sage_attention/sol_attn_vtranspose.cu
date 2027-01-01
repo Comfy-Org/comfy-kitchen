@@ -41,19 +41,53 @@ __global__ void vquant_transpose(const E* __restrict__ v,
                                  int64_t sb, int64_t st, int64_t sh,
                                  const int32_t* __restrict__ ord) {   // [B*H, T] row order, or null
     __shared__ __align__(16) int8_t sV[TT * LDS_PAD];
+    __shared__ float s_inv_vsc[HD];
     const int bh = blockIdx.y, head = bh % H, batch = bh / H;
     const int t0 = blockIdx.x * TT;
 
+    for (int d = threadIdx.x; d < HD; d += NTHREADS)
+        s_inv_vsc[d] = 1.f / vsc[(size_t)bh * HD + d];
+    __syncthreads();
+
     // phase 1: coalesced read (D contiguous) -> smem rows
+    const bool row_aligned =
+        ((reinterpret_cast<uintptr_t>(v) % 16) == 0) &&
+        ((sb * (int64_t)sizeof(E)) % 16 == 0) &&
+        ((st * (int64_t)sizeof(E)) % 16 == 0) &&
+        ((sh * (int64_t)sizeof(E)) % 16 == 0);
     for (int idx = threadIdx.x; idx < TT * (HD / 16); idx += NTHREADS) {
         const int t = idx / (HD / 16), c16 = (idx % (HD / 16)) * 16;
         __align__(16) int8_t out[16];
         const int64_t row = t0 + t >= T ? -1 : ord ? ord[(size_t)bh * T + t0 + t] : t0 + t;
         if (row >= 0) {   // -1: past the end or an empty slot of the order
             const E* src = v + batch * sb + row * st + head * sh + c16;
-            #pragma unroll
-            for (int j = 0; j < 16; ++j)
-                out[j] = q8(to_f32(src[j]), 1.f / vsc[bh * HD + c16 + j]);
+            if (row_aligned) {
+                if constexpr (sizeof(E) == 2) {
+                    const uint4 r0 = *reinterpret_cast<const uint4*>(src);
+                    const uint4 r1 = *reinterpret_cast<const uint4*>(src + 8);
+                    const E* e0 = reinterpret_cast<const E*>(&r0);
+                    const E* e1 = reinterpret_cast<const E*>(&r1);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        out[j] = q8(to_f32(e0[j]), s_inv_vsc[c16 + j]);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        out[8 + j] = q8(to_f32(e1[j]), s_inv_vsc[c16 + 8 + j]);
+                } else {
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const float4 rf = *reinterpret_cast<const float4*>(src + g * 4);
+                        const float vals[4] = {rf.x, rf.y, rf.z, rf.w};
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            out[g * 4 + j] = q8(vals[j], s_inv_vsc[c16 + g * 4 + j]);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 16; ++j)
+                    out[j] = q8(to_f32(src[j]), s_inv_vsc[c16 + j]);
+            }
         } else {
             #pragma unroll
             for (int j = 0; j < 16; ++j) out[j] = 0;
