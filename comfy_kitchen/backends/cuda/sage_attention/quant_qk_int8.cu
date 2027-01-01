@@ -645,6 +645,76 @@ __global__ __launch_bounds__(128, 4) void quant_k_kernel(
       stride_n);
 }
 
+// Generalized 8-warp-per-scale-group K quantizer (avoids register spills on wide
+// head_dim=256 tiles by keeping only WARPK/32 rows per warp in registers).
+template <typename T, int WARPK, int CHANNEL_TILES, int ROTATION>
+__global__ __launch_bounds__(256) void quant_k_wide_kernel(
+    const T *__restrict__ k_in, int8_t *__restrict__ k_out,
+    float *__restrict__ k_sb, const int *__restrict__ anchor_indices,
+    const int Lk, const int C, const int H_kv, const int k_sc_per_h,
+    const int64_t stride_b, const int64_t stride_h, const int64_t stride_n) {
+  const int bh = blockIdx.z * H_kv + blockIdx.y;
+  const int tile = blockIdx.x / 4, group = blockIdx.x % 4;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  k_in += (int64_t)blockIdx.z * stride_b + (int64_t)blockIdx.y * stride_h;
+  k_out += (int64_t)bh * Lk * C;
+  const int anchor = __ldg(&anchor_indices[bh]);
+  constexpr int ROWS = WARPK / 32;
+  float values[CHANNEL_TILES][ROWS][4];
+  float mx = 0.f;
+#pragma unroll
+  for (int ct = 0; ct < CHANNEL_TILES; ++ct) {
+    const int channel = ct * 128 + (lane << 2);
+    float bias[4] = {0.f, 0.f, 0.f, 0.f};
+    if (anchor >= 0) {
+      VectorLoader4<T>::load(k_in + (int64_t)anchor * stride_n + channel, bias);
+    }
+#pragma unroll
+    for (int j = 0; j < ROWS; ++j) {
+      const int i = j * 8 + warp;
+      const int row = tile * WARPK + (i >> 1) * 8 + group * 2 + (i & 1);
+      float *v = values[ct][j];
+      if (row < Lk) {
+        VectorLoader4<T>::load(k_in + (int64_t)row * stride_n + channel, v);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) v[c] -= bias[c];
+        if constexpr (ROTATION == 128) convrot128(v);
+        else if constexpr (ROTATION == 129) convrot128_plain(v);
+        else if constexpr (ROTATION == 64) convrot64(v);
+        else convrot4(v);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) mx = fmaxf(mx, fabsf(v[c]));
+      }
+    }
+  }
+  __shared__ float maxima[8];
+  mx = warp_reduce_fmax(mx);
+  if (lane == 0) maxima[warp] = mx;
+  __syncthreads();
+  mx = warp_reduce_fmax(maxima[lane & 7]);
+  const float scale = mx / 127.f + 1e-7f;
+  if (threadIdx.x == 0) {
+    k_sb[(int64_t)bh * k_sc_per_h + blockIdx.x] = scale;
+  }
+  const float inv_scale = 1.f / scale;
+#pragma unroll
+  for (int j = 0; j < ROWS; ++j) {
+    const int i = j * 8 + warp;
+    const int row = tile * WARPK + (i >> 1) * 8 + group * 2 + (i & 1);
+    if (row < Lk) {
+#pragma unroll
+      for (int ct = 0; ct < CHANNEL_TILES; ++ct) {
+        const float *v = values[ct][j];
+        store4_i8(k_out + (int64_t)row * C + ct * 128 + (lane << 2),
+                  quant_int8_rcp(v[0], inv_scale),
+                  quant_int8_rcp(v[1], inv_scale),
+                  quant_int8_rcp(v[2], inv_scale),
+                  quant_int8_rcp(v[3], inv_scale));
+      }
+    }
+  }
+}
+
 // A scale covers two keys out of every eight in a tile. Share that group
 // across eight warps so a Turing warp keeps only two or four rows in registers.
 template <typename T, int D, int Tile>
@@ -852,9 +922,9 @@ extern "C" void launch_quant_qk_per_thread_int8(
     if (q_error != cudaSuccess)                                                 \
       throw std::runtime_error(std::string("quant_q kernel launch failed: ") + \
                                cudaGetErrorString(q_error));                    \
-    dim3 gk(k_oblk, H_kv, B);                                                  \
-    quant_k_kernel<T, NL, WK, CT, ROT, A4>                                     \
-        <<<gk, 128, 0, stream>>>(                                              \
+    dim3 gk(k_oblk * 4, H_kv, B);                                              \
+    quant_k_wide_kernel<T, WK, CT, ROT>                                        \
+        <<<gk, 256, 0, stream>>>(                                              \
         (const T *)k, (int8_t *)k_int8, (float *)k_scale, anchor_ptr, Lk, C,   \
         H_kv, k_sc_per_h, k_stride_b, k_stride_h, k_stride_n);                 \
     cudaError_t k_error = cudaGetLastError();                                   \
