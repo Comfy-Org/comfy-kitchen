@@ -99,11 +99,16 @@ def _check_routes(ws, p, use_max):
 @requires_cuda_backend
 @pytest.mark.parametrize("chunked", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_cross_block_max_and_ties(monkeypatch, chunked, dtype):
+@pytest.mark.parametrize("scale_sign", [1, -1])
+def test_cross_block_max_and_ties(monkeypatch, chunked, dtype, scale_sign):
     """Fix both permutations to isolate selection from the grouping algorithm."""
     inputs, weights, qo, ko = _routing_case(dtype)
     q, k, v = (x.cuda() for x in inputs)
     qw, kw = (x.cuda() for x in weights)
+    # Negate K and scale together to preserve the expected routes. With a
+    # negative scale the winning token has the smallest raw dot product.
+    if scale_sign < 0:
+        kw = -kw
     qo, ko = qo.cuda(), ko.cuda()
     _, t, h, _ = q.shape
     p = cuda._C.sol_attn_plan(1, t, h)
@@ -118,7 +123,7 @@ def test_cross_block_max_and_ties(monkeypatch, chunked, dtype):
 
     monkeypatch.setattr(cuda, "_wrap_for_dlpack", capture)
     opts = {"key_order_from": 64, "sink_blocks": [0, 1], "sink_q": [0, 1],
-            "topk_ratio": 1 / 33, "scale": math.log(2)}
+            "topk_ratio": 1 / 33, "scale": scale_sign * math.log(2)}
     if chunked:
         monkeypatch.setattr(cuda, "_key_order_from_carriers",
                             lambda *args, queries=False: qo if queries else ko)

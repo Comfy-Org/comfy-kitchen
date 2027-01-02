@@ -145,20 +145,21 @@ __global__ void spark_diag_max(PeakInput src, const int32_t* order, const int* o
             continue;
         }
         if (!lane) block[i] = owner[base + t];
+        float dot = 0.f;
         if (src.dots) {
-            if (!lane) peaks[i] = src.dots[base + t];
+            if (!lane) dot = src.dots[base + t];
         } else {
             const E* q = static_cast<const E*>(src.q) + (bh / H) * src.qb + t * src.qt + (bh % H) * src.qh;
             const E* k = static_cast<const E*>(src.k) + (bh / H) * src.kb + t * src.kt + (bh % H) * src.kh;
-            float dot = 0.f;
             #pragma unroll
             for (int d = 2 * lane; d < HD; d += 64) {
                 dot = fmaf(sol::to_f32(q[d]), sol::to_f32(k[d]), dot);
                 dot = fmaf(sol::to_f32(q[d + 1]), sol::to_f32(k[d + 1]), dot);
             }
             for (int s = 16; s; s >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, s);
-            if (!lane) peaks[i] = dot;
         }
+        // Scale before the max: a negative scale reverses the order of raw dots.
+        if (!lane) peaks[i] = dot * scale_log2;
     }
     __syncthreads();
     if (tid >= len) return;
@@ -172,7 +173,7 @@ __global__ void spark_diag_max(PeakInput src, const int32_t* order, const int* o
         peak = fmaxf(peak, peaks[j]);
     }
     __half& score = scores[row * NTB + kb];
-    score = __float2half(fmaxf(__half2float(score), peak * scale_log2 - shift - 12.f));
+    score = __float2half(fmaxf(__half2float(score), peak - shift - 12.f));
 }
 #endif
 
