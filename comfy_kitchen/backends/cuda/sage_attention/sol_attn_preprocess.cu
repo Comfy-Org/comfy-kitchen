@@ -27,7 +27,8 @@
 // reductions, hence the separate passes. `launch_sol_finish` is the chunked
 // producer's second half (pooled sums -> means, pooled quant, threshold).
 // `ord` ([B*H, T] int32, or null): the carriers are built in a per-head row
-// order, position t of head bh holding source row ord[bh*T + t] of q, k and v.
+// order. K/V take source row ord[bh*T + t], Q takes q_ord[bh*T + t].
+// The two orders coincide unless independent Spark grouping is requested.
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -319,6 +320,9 @@ __global__ void reorder_v(const int8_t* __restrict__ rv, int8_t* __restrict__ vT
 // ---- row-order planner: features = unit rows of (k8 ks + kmean) W, from the staged int8 keys ----
 // One warp per block: W's 16 directions (dir8 [B*H, 16, HD] int8, scales dsc) take the queries' place
 // in the score tile; doff [B*H, 16] is the mean key's features. feat: [B*H, rows1, 16] int8, x127.
+// Q carriers are [T,H,D] in source order. Their positive row scale cancels
+// under unit normalization, and unlike K they have no centering offset.
+template<bool QUERY>
 __global__ void group_features(const int8_t* __restrict__ kiP, const float2* __restrict__ ksb,
                                const int8_t* __restrict__ dir8, const float* __restrict__ dsc,
                                const float* __restrict__ doff, int8_t* __restrict__ feat,
@@ -327,11 +331,12 @@ __global__ void group_features(const int8_t* __restrict__ kiP, const float2* __r
     __shared__ __align__(16) int8_t sK[BLK * TILE_LDK];
     const int lane = threadIdx.x, g = lane >> 2, qd = lane & 3;
     const int bh = blockIdx.y;
-    const size_t row0 = (size_t)bh * Tp + (size_t)(b0 + blockIdx.x) * BLK;
+    const size_t first = (size_t)(b0 + blockIdx.x) * BLK;
+    const size_t row0 = QUERY ? first * gridDim.y + bh : (size_t)bh * Tp + first;
     for (int idx = lane; idx < BLK * (HD / 16); idx += 32) {
         const int p = idx / (HD / 16), c16 = idx % (HD / 16);
         *reinterpret_cast<uint4*>(sK + p * TILE_LDK + ((c16 ^ swz_k(p)) << 4)) =
-            *reinterpret_cast<const uint4*>(kiP + (row0 + p) * HD + c16 * 16);
+            *reinterpret_cast<const uint4*>(kiP + (row0 + (QUERY ? p * gridDim.y : p)) * HD + c16 * 16);
     }
     uint32_t qa[TILE_KC][4];   // directions g and g + 8, laid out as the exact kernel lays out two query rows
     const int8_t* d0 = dir8 + ((size_t)bh * 16 + g) * HD;
@@ -352,7 +357,8 @@ __global__ void group_features(const int8_t* __restrict__ kiP, const float2* __r
     #pragma unroll
     for (int nt = 0; nt < TILE_NKT; ++nt) {
         const int c0 = nt * 8 + qd * 2;   // stored rows c0, c0 + 1 of the block
-        const float4 kb4 = *reinterpret_cast<const float4*>(ksb + row0 + c0);
+        const float4 kb4 = QUERY ? make_float4(1.f, 0.f, 1.f, 0.f)
+                                : *reinterpret_cast<const float4*>(ksb + row0 + c0);
         float f[4], nrm[2] = {0.f, 0.f};
         #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -493,7 +499,7 @@ static void preprocess_launch(
     void* scratch,           // sol_preprocess_scratch_bytes
     const void* key_bias,    // [B, Tk] f32 in log2 units, or nullptr
     const void* blen,        // [NTB] int32 valid tokens per block, or nullptr (T == Tk then)
-    const void* ord,         // [B*H, T] int32 row order, or nullptr (T == Tk then)
+    const void* ord, const void* q_ord,  // [B*H,T] source rows of K/V and Q respectively
     int B, int T, int Tk, int Tp, int H, int NTB, int NPAD, int NQ,   // T queries, Tk keys
     int64_t qs_b, int64_t qs_t, int64_t qs_h,
     int64_t ks_b, int64_t ks_t, int64_t ks_h,
@@ -515,7 +521,7 @@ static void preprocess_launch(
     prep_q<E><<<dim3(NQ, B * H), HD, 0, stream>>>(
         (const E*)q, s.kcvar, (int8_t*)qiP, (float*)qs, (float*)threshold,
         (int8_t*)cen8, (float*)cens, (float*)qmean, (const int32_t*)blen,
-        T, H, NQ, tau, scale_log2, qs_b, qs_t, qs_h, (const int32_t*)ord);
+        T, H, NQ, tau, scale_log2, qs_b, qs_t, qs_h, (const int32_t*)q_ord);
     prep_k<E><<<dim3(NTB, B * H), HD, 0, stream>>>(
         (const E*)k, s.kmean, (int8_t*)kiP, (float2*)ksb,
         (const float*)key_bias, (const int32_t*)blen, Tk, Tp, H, ks_b, ks_t, ks_h, (const int32_t*)ord);
@@ -525,7 +531,7 @@ void launch_sol_preprocess(
     const void* q, const void* k, const void* v,
     void* qiP, void* qs, void* kiP, void* ksb, void* kciP, void* kcs,
     void* vcT, void* threshold, void* cen8, void* cens, void* vsc, void* qmean,
-    void* scratch, const void* key_bias, const void* blen, const void* ord,
+    void* scratch, const void* key_bias, const void* blen, const void* ord, const void* q_ord,
     int B, int T, int Tk, int Tp, int H, int NTB, int NPAD, int NQ,
     int64_t qs_b, int64_t qs_t, int64_t qs_h,
     int64_t ks_b, int64_t ks_t, int64_t ks_h,
@@ -535,7 +541,7 @@ void launch_sol_preprocess(
     auto fn = elem == sol::SOL_FP32 ? preprocess_launch<float> :
               elem == sol::SOL_FP16 ? preprocess_launch<__half> : preprocess_launch<__nv_bfloat16>;
     fn(q, k, v, qiP, qs, kiP, ksb, kciP, kcs, vcT, threshold, cen8, cens, vsc, qmean,
-       scratch, key_bias, blen, ord, B, T, Tk, Tp, H, NTB, NPAD, NQ,
+       scratch, key_bias, blen, ord, q_ord, B, T, Tk, Tp, H, NTB, NPAD, NQ,
        qs_b, qs_t, qs_h, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h, tau, scale_log2, stream);
 }
 
@@ -554,7 +560,8 @@ void launch_sol_summary(const void* kiP, const void* ksb, const void* vTi, const
 void launch_sol_group_features(const void* kiP, const void* ksb, const void* dir8, const void* dsc,
                                const void* doff, void* feat, int BH, int Tp, int b0, int nblocks, int rows1,
                                cudaStream_t stream) {
-    group_features<<<dim3(nblocks, BH), 32, 0, stream>>>(
+    auto kernel = ksb ? group_features<false> : group_features<true>;
+    kernel<<<dim3(nblocks, BH), 32, 0, stream>>>(
         (const int8_t*)kiP, (const float2*)ksb, (const int8_t*)dir8, (const float*)dsc, (const float*)doff,
         (int8_t*)feat, Tp, b0, rows1);
 }
@@ -564,13 +571,13 @@ void launch_sol_group_features(const void* kiP, const void* ksb, const void* dir
 void launch_sol_reorder(const void* qiP, const void* qs, const void* rkiP, const void* rksb, const void* rvRow,
                         void* kiP, void* ksb, void* vTi, void* vcT, void* scratch,
                         void* cen8, void* cens, void* qmean,
-                        const void* ord, const void* kmean, const void* vscale,
+                        const void* ord, const void* q_ord, const void* kmean, const void* vscale,
                         const void* vfac, int vfac_rows,
                         int B, int T, int Tp, int H, int NTB, int NPAD, int NQ, cudaStream_t stream) {
     const Scratch s = carve_scratch(scratch, B, H, NPAD);
     reorder_q<<<dim3(NQ, B * H), HD, 0, stream>>>(
         (const int8_t*)qiP, (const float*)qs,
-        (int8_t*)cen8, (float*)cens, (float*)qmean, (const int32_t*)ord, T, H, NQ);
+        (int8_t*)cen8, (float*)cens, (float*)qmean, (const int32_t*)q_ord, T, H, NQ);
     reorder_k<<<dim3(NTB, B * H), HD, 0, stream>>>(
         (const int8_t*)rkiP, (const float2*)rksb, (int8_t*)kiP, (float2*)ksb, s.kc,
         (const float*)kmean, (const int32_t*)ord, T, Tp, NPAD);

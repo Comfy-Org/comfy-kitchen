@@ -38,7 +38,7 @@
 // link instead of corrupting at runtime.
 void launch_sol_preprocess(const void*, const void*, const void*, void*, void*, void*,
                            void*, void*, void*, void*, void*, void*, void*, void*, void*,
-                           void*, const void*, const void*, const void*,
+                           void*, const void*, const void*, const void*, const void*,
                            int, int, int, int, int, int, int, int,
                            int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                            int64_t, int64_t, int64_t, float, float, int, cudaStream_t);
@@ -47,7 +47,7 @@ void launch_sol_producer(const void*, const void*, const void*, const void*,
                          const void*, const void*, void*, void*, void*, void*,
                          void*, void*, void*, void*, void*, void*, void*, void*,
                          const void*, float, int, bool, int, int, int, int, int, int, int,
-                         cudaStream_t);
+                         cudaStream_t, float*);
 void launch_sol_finish(void*, void*, void*, void*, const void*, const void*, void*,
                        const void*, int, int, int, int, int, int, float, float,
                        cudaStream_t);
@@ -59,6 +59,8 @@ void launch_sol_route(const void*, const void*, const void*, const void*, const 
                       int, int, int, int, int, int, int, int, int, int, int, int,
                       float, cudaStream_t, int, const void*);
 void launch_sol_topk_threshold(const void*, void*, int, int, int, int, int, int, cudaStream_t);
+void launch_sol_topk_select(void*, void*, void*, void*, void*, void*,
+                            int, int, int, int, int, int, int, int, cudaStream_t);
 void launch_sol_exact(const void*, const void*, const void*, const void*, const void*,
                       const void*, const void*, const void*, const void*, const void*,
                       const void*, const void*, const void*, const void*, int, void*,
@@ -70,7 +72,7 @@ void launch_sol_group_features(const void*, const void*, const void*, const void
                                int, int, int, int, int, cudaStream_t);
 void launch_sol_reorder(const void*, const void*, const void*, const void*, const void*,
                         void*, void*, void*, void*, void*, void*, void*, void*,
-                        const void*, const void*, const void*, const void*, int,
+                        const void*, const void*, const void*, const void*, const void*, int,
                         int, int, int, int, int, int, int, cudaStream_t);
 void launch_sol_token(const void*, const void*, const void*, void*, void*, void*, void*,
                       const void*, const void*, const void*, void*, void*,
@@ -101,6 +103,78 @@ __global__ void pooled_scores(const float* q, const float* k, const float* cente
     for (int offset = 16; offset; offset >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, offset);
     if (!lane) scores[pair] = __float2half(sum * scale);
 }
+
+struct PeakInput {
+    const float* dots = nullptr;    // staged [H, T] unscaled post-RoPE Q.K
+    const void *q = nullptr, *k = nullptr;   // direct inputs, strided BTHD
+    int64_t qb = 0, qt = 0, qh = 0, kb = 0, kt = 0, kh = 0;
+};
+
+#if SOL_HEAD_DIM == 128
+__global__ void key_owners(const int32_t* order, int* owner, int T) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T) return;
+    const size_t base = (size_t)blockIdx.y * T;
+    const int t = order[base + i];
+    if ((unsigned)t < (unsigned)T) owner[base + t] = i / BLK;
+}
+
+// Raise only the scores of blocks that share source tokens. Work in the
+// centered, base-2 units of the existing INT8 route, before FP16 selection.
+template<class E>
+__global__ void spark_diag_max(PeakInput src, const int32_t* order, const int* owner,
+                               const float* qmean, const float* center, __half* scores,
+                               int T, int H, int NQ, int NTB, float scale_log2) {
+    const int bh = blockIdx.y, qb = blockIdx.x, tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const size_t row = (size_t)bh * NQ + qb, base = (size_t)bh * T;
+    const int len = min(BLK, T - qb * BLK);
+    __shared__ int block[BLK];
+    __shared__ float peaks[BLK], shift;
+    if (!warp) {
+        float dot = 0.f;
+        for (int d = lane; d < HD; d += 32)
+            dot = fmaf(qmean[row * HD + d], center[(size_t)bh * HD + d], dot);
+        for (int s = 16; s; s >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, s);
+        if (!lane) shift = dot * scale_log2;
+    }
+    for (int i = warp; i < len; i += blockDim.x / 32) {
+        const int t = order[base + qb * BLK + i];
+        if ((unsigned)t >= (unsigned)T) {
+            if (!lane) block[i] = -1;
+            continue;
+        }
+        if (!lane) block[i] = owner[base + t];
+        if (src.dots) {
+            if (!lane) peaks[i] = src.dots[base + t];
+        } else {
+            const E* q = static_cast<const E*>(src.q) + (bh / H) * src.qb + t * src.qt + (bh % H) * src.qh;
+            const E* k = static_cast<const E*>(src.k) + (bh / H) * src.kb + t * src.kt + (bh % H) * src.kh;
+            float dot = 0.f;
+            #pragma unroll
+            for (int d = 2 * lane; d < HD; d += 64) {
+                dot = fmaf(sol::to_f32(q[d]), sol::to_f32(k[d]), dot);
+                dot = fmaf(sol::to_f32(q[d + 1]), sol::to_f32(k[d + 1]), dot);
+            }
+            for (int s = 16; s; s >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, s);
+            if (!lane) peaks[i] = dot;
+        }
+    }
+    __syncthreads();
+    if (tid >= len) return;
+    const int kb = block[tid];
+    if ((unsigned)kb >= (unsigned)NTB) return;
+    // Only the first occurrence writes. Duplicate owners may span warps.
+    float peak = peaks[tid];
+    for (int j = 0; j < len; ++j) {
+        if (block[j] != kb) continue;
+        if (j < tid) return;
+        peak = fmaxf(peak, peaks[j]);
+    }
+    __half& score = scores[row * NTB + kb];
+    score = __float2half(fmaxf(__half2float(score), peak * scale_log2 - shift - 12.f));
+}
+#endif
 
 // Workspace carve-up, a function of the shape and the token budget; exported by sol_attn_plan.
 struct Plan {
@@ -209,9 +283,9 @@ void run_route_exact(const Plan& p, char* w, void* out,
                      int batch, int seq_len, int key_len, int num_heads,
                      int sink_start, int sink_end, int sink_q_start, int sink_q_end,
                      int q_offset, float scale_log2, int elem, int n_tok, cudaStream_t stream,
-                     const void* ord,    // row order of the carriers (the output goes back through it), or null
+                     const void* ord,    // K/V order, shared with Q unless query_order is set
                      bool q_raster,      // under ord: the q carriers are in source row order (producer path)
-                     int topk_count)     // >= 0: top-k routing with this many key blocks beyond the sinks
+                     int topk_count, const void* query_order, PeakInput peaks)
 {
     if (tail < 0 || tail > 2)
         throw std::runtime_error("sol_attn: tail must be 0, 1 or 2, got " + std::to_string(tail));
@@ -227,7 +301,8 @@ void run_route_exact(const Plan& p, char* w, void* out,
                            batch, seq_len, p.Tp, num_heads, p.NTB, p.NPAD, p.NQ, scale_log2, stream);
     // always-exact band, relative to the query block: the key blocks holding its
     // own tokens (query i is key q_offset + i) and the 64 tokens on either side;
-    // under a row order only its own block
+    // under a shared order only its own block. Independent groups bypass
+    // the band and select from the scores pass directly.
     const int diag_lo = ord ? 0 : q_offset / BLK - 1, diag_span = ord ? 0 : 2 + (q_offset % BLK != 0);
     // top-k: a scores pass of route, then each query block's k-th largest score replaces its tau threshold
     const void* thr = w + p.thr;
@@ -255,12 +330,36 @@ void run_route_exact(const Plan& p, char* w, void* out,
                          sink_start, sink_end, sink_q_start, sink_q_end, diag_lo, diag_span,
                          scale_log2, stream, 1, nullptr);
         }
-        const void* ranked = scores.data ? static_cast<const void*>(scores.data) : w + p.idx;
-        launch_sol_topk_threshold(ranked, w + p.thr, batch * num_heads, p.NTB, p.NQ,
-                                  topk_count, sink_start, sink_end, stream);
+        if (query_order) {
+#if SOL_HEAD_DIM == 128
+            const int bh = batch * num_heads;
+            if (peaks.q || peaks.dots) {
+                // oPart is unused until selection. Its 128 BF16 values per
+                // query block fit 64 int32 source-token owners exactly.
+                static_assert(HD * sizeof(__half) == BLK * sizeof(int));
+                int* owner = reinterpret_cast<int*>(w + p.oPart);
+                key_owners<<<dim3((seq_len + 255) / 256, bh), 256, 0, stream>>>(
+                    static_cast<const int32_t*>(ord), owner, seq_len);
+                const float* center = reinterpret_cast<const float*>(w + p.scratch) + (size_t)bh * p.NPAD * HD;
+                auto correct = elem == sol::SOL_FP16 ? spark_diag_max<__half> : spark_diag_max<__nv_bfloat16>;
+                correct<<<dim3(p.NQ, bh), 256, 0, stream>>>(
+                    peaks, static_cast<const int32_t*>(query_order), owner,
+                    reinterpret_cast<const float*>(w + p.qmean), center, reinterpret_cast<__half*>(w + p.idx),
+                    seq_len, num_heads, p.NQ, p.NTB, scale_log2);
+            }
+            launch_sol_topk_select(w + p.idx, w + p.cnt, w + p.tokBits, w + p.oPart, w + p.mPart, w + p.lPart,
+                                   bh, p.NTB, p.NQ, topk_count, sink_start, sink_end, sink_q_start, sink_q_end, stream);
+#else
+            throw std::runtime_error("sol_attn: independent routing requires D=128");
+#endif
+        } else {
+            const void* ranked = scores.data ? static_cast<const void*>(scores.data) : w + p.idx;
+            launch_sol_topk_threshold(ranked, w + p.thr, batch * num_heads, p.NTB, p.NQ,
+                                      topk_count, sink_start, sink_end, stream);
+        }
     }
     // with token routing (or the summary tail) route also flags the unrouted blocks
-    if (route)
+    if (route && !query_order)
         launch_sol_route(w + p.cen8, w + p.cens, w + p.kciP, w + p.kcs, w + p.vcT, w + p.vsc,
                      thr, w + p.idx, w + p.cnt, w + p.oPart, w + p.mPart, w + p.lPart,
                      n_tok ? w + p.tokRef : nullptr, n_tok || summary ? w + p.tokBits : nullptr,
@@ -276,11 +375,12 @@ void run_route_exact(const Plan& p, char* w, void* out,
                          w + p.oPart, w + p.mPart, w + p.lPart,
                          batch, p.Tp, num_heads, p.NQ, p.NTB, n_tok, tail,
                          sink_q_start, sink_q_end, scale_log2, stream);
+    const void* q_ord = query_order ? query_order : ord;
     launch_sol_exact(w + p.qiP, w + p.qs, w + p.kiP, w + p.ksb, w + p.vTi, w + p.vsc,
                      w + p.idx, w + p.cnt, w + p.oPart, w + p.mPart, w + p.lPart,
                      w + p.vRow, w + p.tokIdx, w + p.tokCnt, n_tok, out,
                      batch, seq_len, p.Tp, num_heads, p.NQ, p.NTB,
-                     scale_log2, elem, stream, ord, q_raster ? ord : nullptr,
+                     scale_log2, elem, stream, q_ord, q_raster ? q_ord : nullptr,
                      summary ? w + p.skiP : nullptr, summary ? w + p.sksb : nullptr,
                      summary ? w + p.svT : nullptr, summary ? w + p.tokBits : nullptr, p.NPAD);
     check_launch("sol_attn");
@@ -343,7 +443,8 @@ extern "C" void sol_producer_chunk(
     const void* qw, const void* kw, const void* kmean, const void* vscale,
     const void* blen, float rope_eps, int rot_dim, bool split_half, int t0, int M,
     int batch, int seq_len, int num_heads, int n_tok, cudaStream_t stream,
-    void* staging)   // sol_attn_reorder follows: k / V rows go to this buffer (Plan::stage bytes), else null
+    void* staging,   // sol_attn_reorder follows: k / V rows go to this buffer (Plan::stage bytes), else null
+    float* diag_scores)
 {
     validate_token_aug(n_tok);
     if (!split_half && HD / 32 % 2)   // norm_rope_rows: a lane must hold whole pairs
@@ -359,21 +460,23 @@ extern "C" void sol_producer_chunk(
                         w + p.vcT, w + p.scratch,
                         w + p.cen8, w + p.cens, w + p.qmean, w + p.statsV,
                         blen, rope_eps, rot_dim, split_half, t0, M, seq_len, p.Tp, num_heads,
-                        p.NPAD, p.NQ, stream);
+                        p.NPAD, p.NQ, stream, diag_scores);
 }
 
-// Row-order planner: grouping features of the staged keys of blocks [b0, b0 + nblocks) (group_features).
+// Planner features for whole blocks of staged keys or raster queries.
+// Queries live in the main workspace. Their positive row scale cancels
+// when normalizing each feature vector, and they have no centering offset.
 extern "C" void sol_group_features(const void* staging, const void* dir8, const void* dsc, const void* doff,
                                    void* feat, int batch, int seq_len, int num_heads,
-                                   int b0, int nblocks, cudaStream_t stream)
+                                   int b0, int nblocks, cudaStream_t stream, bool queries)
 {
     validate_shape(batch, seq_len, seq_len, num_heads);
     const Plan p(batch, seq_len, seq_len, num_heads, 0);
     if (b0 < 0 || nblocks <= 0 || (b0 + nblocks) * BLK > seq_len)
         throw std::runtime_error("sol_group_features: blocks must be whole blocks of the sequence");
     const char* s = reinterpret_cast<const char*>(staging);
-    launch_sol_group_features(s + p.rkiP, s + p.rksb, dir8, dsc, doff, feat, batch * num_heads, p.Tp,
-                              b0, nblocks, nblocks * BLK + 1, stream);
+    launch_sol_group_features(s + (queries ? p.qiP : p.rkiP), queries ? nullptr : s + p.rksb,
+                              dir8, dsc, doff, feat, batch * num_heads, p.Tp, b0, nblocks, nblocks * BLK + 1, stream);
     check_launch("sol_group_features");
 }
 
@@ -384,7 +487,7 @@ extern "C" void sol_attn_reorder(void* workspace, const void* staging, const voi
                                  const void* kmean, const void* vscale,
                                  int batch, int seq_len, int num_heads, cudaStream_t stream,
                                  const void* vfac,   // per-chunk V scale / vscale [chunks, B*H, HD], or null
-                                 int vfac_rows)      // rows per producer chunk
+                                 int vfac_rows, const void* query_order)
 {
     validate_shape(batch, seq_len, seq_len, num_heads);
     const Plan p(batch, seq_len, seq_len, num_heads, 0);
@@ -392,7 +495,8 @@ extern "C" void sol_attn_reorder(void* workspace, const void* staging, const voi
     const char* s = reinterpret_cast<const char*>(staging);
     launch_sol_reorder(w + p.qiP, w + p.qs, s + p.rkiP, s + p.rksb, s + p.rvRow,
                        w + p.kiP, w + p.ksb, w + p.vTi, w + p.vcT, w + p.scratch,
-                       w + p.cen8, w + p.cens, w + p.qmean, order, kmean, vscale, vfac, vfac_rows,
+                       w + p.cen8, w + p.cens, w + p.qmean, order, query_order ? query_order : order,
+                       kmean, vscale, vfac, vfac_rows,
                        batch, seq_len, p.Tp, num_heads, p.NTB, p.NPAD, p.NQ, stream);
     check_launch("sol_attn_reorder");
 }
@@ -407,7 +511,7 @@ extern "C" void launch_sol_attn_core(
     int sink_start, int sink_end, int sink_q_start, int sink_q_end,
     int n_tok, cudaStream_t stream,
     const void* order,   // [B*H, T] int32 row order of the carriers (sol_attn_reorder), or nullptr
-    int topk_count)      // >= 0: top-k routing with this many key blocks beyond the sinks
+    int topk_count, const void* query_order, const float* diag_scores)
 {
     validate_shape(batch, seq_len, seq_len, num_heads);
     validate_token_aug(n_tok);
@@ -422,7 +526,7 @@ extern "C" void launch_sol_attn_core(
                       tau, scale_log2, stream);
     run_route_exact(p, w, out, blen, tail, 1, batch, seq_len, seq_len, num_heads,
                     sink_start, sink_end, sink_q_start, sink_q_end, 0, scale_log2,
-                    sol::SOL_BF16, n_tok, stream, order, true, topk_count);
+                    sol::SOL_BF16, n_tok, stream, order, true, topk_count, query_order, {diag_scores});
     cudaMemcpyAsync(vamax_out, w + p.statsV, stats_bytes, cudaMemcpyDeviceToDevice, stream);
 }
 
@@ -437,7 +541,7 @@ extern "C" void launch_sol_attn(
     int64_t vs_b, int64_t vs_t, int64_t vs_h,
     int n_tok, cudaStream_t stream,
     const void* order,   // [B*H, T] int32 per-head row order (source row per position, -1: empty), or nullptr
-    int topk_count)      // >= 0: top-k routing with this many key blocks beyond the sinks
+    int topk_count, const void* query_order, bool diag_max)
 {
     if (head_dim != HD)
         throw std::runtime_error("sol_attn: built for head_dim " + std::to_string(HD) + ", got "
@@ -451,7 +555,7 @@ extern "C" void launch_sol_attn(
     launch_sol_preprocess(q, k, v, w + p.qiP, w + p.qs, w + p.kiP, w + p.ksb,
                           w + p.kciP, w + p.kcs, w + p.vcT, w + p.thr,
                           w + p.cen8, w + p.cens, w + p.vsc, w + p.qmean, w + p.scratch,
-                          key_bias, blen, order,
+                          key_bias, blen, order, query_order ? query_order : order,
                           batch, seq_len, key_len, p.Tp, num_heads, p.NTB, p.NPAD, p.NQ,
                           qs_b, qs_t, qs_h, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h,
                           tau, scale_log2, elem, stream);
@@ -459,5 +563,6 @@ extern "C" void launch_sol_attn(
                           vs_b, vs_t, vs_h, elem, stream, order);
     run_route_exact(p, w, out, blen, tail, route, batch, seq_len, key_len, num_heads,
                     sink_start, sink_end, sink_q_start, sink_q_end, q_offset, scale_log2, elem, n_tok, stream,
-                    order, false, topk_count);
+                    order, false, topk_count, query_order,
+                    {nullptr, diag_max ? q : nullptr, k, qs_b, qs_t, qs_h, ks_b, ks_t, ks_h});
 }

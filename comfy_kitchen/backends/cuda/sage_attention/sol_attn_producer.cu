@@ -37,6 +37,7 @@ constexpr int HD = HEAD_DIM, BLK = BLOCK;
 
 // One CTA per (64-token block, head); q, k, v pass through one staged tile.
 // qkv row = [q | k | v], each H*HD wide.
+template <bool DIAG>
 __global__ void sol_producer_kernel(
     const __nv_bfloat16* __restrict__ qkv,   // [M, 3*H*HD], chunk at token t0
     const float* __restrict__ fab,           // [T, rot, 2] packed rope coeffs
@@ -52,7 +53,8 @@ __global__ void sol_producer_kernel(
     float* __restrict__ vamax_next,          // [H, HD] atomicMax accumulator
     const int32_t* __restrict__ blen,        // [NTB] valid tokens per block, or null
     float rope_eps, int rot, bool split_half,
-    int t0, int M, int T, int Tp, int H, int NPAD, int NQ)
+    int t0, int M, int T, int Tp, int H, int NPAD, int NQ,
+    float* __restrict__ diag_scores)         // [H, T] raw post-RoPE Q_t dot K_t, or null
 {
     __shared__ __align__(16) __nv_bfloat16 sT[BLK * LD_TILE];
     __shared__ __align__(16) float sred[HD];
@@ -77,6 +79,21 @@ __global__ void sol_producer_kernel(
     const size_t qrow = (size_t)h * NQ + nblk;
     const float c = centroid_quant(sT, len, sred, cen8 + qrow * HD, cens + qrow);
     qmean[qrow * HD + tid] = c;
+
+    // Preserve just this tile's post-RoPE Q in registers across the K phase.
+    // Each warp owns whole rows, including the zero padding of a short tile.
+    constexpr int WARPS = HD / 32, PAIRS = HD / 64;
+    static_assert(!DIAG || (HD % 64 == 0 && BLK % WARPS == 0), "whole warp rows");
+    const int warp = tid >> 5, lane = tid & 31;
+    __nv_bfloat162 query[BLK / WARPS][PAIRS];
+    if constexpr (DIAG) {
+        #pragma unroll
+        for (int i = 0; i < BLK / WARPS; ++i) {
+            const auto* row = reinterpret_cast<const __nv_bfloat162*>(sT + (i * WARPS + warp) * LD_TILE);
+            #pragma unroll
+            for (int j = 0; j < PAIRS; ++j) query[i][j] = row[j * 32 + lane];
+        }
+    }
     __syncthreads();
 
     // ---------------- K phase ----------------
@@ -84,6 +101,27 @@ __global__ void sol_producer_kernel(
     __syncthreads();
     norm_rope_rows(sT, LD_TILE, len, fab_t0, kw, rope_eps, rot, split_half);
     __syncthreads();
+    if constexpr (DIAG) {
+        // The planner runs after all chunks. Save one unscaled dot per source
+        // row before centering K; the routing pass applies its own block shift.
+        #pragma unroll
+        for (int i = 0; i < BLK / WARPS; ++i) {
+            const int t = i * WARPS + warp;
+            if (t >= len) continue;
+            const auto* row = reinterpret_cast<const __nv_bfloat162*>(sT + t * LD_TILE);
+            float dot = 0.f;
+            #pragma unroll
+            for (int j = 0; j < PAIRS; ++j) {
+                const float2 a = __bfloat1622float2(query[i][j]);
+                const float2 b = __bfloat1622float2(row[j * 32 + lane]);
+                dot = fmaf(a.x, b.x, dot);
+                dot = fmaf(a.y, b.y, dot);
+            }
+            #pragma unroll
+            for (int off = 16; off; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+            if (lane == 0) diag_scores[(size_t)h * T + tb0 + t] = dot;
+        }
+    }
     {
         // block K sums (post-rope, uncentered) for the pooled tensors
         float sk = 0.f;
@@ -130,15 +168,19 @@ void launch_sol_producer(
     void* ksumP, void* cen8, void* cens, void* qmean, void* vamax_next,
     const void* blen, float rope_eps, int rot, bool split_half,
     int t0, int M, int T, int Tp, int H, int NPAD, int NQ,
-    cudaStream_t stream)
+    cudaStream_t stream, float* diag_scores)
 {
     const int nblocks = (M + BLK - 1) / BLK;
-    sol_producer_kernel<<<dim3(nblocks, H), HD, 0, stream>>>(
+    auto kernel = sol_producer_kernel<false>;
+#if SOL_HEAD_DIM == 128
+    if (diag_scores) kernel = sol_producer_kernel<true>;
+#endif
+    kernel<<<dim3(nblocks, H), HD, 0, stream>>>(
         (const __nv_bfloat16*)qkv, (const float*)fab,
         (const __nv_bfloat16*)qw, (const __nv_bfloat16*)kw,
         (const float*)kmean, (const float*)vscale,
         (int8_t*)qiP, (float*)qs, (int8_t*)kiP, (float2*)ksb,
         (int8_t*)vTi, (int8_t*)vRow, (__nv_bfloat16*)vcT, (float*)ksumP,
         (int8_t*)cen8, (float*)cens, (float*)qmean, (float*)vamax_next,
-        (const int32_t*)blen, rope_eps, rot, split_half, t0, M, T, Tp, H, NPAD, NQ);
+        (const int32_t*)blen, rope_eps, rot, split_half, t0, M, T, Tp, H, NPAD, NQ, diag_scores);
 }
