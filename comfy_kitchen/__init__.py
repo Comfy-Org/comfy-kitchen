@@ -14,6 +14,7 @@ from .backends.cuda import sol_attn_chunked  # chunked-producer form of sol_attn
 from .backends.cuda import memmove_ as _memmove_
 from .backends.eager.quantization import DTYPE_TO_CODE
 from .backends.eager.quantization import mm_int8 as _mm_int8
+from .constraints import check_spark_layout
 from .exceptions import (
     BackendError,
     BackendNotFoundError,
@@ -204,6 +205,7 @@ def sol_attn(
     token_aug: int = 0,
     q_offset: int = 0,
     key_order_from: int | None = None,
+    spark_layout: str = "q_reuse_k",
 ) -> torch.Tensor:
     """Sol-Attn training-free sparse attention (arXiv 2607.24027).
 
@@ -258,10 +260,26 @@ def sol_attn(
             so they hold their original rows only below this row. CUDA and HIP;
             needs k and v as long as q and no ``q_offset``, ``block_len``,
             ``key_bias``, ``coarse_gate`` or ``token_aug``.
+        spark_layout: ``"q_reuse_k"`` (default) uses the key order for queries.
+            ``"independent"`` groups queries separately, without forcing same-index
+            blocks exact. ``"independent-max"`` also promotes blocks with strong
+            same-token Q/K scores before top-k. Both require CUDA, bfloat16 or
+            float16, head_dim 128, ``key_order_from``, ``tail=True`` and
+            ``0 < topk_ratio <= 1`` (fraction of non-sink blocks).
 
     Returns:
         ``(B, T, H, D)`` attention output, one row per query.
     """
+    if spark_layout != "q_reuse_k":
+        check_spark_layout(spark_layout, key_order_from, topk_ratio, tail, q.shape[1], q.shape[-1],
+                           q=q, k=k, block_len=block_len, key_bias=key_bias, coarse_gate=coarse_gate,
+                           token_aug=token_aug, q_offset=q_offset)
+        return torch.ops.comfy_kitchen.sol_attn_independent(
+            q, k, v, scale,
+            [0, 0] if sink_blocks is None else list(sink_blocks),
+            [0, 0] if sink_q is None else list(sink_q),
+            float(topk_ratio), int(key_order_from), spark_layout,
+        )
     return torch.ops.comfy_kitchen.sol_attn(
         q, k, v, tau, scale,
         [0, 0] if sink_blocks is None else list(sink_blocks),

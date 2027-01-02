@@ -63,6 +63,15 @@ Ascend support for `quantize_and_rotate_rowwise` requires
 These capabilities are registered only when the
 corresponding operator is available.
 
+### Spark-Attn layouts
+
+With `key_order_from`, `sol_attn` and `sol_attn_chunked` reuse the key order for
+queries by default (`spark_layout="q_reuse_k"`). On CUDA, `"independent"` groups
+queries separately. `"independent-max"` also uses same-token Q/K peaks to adjust
+block scores before top-k. Both options require FP16 or BF16, head dimension 128,
+`tail=True`, a 64-aligned `key_order_from` and `0 < topk_ratio <= 1`. The ratio
+counts non-sink blocks, with no forced diagonal.
+
 ## Huawei Ascend backend
 
 Ascend `convrot_w4a4_linear` requires `npu_quant_matmul`, not RotateQuant.

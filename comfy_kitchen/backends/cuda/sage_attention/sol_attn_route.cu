@@ -340,27 +340,25 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
 // Top-k threshold per query block from the scores pass: the k-th largest fp16 score outside the sinks,
 // as the fp32 bound just below it. Order-preserving fp16 codes, selected with two 256-bin histograms.
 #if SOL_HEAD_DIM == 128   // scores only: no head width in it
-__global__ void sol_topk_threshold_kernel(const uint16_t* __restrict__ scores, float* __restrict__ thr,
-                                          int NTB, int NQ, int k, int sink_s, int sink_e) {
+__device__ __forceinline__ uint32_t score_code(uint16_t u) {
+    return (u & 0x8000u) ? (~u & 0xffffu) : (u | 0x8000u);
+}
+
+// Share the radix passes. The ordered Spark path needs the number of ties
+// still in budget as well as the cutoff, since it selects directly from FP16.
+template<bool SELECT>
+__device__ __forceinline__ int kth_score(const uint16_t* row, int NTB, int k,
+                                          int sink_s, int sink_e, int& ties) {
     __shared__ uint32_t hist[256];
     __shared__ int s_hi, s_left;
-    const int qb = blockIdx.x, bh = blockIdx.y, tid = threadIdx.x;
-    const uint16_t* row = scores + ((size_t)bh * NQ + qb) * NTB;
-    if (k <= 0) {   // nothing beyond the forced blocks
-        if (tid == 0) thr[(size_t)bh * NQ + qb] = 3.0e38f;
-        return;
-    }
-    auto code = [&](int b) -> uint32_t {
-        const uint32_t u = row[b];
-        return (u & 0x8000u) ? (~u & 0xffffu) : (u | 0x8000u);
-    };
+    const int tid = threadIdx.x;
     for (int level = 0; level < 2; ++level) {
         for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0u;
         __syncthreads();
-        const int hi = s_hi;   // level 1: the high byte level 0 settled on
+        const int hi = level ? s_hi : 0;   // level 1: the high byte level 0 settled on
         for (int b = tid; b < NTB; b += blockDim.x) {
             if (b >= sink_s && b < sink_e) continue;
-            const uint32_t c = code(b);
+            const uint32_t c = score_code(SELECT && row[b] == 0x8000u ? 0 : row[b]);
             if (level == 0) atomicAdd(&hist[c >> 8], 1u);
             else if ((int)(c >> 8) == hi) atomicAdd(&hist[c & 255u], 1u);
         }
@@ -372,17 +370,68 @@ __global__ void sol_topk_threshold_kernel(const uint16_t* __restrict__ scores, f
                 if (above + (int)hist[i] >= want) { bin = i; break; }
                 above += (int)hist[i];
             }
-            if (level == 0) { s_hi = bin; s_left = want - above; }
-            else {
-                const uint32_t c = ((uint32_t)hi << 8) | (uint32_t)bin, below = c ? c - 1 : 0;
-                auto value = [](uint32_t cc) {
-                    return __half2float(__ushort_as_half((unsigned short)((cc & 0x8000u) ? (cc ^ 0x8000u) : (~cc & 0xffffu))));
-                };
-                thr[(size_t)bh * NQ + qb] = 0.5f * (value(c) + value(below));
-            }
+            s_hi = (hi << 8) | bin;
+            s_left = want - above;
         }
         __syncthreads();
     }
+    ties = s_left;
+    return s_hi;
+}
+
+__global__ void sol_topk_threshold_kernel(const uint16_t* __restrict__ scores, float* __restrict__ thr,
+                                          int NTB, int NQ, int k, int sink_s, int sink_e) {
+    const size_t r = (size_t)blockIdx.y * NQ + blockIdx.x;
+    if (k <= 0) {   // nothing beyond the forced blocks
+        if (!threadIdx.x) thr[r] = 3.0e38f;
+        return;
+    }
+    int ties;
+    const uint32_t c = kth_score<false>(scores + r * NTB, NTB, k, sink_s, sink_e, ties);
+    if (!threadIdx.x) {
+        auto value = [](uint32_t cc) {
+            return __half2float(__ushort_as_half((unsigned short)((cc & 0x8000u) ? (cc ^ 0x8000u) : (~cc & 0xffffu))));
+        };
+        thr[r] = 0.5f * (value(c) + value(c ? c - 1 : 0));
+    }
+}
+
+// Independent Q/K groups have no forced block at the same index. Select
+// exactly k non-sink blocks and leave every other live block to the row tail.
+__global__ void sol_topk_select_kernel(uint16_t* idx, int* cnt, uint32_t* bits,
+                                      __nv_bfloat16* o, float* m, float* l,
+                                      int NTB, int NQ, int k, int ss, int se, int qs, int qe) {
+    const int qb = blockIdx.x, tid = threadIdx.x;
+    const size_t r = (size_t)blockIdx.y * NQ + qb;
+    uint16_t* row = idx + r * NTB;
+    const bool all = (qb >= qs && qb < qe) || k >= NTB - max(0, min(se, NTB) - ss);
+    int ties = 0, cutoff = 65536;
+    if (!all && k > 0) cutoff = kth_score<true>(row, NTB, k, ss, se, ties);
+    // No block-level tail accumulator. The existing ordered exact kernel
+    // combines these empty initial states with its exact and summary tiles.
+    if (tid < HD) o[r * HD + tid] = __float2bfloat16(0.f);
+    if (tid >= 32) return;
+    const unsigned lower = (1u << tid) - 1u;
+    int count = 0;
+    for (int base = 0; base < NTB; base += 32) {
+        const int b = base + tid;
+        const bool live = b < NTB, sink = b >= ss && b < se;
+        const uint16_t u = live ? row[b] : 0;
+        const int code = score_code(u == 0x8000u ? 0 : u);   // -0 ties with +0
+        const bool tie = live && !sink && code == cutoff;
+        const unsigned equal = __ballot_sync(0xffffffffu, tie);
+        const bool take = live && (all || sink || code > cutoff || (tie && __popc(equal & lower) < ties));
+        ties -= __popc(equal);
+        const unsigned selected = __ballot_sync(0xffffffffu, take);
+        const unsigned rest = __ballot_sync(0xffffffffu, live && !take);
+        // All lanes read before compacting. Writes never reach the next
+        // word. Ascending traversal also gives lower block IDs tie priority.
+        __syncwarp();
+        if (take) row[count + __popc(selected & lower)] = (uint16_t)b;
+        if (!tid) bits[r * ((NTB + 31) / 32) + base / 32] = rest;
+        count += __popc(selected);
+    }
+    if (!tid) { cnt[r] = count; m[r] = sol::NEG; l[r] = 0.f; }
 }
 #endif
 
@@ -393,6 +442,13 @@ void launch_sol_topk_threshold(const void* scores, void* thr, int BH, int NTB, i
                                int sink_s, int sink_e, cudaStream_t stream) {
     sol_topk_threshold_kernel<<<dim3(NQ, BH), 256, 0, stream>>>(
         (const uint16_t*)scores, (float*)thr, NTB, NQ, k, sink_s, sink_e);
+}
+
+void launch_sol_topk_select(void* idx, void* cnt, void* bits, void* o, void* m, void* l,
+                            int BH, int NTB, int NQ, int k, int ss, int se, int qs, int qe, cudaStream_t stream) {
+    sol_topk_select_kernel<<<dim3(NQ, BH), 256, 0, stream>>>(
+        (uint16_t*)idx, (int*)cnt, (uint32_t*)bits, (__nv_bfloat16*)o, (float*)m, (float*)l,
+        NTB, NQ, k, ss, se, qs, qe);
 }
 #endif
 

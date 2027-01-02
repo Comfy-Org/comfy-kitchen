@@ -133,6 +133,7 @@ def sol_attn(
     token_aug: int = 0,   # ignored: no token routing in the reference
     q_offset: int = 0,
     key_order_from: int | None = None,
+    spark_layout: str = "q_reuse_k",
 ) -> torch.Tensor:
     """Sol-Attn over ``(B, T, H, D)`` tensors. See the module docstring.
 
@@ -148,6 +149,8 @@ def sol_attn(
     output rows are unspecified), and ``coarse_gate`` adds VSA's gated coarse
     branch: ``gate * softmax(q_mean k_mean^T * scale) v_mean`` per block.
     """
+    if spark_layout != "q_reuse_k":
+        raise NotImplementedError("sol_attn: independent Spark layouts require CUDA")
     if key_order_from is not None:
         raise NotImplementedError("sol_attn: row orders (key_order_from) are CUDA-only")
     b, t, h, d = q.shape
@@ -294,4 +297,30 @@ def _op_sol_attn_fake(q, k, v, tau, scale, sink_blocks, sink_q,
                       key_bias, topk_ratio, tail, block_len, coarse_gate, token_aug=0, q_offset=0,
                       key_order_from=None):
     # contiguous, NOT empty_like(v): both real implementations return contiguous
+    return torch.empty(q.shape, dtype=v.dtype, device=v.device)
+
+
+# Separate opt-in op: keep the existing sol_attn schema and exported graphs intact.
+@torch.library.custom_op("comfy_kitchen::sol_attn_independent", mutates_args=())
+def _op_sol_attn_independent(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    scale: float | None,
+    sink_blocks: list[int],
+    sink_q: list[int],
+    topk_ratio: float,
+    key_order_from: int,
+    spark_layout: str,
+) -> torch.Tensor:
+    kwargs = {
+        "q": q, "k": k, "v": v, "scale": scale, "sink_blocks": sink_blocks, "sink_q": sink_q,
+        "topk_ratio": topk_ratio, "key_order_from": key_order_from, "spark_layout": spark_layout,
+    }
+    impl = registry.get_implementation("sol_attn", kwargs=kwargs)
+    return impl(**kwargs)
+
+
+@_op_sol_attn_independent.register_fake
+def _op_sol_attn_independent_fake(q, k, v, scale, sink_blocks, sink_q, topk_ratio, key_order_from, spark_layout):
     return torch.empty(q.shape, dtype=v.dtype, device=v.device)

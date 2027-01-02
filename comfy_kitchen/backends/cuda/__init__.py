@@ -242,6 +242,7 @@ from comfy_kitchen.constraints import (  # noqa: E402
     MinDims,
     ParamConstraint,
     ValidationResult,
+    check_spark_layout,
     na3d_common_call_rule,
     sol_attn_common_call_rule,
     sol_attn_head_dims_call_rule,
@@ -3227,9 +3228,21 @@ def _check_order(order, shape, device, name):
     return order
 
 
-def _topk_budget(p, sinks, topk_ratio):
+def _topk_budget(p, sinks, topk_ratio, *, independent=False):
     """The kernels' topk_count: key blocks kept beyond the sinks, or -1 for tau routing."""
-    return _topk_count(p["NTB"] - _sink_count(p["NTB"], *sinks), topk_ratio) if topk_ratio else -1
+    n = p["NTB"] - _sink_count(p["NTB"], *sinks)
+    if independent:   # no forced diagonal: even a single non-sink block has to be selected
+        return min(n, max(1, round(n * topk_ratio)))
+    return _topk_count(n, topk_ratio) if topk_ratio else -1
+
+
+def _needs_diag_max(spark_layout, p, sinks, topk_count):
+    return spark_layout == "independent-max" and topk_count < p["NTB"] - _sink_count(p["NTB"], *sinks)
+
+
+def _spark_dlpack(**tensors):
+    """Fresh single-use capsules for each call. Leave the default backend arguments unchanged."""
+    return {key: _wrap_for_dlpack(x) for key, x in tensors.items() if x is not None}
 
 
 def sol_attn(
@@ -3249,6 +3262,7 @@ def sol_attn(
     q_offset: int = 0,
     order: torch.Tensor | None = None,
     key_order_from: int | None = None,
+    spark_layout: str = "q_reuse_k",
 ) -> torch.Tensor:
     """Sol-Attn sparse attention over ``(B, T, H, D)`` bf16 or fp16 tensors;
     k and v may be longer than q. See sage_attention/sol_attn.cu and the
@@ -3264,7 +3278,9 @@ def sol_attn(
 
     ``topk_ratio`` > 0 switches selection from the tau threshold to SLA-style
     per-query-block top-k: keep that fraction of key blocks per query block
-    (sinks and the diagonal still ride on top). tau is ignored then.
+    (sinks and, with ``spark_layout="q_reuse_k"``, the diagonal still ride on top).
+    tau is ignored then. Independent layouts take ``key_order_from`` and group
+    q separately by swapping the inputs to ``sol_key_order``.
 
     ``token_aug`` (0, or a multiple of 64 up to 256): on top of the routed
     blocks, every row attends up to ``token_aug`` unrouted tokens its query
@@ -3274,10 +3290,15 @@ def sol_attn(
     The eager reference ignores it.
     """
     batch, t, h, d = q.shape
+    independent = spark_layout != "q_reuse_k"
+    if independent:
+        check_spark_layout(spark_layout, key_order_from, topk_ratio, tail, t, d, q=q, k=k, order=order,
+                           block_len=block_len, key_bias=key_bias, coarse_gate=coarse_gate,
+                           token_aug=token_aug, q_offset=q_offset)
     if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError(f"sol_attn: unsupported q/k/v dtype {q.dtype}")
     _check_sol_args(q.device, sink_blocks, sink_q, topk_ratio, q=q, k=k, v=v,
-                    block_len=block_len, coarse_gate=coarse_gate, q_offset=q_offset)
+                    block_len=block_len, coarse_gate=coarse_gate, q_offset=q_offset, spark_layout=spark_layout)
     tk = k.shape[1]
     if scale is None:
         scale = d ** -0.5
@@ -3312,6 +3333,7 @@ def sol_attn(
             raise ValueError("sol_attn: give order or key_order_from, not both")
         else:
             order = sol_key_order(q, k, key_order_from)
+    query_order = sol_key_order(k, q, key_order_from) if independent else None
     kb = None
     if key_bias is not None:
         # exact branch only, in log2 units; biased blocks must be sink-covered
@@ -3319,8 +3341,12 @@ def sol_attn(
         kb = (kb * _LOG2E).expand(batch, tk).contiguous()
     out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     p = _C.sol_attn_plan(batch, t, h, token_aug=int(token_aug), key_len=tk, head_dim=d)
+    topk_count = _topk_budget(p, sb, topk_ratio, independent=independent)
+    extra = _spark_dlpack(query_order=query_order)
+    if independent:
+        extra["diag_max"] = _needs_diag_max(spark_layout, p, sb, topk_count)
     workspace = torch.empty(p["total"], dtype=torch.uint8, device=q.device)
-    # an order's blocks hold similar keys, not similar queries: the tail is taken per row (kernel tail 2)
+    # Spark uses a per-row tail (kernel tail 2) for every layout.
     ktail = (2 if order is not None else 1) if tail else 0
     _C.sol_attn(
         _wrap_for_dlpack(q),
@@ -3336,7 +3362,7 @@ def sol_attn(
         block_len=None if block_len is None else _wrap_for_dlpack(block_len),
         tail=ktail, token_aug=int(token_aug), q_offset=int(q_offset),
         order=None if order is None else _wrap_for_dlpack(order),
-        topk_count=_topk_budget(p, sb, topk_ratio),
+        topk_count=topk_count, **extra,
     )
     if coarse_gate is not None:
         lengths = _block_lengths(t, (t + 63) // 64, q.device, block_len)
@@ -3437,7 +3463,7 @@ def _group_rows(feat: torch.Tensor, order: torch.Tensor, start: int, stored: boo
                         _wrap_for_dlpack(order), start, total >> levels, stored, stream)
 
 
-def _key_order_from_carriers(ws, staging, p, kmean, t, h, start):
+def _key_order_from_carriers(ws, staging, p, kmean, t, h, start, *, queries=False):
     """``sol_key_order`` on the producer's staged raster carriers. The int8 keys
     are centred, so their mean is added back in feature space. Full blocks from
     ``start`` on are grouped; a ragged last block stays in place."""
@@ -3451,17 +3477,23 @@ def _key_order_from_carriers(ws, staging, p, kmean, t, h, start):
     # stored layout: row p of a block is logical key perm_key(p), channel c sits at perm_d(c)
     k8 = staging[p["rkiP"]:p["rkiP"] + h * tp * d].view(torch.int8).view(h, tp, d)[:, start:tfull]
     q8 = ws[p["qiP"]:p["qiP"] + t * h * d].view(torch.int8).view(t, h, d)[start:tfull].transpose(0, 1)
-    # the basis is that of the whole keys: centred ones group worse
-    ks = staging[p["rksb"]:p["rksb"] + h * tp * 8].view(torch.float32).view(h, tp, 2)[:, start:tfull, :1].mean(1)
-    dir8, dsc, doff = _key_basis(q8, k8, kmean / ks)
-    doff *= ks
+    if queries:
+        # Q was never centred. The covariance on the other side ignores the K offset.
+        dir8, dsc, doff = _key_basis(k8, q8, torch.zeros_like(kmean))
+    else:
+        # the basis is that of the whole keys: centred ones group worse
+        ks = staging[p["rksb"]:p["rksb"] + h * tp * 8].view(torch.float32).view(h, tp, 2)[:, start:tfull, :1].mean(1)
+        dir8, dsc, doff = _key_basis(q8, k8, kmean / ks)
+        doff *= ks
     # the feature table borrows the V^T slot, which nothing reads or writes before sol_attn_reorder
     feat = ws[p["vTi"]:p["vTi"] + h * (n + 1) * r].view(torch.int8).view(h, n + 1, r)
-    _C.sol_group_features(_wrap_for_dlpack(staging), _wrap_for_dlpack(dir8), _wrap_for_dlpack(dsc), _wrap_for_dlpack(doff),
+    _C.sol_group_features(_wrap_for_dlpack(ws if queries else staging),
+                          _wrap_for_dlpack(dir8), _wrap_for_dlpack(dsc), _wrap_for_dlpack(doff),
                           _wrap_for_dlpack(feat), 1, t, h, start // 64, n // 64,
-                          torch.cuda.current_stream(dev).cuda_stream, head_dim=d)
+                          torch.cuda.current_stream(dev).cuda_stream, head_dim=d,
+                          **({"queries": True} if queries else {}))
     feat[:, n] = 0
-    _group_rows(feat, order, start, stored=True)
+    _group_rows(feat, order, start, stored=not queries)
     return order.view(1, h, t)
 
 
@@ -3591,6 +3623,7 @@ def sol_attn_chunked(
     rope_split_half: bool = True,
     order: torch.Tensor | None = None,
     key_order_from: int | None = None,
+    spark_layout: str = "q_reuse_k",
 ):
     """Chunked-producer Sol-Attn over fused qkv projection chunks ([M, 3*H*D]
     bf16 or fp16, 64-aligned starts, B=1); full Q/K/V are never materialised.
@@ -3601,6 +3634,9 @@ def sol_attn_chunked(
     multiple of 64) to group the rows from there on by key similarity on the
     producer's own carriers. The tail is then per row.
     Not with ``block_len``, ``coarse_gate`` or ``token_aug``.
+    ``spark_layout`` as in ``sol_attn``: independent layouts group the staged
+    queries separately. ``"independent-max"`` saves one float32 same-token
+    Q/K dot product per row and head during production.
 
     ``qkv_chunks``: an iterable of chunks or a zero-arg callable returning one.
     ``kmean``/``vscale`` are LAST step's statistics ([H,D] f32); when None the
@@ -3612,6 +3648,10 @@ def sol_attn_chunked(
     (ValueError otherwise, before any chunk is read). Returns ``(out[1,T,H,D] in the chunks'
     dtype, kmean_next, vscale_next)``."""
     d = qk_norm_weights[0].shape[-1]
+    independent = spark_layout != "q_reuse_k"
+    if independent:
+        check_spark_layout(spark_layout, key_order_from, topk_ratio, tail, t, d,
+                           order=order, block_len=block_len, coarse_gate=coarse_gate, token_aug=token_aug)
     if d not in SOL_ATTN_HEAD_DIMS:
         raise ValueError(f"sol_attn_chunked: head_dim must be one of {list(SOL_ATTN_HEAD_DIMS)}, got {d}")
     if any(w.numel() != d for w in qk_norm_weights):
@@ -3625,7 +3665,7 @@ def sol_attn_chunked(
         raise ValueError(f"sol_attn_chunked: head_dim {d} takes split-half rope pairs only")
     fab = _packed_rope_fab(rope_freqs, t, rot, bool(rope_split_half))
     dev = fab.device
-    _check_sol_args(dev, sink_blocks, sink_q, topk_ratio)
+    _check_sol_args(dev, sink_blocks, sink_q, topk_ratio, spark_layout=spark_layout)
     if scale is None:
         scale = d ** -0.5
     if block_len is not None:
@@ -3650,6 +3690,11 @@ def sol_attn_chunked(
         qkv_chunks = list(qkv_chunks)          # need two passes over it
         factory = lambda: iter(qkv_chunks)     # noqa: E731
     p = _C.sol_attn_plan(1, t, h, token_aug=int(token_aug), head_dim=d)
+    sb, sq = _sink_pair(sink_blocks), _sink_pair(sink_q)
+    topk_count = _topk_budget(p, sb, topk_ratio, independent=independent)
+    diag_scores = None
+    if _needs_diag_max(spark_layout, p, sb, topk_count):
+        diag_scores = torch.empty(1, h, t, dtype=torch.float32, device=dev)
     ws = torch.empty(p["total"], dtype=torch.uint8, device=dev)
     # a row order's raster k / V rows: their own buffer, released before the output is allocated
     staging = torch.empty(p["stage"], dtype=torch.uint8, device=dev) if reorder else None
@@ -3679,7 +3724,8 @@ def sol_attn_chunked(
             float(rope_eps), rot, t0, chunk.shape[-2], 1, t, h, stream,
             block_len=None if block_len is None else _wrap_for_dlpack(block_len),
             token_aug=int(token_aug), split_half=bool(rope_split_half),
-            staging=None if staging is None else _wrap_for_dlpack(staging), head_dim=d)
+            staging=None if staging is None else _wrap_for_dlpack(staging), head_dim=d,
+            **_spark_dlpack(diag_scores=diag_scores))
         return vsc
 
     def produce(km, vsc, chunks=None):
@@ -3739,16 +3785,18 @@ def sol_attn_chunked(
         # a zero scale is 1/0 in the producer and 255/0 in route: clamp like vscale_of
         vscale = vscale.to(device=dev, dtype=torch.float32).clamp_min(1e-8).contiguous()
         produce(kmean, vscale)
+    query_order = None
     if reorder:
         if order is None:
             order = _key_order_from_carriers(ws, staging, p, kmean, t, h, int(key_order_from))
+        if independent:
+            query_order = _key_order_from_carriers(ws, staging, p, kmean, t, h, int(key_order_from), queries=True)
         _C.sol_attn_reorder(_wrap_for_dlpack(ws), _wrap_for_dlpack(staging), _wrap_for_dlpack(order),
                             _wrap_for_dlpack(kmean), _wrap_for_dlpack(vscale), 1, t, h, stream,
                             vfac=None if vfac is None else _wrap_for_dlpack(vfac), vfac_rows=int(vfac_rows),
-                            head_dim=d)
+                            head_dim=d, **_spark_dlpack(query_order=query_order))
         staging = None
     ktail = (2 if reorder else 1) if tail else 0
-    sb, sq = _sink_pair(sink_blocks), _sink_pair(sink_q)
     out = torch.empty(1, t, h, d, dtype=torch.bfloat16, device=dev)
     kmean_next = torch.empty(h, d, device=dev, dtype=torch.float32)
     vamax = torch.empty(h, d, device=dev, dtype=torch.float32)
@@ -3757,8 +3805,8 @@ def sol_attn_chunked(
         _wrap_for_dlpack(kmean_next), _wrap_for_dlpack(vamax),
         1, t, h, float(tau), float(scale), sb[0], sb[1], sq[0], sq[1], stream,
         block_len=None if block_len is None else _wrap_for_dlpack(block_len), tail=ktail, token_aug=int(token_aug),
-        order=_wrap_for_dlpack(order) if reorder else None, topk_count=_topk_budget(p, sb, topk_ratio),
-        head_dim=d)
+        order=_wrap_for_dlpack(order) if reorder else None, topk_count=topk_count,
+        head_dim=d, **_spark_dlpack(query_order=query_order, diag_scores=diag_scores))
     if coarse_gate is not None:
         add_coarse_(out, coarse_output(*_ws_block_means(ws, p, h, lengths), scale), coarse_gate)
     ws = None   # released before a converted copy of out exists

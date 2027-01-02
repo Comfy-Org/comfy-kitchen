@@ -267,6 +267,28 @@ def validate_function_call(
     return ValidationResult.ok()
 
 
+def check_spark_layout(layout, key_order_from, topk_ratio, tail, t, head_dim, *,
+                       q=None, k=None, order=None, block_len=None, key_bias=None,
+                       coarse_gate=None, token_aug=0, q_offset=0):
+    """Validate an opt-in layout before dispatch, or before consuming any chunks."""
+    if layout not in ("independent", "independent-max"):
+        raise ValueError("sol_attn: spark_layout must be 'q_reuse_k', 'independent' or 'independent-max'")
+    if key_order_from is None or not 0 <= key_order_from < t or key_order_from % 64:
+        raise ValueError("sol_attn: independent layouts require key_order_from at a 64-row boundary in the sequence")
+    if not topk_ratio or not 0.0 < topk_ratio <= 1.0:
+        raise ValueError("sol_attn: independent layouts require topk_ratio in (0, 1]")
+    if not tail:
+        raise ValueError("sol_attn: independent layouts require tail=True")
+    if head_dim != 128 or (q is not None and q.dtype not in (torch.float16, torch.bfloat16)):
+        raise ValueError("sol_attn: independent layouts require head_dim=128 and bfloat16 or float16")
+    if q is not None and q.shape != k.shape:
+        raise ValueError("sol_attn: independent layouts require q and k of the same shape")
+    if (order is not None or block_len is not None or key_bias is not None or coarse_gate is not None
+            or token_aug or q_offset):
+        raise ValueError("sol_attn: independent layouts take no order, block_len, key_bias, "
+                         "coarse_gate, token_aug or q_offset")
+
+
 def sol_attn_common_call_rule(kwargs):
     """Shared ``sol_attn`` validation. The fused backends size everything from
     ``q`` and ``k`` and reach the tensors as bare pointers, so a mismatch becomes
@@ -337,7 +359,10 @@ def sol_attn_common_call_rule(kwargs):
             return ValidationResult.fail(name, f"must be [start, end) with end >= start, got {list(value)}")
     # 0 means "tau threshold"; anything else is a fraction of the key blocks.
     topk_ratio = kwargs.get("topk_ratio")
-    if topk_ratio and not 0.0 < topk_ratio < 1.0:
+    if kwargs.get("spark_layout") in ("independent", "independent-max"):
+        if not topk_ratio or not 0.0 < topk_ratio <= 1.0:
+            return ValidationResult.fail("topk_ratio", f"must be in (0, 1], got {topk_ratio}")
+    elif topk_ratio and not 0.0 < topk_ratio < 1.0:
         return ValidationResult.fail("topk_ratio", f"must be 0 or in (0, 1), got {topk_ratio}")
     # token routing budget: 64-token tiles, at most the kernels' list capacity
     token_aug = kwargs.get("token_aug") or 0

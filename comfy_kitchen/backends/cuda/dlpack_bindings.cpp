@@ -294,14 +294,15 @@ extern "C" {
         void* workspace, const void* qkv, const void* fab,
         const void* qw, const void* kw, const void* kmean, const void* vscale,
         const void* blen, float rope_eps, int rot_dim, bool split_half, int t0, int M,
-        int batch, int seq_len, int num_heads, int n_tok, cudaStream_t stream, void* staging);
+        int batch, int seq_len, int num_heads, int n_tok, cudaStream_t stream, void* staging,
+        float* diag_scores);
     void sol_attn_reorder(void* workspace, const void* staging, const void* order,
                           const void* kmean, const void* vscale,
                           int batch, int seq_len, int num_heads, cudaStream_t stream,
-                          const void* vfac, int vfac_rows);
+                          const void* vfac, int vfac_rows, const void* query_order);
     void sol_group_features(const void* staging, const void* dir8, const void* dsc, const void* doff,
                             void* feat, int batch, int seq_len, int num_heads,
-                            int b0, int nblocks, cudaStream_t stream);
+                            int b0, int nblocks, cudaStream_t stream, bool queries);
     // Its row-order planner - see sage_attention/sol_key_order.cu.
     void sol_key_basis(const void* q8, int64_t q_head, int64_t q_row, int nq, const void* k8, int64_t k_head,
                        int64_t k_row, int nk, const void* kmean, int bh, int head_dim, void* scratch,
@@ -316,7 +317,8 @@ extern "C" {
         int batch, int seq_len, int num_heads,
         float tau, float scale,
         int sink_start, int sink_end, int sink_q_start, int sink_q_end,
-        int n_tok, cudaStream_t stream, const void* order, int topk_count);
+        int n_tok, cudaStream_t stream, const void* order, int topk_count,
+        const void* query_order, const float* diag_scores);
     void launch_sol_attn(
         const void* q, const void* k, const void* v, void* out, void* workspace,
         int batch, int seq_len, int key_len, int num_heads, int head_dim, int elem,
@@ -326,7 +328,8 @@ extern "C" {
         int64_t qs_b, int64_t qs_t, int64_t qs_h,
         int64_t ks_b, int64_t ks_t, int64_t ks_h,
         int64_t vs_b, int64_t vs_t, int64_t vs_h,
-        int n_tok, cudaStream_t stream, const void* order, int topk_count);
+        int n_tok, cudaStream_t stream, const void* order, int topk_count,
+        const void* query_order, bool diag_max);
     // The same entries at the other head widths: CMake builds the Sol-Attn sources once per width and
     // writes the list, SOL_WIDTHS(X, name) = X(64, name) ..., to this header.
 #include "sol_attn_widths.h"
@@ -1922,6 +1925,27 @@ nb::dict sol_attn_plan_py(int64_t batch, int64_t seq_len, int64_t num_heads, int
     return d;
 }
 
+// Independent Spark routing uses two planner permutations. The staged path also
+// carries one post-RoPE Q.K per source token when peak correction is enabled.
+static void need_diag_scores(const nb::ndarray<nb::device::cuda>& dots,
+                             const nb::ndarray<nb::device::cuda>& ws,
+                             int64_t seq_len, int64_t num_heads, const char* who) {
+    if (dots.device_id() != ws.device_id() || dots.dtype() != nb::dtype<float>() ||
+        dots.ndim() != 3 || dots.shape(0) != 1 || dots.shape(1) != (size_t)num_heads ||
+        dots.shape(2) != (size_t)seq_len)
+        throw std::runtime_error(std::string(who) + ": diag_scores must be float32 [1, H, T] on the workspace device");
+    need_contiguous(dots, who, "diag_scores");
+}
+
+static void need_query_order(const nb::ndarray<nb::device::cuda>& qord,
+                             const nb::ndarray<nb::device::cuda>& ws,
+                             int64_t batch, int64_t seq_len, int64_t num_heads, int64_t head_dim,
+                             const char* who) {
+    if (head_dim != 128 || qord.device_id() != ws.device_id())
+        throw std::runtime_error(std::string(who) + ": query_order requires D=128 and the workspace device");
+    need_order(qord, batch, seq_len, num_heads, who);
+}
+
 void sol_attn(
     nb::ndarray<nb::device::cuda> q,
     nb::ndarray<nb::device::cuda> k,
@@ -1936,7 +1960,8 @@ void sol_attn(
     std::optional<nb::ndarray<nb::device::cuda>> block_len = std::nullopt,
     int64_t tail = 1, int64_t token_aug = 0, int64_t q_offset = 0,   // tail: 0 none, 1 per query block, 2 per row
     std::optional<nb::ndarray<nb::device::cuda>> order = std::nullopt,
-    int64_t topk_count = -1)   // >= 0: top-k routing with this many key blocks beyond the sinks
+    int64_t topk_count = -1,   // >= 0: top-k routing with this many key blocks beyond the sinks
+    std::optional<nb::ndarray<nb::device::cuda>> query_order = std::nullopt, bool diag_max = false)
 {
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     // k and v may be longer than q (seq_len is q's length)
@@ -1975,6 +2000,14 @@ void sol_attn(
             throw std::runtime_error("sol_attn: order needs q and k of one length and no q_offset, block_len or key_bias");
         need_order(*order, batch, seq_len, num_heads, "sol_attn");
     }
+    if (query_order) {
+        if (!order || order->device_id() != workspace.device_id() || topk_count < 0 ||
+            tail != 2 || token_aug || elem == 2)
+            throw std::runtime_error("sol_attn: query_order requires ordered BF16/FP16 Spark top-k with per-row tail");
+        need_query_order(*query_order, workspace, batch, seq_len, num_heads, head_dim, "sol_attn");
+    } else if (diag_max) {
+        throw std::runtime_error("sol_attn: diag_max requires query_order");
+    }
     // Explicit strides: only the last dim must be contiguous (BHND views go in as-is).
     SOL_FN(launch_sol_attn)(
         q.data(), k.data(), v.data(), out.data(), workspace.data(),
@@ -1986,7 +2019,8 @@ void sol_attn(
         q.stride(0), q.stride(1), q.stride(2),
         k.stride(0), k.stride(1), k.stride(2),
         v.stride(0), v.stride(1), v.stride(2), (int)token_aug, stream,
-        order ? order->data() : nullptr, (int)topk_count);
+        order ? order->data() : nullptr, (int)topk_count,
+        query_order ? query_order->data() : nullptr, diag_max);
 }
 
 void sol_producer_begin_py(nb::ndarray<nb::device::cuda> workspace,
@@ -2007,7 +2041,7 @@ void sol_producer_chunk_py(
     uintptr_t stream_ptr,
     std::optional<nb::ndarray<nb::device::cuda>> block_len = std::nullopt, int64_t token_aug = 0,
     bool split_half = true, std::optional<nb::ndarray<nb::device::cuda>> staging = std::nullopt,
-    int64_t head_dim = 128) {
+    int64_t head_dim = 128, std::optional<nb::ndarray<nb::device::cuda>> diag_scores = std::nullopt) {
     if (batch != 1)
         throw std::runtime_error("sol_producer_chunk: the producer path is B=1 only");
     if (t0 < 0 || m < 0 || t0 + m > seq_len || (m && t0 % 64))
@@ -2016,6 +2050,11 @@ void sol_producer_chunk_py(
     need_workspace(workspace, batch, seq_len, seq_len, num_heads, head_dim, token_aug, "sol_producer_chunk");
     if (staging)
         need_workspace(*staging, batch, seq_len, seq_len, num_heads, head_dim, 0, "sol_producer_chunk", true);
+    if (diag_scores) {
+        if (!staging || head_dim != 128 || token_aug || block_len)
+            throw std::runtime_error("sol_producer_chunk: diag_scores requires staged Spark with D=128");
+        need_diag_scores(*diag_scores, workspace, seq_len, num_heads, "sol_producer_chunk");
+    }
     if (rot_dim <= 0 || rot_dim > head_dim || rot_dim % (head_dim / 16))
         throw std::runtime_error("sol_producer_chunk: rot_dim must be a multiple of head_dim / 16 in (0, head_dim]");
     need_elems(qkv, m * 3 * num_heads * head_dim, "sol_producer_chunk", "qkv");
@@ -2029,15 +2068,20 @@ void sol_producer_chunk_py(
                                block_len ? block_len->data() : nullptr,
                                rope_eps, (int)rot_dim, split_half, (int)t0, (int)m,
                                (int)batch, (int)seq_len, (int)num_heads, (int)token_aug,
-                               reinterpret_cast<cudaStream_t>(stream_ptr), staging ? staging->data() : nullptr);
+                               reinterpret_cast<cudaStream_t>(stream_ptr), staging ? staging->data() : nullptr,
+                               diag_scores ? static_cast<float*>(diag_scores->data()) : nullptr);
 }
 
 void sol_group_features_py(
     nb::ndarray<nb::device::cuda> staging, nb::ndarray<nb::device::cuda> dir8,
     nb::ndarray<nb::device::cuda> dsc, nb::ndarray<nb::device::cuda> doff, nb::ndarray<nb::device::cuda> feat,
     int64_t batch, int64_t seq_len, int64_t num_heads, int64_t b0, int64_t nblocks, uintptr_t stream_ptr,
-    int64_t head_dim = 128) {
-    need_workspace(staging, batch, seq_len, seq_len, num_heads, head_dim, 0, "sol_group_features", true);
+    int64_t head_dim = 128, bool queries = false) {
+    if (queries && (batch != 1 || head_dim != 128))
+        throw std::runtime_error("sol_group_features: staged queries require B=1 and D=128");
+    need_workspace(staging, batch, seq_len, seq_len, num_heads, head_dim, 0, "sol_group_features", !queries);
+    if (b0 < 0 || nblocks <= 0 || b0 > seq_len / 64 - nblocks)
+        throw std::runtime_error("sol_group_features: expected full blocks within the sequence");
     const int64_t bh = batch * num_heads;
     if (dir8.dtype() != nb::dtype<int8_t>() || (int64_t)dir8.size() != bh * 16 * head_dim)
         throw std::runtime_error("sol_group_features: dir8 must be int8 [B*H, 16, D]");
@@ -2052,7 +2096,7 @@ void sol_group_features_py(
     need_contiguous(feat, "sol_group_features", "feat");
     SOL_FN(sol_group_features)(staging.data(), dir8.data(), dsc.data(), doff.data(), feat.data(),
                                (int)batch, (int)seq_len, (int)num_heads, (int)b0, (int)nblocks,
-                               reinterpret_cast<cudaStream_t>(stream_ptr));
+                               reinterpret_cast<cudaStream_t>(stream_ptr), queries);
 }
 
 void sol_key_basis_py(
@@ -2140,8 +2184,10 @@ void sol_attn_reorder_py(
     nb::ndarray<nb::device::cuda> kmean, nb::ndarray<nb::device::cuda> vscale,
     int64_t batch, int64_t seq_len, int64_t num_heads, uintptr_t stream_ptr,
     std::optional<nb::ndarray<nb::device::cuda>> vfac = std::nullopt, int64_t vfac_rows = 0,
-    int64_t head_dim = 128) {
+    int64_t head_dim = 128, std::optional<nb::ndarray<nb::device::cuda>> query_order = std::nullopt) {
     need_workspace(workspace, batch, seq_len, seq_len, num_heads, head_dim, 0, "sol_attn_reorder");
+    if (query_order)
+        need_query_order(*query_order, workspace, batch, seq_len, num_heads, head_dim, "sol_attn_reorder");
     need_workspace(staging, batch, seq_len, seq_len, num_heads, head_dim, 0, "sol_attn_reorder", true);
     if (vfac && (vfac_rows <= 0 || vfac->dtype() != nb::dtype<float>() ||
                  (int64_t)vfac->size() != ((seq_len + vfac_rows - 1) / vfac_rows) * batch * num_heads * head_dim))
@@ -2151,7 +2197,7 @@ void sol_attn_reorder_py(
     need_elems(vscale, batch * num_heads * head_dim, "sol_attn_reorder", "vscale");
     SOL_FN(sol_attn_reorder)(workspace.data(), staging.data(), order.data(), kmean.data(), vscale.data(),
                              (int)batch, (int)seq_len, (int)num_heads, reinterpret_cast<cudaStream_t>(stream_ptr),
-                             vfac ? vfac->data() : nullptr, (int)vfac_rows);
+                             vfac ? vfac->data() : nullptr, (int)vfac_rows, query_order ? query_order->data() : nullptr);
 }
 
 void sol_attn_core_py(
@@ -2166,7 +2212,9 @@ void sol_attn_core_py(
     int64_t tail = 1, int64_t token_aug = 0,   // tail: 0 none, 1 per query block, 2 per row
     std::optional<nb::ndarray<nb::device::cuda>> order = std::nullopt,
     int64_t topk_count = -1,                   // >= 0: top-k routing with this many key blocks beyond the sinks
-    int64_t head_dim = 128) {
+    int64_t head_dim = 128,
+    std::optional<nb::ndarray<nb::device::cuda>> query_order = std::nullopt,
+    std::optional<nb::ndarray<nb::device::cuda>> diag_scores = std::nullopt) {
     const int64_t stats = batch * num_heads * head_dim;
     if ((int64_t)vscale.size() != stats || (int64_t)kmean_next.size() != stats ||
         (int64_t)vamax_out.size() != stats)
@@ -2178,6 +2226,16 @@ void sol_attn_core_py(
     need_elems(out, batch * seq_len * num_heads * head_dim, "sol_attn_core", "out");
     if (sol_elem_code(out) != 0) throw std::runtime_error("sol_attn_core: out must be bfloat16");
     if (order) need_order(*order, batch, seq_len, num_heads, "sol_attn_core");
+    if (query_order) {
+        if (batch != 1 || !order || order->device_id() != workspace.device_id() ||
+            topk_count < 0 || tail != 2 || token_aug || block_len)
+            throw std::runtime_error("sol_attn_core: query_order requires staged Spark top-k with per-row tail");
+        need_query_order(*query_order, workspace, batch, seq_len, num_heads, head_dim, "sol_attn_core");
+    }
+    if (diag_scores) {
+        if (!query_order) throw std::runtime_error("sol_attn_core: diag_scores requires query_order");
+        need_diag_scores(*diag_scores, workspace, seq_len, num_heads, "sol_attn_core");
+    }
     SOL_FN(launch_sol_attn_core)(
         workspace.data(), out.data(), vscale.data(), kmean_next.data(), vamax_out.data(),
         block_len ? block_len->data() : nullptr, (int)tail,
@@ -2185,7 +2243,8 @@ void sol_attn_core_py(
         tau, scale,
         (int)sink_start, (int)sink_end, (int)sink_q_start, (int)sink_q_end,
         (int)token_aug, reinterpret_cast<cudaStream_t>(stream_ptr), order ? order->data() : nullptr,
-        (int)topk_count);
+        (int)topk_count, query_order ? query_order->data() : nullptr,
+        diag_scores ? static_cast<const float*>(diag_scores->data()) : nullptr);
 }
 
 // Nanobind wrapper for the VSA2 router; rows: the input row at each layout row, -1 for padding.
@@ -2249,7 +2308,7 @@ void vsa2_fine(
         q.stride(0), q.stride(1), q.stride(2),
         k.stride(0), k.stride(1), k.stride(2),
         v.stride(0), v.stride(1), v.stride(2), 0, reinterpret_cast<cudaStream_t>(stream_ptr),
-        order.data(), -1);
+        order.data(), -1, nullptr, false);
 }
 
 // Nanobind wrapper for fused AdaLN (LayerNorm statistics)
@@ -5973,7 +6032,8 @@ NB_MODULE(_C, m) {
           nb::arg("key_bias") = nb::none(),
           nb::arg("block_len") = nb::none(),
           nb::arg("tail") = 1, nb::arg("token_aug") = 0, nb::arg("q_offset") = 0,
-          nb::arg("order") = nb::none(), nb::arg("topk_count") = -1);
+          nb::arg("order") = nb::none(), nb::arg("topk_count") = -1,
+          nb::arg("query_order") = nb::none(), nb::arg("diag_max") = false);
 
     m.def("sol_producer_begin", &sol_producer_begin_py,
           nb::arg("workspace"), nb::arg("batch"), nb::arg("seq_len"),
@@ -5984,12 +6044,14 @@ NB_MODULE(_C, m) {
           nb::arg("rope_eps"), nb::arg("rot_dim"), nb::arg("t0"), nb::arg("m"),
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"),
           nb::arg("stream_ptr"), nb::arg("block_len") = nb::none(), nb::arg("token_aug") = 0,
-          nb::arg("split_half") = true, nb::arg("staging") = nb::none(), nb::arg("head_dim") = 128);
+          nb::arg("split_half") = true, nb::arg("staging") = nb::none(), nb::arg("head_dim") = 128,
+          nb::arg("diag_scores") = nb::none());
     m.def("sol_group_features", &sol_group_features_py,
-          "Sol-Attn producer path: row-order planner features of the staged int8 keys",
+          "Sol-Attn producer path: row-order planner features of the staged int8 keys or raster queries",
           nb::arg("staging"), nb::arg("dir8"), nb::arg("dsc"), nb::arg("doff"), nb::arg("feat"),
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("b0"), nb::arg("nblocks"),
-          nb::arg("stream_ptr"), nb::arg("head_dim") = 128);
+          nb::arg("stream_ptr"), nb::arg("head_dim") = 128,
+          nb::arg("queries") = false);
     m.def("sol_key_basis", &sol_key_basis_py,
           "Sol-Attn row-order planner: the map from keys to grouping features, from int8 queries and keys",
           nb::arg("q8"), nb::arg("k8"), nb::arg("kmean"), nb::arg("scratch"), nb::arg("dir8"), nb::arg("dsc"),
@@ -6006,7 +6068,8 @@ NB_MODULE(_C, m) {
           "Sol-Attn producer path: regroup the staged raster carriers into a per-head row order",
           nb::arg("workspace"), nb::arg("staging"), nb::arg("order"), nb::arg("kmean"), nb::arg("vscale"),
           nb::arg("batch"), nb::arg("seq_len"), nb::arg("num_heads"), nb::arg("stream_ptr"),
-          nb::arg("vfac") = nb::none(), nb::arg("vfac_rows") = 0, nb::arg("head_dim") = 128);
+          nb::arg("vfac") = nb::none(), nb::arg("vfac_rows") = 0, nb::arg("head_dim") = 128,
+          nb::arg("query_order") = nb::none());
     m.def("sol_attn_core", &sol_attn_core_py,
           nb::arg("workspace"), nb::arg("out"), nb::arg("vscale"),
           nb::arg("kmean_next"), nb::arg("vamax_out"),
@@ -6016,7 +6079,8 @@ NB_MODULE(_C, m) {
           nb::arg("sink_q_start"), nb::arg("sink_q_end"), nb::arg("stream_ptr"),
           nb::arg("block_len") = nb::none(),
           nb::arg("tail") = 1, nb::arg("token_aug") = 0, nb::arg("order") = nb::none(),
-          nb::arg("topk_count") = -1, nb::arg("head_dim") = 128);
+          nb::arg("topk_count") = -1, nb::arg("head_dim") = 128,
+          nb::arg("query_order") = nb::none(), nb::arg("diag_scores") = nb::none());
 
     m.def("vsa2_router", &vsa2_router,
           "VSA2 router scores: window means, then each query window's softmax over every key window, pooled to tile pairs",

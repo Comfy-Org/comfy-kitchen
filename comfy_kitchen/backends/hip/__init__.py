@@ -3174,6 +3174,7 @@ def sol_attn(
     q_offset: int = 0,
     order: torch.Tensor | None = None,
     key_order_from: int | None = None,
+    spark_layout: str = "q_reuse_k",
 ) -> torch.Tensor:
     """Sol-Attn sparse attention over ``(B, T, H, D)`` bf16 or fp16 tensors;
     k and v may be longer than q. See sage_attention/sol_attn.hip and the
@@ -3196,6 +3197,8 @@ def sol_attn(
     scores highest, and the remaining tail is exact for the centroid instead of
     pooled per block.
     """
+    if spark_layout != "q_reuse_k":
+        raise NotImplementedError("sol_attn: independent Spark layouts require CUDA")
     batch, t, h, d = q.shape
     if q.dtype not in (torch.bfloat16, torch.float16):
         raise ValueError(f"sol_attn: q/k/v must be bfloat16 or float16, got {q.dtype}")
@@ -3403,6 +3406,7 @@ def sol_attn_chunked(
     rope_split_half: bool = True,
     order: torch.Tensor | None = None,
     key_order_from: int | None = None,
+    spark_layout: str = "q_reuse_k",
 ):
     """Chunked-producer Sol-Attn over fused qkv projection chunks ([M, 3*H*D]
     bf16 or fp16, 64-aligned starts, B=1); full Q/K/V are never materialised.
@@ -3422,6 +3426,8 @@ def sol_attn_chunked(
     pairs (2i, 2i + 1) of ``rms_rope``; an odd multiple of 32 as head_dim takes split-half pairs only
     (ValueError otherwise, before any chunk is read). Returns ``(out[1,T,H,D] in the chunks'
     dtype, kmean_next, vscale_next)``."""
+    if spark_layout != "q_reuse_k":
+        raise NotImplementedError("sol_attn_chunked: independent Spark layouts require CUDA")
     d = qk_norm_weights[0].shape[-1]
     if d not in SOL_ATTN_HEAD_DIMS:
         raise ValueError(f"sol_attn_chunked: head_dim must be one of {list(SOL_ATTN_HEAD_DIMS)}, got {d}")
